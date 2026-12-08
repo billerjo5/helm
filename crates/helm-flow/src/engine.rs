@@ -52,15 +52,28 @@ impl Default for FfmpegBuilderState {
 
 impl FfmpegBuilderState {
     fn has_custom_video_scale(&self) -> bool {
-        self.extra_args
-            .iter()
-            .any(|a| matches!(a.as_str(), "-vf" | "-filter:v" | "-s" | "-filter_complex"))
+        self.extra_args.iter().any(|a| {
+            matches!(a.as_str(), "-vf" | "-filter:v" | "-s")
+                || a.starts_with("-filter:v:")
+                || a.starts_with("-s:")
+        })
+    }
+
+    fn has_filter_complex(&self) -> bool {
+        self.extra_args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "-filter_complex" | "-lavfi" | "-filter_complex_script"
+            )
+        })
     }
 
     fn has_custom_video_codec(&self) -> bool {
-        self.extra_args
-            .iter()
-            .any(|a| matches!(a.as_str(), "-c:v" | "-vcodec" | "-codec:v" | "-vn"))
+        self.extra_args.iter().any(|a| {
+            matches!(a.as_str(), "-c:v" | "-vcodec" | "-codec:v" | "-vn")
+                || a.starts_with("-c:v:")
+                || a.starts_with("-codec:v:")
+        })
     }
 
     fn has_custom_hdr_args(&self) -> bool {
@@ -68,23 +81,26 @@ impl FfmpegBuilderState {
             matches!(
                 a.as_str(),
                 "-pix_fmt" | "-color_trc" | "-color_primaries" | "-colorspace"
-            )
+            ) || a.starts_with("-pix_fmt:")
         })
     }
 
     fn has_custom_audio_args(&self) -> bool {
-        self.extra_args
-            .iter()
-            .any(|a| matches!(a.as_str(), "-c:a" | "-acodec" | "-codec:a" | "-an" | "-map"))
+        self.extra_args.iter().any(|a| {
+            matches!(a.as_str(), "-c:a" | "-acodec" | "-codec:a" | "-an" | "-map")
+                || a.starts_with("-c:a:")
+                || a.starts_with("-codec:a:")
+        })
     }
 
     fn to_profile(&self, source_height: Option<i64>, duration_tol_pct: f64) -> TranscodeProfile {
         let mut extra = self.extra_args.clone();
-        if self.codec != "copy"
+        if !self.codec.eq_ignore_ascii_case("copy")
             && self.max_height > 0
             && source_height.is_some_and(|h| h > self.max_height)
         {
             // Only inject -vf scale when user hasn't already provided a video filter/scale arg
+            // (do not suppress video resizing for -filter_complex, which may be audio-only)
             if !self.has_custom_video_scale() {
                 extra.push("-vf".to_string());
                 extra.push(format!("scale=-2:{}", self.max_height));
@@ -578,7 +594,14 @@ pub fn simulate_flow(
                 };
                 let (port, desc) = evaluate_condition(node, file, &st)?;
                 summary = if uncertain {
-                    format!("{desc} [uncertain in dry-run]")
+                    if matches!(
+                        node.block_type.as_str(),
+                        "check_file_size" | "compare_output_size" | "check_bitrate"
+                    ) {
+                        format!("Estimated (dry-run): {desc}")
+                    } else {
+                        format!("Uncertain post-encode value (evaluated on pre-encode metadata): {desc}")
+                    }
                 } else {
                     desc
                 };
@@ -663,13 +686,16 @@ pub fn simulate_flow(
 
                         let custom_vcodec = ff.has_custom_video_codec();
                         let custom_vscale = ff.has_custom_video_scale();
+                        let has_filter_complex = ff.has_filter_complex();
                         let custom_hdr = ff.has_custom_hdr_args();
                         let custom_audio = ff.has_custom_audio_args();
+                        let is_video_copy = prof.target_codec.eq_ignore_ascii_case("copy");
 
                         if custom_vcodec {
                             uncertainty.video_codec = true;
+                            uncertainty.resolution = true;
                             uncertainty.hdr = true;
-                        } else if prof.target_codec != "copy" {
+                        } else if !is_video_copy {
                             st.video_codec = Some(prof.target_codec.to_lowercase());
                             uncertainty.video_codec = false;
                             uncertainty.hdr = true;
@@ -677,14 +703,13 @@ pub fn simulate_flow(
                             st.bitrate_bps = st.bitrate_bps.map(|b| ((b as f64) * 0.65) as i64);
                         }
 
-                        if custom_vscale {
+                        if custom_vscale || has_filter_complex {
                             uncertainty.resolution = true;
                             uncertainty.hdr = true;
-                        } else if prof.target_codec != "copy" && ff.max_height > 0 {
+                        } else if !is_video_copy && !custom_vcodec && ff.max_height > 0 && !uncertainty.resolution {
                             match st.video_height {
                                 Some(h) if h > ff.max_height => {
                                     st.video_height = Some(ff.max_height);
-                                    uncertainty.resolution = false;
                                 }
                                 Some(_) => {}
                                 None => {
@@ -697,21 +722,19 @@ pub fn simulate_flow(
                             uncertainty.hdr = true;
                         }
 
-                        if custom_audio {
+                        if custom_audio || has_filter_complex {
                             uncertainty.audio_codecs = true;
                         } else {
                             match prof.audio_mode.as_str() {
                                 "aac_stereo" | "aac_51" => {
-                                    if !st.audio_codecs.is_empty() {
+                                    if !uncertainty.audio_codecs && !st.audio_codecs.is_empty() {
                                         st.audio_codecs = vec!["aac".to_string()];
                                     }
-                                    uncertainty.audio_codecs = false;
                                 }
                                 "opus" => {
-                                    if !st.audio_codecs.is_empty() {
+                                    if !uncertainty.audio_codecs && !st.audio_codecs.is_empty() {
                                         st.audio_codecs = vec!["opus".to_string()];
                                     }
-                                    uncertainty.audio_codecs = false;
                                 }
                                 _ => {}
                             }
@@ -720,7 +743,7 @@ pub fn simulate_flow(
                         if prof.strip_subtitles {
                             st.subtitle_codecs.clear();
                         }
-                        summary = if prof.target_codec != "copy" {
+                        summary = if !is_video_copy {
                             format!(
                                 "Would execute FFmpeg ({}) -> simulated size ~65%",
                                 if built.uses_gpu { "GPU" } else { "CPU" }
@@ -767,16 +790,14 @@ pub fn simulate_flow(
                         uncertainty.bitrate = true;
                         match prof.audio_mode.as_str() {
                             "aac_stereo" | "aac_51" => {
-                                if !st.audio_codecs.is_empty() {
+                                if !uncertainty.audio_codecs && !st.audio_codecs.is_empty() {
                                     st.audio_codecs = vec!["aac".to_string()];
                                 }
-                                uncertainty.audio_codecs = false;
                             }
                             "opus" => {
-                                if !st.audio_codecs.is_empty() {
+                                if !uncertainty.audio_codecs && !st.audio_codecs.is_empty() {
                                     st.audio_codecs = vec!["opus".to_string()];
                                 }
-                                uncertainty.audio_codecs = false;
                             }
                             _ => {
                                 // HandBrake `-E copy` can fall back when a track codec is unsupported by target container
@@ -1648,7 +1669,9 @@ mod tests {
         assert!(hb_sim.warnings.iter().any(|w| w.contains("Check Res")));
         assert!(hb_sim.warnings.iter().any(|w| w.contains("Check Size")));
         let res_step = hb_sim.visited_steps.iter().find(|s| s.node_id == "n3").unwrap();
-        assert!(res_step.summary.contains("[uncertain in dry-run]"));
+        assert!(res_step.summary.contains("Uncertain post-encode value"));
+        let size_step = hb_sim.visited_steps.iter().find(|s| s.node_id == "n4").unwrap();
+        assert!(size_step.summary.contains("Estimated (dry-run):"));
 
         // 2. Custom -vf overrides maxHeight -> check_resolution warns instead of claiming 1080p;
         //    and video-only input with audioMode=aac_stereo must NOT invent an AAC track
@@ -1755,6 +1778,67 @@ mod tests {
         };
         let mkv_sim = simulate_flow(&mkv_graph, &dts_file, "/cache", &NodeCapabilities::default()).unwrap();
         assert!(mkv_sim.warnings.iter().any(|w| w.contains("Post-MKV Audio")));
+
+        // 4. Audio-only -filter_complex must NOT disable maxHeight video scaling in to_profile
+        let mut fc_builder = FfmpegBuilderState::default();
+        fc_builder.codec = "hevc".into();
+        fc_builder.max_height = 1080;
+        fc_builder.extra_args = vec!["-filter_complex".into(), "[0:a]loudnorm[a]".into()];
+        let prof = fc_builder.to_profile(Some(2160), 5.0);
+        assert!(
+            prof.extra_args.windows(2).any(|w| w[0] == "-vf" && w[1] == "scale=-2:1080"),
+            "Audio-only -filter_complex should keep -vf scale=-2:1080, got {:?}",
+            prof.extra_args
+        );
+
+        // 5. Chained HandBrake -> FFmpeg maxHeight must NOT clear resolution uncertainty
+        let chained_graph = FlowGraph {
+            nodes: vec![
+                helm_core::FlowNode {
+                    id: "n1".into(),
+                    block_type: "input_file".into(),
+                    label: "In".into(),
+                    position: helm_core::FlowPosition { x: 0.0, y: 0.0 },
+                    config: serde_json::Map::new(),
+                },
+                helm_core::FlowNode {
+                    id: "n2".into(),
+                    block_type: "handbrake_encode".into(),
+                    label: "HB".into(),
+                    position: helm_core::FlowPosition { x: 100.0, y: 0.0 },
+                    config: serde_json::from_value(json!({"codec": "hevc", "preset": "Fast 720p30"})).unwrap(),
+                },
+                helm_core::FlowNode {
+                    id: "n3".into(),
+                    block_type: "ffmpeg_video".into(),
+                    label: "Cap 1080".into(),
+                    position: helm_core::FlowPosition { x: 200.0, y: 0.0 },
+                    config: serde_json::from_value(json!({"codec": "hevc", "maxHeight": 1080})).unwrap(),
+                },
+                helm_core::FlowNode {
+                    id: "n4".into(),
+                    block_type: "ffmpeg_execute".into(),
+                    label: "FF".into(),
+                    position: helm_core::FlowPosition { x: 300.0, y: 0.0 },
+                    config: serde_json::Map::new(),
+                },
+                helm_core::FlowNode {
+                    id: "n5".into(),
+                    block_type: "check_resolution".into(),
+                    label: "Chained Res".into(),
+                    position: helm_core::FlowPosition { x: 400.0, y: 0.0 },
+                    config: serde_json::from_value(json!({"operator": "gte", "height": 1080})).unwrap(),
+                },
+            ],
+            edges: vec![
+                helm_core::FlowEdge { id: "e1".into(), source: "n1".into(), source_handle: "out".into(), target: "n2".into(), target_handle: "in".into() },
+                helm_core::FlowEdge { id: "e2".into(), source: "n2".into(), source_handle: "success".into(), target: "n3".into(), target_handle: "in".into() },
+                helm_core::FlowEdge { id: "e3".into(), source: "n3".into(), source_handle: "out".into(), target: "n4".into(), target_handle: "in".into() },
+                helm_core::FlowEdge { id: "e4".into(), source: "n4".into(), source_handle: "success".into(), target: "n5".into(), target_handle: "in".into() },
+            ],
+        };
+        let chained_sim = simulate_flow(&chained_graph, &f4k, "/cache", &NodeCapabilities::default()).unwrap();
+        assert!(chained_sim.warnings.iter().any(|w| w.contains("Chained Res")));
     }
 
     #[tokio::test]
