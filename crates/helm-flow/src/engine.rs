@@ -440,6 +440,7 @@ pub fn simulate_flow(
     let mut warnings = Vec::new();
     let mut uses_gpu = false;
     let mut final_outcome = "no_terminal_action".to_string();
+    let mut video_reencoded = false;
 
     let mut current_id = Some(entry.id.as_str());
     let mut steps = 0usize;
@@ -493,6 +494,13 @@ pub fn simulate_flow(
             | "check_bitrate"
             | "check_path_regex"
             | "compare_output_size" => {
+                if video_reencoded && matches!(node.block_type.as_str(), "check_bitrate" | "check_hdr") {
+                    warnings.push(format!(
+                        "Node '{}' evaluates {} after a simulated encode; actual post-encode value is only known after real execution.",
+                        node.label,
+                        if node.block_type == "check_bitrate" { "bitrate" } else { "HDR/bit-depth" }
+                    ));
+                }
                 let (port, desc) = evaluate_condition(node, file, &st)?;
                 summary = desc;
                 branch_taken = Some(port.to_string());
@@ -564,13 +572,26 @@ pub fn simulate_flow(
                             uses_gpu = true;
                         }
                         cmd_preview = Some(built.preview.clone());
-                        // Simulate realistic output state for downstream blocks
+                        // Update predictable output fields so downstream conditions preview accurately
                         st.path = sim_out;
                         st.is_modified = true;
                         st.extension = prof.target_container.clone();
                         if prof.target_codec != "copy" {
+                            video_reencoded = true;
                             st.video_codec = Some(prof.target_codec.clone());
                             st.size_bytes = ((st.size_bytes as f64) * 0.65) as i64;
+                            st.bitrate_bps = st.bitrate_bps.map(|b| ((b as f64) * 0.65) as i64);
+                            if ff.max_height > 0 && st.video_height.is_some_and(|h| h > ff.max_height) {
+                                st.video_height = Some(ff.max_height);
+                            }
+                        }
+                        match prof.audio_mode.as_str() {
+                            "aac_stereo" | "aac_51" => st.audio_codecs = vec!["aac".to_string()],
+                            "opus" => st.audio_codecs = vec!["opus".to_string()],
+                            _ => {}
+                        }
+                        if prof.strip_subtitles {
+                            st.subtitle_codecs.clear();
                         }
                         summary = format!(
                             "Would execute FFmpeg ({}) -> simulated size ~65%",
@@ -602,8 +623,18 @@ pub fn simulate_flow(
                         st.path = sim_out;
                         st.is_modified = true;
                         st.extension = prof.target_container.clone();
+                        video_reencoded = true;
                         st.video_codec = Some(prof.target_codec.clone());
                         st.size_bytes = ((st.size_bytes as f64) * 0.65) as i64;
+                        st.bitrate_bps = st.bitrate_bps.map(|b| ((b as f64) * 0.65) as i64);
+                        match prof.audio_mode.as_str() {
+                            "aac_stereo" | "aac_51" => st.audio_codecs = vec!["aac".to_string()],
+                            "opus" => st.audio_codecs = vec!["opus".to_string()],
+                            _ => {}
+                        }
+                        if prof.strip_subtitles {
+                            st.subtitle_codecs.clear();
+                        }
                         summary = format!(
                             "Would execute HandBrakeCLI ({})",
                             if built.uses_gpu { "GPU" } else { "CPU" }
@@ -631,6 +662,9 @@ pub fn simulate_flow(
                         st.path = sim_out;
                         st.is_modified = true;
                         st.extension = "mkv".to_string();
+                        if prof.strip_subtitles {
+                            st.subtitle_codecs.clear();
+                        }
                         summary = "Would remux into MKV via mkvmerge".to_string();
                         branch_taken = Some("success".into());
                         current_id = next_node_id(&edges_by_src, nid, "success");
@@ -769,6 +803,14 @@ pub async fn execute_flow(
                 }
                 "stop_skip" => {
                     let reason = cfg_str(node, "reason", "Skipped by flow").to_string();
+                    if pending_commit.is_some() {
+                        // Match simulator: a commit/stage action already occurred on this path,
+                        // so stopping here preserves that pending output instead of discarding it.
+                        let _ = ltx.send(format!(
+                            "[helm:flow] Stopping branch after pending output action: {reason}"
+                        ));
+                        break;
+                    }
                     let _ = ltx.send(format!("[helm:flow] Stopping cleanly: {reason}"));
                     return Ok(FlowExecutionOutcome::Skip {
                         reason,
@@ -1195,6 +1237,212 @@ mod tests {
         assert!(!sim_hevc.uses_gpu);
     }
 
+    #[test]
+    fn flow_uses_gpu_handles_default_execute_and_multi_branch_begins() {
+        let caps = NodeCapabilities {
+            hw_encoders: vec!["hevc_nvenc".into()],
+            ..Default::default()
+        };
+
+        // 1. ffmpeg_execute without ffmpeg_video still defaults to HEVC + Auto HW -> uses GPU
+        let g_default_exec = FlowGraph {
+            nodes: vec![
+                helm_core::FlowNode {
+                    id: "in".into(),
+                    block_type: "input_file".into(),
+                    label: "In".into(),
+                    position: helm_core::FlowPosition { x: 0.0, y: 0.0 },
+                    config: serde_json::Map::new(),
+                },
+                helm_core::FlowNode {
+                    id: "ex".into(),
+                    block_type: "ffmpeg_execute".into(),
+                    label: "Exec".into(),
+                    position: helm_core::FlowPosition { x: 100.0, y: 0.0 },
+                    config: serde_json::Map::new(),
+                },
+            ],
+            edges: vec![helm_core::FlowEdge {
+                id: "e1".into(),
+                source: "in".into(),
+                source_handle: "out".into(),
+                target: "ex".into(),
+                target_handle: "in".into(),
+            }],
+        };
+        assert!(flow_uses_gpu(&g_default_exec, &caps));
+
+        // 2. Branch 1 uses nvenc, Branch 2 (later in node array) uses cpu -> must still detect GPU!
+        let g_multi = FlowGraph {
+            nodes: vec![
+                helm_core::FlowNode {
+                    id: "in".into(),
+                    block_type: "input_file".into(),
+                    label: "In".into(),
+                    position: helm_core::FlowPosition { x: 0.0, y: 0.0 },
+                    config: serde_json::Map::new(),
+                },
+                helm_core::FlowNode {
+                    id: "chk".into(),
+                    block_type: "check_container".into(),
+                    label: "Chk".into(),
+                    position: helm_core::FlowPosition { x: 100.0, y: 0.0 },
+                    config: serde_json::Map::new(),
+                },
+                helm_core::FlowNode {
+                    id: "b_gpu".into(),
+                    block_type: "ffmpeg_begin".into(),
+                    label: "GPU Begin".into(),
+                    position: helm_core::FlowPosition { x: 200.0, y: 0.0 },
+                    config: serde_json::from_value(json!({"hwAccel": "nvenc"})).unwrap(),
+                },
+                helm_core::FlowNode {
+                    id: "ex_gpu".into(),
+                    block_type: "ffmpeg_execute".into(),
+                    label: "GPU Exec".into(),
+                    position: helm_core::FlowPosition { x: 300.0, y: 0.0 },
+                    config: serde_json::Map::new(),
+                },
+                helm_core::FlowNode {
+                    id: "b_cpu".into(),
+                    block_type: "ffmpeg_begin".into(),
+                    label: "CPU Begin".into(),
+                    position: helm_core::FlowPosition { x: 200.0, y: 100.0 },
+                    config: serde_json::from_value(json!({"hwAccel": "cpu"})).unwrap(),
+                },
+                helm_core::FlowNode {
+                    id: "ex_cpu".into(),
+                    block_type: "ffmpeg_execute".into(),
+                    label: "CPU Exec".into(),
+                    position: helm_core::FlowPosition { x: 300.0, y: 100.0 },
+                    config: serde_json::Map::new(),
+                },
+            ],
+            edges: vec![
+                helm_core::FlowEdge {
+                    id: "e1".into(),
+                    source: "in".into(),
+                    source_handle: "out".into(),
+                    target: "chk".into(),
+                    target_handle: "in".into(),
+                },
+                helm_core::FlowEdge {
+                    id: "e2".into(),
+                    source: "chk".into(),
+                    source_handle: "match".into(),
+                    target: "b_gpu".into(),
+                    target_handle: "in".into(),
+                },
+                helm_core::FlowEdge {
+                    id: "e3".into(),
+                    source: "b_gpu".into(),
+                    source_handle: "out".into(),
+                    target: "ex_gpu".into(),
+                    target_handle: "in".into(),
+                },
+                helm_core::FlowEdge {
+                    id: "e4".into(),
+                    source: "chk".into(),
+                    source_handle: "other".into(),
+                    target: "b_cpu".into(),
+                    target_handle: "in".into(),
+                },
+                helm_core::FlowEdge {
+                    id: "e5".into(),
+                    source: "b_cpu".into(),
+                    source_handle: "out".into(),
+                    target: "ex_cpu".into(),
+                    target_handle: "in".into(),
+                },
+            ],
+        };
+        assert!(flow_uses_gpu(&g_multi, &caps));
+    }
+
+    #[test]
+    fn simulator_updates_scaled_height_and_transcoded_audio_for_downstream_checks() {
+        let mut f4k = sample_file("h264", "/media/4k.mkv");
+        f4k.video_height = Some(2160);
+        f4k.audio_codecs = vec!["dts".into()];
+
+        let graph = FlowGraph {
+            nodes: vec![
+                helm_core::FlowNode {
+                    id: "n1".into(),
+                    block_type: "input_file".into(),
+                    label: "In".into(),
+                    position: helm_core::FlowPosition { x: 0.0, y: 0.0 },
+                    config: serde_json::Map::new(),
+                },
+                helm_core::FlowNode {
+                    id: "n2".into(),
+                    block_type: "ffmpeg_begin".into(),
+                    label: "Begin".into(),
+                    position: helm_core::FlowPosition { x: 100.0, y: 0.0 },
+                    config: serde_json::from_value(json!({"container": "mkv", "hwAccel": "cpu"})).unwrap(),
+                },
+                helm_core::FlowNode {
+                    id: "n3".into(),
+                    block_type: "ffmpeg_video".into(),
+                    label: "Scale 1080".into(),
+                    position: helm_core::FlowPosition { x: 200.0, y: 0.0 },
+                    config: serde_json::from_value(json!({"codec": "hevc", "maxHeight": 1080})).unwrap(),
+                },
+                helm_core::FlowNode {
+                    id: "n4".into(),
+                    block_type: "ffmpeg_audio".into(),
+                    label: "AAC".into(),
+                    position: helm_core::FlowPosition { x: 300.0, y: 0.0 },
+                    config: serde_json::from_value(json!({"audioMode": "aac_stereo"})).unwrap(),
+                },
+                helm_core::FlowNode {
+                    id: "n5".into(),
+                    block_type: "ffmpeg_execute".into(),
+                    label: "Exec".into(),
+                    position: helm_core::FlowPosition { x: 400.0, y: 0.0 },
+                    config: serde_json::Map::new(),
+                },
+                helm_core::FlowNode {
+                    id: "n6".into(),
+                    block_type: "check_resolution".into(),
+                    label: "Still 4K?".into(),
+                    position: helm_core::FlowPosition { x: 500.0, y: 0.0 },
+                    config: serde_json::from_value(json!({"operator": "gte", "height": 2160})).unwrap(),
+                },
+                helm_core::FlowNode {
+                    id: "n7".into(),
+                    block_type: "check_audio_codec".into(),
+                    label: "Still DTS?".into(),
+                    position: helm_core::FlowPosition { x: 600.0, y: 0.0 },
+                    config: serde_json::from_value(json!({"codecs": "dts"})).unwrap(),
+                },
+                helm_core::FlowNode {
+                    id: "n8".into(),
+                    block_type: "replace_original".into(),
+                    label: "Replace".into(),
+                    position: helm_core::FlowPosition { x: 700.0, y: 0.0 },
+                    config: serde_json::Map::new(),
+                },
+            ],
+            edges: vec![
+                helm_core::FlowEdge { id: "e1".into(), source: "n1".into(), source_handle: "out".into(), target: "n2".into(), target_handle: "in".into() },
+                helm_core::FlowEdge { id: "e2".into(), source: "n2".into(), source_handle: "out".into(), target: "n3".into(), target_handle: "in".into() },
+                helm_core::FlowEdge { id: "e3".into(), source: "n3".into(), source_handle: "out".into(), target: "n4".into(), target_handle: "in".into() },
+                helm_core::FlowEdge { id: "e4".into(), source: "n4".into(), source_handle: "out".into(), target: "n5".into(), target_handle: "in".into() },
+                helm_core::FlowEdge { id: "e5".into(), source: "n5".into(), source_handle: "success".into(), target: "n6".into(), target_handle: "in".into() },
+                helm_core::FlowEdge { id: "e6".into(), source: "n6".into(), source_handle: "false".into(), target: "n7".into(), target_handle: "in".into() },
+                helm_core::FlowEdge { id: "e7".into(), source: "n7".into(), source_handle: "other".into(), target: "n8".into(), target_handle: "in".into() },
+            ],
+        };
+
+        let sim = simulate_flow(&graph, &f4k, "/cache", &NodeCapabilities::default()).unwrap();
+        assert_eq!(sim.final_outcome, "replace");
+        let res_step = sim.visited_steps.iter().find(|s| s.node_id == "n6").unwrap();
+        assert_eq!(res_step.branch_taken.as_deref(), Some("false"));
+        let aud_step = sim.visited_steps.iter().find(|s| s.node_id == "n7").unwrap();
+        assert_eq!(aud_step.branch_taken.as_deref(), Some("other"));
+    }
+
     #[tokio::test]
     async fn live_flow_execution_transcodes_synthetic_clip_to_staged_hevc() {
         let tmp = TempDir::new().unwrap();
@@ -1264,6 +1512,15 @@ mod tests {
                 n.config.insert("quality".into(), json!(30));
             }
         }
+
+        // Also verify stop_skip AFTER stage_for_approval preserves Stage (matching simulator)
+        tpl.graph.edges.push(helm_core::FlowEdge {
+            id: "e_stage_to_stop".into(),
+            source: "n9".into(),
+            source_handle: "done".into(),
+            target: "n10".into(),
+            target_handle: "in".into(),
+        });
 
         let (ptx, _prx) = mpsc::unbounded_channel();
         let (ltx, _lrx) = mpsc::unbounded_channel();

@@ -38,7 +38,7 @@ pub fn default_flow_templates() -> Vec<CreateFlowRequest> {
                     node("n2", "check_video_codec", "Already HEVC or AV1?", 320.0, 180.0, json!({"codecs": "hevc, av1"})),
                     node("n3", "stop_skip", "Skip (Already Efficient)", 620.0, 40.0, json!({"reason": "Already HEVC or AV1"})),
                     node("n4", "ffmpeg_begin", "FFmpeg Begin (MKV / Auto HW)", 620.0, 260.0, json!({"container": "mkv", "hwAccel": "auto"})),
-                    node("n5", "ffmpeg_video", "HEVC CQ 24", 900.0, 260.0, json!({"codec": "hevc", "quality": 24, "preset": "p5", "maxHeight": 0})),
+                    node("n5", "ffmpeg_video", "HEVC CQ 24", 900.0, 260.0, json!({"codec": "hevc", "quality": 24, "preset": "medium", "maxHeight": 0})),
                     node("n6", "ffmpeg_audio", "Copy Audio", 1180.0, 260.0, json!({"audioMode": "copy"})),
                     node("n7", "ffmpeg_execute", "Execute FFmpeg", 1460.0, 260.0, json!({"durationTolerancePct": 5})),
                     node("n8", "compare_output_size", "Smaller Than Original?", 1740.0, 220.0, json!({"maxSizePct": 99, "minSizePct": 5})),

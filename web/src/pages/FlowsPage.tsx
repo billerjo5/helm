@@ -70,6 +70,7 @@ function hydrateNodes(
       id: n.id,
       type: 'helmNode',
       position: { x: n.position.x, y: n.position.y },
+      deletable: n.blockType !== 'input_file',
       data: {
         blockType: n.blockType,
         label: n.label,
@@ -131,24 +132,68 @@ function autoLayoutNodes(
   const entry = nodes.find((n) => n.data.blockType === 'input_file') ?? nodes[0];
   if (!entry) return nodes;
 
+  const validIds = new Set(nodes.map((n) => n.id));
   const adj = new Map<string, string[]>();
+  const inDegree = new Map<string, number>();
+  for (const n of nodes) {
+    adj.set(n.id, []);
+    inDegree.set(n.id, 0);
+  }
   for (const e of edges) {
-    const arr = adj.get(e.source) ?? [];
-    arr.push(e.target);
-    adj.set(e.source, arr);
+    if (!validIds.has(e.source) || !validIds.has(e.target) || e.source === e.target) continue;
+    adj.get(e.source)!.push(e.target);
+    inDegree.set(e.target, (inDegree.get(e.target) ?? 0) + 1);
   }
 
+  // Bounded cycle-safe layered walk:
+  // 1) Topological pass (Kahn's algorithm) assigns longest DAG depth in O(V + E).
+  // 2) Any nodes stuck in a cycle (remaining inDegree > 0) are placed via bounded BFS (visited set)
+  //    so cyclic unsaved graphs NEVER freeze the browser.
   const depth = new Map<string, number>();
-  const queue: string[] = [entry.id];
-  depth.set(entry.id, 0);
-  while (queue.length > 0) {
-    const cur = queue.shift()!;
+  const topoQueue: string[] = [];
+  for (const n of nodes) {
+    if ((inDegree.get(n.id) ?? 0) === 0) {
+      depth.set(n.id, n.id === entry.id ? 0 : 1);
+      topoQueue.push(n.id);
+    }
+  }
+  if (!depth.has(entry.id)) {
+    depth.set(entry.id, 0);
+  }
+
+  let head = 0;
+  while (head < topoQueue.length) {
+    const cur = topoQueue[head++];
     const d = depth.get(cur) ?? 0;
     for (const nxt of adj.get(cur) ?? []) {
+      const nextDepth = Math.min(nodes.length, d + 1);
       const prev = depth.get(nxt);
-      if (prev === undefined || prev < d + 1) {
-        depth.set(nxt, d + 1);
-        queue.push(nxt);
+      if (prev === undefined || prev < nextDepth) {
+        depth.set(nxt, nextDepth);
+      }
+      const rem = (inDegree.get(nxt) ?? 1) - 1;
+      inDegree.set(nxt, rem);
+      if (rem === 0) {
+        topoQueue.push(nxt);
+      }
+    }
+  }
+
+  // Bounded BFS fallback for any nodes participating in a cycle
+  const bfsSeen = new Set<string>(topoQueue);
+  const bfsQueue: string[] = [entry.id];
+  bfsSeen.add(entry.id);
+  let bfsHead = 0;
+  while (bfsHead < bfsQueue.length) {
+    const cur = bfsQueue[bfsHead++];
+    const d = depth.get(cur) ?? 0;
+    for (const nxt of adj.get(cur) ?? []) {
+      if (!bfsSeen.has(nxt)) {
+        bfsSeen.add(nxt);
+        if (!depth.has(nxt)) {
+          depth.set(nxt, Math.min(nodes.length, d + 1));
+        }
+        bfsQueue.push(nxt);
       }
     }
   }
@@ -674,8 +719,16 @@ function FlowStudioInner() {
             edges={edges}
             nodeTypes={NODE_TYPES}
             onNodesChange={(changes) => {
-              onNodesChange(changes);
-              if (changes.some((c) => c.type === 'position' || c.type === 'remove')) {
+              // Never allow keyboard Delete/Backspace to remove the Input File entry node
+              const entryIds = new Set(
+                nodes.filter((n) => n.data.blockType === 'input_file').map((n) => n.id),
+              );
+              const safeChanges = changes.filter(
+                (c) => !(c.type === 'remove' && entryIds.has(c.id)),
+              );
+              if (safeChanges.length === 0) return;
+              onNodesChange(safeChanges);
+              if (safeChanges.some((c) => c.type === 'position' || c.type === 'remove')) {
                 setDirty(true);
               }
             }}

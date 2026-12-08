@@ -714,37 +714,63 @@ fn has_cycle<'a>(
     false
 }
 
-/// Inspect a FlowGraph against a node's hardware capabilities to predict whether executing this flow
-/// can invoke a GPU encoder (so the worker scheduler reserves the right GPU vs. CPU slot).
+/// Walk all reachable paths from `input_file` with exact execution builder defaults to predict
+/// whether any reachable FFmpeg or HandBrake encode in this flow can invoke a GPU encoder.
 pub fn flow_uses_gpu(graph: &FlowGraph, caps: &NodeCapabilities) -> bool {
-    let mut active_hw = HwAccelPreference::Auto;
-    let mut has_ffmpeg_begin = false;
+    let Some(entry) = graph.nodes.iter().find(|n| n.block_type == "input_file") else {
+        return false;
+    };
 
-    for node in &graph.nodes {
-        if node.block_type == "ffmpeg_begin" {
-            has_ffmpeg_begin = true;
-            if let Some(hw) = node.config.get("hwAccel").and_then(|v| v.as_str()) {
-                active_hw = parse_hw_pref(hw);
-            }
+    let node_map: HashMap<&str, &helm_core::FlowNode> =
+        graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
+    for edge in &graph.edges {
+        if node_map.contains_key(edge.source.as_str()) && node_map.contains_key(edge.target.as_str())
+        {
+            adj.entry(edge.source.as_str())
+                .or_default()
+                .push(edge.target.as_str());
         }
     }
 
-    for node in &graph.nodes {
+    // Track (node_id, active_ff_hw_accel, active_ff_codec) along each reachable branch
+    let mut visited: HashSet<(&str, &'static str, String)> = HashSet::new();
+    let mut stack: Vec<(&str, HwAccelPreference, String)> =
+        vec![(entry.id.as_str(), HwAccelPreference::Auto, "hevc".to_string())];
+
+    while let Some((nid, mut ff_hw, mut ff_codec)) = stack.pop() {
+        let hw_key = hw_pref_key(ff_hw);
+        if !visited.insert((nid, hw_key, ff_codec.clone())) {
+            continue;
+        }
+        let Some(node) = node_map.get(nid) else {
+            continue;
+        };
+
         match node.block_type.as_str() {
+            "ffmpeg_begin" => {
+                ff_hw = node
+                    .config
+                    .get("hwAccel")
+                    .and_then(|v| v.as_str())
+                    .map(parse_hw_pref)
+                    .unwrap_or(HwAccelPreference::Auto);
+                // Match engine.rs FfmpegBuilderState::default() reset on ffmpeg_begin
+                ff_codec = "hevc".to_string();
+            }
             "ffmpeg_video" => {
-                let codec = node
+                ff_codec = node
                     .config
                     .get("codec")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("hevc");
+                    .unwrap_or("hevc")
+                    .to_string();
+            }
+            "ffmpeg_execute" => {
                 let profile = TranscodeProfile {
                     engine: MediaEngine::Ffmpeg,
-                    target_codec: codec.to_string(),
-                    hw_accel: if has_ffmpeg_begin {
-                        active_hw
-                    } else {
-                        HwAccelPreference::Auto
-                    },
+                    target_codec: ff_codec.clone(),
+                    hw_accel: ff_hw,
                     ..Default::default()
                 };
                 if profile_uses_gpu(&profile, caps) {
@@ -773,10 +799,29 @@ pub fn flow_uses_gpu(graph: &FlowGraph, caps: &NodeCapabilities) -> bool {
                     return true;
                 }
             }
+            "stop_skip" | "fail_flow" => continue,
             _ => {}
+        }
+
+        if let Some(nexts) = adj.get(nid) {
+            for &nxt in nexts {
+                stack.push((nxt, ff_hw, ff_codec.clone()));
+            }
         }
     }
     false
+}
+
+fn hw_pref_key(pref: HwAccelPreference) -> &'static str {
+    match pref {
+        HwAccelPreference::Auto => "auto",
+        HwAccelPreference::Nvenc => "nvenc",
+        HwAccelPreference::Vaapi => "vaapi",
+        HwAccelPreference::Qsv => "qsv",
+        HwAccelPreference::Amf => "amf",
+        HwAccelPreference::Videotoolbox => "videotoolbox",
+        HwAccelPreference::Cpu => "cpu",
+    }
 }
 
 pub fn parse_hw_pref(s: &str) -> HwAccelPreference {

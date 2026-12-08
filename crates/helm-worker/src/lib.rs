@@ -373,22 +373,29 @@ impl WorkerManager {
             }
         }
 
-        // 2. Partition transcode libraries strictly by whether their resolved Flow or Profile uses GPU.
-        //    This guarantees GPU limits are strictly honored (0 GPU slots = zero GPU encodes)
-        //    and queued CPU work never blocks free GPU slots (or vice versa).
+        // 2. Snapshot Flow graphs ONCE under state_lock and partition libraries strictly by
+        //    whether that exact snapshot (or TranscodeProfile) uses GPU. Passing the snapshot into
+        //    the spawned job guarantees a concurrent `update_flow` cannot switch a reserved CPU
+        //    slot into a GPU encode (or vice versa).
         let mut gpu_libs = Vec::new();
         let mut cpu_libs = Vec::new();
+        let mut flow_snapshots: HashMap<String, FlowRecord> = HashMap::new();
         for lib in active_libs.values() {
-            let uses_gpu = if let Some(flow_id) = lib.flow_id.as_deref().filter(|s| !s.trim().is_empty()) {
-                match self.db.get_flow(flow_id).await? {
-                    Some(flow) => flow_uses_gpu(&flow.graph, &caps),
-                    None => false,
-                }
-            } else if lib.transcode_profile.enabled {
-                profile_uses_gpu(&lib.transcode_profile, &caps)
-            } else {
-                continue;
-            };
+            let uses_gpu =
+                if let Some(flow_id) = lib.flow_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                    match self.db.get_flow(flow_id).await? {
+                        Some(flow) => {
+                            let gpu = flow_uses_gpu(&flow.graph, &caps);
+                            flow_snapshots.insert(lib.id.clone(), flow);
+                            gpu
+                        }
+                        None => false,
+                    }
+                } else if lib.transcode_profile.enabled {
+                    profile_uses_gpu(&lib.transcode_profile, &caps)
+                } else {
+                    continue;
+                };
             if uses_gpu {
                 gpu_libs.push(lib.id.clone());
             } else {
@@ -402,7 +409,8 @@ impl WorkerManager {
                 break;
             };
             if let Some(lib) = active_libs.get(&file.library_id).cloned() {
-                self.spawn_transcode_job(file, lib, caps.clone(), true)
+                let flow_snap = flow_snapshots.get(&lib.id).cloned();
+                self.spawn_transcode_job(file, lib, flow_snap, caps.clone(), true)
                     .await?;
                 running_gpu += 1;
             }
@@ -414,7 +422,8 @@ impl WorkerManager {
                 break;
             };
             if let Some(lib) = active_libs.get(&file.library_id).cloned() {
-                self.spawn_transcode_job(file, lib, caps.clone(), false)
+                let flow_snap = flow_snapshots.get(&lib.id).cloned();
+                self.spawn_transcode_job(file, lib, flow_snap, caps.clone(), false)
                     .await?;
                 running_cpu += 1;
             }
@@ -611,6 +620,7 @@ impl WorkerManager {
         &self,
         file: MediaFile,
         lib: Library,
+        flow_snapshot: Option<FlowRecord>,
         caps: NodeCapabilities,
         uses_gpu: bool,
     ) -> Result<()> {
@@ -659,17 +669,19 @@ impl WorkerManager {
 
         let mgr = self.clone();
         tokio::spawn(async move {
-            mgr.execute_transcode_job(job_id, file, lib, caps, report_path, cancel_rx)
+            mgr.execute_transcode_job(job_id, file, lib, flow_snapshot, caps, report_path, cancel_rx)
                 .await;
         });
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_transcode_job(
         &self,
         job_id: String,
         file: MediaFile,
         lib: Library,
+        flow_snapshot: Option<FlowRecord>,
         caps: NodeCapabilities,
         report_path: PathBuf,
         cancel_rx: watch::Receiver<bool>,
@@ -733,7 +745,17 @@ impl WorkerManager {
         });
 
         let outcome = self
-            .run_transcode_pipeline(&job_id, &file, &lib, profile, &caps, ptx, ltx, cancel_rx)
+            .run_transcode_pipeline(
+                &job_id,
+                &file,
+                &lib,
+                flow_snapshot.as_ref(),
+                profile,
+                &caps,
+                ptx,
+                ltx,
+                cancel_rx,
+            )
             .await;
 
         let _ = prog_task.await;
@@ -791,6 +813,7 @@ impl WorkerManager {
         job_id: &str,
         file: &MediaFile,
         lib: &Library,
+        flow_snapshot: Option<&FlowRecord>,
         profile: &TranscodeProfile,
         caps: &NodeCapabilities,
         ptx: mpsc::UnboundedSender<helm_media::RunProgress>,
@@ -802,12 +825,10 @@ impl WorkerManager {
             .await
             .map_err(|e| anyhow!("Source file unreadable before encode: {e}"))?;
 
-        // If this library is wired to a Flow Studio graph, execute the Flow DAG!
+        // If this library is wired to a Flow Studio graph, execute the EXACT Flow snapshot
+        // that was inspected when choosing this worker's GPU/CPU slot.
         if let Some(flow_id) = lib.flow_id.as_deref().filter(|s| !s.trim().is_empty()) {
-            let flow = self
-                .db
-                .get_flow(flow_id)
-                .await?
+            let flow = flow_snapshot
                 .ok_or_else(|| anyhow!("Assigned flow '{flow_id}' was not found"))?;
 
             let _ = ltx.send(format!(
