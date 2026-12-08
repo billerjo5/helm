@@ -476,6 +476,19 @@ impl Database {
         Ok(count > 0)
     }
 
+    pub async fn clear_stale_output_links(&self, exclude_file_id: &str, old_path: &str) -> Result<u64> {
+        let now = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            "UPDATE media_files SET output_path = NULL, updated_at = ? WHERE id != ? AND output_path = ?",
+        )
+        .bind(&now)
+        .bind(exclude_file_id)
+        .bind(old_path)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
     pub async fn list_files(&self, query: FileQuery) -> Result<PagedResult<MediaFile>> {
         let limit = if query.limit <= 0 { 50 } else { query.limit.min(500) };
         let offset = query.offset.max(0);

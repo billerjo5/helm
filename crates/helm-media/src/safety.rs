@@ -205,6 +205,7 @@ pub async fn replace_file_safely(
     destination_path: &Path,
     remove_original_if_different: bool,
     owned_previous_output: Option<&Path>,
+    remove_previous_output_if_different: bool,
 ) -> Result<PathBuf> {
     let dest_dir = destination_path
         .parent()
@@ -319,16 +320,18 @@ pub async fn replace_file_safely(
         }
     }
 
-    // If an output_dir rerun changed extensions (e.g. old output was .mp4, new is .mkv), remove old owned output
-    if let Some(prev_out) = owned_previous_output {
-        if prev_out != destination_path
-            && prev_out != original_path
-            && fs::metadata(prev_out).await.is_ok()
-        {
-            let _ = fs::remove_file(prev_out).await;
-            if let Some(prev_dir) = prev_out.parent() {
-                let prev_dir_owned = prev_dir.to_path_buf();
-                let _ = tokio::task::spawn_blocking(move || sync_parent_dir(&prev_dir_owned)).await;
+    // Only remove an older output_path when the caller verified no other library/file owns it.
+    if remove_previous_output_if_different {
+        if let Some(prev_out) = owned_previous_output {
+            if prev_out != destination_path
+                && prev_out != original_path
+                && fs::metadata(prev_out).await.is_ok()
+            {
+                let _ = fs::remove_file(prev_out).await;
+                if let Some(prev_dir) = prev_out.parent() {
+                    let prev_dir_owned = prev_dir.to_path_buf();
+                    let _ = tokio::task::spawn_blocking(move || sync_parent_dir(&prev_dir_owned)).await;
+                }
             }
         }
     }
@@ -361,7 +364,7 @@ mod tests {
         std::fs::write(&existing_mkv, b"unrelated existing mkv").unwrap();
         std::fs::write(&cache, b"new encoded mkv").unwrap();
 
-        let err = replace_file_safely(&src, &cache, &existing_mkv, true, None)
+        let err = replace_file_safely(&src, &cache, &existing_mkv, true, None, false)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("refusing to overwrite"));
@@ -382,12 +385,37 @@ mod tests {
         std::fs::write(&out, b"previous helm output").unwrap();
         std::fs::write(&cache, b"updated helm output").unwrap();
 
-        let final_path = replace_file_safely(&src, &cache, &out, false, Some(&out))
+        let final_path = replace_file_safely(&src, &cache, &out, false, Some(&out), false)
             .await
             .unwrap();
         assert_eq!(final_path, out);
         assert_eq!(std::fs::read(&out).unwrap(), b"updated helm output");
         assert!(src.exists(), "source must remain untouched in output_dir mode");
+    }
+
+    #[tokio::test]
+    async fn preserves_previous_output_when_shared_with_downstream_library() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("src").join("Movie.mp4");
+        let prev_out = tmp.path().join("out1").join("Movie.mkv");
+        let new_out = tmp.path().join("out2").join("Movie.mkv");
+        let cache = tmp.path().join("cache.mkv");
+        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(prev_out.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(new_out.parent().unwrap()).unwrap();
+
+        std::fs::write(&src, b"original mp4").unwrap();
+        std::fs::write(&prev_out, b"downstream source mkv").unwrap();
+        std::fs::write(&cache, b"new output mkv").unwrap();
+
+        let final_path = replace_file_safely(&src, &cache, &new_out, false, Some(&prev_out), false)
+            .await
+            .unwrap();
+        assert_eq!(final_path, new_out);
+        assert!(
+            prev_out.exists(),
+            "previous output must stay untouched when remove_previous_output_if_different is false"
+        );
     }
 
     #[test]
@@ -498,7 +526,7 @@ mod tests {
             .is_err());
 
         let dest = compute_destination_path(&src, "sample.mp4", "mkv", None);
-        let final_path = replace_file_safely(&src, &cache, &dest, true, None).await.unwrap();
+        let final_path = replace_file_safely(&src, &cache, &dest, true, None, false).await.unwrap();
         assert_eq!(final_path, tmp.path().join("sample.mkv"));
         assert!(final_path.exists());
         assert!(!src.exists());

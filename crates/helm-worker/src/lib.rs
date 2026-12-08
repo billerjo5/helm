@@ -1013,8 +1013,12 @@ impl WorkerManager {
         );
         let dest_str = dest_path.to_string_lossy().to_string();
 
-        // Refuse overwriting a destination owned by another indexed media file in SQLite
-        if self.db.has_other_file_using_path(&file.id, &dest_str).await? {
+        // Distinguish a file replacing its own indexed source (`dest_path == orig_path`) from
+        // writing to a different path (extension change or `output_dir`).
+        // - In-place replacement of `orig_path` is owned by this file even if an upstream library
+        //   still points its `output_path` here (e.g. Library B remuxing Library A's output).
+        // - Writing to a different path must not collide with any other indexed file or output.
+        if dest_path != orig_path && self.db.has_other_file_using_path(&file.id, &dest_str).await? {
             return Err(anyhow!(
                 "Destination path {} is already owned by another indexed file; refusing to overwrite",
                 dest_path.display()
@@ -1024,12 +1028,23 @@ impl WorkerManager {
         let remove_old = output_dir_opt.is_none();
         let owned_previous_output = file.output_path.as_deref().map(Path::new);
 
+        // Only allow deleting an older `output_path` (when container or output_dir changed) if
+        // NO other library/file references that path (e.g. Library B indexing A's old output).
+        let remove_prev_output = match owned_previous_output {
+            Some(prev) if prev != dest_path && prev != orig_path => {
+                let prev_str = prev.to_string_lossy().to_string();
+                !self.db.has_other_file_using_path(&file.id, &prev_str).await?
+            }
+            _ => false,
+        };
+
         let final_path = replace_file_safely(
             orig_path,
             cache_output,
             &dest_path,
             remove_old,
             owned_previous_output,
+            remove_prev_output,
         )
         .await?;
 
@@ -1040,6 +1055,15 @@ impl WorkerManager {
                 .mark_file_output_written(&file.id, &final_path.to_string_lossy())
                 .await?;
             return Ok(());
+        }
+
+        // If an in-place transform replaced `orig_path` with a different path (extension changed),
+        // clear any upstream library's stale `output_path` link pointing to the removed original.
+        if final_path != orig_path {
+            let _ = self
+                .db
+                .clear_stale_output_links(&file.id, &file.abs_path)
+                .await;
         }
 
         let new_file_name = final_path
