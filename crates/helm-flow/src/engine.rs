@@ -51,11 +51,41 @@ impl Default for FfmpegBuilderState {
 }
 
 impl FfmpegBuilderState {
+    fn has_custom_video_scale(&self) -> bool {
+        self.extra_args
+            .iter()
+            .any(|a| matches!(a.as_str(), "-vf" | "-filter:v" | "-s" | "-filter_complex"))
+    }
+
+    fn has_custom_video_codec(&self) -> bool {
+        self.extra_args
+            .iter()
+            .any(|a| matches!(a.as_str(), "-c:v" | "-vcodec" | "-codec:v" | "-vn"))
+    }
+
+    fn has_custom_hdr_args(&self) -> bool {
+        self.extra_args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "-pix_fmt" | "-color_trc" | "-color_primaries" | "-colorspace"
+            )
+        })
+    }
+
+    fn has_custom_audio_args(&self) -> bool {
+        self.extra_args
+            .iter()
+            .any(|a| matches!(a.as_str(), "-c:a" | "-acodec" | "-codec:a" | "-an" | "-map"))
+    }
+
     fn to_profile(&self, source_height: Option<i64>, duration_tol_pct: f64) -> TranscodeProfile {
         let mut extra = self.extra_args.clone();
-        if self.max_height > 0 && source_height.is_some_and(|h| h > self.max_height) {
-            // Only inject -vf scale when user hasn't already provided a -vf filter
-            if !extra.iter().any(|a| a == "-vf" || a == "-filter:v") {
+        if self.codec != "copy"
+            && self.max_height > 0
+            && source_height.is_some_and(|h| h > self.max_height)
+        {
+            // Only inject -vf scale when user hasn't already provided a video filter/scale arg
+            if !self.has_custom_video_scale() {
                 extra.push("-vf".to_string());
                 extra.push(format!("scale=-2:{}", self.max_height));
             }
@@ -411,6 +441,52 @@ fn build_mkv_profile(node: &FlowNode) -> TranscodeProfile {
     }
 }
 
+#[derive(Debug, Default)]
+struct SimUncertainty {
+    video_codec: bool,
+    resolution: bool,
+    hdr: bool,
+    audio_codecs: bool,
+    size: bool,
+    bitrate: bool,
+}
+
+impl SimUncertainty {
+    fn warning_for(&self, node: &FlowNode) -> Option<String> {
+        match node.block_type.as_str() {
+            "check_video_codec" if self.video_codec => Some(format!(
+                "Node '{}' checks video codec after custom FFmpeg video args; actual post-encode codec is only known after real execution.",
+                node.label
+            )),
+            "check_resolution" if self.resolution => Some(format!(
+                "Node '{}' checks resolution after an encode whose output dimensions cannot be predicted (e.g., HandBrake preset or custom FFmpeg filter); preview uses the pre-encode height.",
+                node.label
+            )),
+            "check_hdr" if self.hdr => Some(format!(
+                "Node '{}' checks HDR/bit-depth after a simulated video encode; actual post-encode HDR metadata is only known after real execution.",
+                node.label
+            )),
+            "check_audio_codec" if self.audio_codecs => Some(format!(
+                "Node '{}' checks audio codecs after a step whose output audio tracks cannot be fully predicted (e.g., language filtering, HandBrake copy fallback, or custom FFmpeg args); actual tracks are only known after real execution.",
+                node.label
+            )),
+            "check_file_size" if self.size => Some(format!(
+                "Node '{}' checks file size using a simulated estimate; actual output size is only known after real execution.",
+                node.label
+            )),
+            "compare_output_size" if self.size => Some(format!(
+                "Node '{}' compares output size using a simulated estimate; actual size savings are only known after real execution.",
+                node.label
+            )),
+            "check_bitrate" if self.bitrate => Some(format!(
+                "Node '{}' checks bitrate using a simulated estimate; actual post-encode bitrate is only known after real execution.",
+                node.label
+            )),
+            _ => None,
+        }
+    }
+}
+
 /// Dry-run a Flow against a MediaFile's stored ffprobe metadata without spawning external commands,
 /// touching disk, or sending webhooks.
 pub fn simulate_flow(
@@ -440,7 +516,7 @@ pub fn simulate_flow(
     let mut warnings = Vec::new();
     let mut uses_gpu = false;
     let mut final_outcome = "no_terminal_action".to_string();
-    let mut video_reencoded = false;
+    let mut uncertainty = SimUncertainty::default();
 
     let mut current_id = Some(entry.id.as_str());
     let mut steps = 0usize;
@@ -494,15 +570,18 @@ pub fn simulate_flow(
             | "check_bitrate"
             | "check_path_regex"
             | "compare_output_size" => {
-                if video_reencoded && matches!(node.block_type.as_str(), "check_bitrate" | "check_hdr") {
-                    warnings.push(format!(
-                        "Node '{}' evaluates {} after a simulated encode; actual post-encode value is only known after real execution.",
-                        node.label,
-                        if node.block_type == "check_bitrate" { "bitrate" } else { "HDR/bit-depth" }
-                    ));
-                }
+                let uncertain = if let Some(warn) = uncertainty.warning_for(node) {
+                    warnings.push(warn);
+                    true
+                } else {
+                    false
+                };
                 let (port, desc) = evaluate_condition(node, file, &st)?;
-                summary = desc;
+                summary = if uncertain {
+                    format!("{desc} [uncertain in dry-run]")
+                } else {
+                    desc
+                };
                 branch_taken = Some(port.to_string());
                 current_id = next_node_id(&edges_by_src, nid, port);
             }
@@ -565,38 +644,90 @@ pub fn simulate_flow(
             "ffmpeg_execute" => {
                 let tol = cfg_f64(node, "durationTolerancePct", 5.0);
                 let prof = ff.to_profile(st.video_height, tol);
-                let sim_out = PathBuf::from(cache_dir).join(format!("helm-sim.{}", prof.target_container));
+                let ext = prof.target_container.trim().trim_start_matches('.');
+                let ext = if ext.is_empty() { "mkv" } else { ext };
+                let sim_out = PathBuf::from(cache_dir).join(format!("helm-sim.{ext}"));
                 match build_transcode_command(&st.path, &sim_out, &prof, caps) {
                     Ok(built) => {
                         if built.uses_gpu {
                             uses_gpu = true;
                         }
                         cmd_preview = Some(built.preview.clone());
-                        // Update predictable output fields so downstream conditions preview accurately
+                        // Update predictable output fields and track uncertain fields so downstream
+                        // conditions preview accurately or warn when real probing is required.
                         st.path = sim_out;
                         st.is_modified = true;
-                        st.extension = prof.target_container.clone();
-                        if prof.target_codec != "copy" {
-                            video_reencoded = true;
-                            st.video_codec = Some(prof.target_codec.clone());
+                        st.extension = ext.to_lowercase();
+                        uncertainty.size = true;
+                        uncertainty.bitrate = true;
+
+                        let custom_vcodec = ff.has_custom_video_codec();
+                        let custom_vscale = ff.has_custom_video_scale();
+                        let custom_hdr = ff.has_custom_hdr_args();
+                        let custom_audio = ff.has_custom_audio_args();
+
+                        if custom_vcodec {
+                            uncertainty.video_codec = true;
+                            uncertainty.hdr = true;
+                        } else if prof.target_codec != "copy" {
+                            st.video_codec = Some(prof.target_codec.to_lowercase());
+                            uncertainty.video_codec = false;
+                            uncertainty.hdr = true;
                             st.size_bytes = ((st.size_bytes as f64) * 0.65) as i64;
                             st.bitrate_bps = st.bitrate_bps.map(|b| ((b as f64) * 0.65) as i64);
-                            if ff.max_height > 0 && st.video_height.is_some_and(|h| h > ff.max_height) {
-                                st.video_height = Some(ff.max_height);
+                        }
+
+                        if custom_vscale {
+                            uncertainty.resolution = true;
+                            uncertainty.hdr = true;
+                        } else if prof.target_codec != "copy" && ff.max_height > 0 {
+                            match st.video_height {
+                                Some(h) if h > ff.max_height => {
+                                    st.video_height = Some(ff.max_height);
+                                    uncertainty.resolution = false;
+                                }
+                                Some(_) => {}
+                                None => {
+                                    uncertainty.resolution = true;
+                                }
                             }
                         }
-                        match prof.audio_mode.as_str() {
-                            "aac_stereo" | "aac_51" => st.audio_codecs = vec!["aac".to_string()],
-                            "opus" => st.audio_codecs = vec!["opus".to_string()],
-                            _ => {}
+
+                        if custom_hdr {
+                            uncertainty.hdr = true;
                         }
+
+                        if custom_audio {
+                            uncertainty.audio_codecs = true;
+                        } else {
+                            match prof.audio_mode.as_str() {
+                                "aac_stereo" | "aac_51" => {
+                                    if !st.audio_codecs.is_empty() {
+                                        st.audio_codecs = vec!["aac".to_string()];
+                                    }
+                                    uncertainty.audio_codecs = false;
+                                }
+                                "opus" => {
+                                    if !st.audio_codecs.is_empty() {
+                                        st.audio_codecs = vec!["opus".to_string()];
+                                    }
+                                    uncertainty.audio_codecs = false;
+                                }
+                                _ => {}
+                            }
+                        }
+
                         if prof.strip_subtitles {
                             st.subtitle_codecs.clear();
                         }
-                        summary = format!(
-                            "Would execute FFmpeg ({}) -> simulated size ~65%",
-                            if built.uses_gpu { "GPU" } else { "CPU" }
-                        );
+                        summary = if prof.target_codec != "copy" {
+                            format!(
+                                "Would execute FFmpeg ({}) -> simulated size ~65%",
+                                if built.uses_gpu { "GPU" } else { "CPU" }
+                            )
+                        } else {
+                            "Would execute FFmpeg (stream copy)".to_string()
+                        };
                         branch_taken = Some("success".into());
                         current_id = next_node_id(&edges_by_src, nid, "success");
                     }
@@ -610,7 +741,9 @@ pub fn simulate_flow(
             }
             "handbrake_encode" => {
                 let prof = build_handbrake_profile(node);
-                let sim_out = PathBuf::from(cache_dir).join(format!("helm-sim.{}", prof.target_container));
+                let ext = prof.target_container.trim().trim_start_matches('.');
+                let ext = if ext.is_empty() { "mkv" } else { ext };
+                let sim_out = PathBuf::from(cache_dir).join(format!("helm-sim.{ext}"));
                 if caps.handbrake_version.is_none() {
                     warnings.push("HandBrakeCLI is not installed on this host".to_string());
                 }
@@ -622,21 +755,41 @@ pub fn simulate_flow(
                         cmd_preview = Some(built.preview.clone());
                         st.path = sim_out;
                         st.is_modified = true;
-                        st.extension = prof.target_container.clone();
-                        video_reencoded = true;
-                        st.video_codec = Some(prof.target_codec.clone());
+                        st.extension = ext.to_lowercase();
+                        st.video_codec = Some(prof.target_codec.to_lowercase());
                         st.size_bytes = ((st.size_bytes as f64) * 0.65) as i64;
                         st.bitrate_bps = st.bitrate_bps.map(|b| ((b as f64) * 0.65) as i64);
+                        uncertainty.video_codec = false;
+                        // HandBrake presets (e.g. Fast 1080p30) can resize output and alter HDR/bit-depth
+                        uncertainty.resolution = true;
+                        uncertainty.hdr = true;
+                        uncertainty.size = true;
+                        uncertainty.bitrate = true;
                         match prof.audio_mode.as_str() {
-                            "aac_stereo" | "aac_51" => st.audio_codecs = vec!["aac".to_string()],
-                            "opus" => st.audio_codecs = vec!["opus".to_string()],
-                            _ => {}
+                            "aac_stereo" | "aac_51" => {
+                                if !st.audio_codecs.is_empty() {
+                                    st.audio_codecs = vec!["aac".to_string()];
+                                }
+                                uncertainty.audio_codecs = false;
+                            }
+                            "opus" => {
+                                if !st.audio_codecs.is_empty() {
+                                    st.audio_codecs = vec!["opus".to_string()];
+                                }
+                                uncertainty.audio_codecs = false;
+                            }
+                            _ => {
+                                // HandBrake `-E copy` can fall back when a track codec is unsupported by target container
+                                if !st.audio_codecs.is_empty() {
+                                    uncertainty.audio_codecs = true;
+                                }
+                            }
                         }
                         if prof.strip_subtitles {
                             st.subtitle_codecs.clear();
                         }
                         summary = format!(
-                            "Would execute HandBrakeCLI ({})",
+                            "Would execute HandBrakeCLI ({}) -> simulated size ~65%",
                             if built.uses_gpu { "GPU" } else { "CPU" }
                         );
                         branch_taken = Some("success".into());
@@ -662,6 +815,11 @@ pub fn simulate_flow(
                         st.path = sim_out;
                         st.is_modified = true;
                         st.extension = "mkv".to_string();
+                        uncertainty.size = true;
+                        uncertainty.bitrate = true;
+                        if !prof.mkv_keep_languages.is_empty() && !st.audio_codecs.is_empty() {
+                            uncertainty.audio_codecs = true;
+                        }
                         if prof.strip_subtitles {
                             st.subtitle_codecs.clear();
                         }
@@ -671,6 +829,7 @@ pub fn simulate_flow(
                     }
                     Err(e) => {
                         summary = format!("Invalid MKVToolNix config: {e}");
+                        warnings.push(summary.clone());
                         branch_taken = Some("error".into());
                         current_id = next_node_id(&edges_by_src, nid, "error");
                     }
@@ -1441,6 +1600,161 @@ mod tests {
         assert_eq!(res_step.branch_taken.as_deref(), Some("false"));
         let aud_step = sim.visited_steps.iter().find(|s| s.node_id == "n7").unwrap();
         assert_eq!(aud_step.branch_taken.as_deref(), Some("other"));
+    }
+
+    #[test]
+    fn simulator_warns_on_uncertain_post_encode_checks_and_preserves_video_only_audio() {
+        // 1. HandBrake encode -> check_resolution + check_file_size must warn
+        let mut f4k = sample_file("h264", "/media/4k.mkv");
+        f4k.video_height = Some(2160);
+        let hb_graph = FlowGraph {
+            nodes: vec![
+                helm_core::FlowNode {
+                    id: "n1".into(),
+                    block_type: "input_file".into(),
+                    label: "In".into(),
+                    position: helm_core::FlowPosition { x: 0.0, y: 0.0 },
+                    config: serde_json::Map::new(),
+                },
+                helm_core::FlowNode {
+                    id: "n2".into(),
+                    block_type: "handbrake_encode".into(),
+                    label: "HB".into(),
+                    position: helm_core::FlowPosition { x: 100.0, y: 0.0 },
+                    config: serde_json::from_value(json!({"codec": "hevc", "preset": "Fast 1080p30", "audioMode": "copy"})).unwrap(),
+                },
+                helm_core::FlowNode {
+                    id: "n3".into(),
+                    block_type: "check_resolution".into(),
+                    label: "Check Res".into(),
+                    position: helm_core::FlowPosition { x: 200.0, y: 0.0 },
+                    config: serde_json::from_value(json!({"operator": "gte", "height": 2160})).unwrap(),
+                },
+                helm_core::FlowNode {
+                    id: "n4".into(),
+                    block_type: "check_file_size".into(),
+                    label: "Check Size".into(),
+                    position: helm_core::FlowPosition { x: 300.0, y: 0.0 },
+                    config: serde_json::from_value(json!({"operator": "gt", "sizeMb": 100})).unwrap(),
+                },
+            ],
+            edges: vec![
+                helm_core::FlowEdge { id: "e1".into(), source: "n1".into(), source_handle: "out".into(), target: "n2".into(), target_handle: "in".into() },
+                helm_core::FlowEdge { id: "e2".into(), source: "n2".into(), source_handle: "success".into(), target: "n3".into(), target_handle: "in".into() },
+                helm_core::FlowEdge { id: "e3".into(), source: "n3".into(), source_handle: "true".into(), target: "n4".into(), target_handle: "in".into() },
+            ],
+        };
+        let hb_sim = simulate_flow(&hb_graph, &f4k, "/cache", &NodeCapabilities::default()).unwrap();
+        assert!(hb_sim.warnings.iter().any(|w| w.contains("Check Res")));
+        assert!(hb_sim.warnings.iter().any(|w| w.contains("Check Size")));
+        let res_step = hb_sim.visited_steps.iter().find(|s| s.node_id == "n3").unwrap();
+        assert!(res_step.summary.contains("[uncertain in dry-run]"));
+
+        // 2. Custom -vf overrides maxHeight -> check_resolution warns instead of claiming 1080p;
+        //    and video-only input with audioMode=aac_stereo must NOT invent an AAC track
+        let mut video_only = sample_file("h264", "/media/silent.mkv");
+        video_only.video_height = Some(2160);
+        video_only.audio_codecs = vec![];
+        let custom_vf_graph = FlowGraph {
+            nodes: vec![
+                helm_core::FlowNode {
+                    id: "n1".into(),
+                    block_type: "input_file".into(),
+                    label: "In".into(),
+                    position: helm_core::FlowPosition { x: 0.0, y: 0.0 },
+                    config: serde_json::Map::new(),
+                },
+                helm_core::FlowNode {
+                    id: "n2".into(),
+                    block_type: "ffmpeg_video".into(),
+                    label: "Vid".into(),
+                    position: helm_core::FlowPosition { x: 100.0, y: 0.0 },
+                    config: serde_json::from_value(json!({"codec": "hevc", "maxHeight": 1080})).unwrap(),
+                },
+                helm_core::FlowNode {
+                    id: "n3".into(),
+                    block_type: "ffmpeg_audio".into(),
+                    label: "Aud".into(),
+                    position: helm_core::FlowPosition { x: 150.0, y: 0.0 },
+                    config: serde_json::from_value(json!({"audioMode": "aac_stereo"})).unwrap(),
+                },
+                helm_core::FlowNode {
+                    id: "n4".into(),
+                    block_type: "ffmpeg_custom_args".into(),
+                    label: "Custom VF".into(),
+                    position: helm_core::FlowPosition { x: 200.0, y: 0.0 },
+                    config: serde_json::from_value(json!({"args": "-vf scale=1280:-2"})).unwrap(),
+                },
+                helm_core::FlowNode {
+                    id: "n5".into(),
+                    block_type: "ffmpeg_execute".into(),
+                    label: "Exec".into(),
+                    position: helm_core::FlowPosition { x: 250.0, y: 0.0 },
+                    config: serde_json::Map::new(),
+                },
+                helm_core::FlowNode {
+                    id: "n6".into(),
+                    block_type: "check_resolution".into(),
+                    label: "Post-VF Res".into(),
+                    position: helm_core::FlowPosition { x: 300.0, y: 0.0 },
+                    config: serde_json::from_value(json!({"operator": "gte", "height": 2160})).unwrap(),
+                },
+                helm_core::FlowNode {
+                    id: "n7".into(),
+                    block_type: "check_audio_codec".into(),
+                    label: "Has AAC?".into(),
+                    position: helm_core::FlowPosition { x: 350.0, y: 0.0 },
+                    config: serde_json::from_value(json!({"codecs": "aac"})).unwrap(),
+                },
+            ],
+            edges: vec![
+                helm_core::FlowEdge { id: "e1".into(), source: "n1".into(), source_handle: "out".into(), target: "n2".into(), target_handle: "in".into() },
+                helm_core::FlowEdge { id: "e2".into(), source: "n2".into(), source_handle: "out".into(), target: "n3".into(), target_handle: "in".into() },
+                helm_core::FlowEdge { id: "e3".into(), source: "n3".into(), source_handle: "out".into(), target: "n4".into(), target_handle: "in".into() },
+                helm_core::FlowEdge { id: "e4".into(), source: "n4".into(), source_handle: "out".into(), target: "n5".into(), target_handle: "in".into() },
+                helm_core::FlowEdge { id: "e5".into(), source: "n5".into(), source_handle: "success".into(), target: "n6".into(), target_handle: "in".into() },
+                helm_core::FlowEdge { id: "e6".into(), source: "n6".into(), source_handle: "true".into(), target: "n7".into(), target_handle: "in".into() },
+            ],
+        };
+        let vf_sim = simulate_flow(&custom_vf_graph, &video_only, "/cache", &NodeCapabilities::default()).unwrap();
+        assert!(vf_sim.warnings.iter().any(|w| w.contains("Post-VF Res")));
+        let aac_step = vf_sim.visited_steps.iter().find(|s| s.node_id == "n7").unwrap();
+        assert_eq!(aac_step.branch_taken.as_deref(), Some("other"));
+
+        // 3. MKVToolNix remux with keepLanguages -> check_audio_codec must warn
+        let mut dts_file = sample_file("hevc", "/media/movie.mp4");
+        dts_file.audio_codecs = vec!["dts".into(), "aac".into()];
+        let mkv_graph = FlowGraph {
+            nodes: vec![
+                helm_core::FlowNode {
+                    id: "n1".into(),
+                    block_type: "input_file".into(),
+                    label: "In".into(),
+                    position: helm_core::FlowPosition { x: 0.0, y: 0.0 },
+                    config: serde_json::Map::new(),
+                },
+                helm_core::FlowNode {
+                    id: "n2".into(),
+                    block_type: "mkvtoolnix_remux".into(),
+                    label: "MKV".into(),
+                    position: helm_core::FlowPosition { x: 100.0, y: 0.0 },
+                    config: serde_json::from_value(json!({"keepLanguages": "eng"})).unwrap(),
+                },
+                helm_core::FlowNode {
+                    id: "n3".into(),
+                    block_type: "check_audio_codec".into(),
+                    label: "Post-MKV Audio".into(),
+                    position: helm_core::FlowPosition { x: 200.0, y: 0.0 },
+                    config: serde_json::from_value(json!({"codecs": "dts"})).unwrap(),
+                },
+            ],
+            edges: vec![
+                helm_core::FlowEdge { id: "e1".into(), source: "n1".into(), source_handle: "out".into(), target: "n2".into(), target_handle: "in".into() },
+                helm_core::FlowEdge { id: "e2".into(), source: "n2".into(), source_handle: "success".into(), target: "n3".into(), target_handle: "in".into() },
+            ],
+        };
+        let mkv_sim = simulate_flow(&mkv_graph, &dts_file, "/cache", &NodeCapabilities::default()).unwrap();
+        assert!(mkv_sim.warnings.iter().any(|w| w.contains("Post-MKV Audio")));
     }
 
     #[tokio::test]
