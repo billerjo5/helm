@@ -86,6 +86,7 @@ export interface MediaFile {
   probeJson: Record<string, unknown> | null;
   stagedCachePath: string | null;
   stagedSizeBytes: number | null;
+  outputPath?: string | null;
   lastError: string | null;
   createdAt: string;
   updatedAt: string;

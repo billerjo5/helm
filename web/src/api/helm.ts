@@ -99,7 +99,7 @@ export const helmApi = {
       body: JSON.stringify({ approve }),
     }),
   bulkFiles: (fileIds: string[], action: string) =>
-    apiFetch<{ affected: number }>('/api/v1/files/bulk', {
+    apiFetch<{ affected: number; skippedActive?: number }>('/api/v1/files/bulk', {
       method: 'POST',
       body: JSON.stringify({ fileIds, action }),
     }),
@@ -112,6 +112,7 @@ export const helmApi = {
     if (params?.fileId) qs.set('fileId', params.fileId);
     return apiFetch<Job[]>(`/api/v1/jobs?${qs.toString()}`);
   },
+  getJob: (id: string) => apiFetch<Job>(`/api/v1/jobs/${encodeURIComponent(id)}`),
   getJobLog: (id: string) =>
     apiFetch<{ jobId: string; log: string }>(`/api/v1/jobs/${encodeURIComponent(id)}/log`),
   cancelJob: (id: string) =>

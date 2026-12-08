@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{anyhow, Result};
 use chrono::{Datelike, Timelike, Utc};
@@ -9,7 +9,7 @@ use helm_core::*;
 use helm_db::Database;
 use helm_media::{
     build_transcode_command, compute_destination_path, detect_capabilities, probe_file,
-    replace_file_safely, run_health_check, run_transcode, verify_output_file,
+    profile_uses_gpu, replace_file_safely, run_health_check, run_transcode, verify_output_file,
 };
 use sysinfo::System;
 use tokio::fs::{self, OpenOptions};
@@ -22,6 +22,8 @@ use uuid::Uuid;
 pub const EMBEDDED_NODE_ID: &str = "embedded-local";
 
 struct ActiveJob {
+    file_id: String,
+    library_id: String,
     job_type: JobType,
     uses_gpu: bool,
     cancel_tx: watch::Sender<bool>,
@@ -109,6 +111,22 @@ impl WorkerManager {
         self.capabilities.read().await.clone()
     }
 
+    pub async fn is_file_active(&self, file_id: &str) -> bool {
+        self.active_jobs
+            .read()
+            .await
+            .values()
+            .any(|j| j.file_id == file_id)
+    }
+
+    pub async fn is_library_active(&self, library_id: &str) -> bool {
+        self.active_jobs
+            .read()
+            .await
+            .values()
+            .any(|j| j.library_id == library_id)
+    }
+
     pub async fn redetect_capabilities(&self) -> Result<NodeCapabilities> {
         let mut caps = detect_capabilities().await;
         let mut sys = System::new();
@@ -137,6 +155,10 @@ impl WorkerManager {
 
     pub fn report_path(&self, job_id: &str) -> PathBuf {
         self.data_dir.join("reports").join(format!("{job_id}.log"))
+    }
+
+    pub fn reports_dir(&self) -> PathBuf {
+        self.data_dir.join("reports")
     }
 
     pub fn start_background_loops(&self) {
@@ -217,7 +239,7 @@ impl WorkerManager {
         let caps = self.capabilities.read().await.clone();
 
         // Count active slots
-        let (running_cpu, running_gpu, running_health) = {
+        let (mut running_cpu, mut running_gpu, mut running_health) = {
             let guard = self.active_jobs.read().await;
             let mut c = 0u32;
             let mut g = 0u32;
@@ -237,52 +259,58 @@ impl WorkerManager {
             (c, g, h)
         };
 
-        // 1. Dispatch health checks first if slots available
+        // 1. Dispatch health checks up to configured health_check slot limit
         let health_libs: Vec<String> = active_libs
             .values()
             .filter(|l| l.health_check_mode != HealthCheckMode::Off)
             .map(|l| l.id.clone())
             .collect();
 
-        if running_health < node.worker_limits.health_check && !health_libs.is_empty() {
-            if let Some(file) = self.db.claim_next_health_file(&health_libs).await? {
-                if let Some(lib) = active_libs.get(&file.library_id).cloned() {
-                    self.spawn_health_job(file, lib).await?;
-                }
+        while running_health < node.worker_limits.health_check && !health_libs.is_empty() {
+            let Some(file) = self.db.claim_next_health_file(&health_libs).await? else {
+                break;
+            };
+            if let Some(lib) = active_libs.get(&file.library_id).cloned() {
+                self.spawn_health_job(file, lib).await?;
+                running_health += 1;
             }
         }
 
-        // 2. Dispatch transcodes if CPU or GPU slots available
-        let transcode_libs: Vec<String> = active_libs
-            .values()
-            .filter(|l| l.transcode_profile.enabled)
-            .map(|l| l.id.clone())
-            .collect();
+        // 2. Partition transcode libraries strictly by whether their resolved encoder uses GPU.
+        //    This guarantees GPU limits are strictly honored (0 GPU slots = zero GPU encodes)
+        //    and queued CPU work never blocks free GPU slots (or vice versa).
+        let mut gpu_libs = Vec::new();
+        let mut cpu_libs = Vec::new();
+        for lib in active_libs.values() {
+            if !lib.transcode_profile.enabled {
+                continue;
+            }
+            if profile_uses_gpu(&lib.transcode_profile, &caps) {
+                gpu_libs.push(lib.id.clone());
+            } else {
+                cpu_libs.push(lib.id.clone());
+            }
+        }
 
-        let total_transcode_capacity = node.worker_limits.transcode_cpu + node.worker_limits.transcode_gpu;
-        if (running_cpu + running_gpu) < total_transcode_capacity && !transcode_libs.is_empty() {
-            if let Some(file) = self.db.claim_next_transcode_file(&transcode_libs).await? {
-                if let Some(lib) = active_libs.get(&file.library_id).cloned() {
-                    let will_use_gpu = !caps.hw_encoders.is_empty()
-                        && lib.transcode_profile.hw_accel != HwAccelPreference::Cpu
-                        && lib.transcode_profile.engine != MediaEngine::Mkvtoolnix;
+        while running_gpu < node.worker_limits.transcode_gpu && !gpu_libs.is_empty() {
+            let Some(file) = self.db.claim_next_transcode_file(&gpu_libs).await? else {
+                break;
+            };
+            if let Some(lib) = active_libs.get(&file.library_id).cloned() {
+                self.spawn_transcode_job(file, lib, caps.clone(), true)
+                    .await?;
+                running_gpu += 1;
+            }
+        }
 
-                    let allowed = if will_use_gpu {
-                        running_gpu < node.worker_limits.transcode_gpu
-                            || running_cpu < node.worker_limits.transcode_cpu
-                    } else {
-                        running_cpu < node.worker_limits.transcode_cpu
-                    };
-
-                    if allowed {
-                        self.spawn_transcode_job(file, lib, caps, will_use_gpu).await?;
-                    } else {
-                        // Put back in queue if only the other slot kind is free
-                        self.db
-                            .update_file_status(&file.id, FileStatus::Queued, None)
-                            .await?;
-                    }
-                }
+        while running_cpu < node.worker_limits.transcode_cpu && !cpu_libs.is_empty() {
+            let Some(file) = self.db.claim_next_transcode_file(&cpu_libs).await? else {
+                break;
+            };
+            if let Some(lib) = active_libs.get(&file.library_id).cloned() {
+                self.spawn_transcode_job(file, lib, caps.clone(), false)
+                    .await?;
+                running_cpu += 1;
             }
         }
 
@@ -322,6 +350,8 @@ impl WorkerManager {
         self.active_jobs.write().await.insert(
             job_id.clone(),
             ActiveJob {
+                file_id: file.id.clone(),
+                library_id: lib.id.clone(),
                 job_type: JobType::HealthCheck,
                 uses_gpu: false,
                 cancel_tx,
@@ -367,7 +397,15 @@ impl WorkerManager {
                 });
                 if last_db.elapsed() >= Duration::from_secs(1) {
                     let _ = db_p
-                        .update_job_progress(&jid_p, p.progress_pct, p.fps, p.speed, p.eta_secs, &p.step, None)
+                        .update_job_progress(
+                            &jid_p,
+                            p.progress_pct,
+                            p.fps,
+                            p.speed,
+                            p.eta_secs,
+                            &p.step,
+                            None,
+                        )
                         .await;
                     last_db = Instant::now();
                 }
@@ -434,8 +472,9 @@ impl WorkerManager {
                 } else {
                     JobStatus::Failed
                 };
+                // Leave cancelled health checks unscanned (stopped) so they do not auto-restart
                 let health = if cancelled {
-                    HealthStatus::Queued
+                    HealthStatus::Unscanned
                 } else {
                     HealthStatus::Corrupted
                 };
@@ -503,6 +542,8 @@ impl WorkerManager {
         self.active_jobs.write().await.insert(
             job_id.clone(),
             ActiveJob {
+                file_id: file.id.clone(),
+                library_id: lib.id.clone(),
                 job_type: JobType::Transcode,
                 uses_gpu,
                 cancel_tx,
@@ -549,7 +590,15 @@ impl WorkerManager {
                 });
                 if last_db.elapsed() >= Duration::from_secs(1) {
                     let _ = db_p
-                        .update_job_progress(&jid_p, p.progress_pct, p.fps, p.speed, p.eta_secs, &p.step, None)
+                        .update_job_progress(
+                            &jid_p,
+                            p.progress_pct,
+                            p.fps,
+                            p.speed,
+                            p.eta_secs,
+                            &p.step,
+                            None,
+                        )
                         .await;
                     last_db = Instant::now();
                 }
@@ -603,8 +652,9 @@ impl WorkerManager {
                 } else {
                     JobStatus::Failed
                 };
+                // Leave cancelled transcodes in Hold so they stay stopped until explicitly requeued
                 let fstatus = if cancelled {
-                    FileStatus::Queued
+                    FileStatus::Hold
                 } else {
                     FileStatus::Error
                 };
@@ -641,6 +691,11 @@ impl WorkerManager {
         ltx: mpsc::UnboundedSender<String>,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<(JobStatus, Option<i64>)> {
+        // Snapshot the source file's current size & mtime before encoding begins
+        let (source_size, source_mtime_ms) = snapshot_source_identity(Path::new(&file.abs_path))
+            .await
+            .map_err(|e| anyhow!("Source file unreadable before encode: {e}"))?;
+
         // Check if already matching target codec & container
         if profile.skip_if_already_target_codec && profile.engine != MediaEngine::Mkvtoolnix {
             let current_codec = file.video_codec.as_deref().unwrap_or("").to_lowercase();
@@ -665,9 +720,17 @@ impl WorkerManager {
         let ext = if ext.is_empty() { "mkv" } else { ext };
         let cache_output = cache_dir.join(format!("helm-{job_id}.{ext}"));
 
-        let built = build_transcode_command(Path::new(&file.abs_path), &cache_output, profile, caps);
+        let built = build_transcode_command(Path::new(&file.abs_path), &cache_output, profile, caps)?;
         self.db
-            .update_job_progress(job_id, 0.0, 0.0, 0.0, None, "Starting transcode", Some(&built.preview))
+            .update_job_progress(
+                job_id,
+                0.0,
+                0.0,
+                0.0,
+                None,
+                "Starting transcode",
+                Some(&built.preview),
+            )
             .await?;
 
         let run_res = run_transcode(
@@ -688,7 +751,7 @@ impl WorkerManager {
         let _ = ltx.send("[helm] Verifying encoded output with ffprobe...".to_string());
         let verified = match verify_output_file(
             &cache_output,
-            file.size_bytes,
+            source_size,
             file.duration_secs,
             profile,
         )
@@ -701,9 +764,19 @@ impl WorkerManager {
             }
         };
 
+        // Ensure the file & library still exist before committing or staging
+        if self.db.get_file(&file.id).await?.is_none()
+            || self.db.get_library(&lib.id).await?.is_none()
+        {
+            let _ = fs::remove_file(&cache_output).await;
+            return Err(anyhow!(
+                "File or library record was removed while job was running; discarding output"
+            ));
+        }
+
         let _ = ltx.send(format!(
             "[helm] Verified output: {} bytes (was {} bytes), codec={:?}",
-            verified.size_bytes, file.size_bytes, verified.probe.video_codec
+            verified.size_bytes, source_size, verified.probe.video_codec
         ));
 
         if lib.staging_mode {
@@ -712,23 +785,50 @@ impl WorkerManager {
                 cache_output.display()
             ));
             self.db
-                .set_file_staged(&file.id, &cache_output.to_string_lossy(), verified.size_bytes)
+                .set_file_staged(
+                    &file.id,
+                    &cache_output.to_string_lossy(),
+                    verified.size_bytes,
+                    source_size,
+                    source_mtime_ms,
+                )
                 .await?;
             return Ok((JobStatus::Staged, Some(verified.size_bytes)));
         }
 
-        self.commit_cache_file(file, lib, &cache_output, verified.size_bytes, &verified.probe)
-            .await?;
-        let _ = ltx.send("[helm] Safely replaced target file".to_string());
+        if let Err(err) = self
+            .commit_cache_file(
+                file,
+                lib,
+                &cache_output,
+                verified.size_bytes,
+                &verified.probe,
+                source_size,
+                source_mtime_ms,
+            )
+            .await
+        {
+            let _ = fs::remove_file(&cache_output).await;
+            return Err(err);
+        }
+
+        let _ = ltx.send("[helm] Safely committed output file".to_string());
         Ok((JobStatus::Completed, Some(verified.size_bytes)))
     }
 
     pub async fn apply_staging_verdict(&self, file_id: &str, approve: bool) -> Result<MediaFile> {
+        if self.is_file_active(file_id).await {
+            return Err(anyhow!("File is currently being processed by an active worker"));
+        }
+
         let file = self
             .db
             .get_file(file_id)
             .await?
             .ok_or_else(|| anyhow!("File not found"))?;
+        if file.status != FileStatus::Staged {
+            return Err(anyhow!("File is not currently staged for approval"));
+        }
         let lib = self
             .db
             .get_library(&file.library_id)
@@ -757,8 +857,19 @@ impl WorkerManager {
             .await
             .map_err(|_| anyhow!("Staged cache file no longer exists on disk"))?;
         let probe = probe_file(&cache_path).await?;
-        self.commit_cache_file(&file, &lib, &cache_path, meta.len() as i64, &probe)
-            .await?;
+        let expected_size = file.staged_source_size_bytes.unwrap_or(file.size_bytes);
+        let expected_mtime = file.staged_source_mtime_ms.unwrap_or(file.mtime_ms);
+
+        self.commit_cache_file(
+            &file,
+            &lib,
+            &cache_path,
+            meta.len() as i64,
+            &probe,
+            expected_size,
+            expected_mtime,
+        )
+        .await?;
 
         let _ = self.events.send(LiveEvent::FileUpdated {
             file_id: file.id.clone(),
@@ -767,6 +878,7 @@ impl WorkerManager {
         Ok(self.db.get_file(&file.id).await?.unwrap())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn commit_cache_file(
         &self,
         file: &MediaFile,
@@ -774,17 +886,49 @@ impl WorkerManager {
         cache_output: &Path,
         new_size: i64,
         probe: &helm_media::MediaProbeSummary,
+        expected_source_size: i64,
+        expected_source_mtime_ms: i64,
     ) -> Result<()> {
         let orig_path = Path::new(&file.abs_path);
-        let output_dir_opt = lib.output_dir.as_deref().filter(|s| !s.trim().is_empty()).map(Path::new);
+
+        // Verify original source file was NOT modified or replaced since encoding started
+        let (curr_size, curr_mtime_ms) = snapshot_source_identity(orig_path).await.map_err(|_| {
+            anyhow!(
+                "Original source file {} no longer exists; refusing to commit stale output",
+                orig_path.display()
+            )
+        })?;
+        if curr_size != expected_source_size || curr_mtime_ms != expected_source_mtime_ms {
+            return Err(anyhow!(
+                "Original source file changed on disk since encoding started (expected size={expected_source_size}/mtime={expected_source_mtime_ms}, found size={curr_size}/mtime={curr_mtime_ms}); refusing to overwrite newer file"
+            ));
+        }
+
+        let output_dir_opt = lib
+            .output_dir
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(Path::new);
         let dest_path = compute_destination_path(
             orig_path,
+            &file.relative_path,
             &lib.transcode_profile.target_container,
             output_dir_opt,
         );
         let remove_old = output_dir_opt.is_none();
 
-        let final_path = replace_file_safely(orig_path, cache_output, &dest_path, remove_old).await?;
+        let final_path =
+            replace_file_safely(orig_path, cache_output, &dest_path, remove_old).await?;
+
+        if output_dir_opt.is_some() {
+            // Keep source file indexed identity intact and link output_path so rescans do not
+            // delete the completed record or re-enqueue the original source.
+            self.db
+                .mark_file_output_written(&file.id, &final_path.to_string_lossy())
+                .await?;
+            return Ok(());
+        }
+
         let new_file_name = final_path
             .file_name()
             .and_then(|n| n.to_str())
@@ -800,7 +944,7 @@ impl WorkerManager {
             .await
             .ok()
             .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_millis() as i64)
             .unwrap_or(file.mtime_ms);
 
@@ -831,6 +975,18 @@ impl WorkerManager {
     }
 }
 
+async fn snapshot_source_identity(path: &Path) -> Result<(i64, i64)> {
+    let meta = fs::metadata(path).await?;
+    let size = meta.len() as i64;
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    Ok((size, mtime_ms))
+}
+
 fn normalize_codec(c: &str) -> &str {
     match c {
         "h265" | "hevc" | "x265" => "hevc",
@@ -856,8 +1012,8 @@ pub fn is_within_schedule(schedule: &[bool]) -> bool {
         return true;
     }
     let now = chrono::Local::now();
-    let day = now.weekday().num_days_from_sunday() as usize; // 0..6
-    let hour = now.hour() as usize; // 0..23
+    let day = now.weekday().num_days_from_sunday() as usize;
+    let hour = now.hour() as usize;
     let idx = day * 24 + hour;
     schedule.get(idx).copied().unwrap_or(true)
 }

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Folder, ArrowUp, X, Check, Loader2 } from 'lucide-react';
 import { helmApi } from '../api/helm';
 import type { DirectoryListing } from '../types/helm';
@@ -17,34 +17,51 @@ export function DirectoryPickerModal({
   onClose: () => void;
   onSelect: (path: string) => void;
 }) {
-  const [currentPath, setCurrentPath] = useState(initialPath || '/');
+  const [loadedPath, setLoadedPath] = useState<string | null>(null);
   const [manualPath, setManualPath] = useState(initialPath || '/');
   const [listing, setListing] = useState<DirectoryListing | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const reqSeq = useRef(0);
 
   const loadDir = async (p: string) => {
+    const seq = ++reqSeq.current;
     setLoading(true);
     setError(null);
+    setLoadedPath(null);
+    setListing(null);
+    setManualPath(p);
     try {
       const res = await helmApi.listDir(p);
+      if (seq !== reqSeq.current) return;
       setListing(res);
-      setCurrentPath(res.path);
+      setLoadedPath(res.path);
       setManualPath(res.path);
     } catch (e) {
+      if (seq !== reqSeq.current) return;
       setError(e instanceof Error ? e.message : 'Failed to list directory');
     } finally {
-      setLoading(false);
+      if (seq === reqSeq.current) {
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
     if (open) {
       loadDir(initialPath || '/');
+    } else {
+      reqSeq.current++;
+      setLoadedPath(null);
+      setListing(null);
+      setError(null);
+      setLoading(false);
     }
   }, [open, initialPath]);
 
   if (!open) return null;
+
+  const canAccept = !loading && !error && Boolean(loadedPath);
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
@@ -85,7 +102,7 @@ export function DirectoryPickerModal({
               className="font-mono"
               placeholder="/path/to/media"
             />
-            <Button type="submit" variant="secondary" size="xs">
+            <Button type="submit" variant="secondary" size="xs" disabled={loading}>
               Go
             </Button>
           </form>
@@ -121,7 +138,7 @@ export function DirectoryPickerModal({
 
         <div className="flex items-center justify-between border-t border-slate-800 px-4 py-3 bg-[#090c12]">
           <span className="text-[11px] font-mono text-slate-400 truncate max-w-[65%]">
-            {currentPath}
+            {loadedPath ?? 'No valid directory loaded'}
           </span>
           <div className="flex items-center gap-2">
             <Button variant="ghost" onClick={onClose}>
@@ -129,8 +146,10 @@ export function DirectoryPickerModal({
             </Button>
             <Button
               variant="primary"
+              disabled={!canAccept}
               onClick={() => {
-                onSelect(currentPath);
+                if (!loadedPath) return;
+                onSelect(loadedPath);
                 onClose();
               }}
             >

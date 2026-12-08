@@ -12,6 +12,41 @@ use tokio::sync::{broadcast, mpsc, RwLock, Semaphore};
 use tracing::{info, warn};
 use walkdir::WalkDir;
 
+fn collect_excluded_dirs(all_libraries: &[Library]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for l in all_libraries {
+        if !l.cache_dir.trim().is_empty() {
+            let p = PathBuf::from(l.cache_dir.trim());
+            if let Ok(canon) = std::fs::canonicalize(&p) {
+                out.push(canon);
+            }
+            out.push(p);
+        }
+        if let Some(out_dir) = &l.output_dir {
+            if !out_dir.trim().is_empty() {
+                let p = PathBuf::from(out_dir.trim());
+                if let Ok(canon) = std::fs::canonicalize(&p) {
+                    out.push(canon);
+                }
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+fn is_under_any_dir(path: &Path, dirs: &[PathBuf]) -> bool {
+    if dirs.iter().any(|d| path == d || path.starts_with(d)) {
+        return true;
+    }
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        if dirs.iter().any(|d| canon == *d || canon.starts_with(d)) {
+            return true;
+        }
+    }
+    false
+}
+
 pub async fn scan_library(
     db: &Database,
     events: &broadcast::Sender<LiveEvent>,
@@ -25,6 +60,11 @@ pub async fn scan_library(
         added: 0,
         message: format!("Scanning {}...", lib.name),
     });
+
+    // Exclude ALL libraries' cache_dir and output_dir paths automatically so workers never
+    // index or re-encode their own cache/staged outputs.
+    let all_libs = db.list_libraries().await.unwrap_or_else(|_| vec![lib.clone()]);
+    let excluded_dirs = collect_excluded_dirs(&all_libs);
 
     let exts: HashSet<String> = lib
         .container_filter
@@ -40,58 +80,98 @@ pub async fn scan_library(
         .collect();
     let source_paths = lib.source_paths.clone();
 
-    let discovered: Vec<(PathBuf, String, i64, i64)> = tokio::task::spawn_blocking(move || {
-        let mut out = Vec::new();
-        for root_str in &source_paths {
-            let root = PathBuf::from(root_str);
-            if !root.exists() {
-                continue;
+    let (discovered, healthy_roots): (Vec<(PathBuf, String, i64, i64)>, Vec<PathBuf>) =
+        tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            let mut healthy = Vec::new();
+
+            for root_str in &source_paths {
+                let root = PathBuf::from(root_str);
+                if !root.is_dir() {
+                    warn!(
+                        root = %root.display(),
+                        "Source root is missing or not a directory; preserving existing DB records for this root"
+                    );
+                    continue;
+                }
+
+                let mut had_walk_error = false;
+                let walker = WalkDir::new(&root).follow_links(false).into_iter();
+                let filtered = walker.filter_entry(|entry| {
+                    // Never descend into any library's cache_dir or output_dir
+                    if entry.depth() > 0 && is_under_any_dir(entry.path(), &excluded_dirs) {
+                        return false;
+                    }
+                    true
+                });
+
+                for entry_res in filtered {
+                    let entry = match entry_res {
+                        Ok(e) => e,
+                        Err(err) => {
+                            warn!(root = %root.display(), error = %err, "Walk error during scan; disabling deletion for this root");
+                            had_walk_error = true;
+                            continue;
+                        }
+                    };
+
+                    if !entry.file_type().is_file() {
+                        continue;
+                    }
+                    let path = entry.path();
+                    if is_under_any_dir(path, &excluded_dirs) {
+                        continue;
+                    }
+                    let name_lower = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    if name_lower.starts_with('.') || name_lower.ends_with(".helm.tmp") {
+                        continue;
+                    }
+                    let ext = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    if !exts.is_empty() && !exts.contains(&ext) {
+                        continue;
+                    }
+                    let full_lower = path.to_string_lossy().to_lowercase();
+                    if excludes.iter().any(|pat| full_lower.contains(pat)) {
+                        continue;
+                    }
+                    let Ok(meta) = entry.metadata() else {
+                        had_walk_error = true;
+                        continue;
+                    };
+                    let size = meta.len() as i64;
+                    let mtime_ms = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    let rel = path
+                        .strip_prefix(&root)
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_else(|_| name_lower.clone());
+                    out.push((path.to_path_buf(), rel, size, mtime_ms));
+                }
+
+                if !had_walk_error {
+                    healthy.push(root.clone());
+                    if let Ok(canon) = std::fs::canonicalize(&root) {
+                        if canon != root {
+                            healthy.push(canon);
+                        }
+                    }
+                }
             }
-            for entry in WalkDir::new(&root).follow_links(false).into_iter().flatten() {
-                if !entry.file_type().is_file() {
-                    continue;
-                }
-                let path = entry.path();
-                let name_lower = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("")
-                    .to_lowercase();
-                if name_lower.starts_with('.') || name_lower.ends_with(".helm.tmp") {
-                    continue;
-                }
-                let ext = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("")
-                    .to_lowercase();
-                if !exts.is_empty() && !exts.contains(&ext) {
-                    continue;
-                }
-                let full_lower = path.to_string_lossy().to_lowercase();
-                if excludes.iter().any(|pat| full_lower.contains(pat)) {
-                    continue;
-                }
-                let Ok(meta) = entry.metadata() else {
-                    continue;
-                };
-                let size = meta.len() as i64;
-                let mtime_ms = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_millis() as i64)
-                    .unwrap_or(0);
-                let rel = path
-                    .strip_prefix(&root)
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_else(|_| name_lower.clone());
-                out.push((path.to_path_buf(), rel, size, mtime_ms));
-            }
-        }
-        out
-    })
-    .await?;
+            (out, healthy)
+        })
+        .await?;
 
     let existing_rows = db.list_library_file_paths(&lib.id).await?;
     let existing_map: HashMap<String, (String, i64, i64)> = existing_rows
@@ -114,11 +194,14 @@ pub async fn scan_library(
         }
     }
 
-    // Remove DB records for files no longer on disk
+    // ONLY delete unseen DB records whose paths belong to roots that completed an error-free walk.
+    // This prevents storage/NAS outages from wiping job history and staged links.
     let mut removed = 0usize;
     for (abs_path, (id, _, _)) in &existing_map {
         if !seen_paths.contains(abs_path) {
-            if db.delete_file(id).await.unwrap_or(false) {
+            let p = Path::new(abs_path);
+            let under_healthy_root = healthy_roots.iter().any(|r| p.starts_with(r));
+            if under_healthy_root && db.delete_file(id).await.unwrap_or(false) {
                 removed += 1;
             }
         }
@@ -335,7 +418,6 @@ impl FolderWatchManager {
                 let lib_id = lib.id.clone();
                 tokio::spawn(async move {
                     while rx.recv().await.is_some() {
-                        // Debounce burst filesystem events
                         tokio::time::sleep(Duration::from_secs(3)).await;
                         while rx.try_recv().is_ok() {}
                         if let Ok(Some(fresh_lib)) = db_c.get_library(&lib_id).await {
@@ -353,5 +435,88 @@ impl FolderWatchManager {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use helm_core::{default_container_filter, default_schedule, CreateLibraryRequest, TranscodeProfile};
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn scan_skips_nested_cache_and_preserves_files_on_missing_root() {
+        let tmp = TempDir::new().unwrap();
+        let db = Database::connect(&tmp.path().join("helm.db")).await.unwrap();
+        let (tx, _) = broadcast::channel(32);
+
+        let media_root = tmp.path().join("media");
+        let nested_cache = media_root.join("cache");
+        std::fs::create_dir_all(&nested_cache).unwrap();
+
+        // Write a fake cache file inside media/cache that should NEVER be scanned
+        std::fs::write(nested_cache.join("helm-1234.mkv"), b"not a real movie").unwrap();
+
+        let lib = db
+            .create_library(CreateLibraryRequest {
+                name: "TestLib".into(),
+                source_paths: vec![media_root.to_string_lossy().to_string()],
+                cache_dir: nested_cache.to_string_lossy().to_string(),
+                output_dir: None,
+                container_filter: default_container_filter(),
+                exclude_patterns: vec![],
+                folder_watch: false,
+                scan_interval_secs: 3600,
+                paused: false,
+                staging_mode: true,
+                schedule: default_schedule(),
+                health_check_mode: HealthCheckMode::Quick,
+                transcode_profile: TranscodeProfile::default(),
+                flow_id: None,
+            })
+            .await
+            .unwrap();
+
+        let res = scan_library(&db, &tx, &lib, false).await.unwrap();
+        assert_eq!(res.scanned, 0, "nested cache_dir must be excluded from scan");
+
+        // Insert a pre-existing DB file under media_root, then remove media_root (simulating NAS disconnect)
+        db.upsert_scanned_file(UpsertScannedFile {
+            library_id: lib.id.clone(),
+            abs_path: media_root.join("movie.mkv").to_string_lossy().to_string(),
+            relative_path: "movie.mkv".into(),
+            file_name: "movie.mkv".into(),
+            extension: "mkv".into(),
+            size_bytes: 1000,
+            mtime_ms: 1000,
+            initial_status: FileStatus::Completed,
+            initial_health_status: HealthStatus::Healthy,
+            container: Some("matroska".into()),
+            video_codec: Some("hevc".into()),
+            video_width: Some(1920),
+            video_height: Some(1080),
+            video_bit_depth: Some(8),
+            hdr_format: None,
+            audio_codecs: vec![],
+            subtitle_codecs: vec![],
+            duration_secs: Some(60.0),
+            bitrate_bps: Some(1000),
+            probe_json: Some(serde_json::json!({})),
+        })
+        .await
+        .unwrap();
+
+        std::fs::remove_dir_all(&media_root).unwrap();
+        let outage_res = scan_library(&db, &tx, &lib, false).await.unwrap();
+        assert_eq!(outage_res.removed, 0, "missing root must NOT delete DB records");
+        let files = db
+            .list_files(helm_db::FileQuery {
+                library_id: Some(lib.id.clone()),
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(files.total, 1);
     }
 }

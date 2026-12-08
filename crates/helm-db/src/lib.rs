@@ -98,6 +98,20 @@ impl Database {
         .execute(&self.pool)
         .await?;
 
+        // Restore interrupted health checks BEFORE marking running jobs failed
+        let r2 = sqlx::query(
+            r#"
+            UPDATE media_files
+            SET health_status = 'queued', updated_at = ?
+            WHERE id IN (
+                SELECT file_id FROM jobs WHERE status = 'running' AND job_type = 'health_check'
+            ) AND health_status = 'unscanned'
+            "#,
+        )
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+
         sqlx::query(
             "UPDATE jobs SET status = 'failed', finished_at = ?, error_summary = COALESCE(error_summary, 'Interrupted by server restart') WHERE status = 'running'",
         )
@@ -105,7 +119,7 @@ impl Database {
         .execute(&self.pool)
         .await?;
 
-        Ok(r1.rows_affected())
+        Ok(r1.rows_affected() + r2.rows_affected())
     }
 
     // ─── Libraries ───────────────────────────────────────────────────────────
@@ -274,11 +288,38 @@ impl Database {
     pub async fn upsert_scanned_file(&self, input: UpsertScannedFile) -> Result<(MediaFile, bool)> {
         let now = Utc::now().to_rfc3339();
         if let Some(existing) = self.get_file_by_path(&input.abs_path).await? {
+            let content_changed =
+                existing.size_bytes != input.size_bytes || existing.mtime_ms != input.mtime_ms;
+            let probe_succeeded = input.probe_json.is_some();
+
+            // If an incomplete copy previously failed probing and now became valid after changing,
+            // restore its error states without disturbing active, held, staged, completed, or skipped files.
+            let next_status = if content_changed
+                && probe_succeeded
+                && existing.status == FileStatus::Error
+            {
+                input.initial_status
+            } else {
+                existing.status
+            };
+            let next_health = if content_changed
+                && probe_succeeded
+                && matches!(existing.health_status, HealthStatus::Error | HealthStatus::Corrupted)
+            {
+                input.initial_health_status
+            } else {
+                existing.health_status
+            };
+            let clear_err = next_status != FileStatus::Error
+                && !matches!(next_health, HealthStatus::Error | HealthStatus::Corrupted);
+
             sqlx::query(
                 r#"
                 UPDATE media_files SET
                     relative_path = ?, file_name = ?, extension = ?,
                     size_bytes = ?, mtime_ms = ?,
+                    status = ?, health_status = ?,
+                    last_error = CASE WHEN ? = 1 THEN NULL ELSE last_error END,
                     container = ?, video_codec = ?, video_width = ?, video_height = ?,
                     video_bit_depth = ?, hdr_format = ?,
                     audio_codecs_json = ?, subtitle_codecs_json = ?,
@@ -292,6 +333,9 @@ impl Database {
             .bind(&input.extension)
             .bind(input.size_bytes)
             .bind(input.mtime_ms)
+            .bind(next_status.as_str())
+            .bind(next_health.as_str())
+            .bind(if clear_err { 1i64 } else { 0i64 })
             .bind(&input.container)
             .bind(&input.video_codec)
             .bind(input.video_width)
@@ -484,13 +528,27 @@ impl Database {
         id: &str,
         cache_path: &str,
         staged_size: i64,
+        source_size_bytes: i64,
+        source_mtime_ms: i64,
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         sqlx::query(
-            "UPDATE media_files SET status = 'staged', staged_cache_path = ?, staged_size_bytes = ?, last_error = NULL, updated_at = ? WHERE id = ?",
+            r#"
+            UPDATE media_files SET
+                status = 'staged',
+                staged_cache_path = ?,
+                staged_size_bytes = ?,
+                staged_source_size_bytes = ?,
+                staged_source_mtime_ms = ?,
+                last_error = NULL,
+                updated_at = ?
+            WHERE id = ?
+            "#,
         )
         .bind(cache_path)
         .bind(staged_size)
+        .bind(source_size_bytes)
+        .bind(source_mtime_ms)
         .bind(&now)
         .bind(id)
         .execute(&self.pool)
@@ -525,7 +583,10 @@ impl Database {
             UPDATE media_files SET
                 abs_path = ?, relative_path = ?, file_name = ?, extension = ?,
                 size_bytes = ?, mtime_ms = ?,
-                status = 'completed', staged_cache_path = NULL, staged_size_bytes = NULL,
+                status = 'completed',
+                staged_cache_path = NULL, staged_size_bytes = NULL,
+                staged_source_size_bytes = NULL, staged_source_mtime_ms = NULL,
+                output_path = NULL,
                 last_error = NULL,
                 container = ?, video_codec = ?, video_width = ?, video_height = ?,
                 video_bit_depth = ?, hdr_format = ?,
@@ -559,10 +620,37 @@ impl Database {
         Ok(())
     }
 
+    /// Mark a file completed when written to a separate `output_dir` while keeping the source
+    /// file's indexed identity (`abs_path`, `size_bytes`, `mtime_ms`) intact so rescans do not
+    /// delete the completed record or re-enqueue the original source.
+    pub async fn mark_file_output_written(&self, id: &str, output_path: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            UPDATE media_files SET
+                status = 'completed',
+                output_path = ?,
+                staged_cache_path = NULL,
+                staged_size_bytes = NULL,
+                staged_source_size_bytes = NULL,
+                staged_source_mtime_ms = NULL,
+                last_error = NULL,
+                updated_at = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(output_path)
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn clear_file_staged(&self, id: &str, next_status: FileStatus) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         sqlx::query(
-            "UPDATE media_files SET status = ?, staged_cache_path = NULL, staged_size_bytes = NULL, updated_at = ? WHERE id = ?",
+            "UPDATE media_files SET status = ?, staged_cache_path = NULL, staged_size_bytes = NULL, staged_source_size_bytes = NULL, staged_source_mtime_ms = NULL, updated_at = ? WHERE id = ?",
         )
         .bind(next_status.as_str())
         .bind(&now)
@@ -1122,6 +1210,9 @@ fn row_to_file(r: &sqlx::sqlite::SqliteRow) -> Result<MediaFile> {
         probe_json,
         staged_cache_path: r.get("staged_cache_path"),
         staged_size_bytes: r.get("staged_size_bytes"),
+        staged_source_size_bytes: r.get("staged_source_size_bytes"),
+        staged_source_mtime_ms: r.get("staged_source_mtime_ms"),
+        output_path: r.get("output_path"),
         last_error: r.get("last_error"),
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
@@ -1259,5 +1350,128 @@ mod tests {
         let summary = db.dashboard_summary("0.1.0", 10).await.unwrap();
         assert_eq!(summary.total_files, 1);
         assert_eq!(summary.processing, 1);
+    }
+
+    #[tokio::test]
+    async fn recovers_interrupted_health_checks_and_resets_changed_error_files() {
+        let tmp = TempDir::new().unwrap();
+        let db = Database::connect(&tmp.path().join("helm.db")).await.unwrap();
+        let lib = db
+            .create_library(CreateLibraryRequest {
+                name: "Test".into(),
+                source_paths: vec!["/media".into()],
+                cache_dir: "/tmp/cache".into(),
+                output_dir: None,
+                container_filter: default_container_filter(),
+                exclude_patterns: vec![],
+                folder_watch: false,
+                scan_interval_secs: 3600,
+                paused: false,
+                staging_mode: true,
+                schedule: default_schedule(),
+                health_check_mode: HealthCheckMode::Thorough,
+                transcode_profile: TranscodeProfile::default(),
+                flow_id: None,
+            })
+            .await
+            .unwrap();
+
+        // Simulate partial copy failing probe -> inserted as error
+        let (err_file, _) = db
+            .upsert_scanned_file(UpsertScannedFile {
+                library_id: lib.id.clone(),
+                abs_path: "/media/partial.mp4".into(),
+                relative_path: "partial.mp4".into(),
+                file_name: "partial.mp4".into(),
+                extension: "mp4".into(),
+                size_bytes: 100,
+                mtime_ms: 1000,
+                initial_status: FileStatus::Error,
+                initial_health_status: HealthStatus::Error,
+                container: None,
+                video_codec: None,
+                video_width: None,
+                video_height: None,
+                video_bit_depth: None,
+                hdr_format: None,
+                audio_codecs: vec![],
+                subtitle_codecs: vec![],
+                duration_secs: None,
+                bitrate_bps: None,
+                probe_json: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(err_file.status, FileStatus::Error);
+        assert_eq!(err_file.health_status, HealthStatus::Error);
+
+        // Copy finishes -> size & mtime change and ffprobe succeeds -> statuses recover to queued
+        let (recovered_file, inserted) = db
+            .upsert_scanned_file(UpsertScannedFile {
+                library_id: lib.id.clone(),
+                abs_path: "/media/partial.mp4".into(),
+                relative_path: "partial.mp4".into(),
+                file_name: "partial.mp4".into(),
+                extension: "mp4".into(),
+                size_bytes: 5000,
+                mtime_ms: 2000,
+                initial_status: FileStatus::Queued,
+                initial_health_status: HealthStatus::Queued,
+                container: Some("mp4".into()),
+                video_codec: Some("h264".into()),
+                video_width: Some(1920),
+                video_height: Some(1080),
+                video_bit_depth: Some(8),
+                hdr_format: None,
+                audio_codecs: vec!["aac".into()],
+                subtitle_codecs: vec![],
+                duration_secs: Some(60.0),
+                bitrate_bps: Some(1000),
+                probe_json: Some(serde_json::json!({"ok": true})),
+            })
+            .await
+            .unwrap();
+        assert!(!inserted);
+        assert_eq!(recovered_file.status, FileStatus::Queued);
+        assert_eq!(recovered_file.health_status, HealthStatus::Queued);
+
+        // Claim health check and insert running health_check job, then simulate server restart
+        let claimed = db
+            .claim_next_health_file(&[lib.id.clone()])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.health_status, HealthStatus::Unscanned);
+        db.insert_job(&Job {
+            id: Uuid::new_v4().to_string(),
+            file_id: claimed.id.clone(),
+            library_id: lib.id.clone(),
+            file_name: claimed.file_name.clone(),
+            job_type: JobType::HealthCheck,
+            engine: MediaEngine::Ffmpeg,
+            node_id: "embedded-local".into(),
+            worker_slot: "health".into(),
+            status: JobStatus::Running,
+            priority: 0,
+            progress_pct: 10.0,
+            fps: 0.0,
+            speed: 0.0,
+            eta_secs: None,
+            current_step: "Health check".into(),
+            input_size_bytes: 5000,
+            output_size_bytes: None,
+            command_preview: None,
+            started_at: Utc::now().to_rfc3339(),
+            finished_at: None,
+            report_path: None,
+            error_summary: None,
+        })
+        .await
+        .unwrap();
+
+        let count = db.recover_stale_processing().await.unwrap();
+        assert_eq!(count, 1);
+        let after = db.get_file(&claimed.id).await.unwrap().unwrap();
+        assert_eq!(after.health_status, HealthStatus::Queued);
     }
 }

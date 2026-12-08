@@ -87,8 +87,19 @@ export function LiveEventsProvider({ children }: { children: React.ReactNode }) 
             case 'job_log':
               setJobLogs((prev) => {
                 const curr = prev[ev.job_id] ?? [];
-                const next = curr.length >= 400 ? [...curr.slice(-399), ev.line] : [...curr, ev.line];
-                return { ...prev, [ev.job_id]: next };
+                const nextLines =
+                  curr.length >= 400 ? [...curr.slice(-399), ev.line] : [...curr, ev.line];
+                const nextMap: Record<string, string[]> = { ...prev, [ev.job_id]: nextLines };
+                // Cap retained in-memory job log buffers to prevent unbounded browser memory growth
+                const keys = Object.keys(nextMap);
+                if (keys.length > 20) {
+                  for (const oldKey of keys.slice(0, keys.length - 20)) {
+                    if (oldKey !== ev.job_id) {
+                      delete nextMap[oldKey];
+                    }
+                  }
+                }
+                return nextMap;
               });
               break;
             case 'job_finished':
@@ -97,6 +108,15 @@ export function LiveEventsProvider({ children }: { children: React.ReactNode }) 
                 delete copy[ev.job_id];
                 return copy;
               });
+              // Prune live buffer once final disk log is available on the server
+              setJobLogs((prev) => {
+                if (!(ev.job_id in prev)) return prev;
+                const copy = { ...prev };
+                delete copy[ev.job_id];
+                return copy;
+              });
+              qc.invalidateQueries({ queryKey: ['job', ev.job_id] });
+              qc.invalidateQueries({ queryKey: ['job-log', ev.job_id] });
               qc.invalidateQueries({ queryKey: ['dashboard'] });
               qc.invalidateQueries({ queryKey: ['jobs'] });
               qc.invalidateQueries({ queryKey: ['files'] });

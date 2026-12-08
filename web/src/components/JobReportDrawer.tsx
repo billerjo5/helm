@@ -19,34 +19,45 @@ export function JobReportDrawer({
   const [copied, setCopied] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
 
-  const { data, isFetching, refetch } = useQuery({
-    queryKey: ['job-log', job?.id],
-    queryFn: () => helmApi.getJobLog(job!.id),
+  const { data: freshJob, refetch: refetchJob } = useQuery({
+    queryKey: ['job', job?.id],
+    queryFn: () => helmApi.getJob(job!.id),
     enabled: Boolean(job?.id),
-    refetchInterval: job?.status === 'running' ? 4000 : false,
+    initialData: job ?? undefined,
+    refetchInterval: (q) => (q.state.data?.status === 'running' ? 4000 : false),
+  });
+
+  const currentJob = freshJob ?? job;
+  const isRunning = currentJob?.status === 'running';
+
+  const { data, isFetching, refetch } = useQuery({
+    queryKey: ['job-log', currentJob?.id],
+    queryFn: () => helmApi.getJobLog(currentJob!.id),
+    enabled: Boolean(currentJob?.id),
+    refetchInterval: isRunning ? 4000 : false,
   });
 
   const combinedLog = useMemo(() => {
-    if (!job) return '';
+    if (!currentJob) return '';
     const disk = data?.log ?? '';
-    const live = jobLogs[job.id] ?? [];
+    const live = jobLogs[currentJob.id] ?? [];
     if (!live.length) return disk;
     const diskLines = disk ? disk.split('\n') : [];
     const seen = new Set(diskLines.slice(-100));
     const extras = live.filter((l) => !seen.has(l));
     return [...diskLines, ...extras].filter(Boolean).join('\n');
-  }, [data?.log, job, jobLogs]);
+  }, [data?.log, currentJob, jobLogs]);
 
   useEffect(() => {
-    if (job?.status === 'running') {
+    if (isRunning) {
       bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
-  }, [combinedLog, job?.status]);
+  }, [combinedLog, isRunning]);
 
-  if (!job) return null;
+  if (!currentJob) return null;
 
-  const liveProg = jobProgress[job.id];
-  const pct = liveProg?.progressPct ?? job.progressPct;
+  const liveProg = jobProgress[currentJob.id];
+  const pct = liveProg?.progressPct ?? currentJob.progressPct;
   const lines = combinedLog ? combinedLog.split('\n') : [];
 
   const handleCopy = async () => {
@@ -61,8 +72,8 @@ export function JobReportDrawer({
 
   const handleCancel = async () => {
     try {
-      await helmApi.cancelJob(job.id);
-      notify('warn', 'Cancel requested', job.fileName);
+      await helmApi.cancelJob(currentJob.id);
+      notify('warn', 'Cancel requested', currentJob.fileName);
     } catch (e) {
       notify('error', 'Cancel failed', e instanceof Error ? e.message : undefined);
     }
@@ -75,25 +86,27 @@ export function JobReportDrawer({
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <Terminal className="h-4 w-4 text-cyan-400 shrink-0" />
-              <h3 className="truncate text-sm font-semibold text-slate-100">{job.fileName}</h3>
+              <h3 className="truncate text-sm font-semibold text-slate-100">
+                {currentJob.fileName}
+              </h3>
               <Badge
                 variant={
-                  job.status === 'running'
+                  currentJob.status === 'running'
                     ? 'cyan'
-                    : job.status === 'completed'
+                    : currentJob.status === 'completed'
                       ? 'emerald'
-                      : job.status === 'staged'
+                      : currentJob.status === 'staged'
                         ? 'amber'
                         : 'rose'
                 }
               >
-                {job.status}
+                {currentJob.status}
               </Badge>
             </div>
             <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-slate-400 font-mono">
-              <span>{job.engine}</span>
+              <span>{currentJob.engine}</span>
               <span>•</span>
-              <span>{job.jobType}</span>
+              <span>{currentJob.jobType}</span>
               <span>•</span>
               <span>{pct.toFixed(1)}%</span>
               {liveProg && liveProg.fps > 0 && (
@@ -105,17 +118,28 @@ export function JobReportDrawer({
             </div>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
-            {job.status === 'running' && (
+            {isRunning && (
               <Button variant="danger" size="xs" onClick={handleCancel}>
                 <StopCircle className="h-3.5 w-3.5" />
                 Cancel
               </Button>
             )}
-            <Button variant="secondary" size="xs" onClick={() => refetch()}>
+            <Button
+              variant="secondary"
+              size="xs"
+              onClick={() => {
+                refetchJob();
+                refetch();
+              }}
+            >
               <RefreshCw className={`h-3.5 w-3.5 ${isFetching ? 'animate-spin' : ''}`} />
             </Button>
             <Button variant="secondary" size="xs" onClick={handleCopy}>
-              {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+              {copied ? (
+                <Check className="h-3.5 w-3.5 text-emerald-400" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" />
+              )}
             </Button>
             <button
               onClick={onClose}
@@ -126,9 +150,9 @@ export function JobReportDrawer({
           </div>
         </div>
 
-        {job.commandPreview && (
+        {currentJob.commandPreview && (
           <div className="border-b border-slate-800/80 bg-[#080b11] px-4 py-2 text-[11px] font-mono text-cyan-300/90 overflow-x-auto whitespace-nowrap">
-            {job.commandPreview}
+            {currentJob.commandPreview}
           </div>
         )}
 

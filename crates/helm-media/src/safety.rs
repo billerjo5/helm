@@ -1,4 +1,5 @@
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
 use helm_core::TranscodeProfile;
@@ -10,6 +11,22 @@ use crate::probe::{probe_file, MediaProbeSummary};
 pub struct VerifiedOutput {
     pub size_bytes: i64,
     pub probe: MediaProbeSummary,
+}
+
+fn container_matches_target(detected: Option<&str>, target_container: &str) -> bool {
+    let target = target_container.trim().trim_start_matches('.').to_lowercase();
+    if target.is_empty() {
+        return true;
+    }
+    let Some(det) = detected.map(|d| d.to_lowercase()) else {
+        return false;
+    };
+    match target.as_str() {
+        "mkv" => det.contains("matroska") || det.contains("webm"),
+        "mp4" | "m4v" | "mov" => det.contains("mp4") || det.contains("mov") || det.contains("m4a"),
+        "webm" => det.contains("webm") || det.contains("matroska"),
+        other => det.contains(other),
+    }
 }
 
 /// Verify an encoded cache output before replacing or staging the original file.
@@ -33,6 +50,14 @@ pub async fn verify_output_file(
 
     if probe.video_codec.is_none() && probe.audio_codecs.is_empty() {
         return Err(anyhow!("Encoded output contains no playable streams"));
+    }
+
+    if !container_matches_target(probe.container.as_deref(), &profile.target_container) {
+        return Err(anyhow!(
+            "Container mismatch: expected '{}' but ffprobe detected {:?}",
+            profile.target_container,
+            probe.container
+        ));
     }
 
     if let (Some(orig_dur), Some(new_dur)) = (original_duration_secs, probe.duration_secs) {
@@ -62,9 +87,12 @@ pub async fn verify_output_file(
     Ok(VerifiedOutput { size_bytes, probe })
 }
 
-/// Compute target path when replacing a file (respecting container extension changes or optional output_dir).
+/// Compute target path when replacing a file or writing into `output_dir`.
+/// When `output_dir` is set, preserves the sanitized relative subdirectories so files with the same
+/// basename in different source folders do not collide.
 pub fn compute_destination_path(
     original_path: &Path,
+    relative_path: &str,
     target_container: &str,
     output_dir: Option<&Path>,
 ) -> PathBuf {
@@ -83,14 +111,43 @@ pub fn compute_destination_path(
         format!("{stem}.{ext}")
     };
 
-    let parent = output_dir
-        .or_else(|| original_path.parent())
-        .unwrap_or_else(|| Path::new("."));
+    if let Some(out_root) = output_dir {
+        let mut dest_dir = out_root.to_path_buf();
+        if let Some(rel_parent) = Path::new(relative_path).parent() {
+            for comp in rel_parent.components() {
+                if let Component::Normal(seg) = comp {
+                    dest_dir.push(seg);
+                }
+            }
+        }
+        return dest_dir.join(file_name);
+    }
+
+    let parent = original_path.parent().unwrap_or_else(|| Path::new("."));
     parent.join(file_name)
 }
 
-/// Safely replace `original_path` with `cache_file` using temp copy + fsync + atomic rename.
-/// Never truncates or deletes `original_path` until the new file is safely synced on the destination filesystem.
+#[cfg(unix)]
+fn sync_parent_dir(dir: &Path) -> Result<()> {
+    let d = std::fs::File::open(dir)
+        .with_context(|| format!("open destination directory {} for fsync", dir.display()))?;
+    d.sync_all()
+        .with_context(|| format!("fsync destination directory {}", dir.display()))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_dir: &Path) -> Result<()> {
+    // Windows NTFS/SMB does not support FlushFileBuffers on directory handles without special flags.
+    Ok(())
+}
+
+/// Safely replace `original_path` with `cache_file` using temp copy + fsync + collision-safe commit +
+/// parent directory fsync.
+///
+/// Guarantees:
+/// - Never overwrites an unrelated existing file when `destination_path != original_path`.
+/// - Never deletes `original_path` until `destination_path` and its directory entry are durable.
 pub async fn replace_file_safely(
     original_path: &Path,
     cache_file: &Path,
@@ -102,20 +159,34 @@ pub async fn replace_file_safely(
         .ok_or_else(|| anyhow!("destination path has no parent"))?;
     fs::create_dir_all(dest_dir).await?;
 
+    let is_new_target = destination_path != original_path;
+
+    // Early collision check before copying bytes
+    if is_new_target && fs::try_exists(destination_path).await.unwrap_or(false) {
+        return Err(anyhow!(
+            "Destination already exists and is not the source file: {} (refusing to overwrite)",
+            destination_path.display()
+        ));
+    }
+
     let dest_name = destination_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("output");
-    let tmp_dest = dest_dir.join(format!(".{dest_name}.helm.tmp"));
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_dest = dest_dir.join(format!(".{dest_name}.{}.{nonce}.helm.tmp", std::process::id()));
 
-    // Fast path: attempt rename directly to tmp_dest if on same filesystem; otherwise copy + sync.
+    // Fast path: rename cache directly to tmp_dest on same filesystem; otherwise copy.
     if fs::rename(cache_file, &tmp_dest).await.is_err() {
         fs::copy(cache_file, &tmp_dest)
             .await
             .with_context(|| format!("copy cache {} -> {}", cache_file.display(), tmp_dest.display()))?;
     }
 
-    // Fsync temp file on destination filesystem
+    // Fsync temp file contents on destination filesystem
     let sync_path = tmp_dest.clone();
     tokio::task::spawn_blocking(move || -> Result<()> {
         let f = std::fs::OpenOptions::new().read(true).open(&sync_path)?;
@@ -124,24 +195,72 @@ pub async fn replace_file_safely(
     })
     .await??;
 
-    // Atomic rename into final destination
-    if let Err(err) = fs::rename(&tmp_dest, destination_path).await {
+    // Commit temp file into final destination.
+    // When targeting a different filename than original_path, prefer atomic non-overwriting hard_link
+    // so concurrent writers or pre-existing unrelated files can NEVER be clobbered.
+    let commit_res: Result<()> = if is_new_target {
+        let tmp_c = tmp_dest.clone();
+        let dst_c = destination_path.to_path_buf();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            match std::fs::hard_link(&tmp_c, &dst_c) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&tmp_c);
+                    Ok(())
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let _ = std::fs::remove_file(&tmp_c);
+                    Err(anyhow!(
+                        "Destination already exists and is not the source file: {} (refusing to overwrite)",
+                        dst_c.display()
+                    ))
+                }
+                Err(_) => {
+                    // Fallback for filesystems without hard link support (e.g., some SMB/FAT mounts)
+                    if dst_c.exists() {
+                        let _ = std::fs::remove_file(&tmp_c);
+                        return Err(anyhow!(
+                            "Destination already exists and is not the source file: {} (refusing to overwrite)",
+                            dst_c.display()
+                        ));
+                    }
+                    std::fs::rename(&tmp_c, &dst_c).with_context(|| {
+                        format!("rename {} -> {} failed", tmp_c.display(), dst_c.display())
+                    })
+                }
+            }
+        })
+        .await?
+    } else {
+        fs::rename(&tmp_dest, destination_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "atomic rename {} -> {} failed",
+                    tmp_dest.display(),
+                    destination_path.display()
+                )
+            })
+    };
+
+    if let Err(err) = commit_res {
         let _ = fs::remove_file(&tmp_dest).await;
-        return Err(err).with_context(|| {
-            format!(
-                "atomic rename {} -> {} failed",
-                tmp_dest.display(),
-                destination_path.display()
-            )
-        });
+        return Err(err);
     }
 
-    // If extension changed (e.g. .mp4 -> .mkv), remove old file only AFTER new file is committed
+    // Sync destination parent directory BEFORE unlinking an old file with a different extension
+    let dir_to_sync = dest_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || sync_parent_dir(&dir_to_sync)).await??;
+
+    // If extension changed (e.g. .mp4 -> .mkv), remove old file only AFTER new entry is durable
     if remove_original_if_different
         && original_path != destination_path
         && fs::metadata(original_path).await.is_ok()
     {
         let _ = fs::remove_file(original_path).await;
+        if let Some(orig_dir) = original_path.parent() {
+            let orig_dir_owned = orig_dir.to_path_buf();
+            let _ = tokio::task::spawn_blocking(move || sync_parent_dir(&orig_dir_owned)).await;
+        }
     }
 
     // Clean up cache file if copy path was used
@@ -162,12 +281,50 @@ mod tests {
     use tokio::sync::{mpsc, watch};
 
     #[tokio::test]
+    async fn refuses_to_overwrite_unrelated_existing_destination() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("Movie.mp4");
+        let existing_mkv = tmp.path().join("Movie.mkv");
+        let cache = tmp.path().join("cache.mkv");
+
+        std::fs::write(&src, b"original mp4").unwrap();
+        std::fs::write(&existing_mkv, b"unrelated existing mkv").unwrap();
+        std::fs::write(&cache, b"new encoded mkv").unwrap();
+
+        let err = replace_file_safely(&src, &cache, &existing_mkv, true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("refusing to overwrite"));
+        assert_eq!(std::fs::read(&existing_mkv).unwrap(), b"unrelated existing mkv");
+        assert!(src.exists());
+    }
+
+    #[test]
+    fn output_dir_preserves_relative_subdirectories() {
+        let out = Path::new("/output");
+        let d1 = compute_destination_path(
+            Path::new("/media/Action/Movie.mp4"),
+            "Action/Movie.mp4",
+            "mkv",
+            Some(out),
+        );
+        let d2 = compute_destination_path(
+            Path::new("/media/Drama/Movie.mp4"),
+            "Drama/Movie.mp4",
+            "mkv",
+            Some(out),
+        );
+        assert_eq!(d1, PathBuf::from("/output/Action/Movie.mkv"));
+        assert_eq!(d2, PathBuf::from("/output/Drama/Movie.mkv"));
+        assert_ne!(d1, d2);
+    }
+
+    #[tokio::test]
     async fn end_to_end_synthetic_ffmpeg_transcode_and_atomic_replace() {
         let tmp = TempDir::new().unwrap();
         let src = tmp.path().join("sample.mp4");
         let cache = tmp.path().join("cache.mkv");
 
-        // Generate tiny 2-second H.264 synthetic clip
         let gen = Command::new("ffmpeg")
             .args([
                 "-y",
@@ -230,7 +387,16 @@ mod tests {
             .unwrap();
         assert_eq!(verified.probe.video_codec.as_deref(), Some("hevc"));
 
-        let dest = compute_destination_path(&src, "mkv", None);
+        // Mismatched container check should fail
+        let bad_profile = TranscodeProfile {
+            target_container: "mp4".into(),
+            ..profile.clone()
+        };
+        assert!(verify_output_file(&cache, orig_size, orig_probe.duration_secs, &bad_profile)
+            .await
+            .is_err());
+
+        let dest = compute_destination_path(&src, "sample.mp4", "mkv", None);
         let final_path = replace_file_safely(&src, &cache, &dest, true).await.unwrap();
         assert_eq!(final_path, tmp.path().join("sample.mkv"));
         assert!(final_path.exists());

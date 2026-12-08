@@ -79,11 +79,16 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
     );
   };
 
+  const visibleIds = items.map((f) => f.id);
+  const allVisibleSelected =
+    visibleIds.length > 0 && visibleIds.every((id) => selectedIds.includes(id));
+
   const toggleAll = () => {
-    if (selectedIds.length === items.length) {
-      setSelectedIds([]);
+    if (allVisibleSelected) {
+      const vis = new Set(visibleIds);
+      setSelectedIds((prev) => prev.filter((id) => !vis.has(id)));
     } else {
-      setSelectedIds(items.map((f) => f.id));
+      setSelectedIds((prev) => Array.from(new Set([...prev, ...visibleIds])));
     }
   };
 
@@ -91,7 +96,15 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
     if (selectedIds.length === 0) return;
     try {
       const res = await helmApi.bulkFiles(selectedIds, action);
-      notify('success', `Bulk action "${action}" applied`, `${res.affected} files updated`);
+      const skippedNote =
+        res.skippedActive && res.skippedActive > 0
+          ? ` (${res.skippedActive} active skipped)`
+          : '';
+      notify(
+        'success',
+        `Bulk action "${action}" applied`,
+        `${res.affected} files updated${skippedNote}`,
+      );
       setSelectedIds([]);
       qc.invalidateQueries({ queryKey: ['files'] });
       qc.invalidateQueries({ queryKey: ['dashboard'] });
@@ -245,7 +258,7 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                   <th className="px-3 py-2.5 w-8">
                     <input
                       type="checkbox"
-                      checked={items.length > 0 && selectedIds.length === items.length}
+                      checked={allVisibleSelected}
                       onChange={toggleAll}
                       className="accent-cyan-500"
                     />

@@ -2,7 +2,7 @@ pub mod scanner;
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,7 @@ use tokio_stream::StreamExt;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
+use uuid::Uuid;
 
 use crate::scanner::{scan_library, FolderWatchManager};
 
@@ -178,14 +179,14 @@ pub fn build_router(state: AppState) -> Router {
 struct ApiError(StatusCode, String);
 
 impl ApiError {
-    fn internal(e: impl std::fmt::Display) -> Self {
-        Self(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-    }
     fn bad_request(msg: impl Into<String>) -> Self {
         Self(StatusCode::BAD_REQUEST, msg.into())
     }
     fn not_found(msg: impl Into<String>) -> Self {
         Self(StatusCode::NOT_FOUND, msg.into())
+    }
+    fn conflict(msg: impl std::fmt::Display) -> Self {
+        Self(StatusCode::CONFLICT, msg.to_string())
     }
 }
 
@@ -281,6 +282,9 @@ async fn create_library(
     if req.cache_dir.trim().is_empty() {
         return Err(ApiError::bad_request("Cache directory is required"));
     }
+    if let Err(msg) = req.transcode_profile.validate() {
+        return Err(ApiError::bad_request(msg));
+    }
 
     let lib = state.db.create_library(req).await?;
     let _ = state.watchers.sync_watchers().await;
@@ -293,6 +297,11 @@ async fn update_library(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<UpdateLibraryRequest>,
 ) -> ApiResult<Library> {
+    if let Some(profile) = &req.transcode_profile {
+        if let Err(msg) = profile.validate() {
+            return Err(ApiError::bad_request(msg));
+        }
+    }
     let lib = state
         .db
         .update_library(&id, req)
@@ -307,6 +316,11 @@ async fn delete_library(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<serde_json::Value> {
+    if state.workers.is_library_active(&id).await {
+        return Err(ApiError::conflict(
+            "Cannot delete library while jobs are actively running in it; cancel active jobs first",
+        ));
+    }
     let deleted = state.db.delete_library(&id).await?;
     if !deleted {
         return Err(ApiError::not_found("Library not found"));
@@ -355,6 +369,15 @@ fn default_limit() -> i64 {
     50
 }
 
+async fn ensure_file_not_active(state: &AppState, file: &MediaFile) -> Result<(), ApiError> {
+    if file.status == FileStatus::Processing || state.workers.is_file_active(&file.id).await {
+        return Err(ApiError::conflict(
+            "File is currently owned by an active worker; cancel the running job before modifying it",
+        ));
+    }
+    Ok(())
+}
+
 async fn list_files(
     State(state): State<AppState>,
     Query(q): Query<FilesQueryParams>,
@@ -389,6 +412,13 @@ async fn delete_file(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<serde_json::Value> {
+    let file = state
+        .db
+        .get_file(&id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("File not found"))?;
+    ensure_file_not_active(&state, &file).await?;
+
     let deleted = state.db.delete_file(&id).await?;
     if !deleted {
         return Err(ApiError::not_found("File not found"));
@@ -405,6 +435,8 @@ async fn requeue_file(
         .get_file(&id)
         .await?
         .ok_or_else(|| ApiError::not_found("File not found"))?;
+    ensure_file_not_active(&state, &file).await?;
+
     state
         .db
         .update_file_status(&file.id, FileStatus::Queued, None)
@@ -423,6 +455,8 @@ async fn queue_health_check(
         .get_file(&id)
         .await?
         .ok_or_else(|| ApiError::not_found("File not found"))?;
+    ensure_file_not_active(&state, &file).await?;
+
     state
         .db
         .update_file_health(&file.id, HealthStatus::Queued, None)
@@ -441,6 +475,8 @@ async fn rescan_file(
         .get_file(&id)
         .await?
         .ok_or_else(|| ApiError::not_found("File not found"))?;
+    ensure_file_not_active(&state, &file).await?;
+
     let path = Path::new(&file.abs_path);
     let meta = fs::metadata(path)
         .await
@@ -486,11 +522,18 @@ async fn file_staging_verdict(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<StagingVerdictRequest>,
 ) -> ApiResult<MediaFile> {
+    let file = state
+        .db
+        .get_file(&id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("File not found"))?;
+    ensure_file_not_active(&state, &file).await?;
+
     let updated = state
         .workers
         .apply_staging_verdict(&id, req.approve)
         .await
-        .map_err(ApiError::internal)?;
+        .map_err(ApiError::conflict)?;
     Ok(Json(updated))
 }
 
@@ -498,23 +541,65 @@ async fn bulk_file_action(
     State(state): State<AppState>,
     Json(req): Json<BulkFileActionRequest>,
 ) -> ApiResult<serde_json::Value> {
-    let mut affected = 0usize;
+    let valid_action = matches!(
+        req.action.as_str(),
+        "requeue" | "skip" | "hold" | "health_check" | "delete"
+    );
+    if !valid_action {
+        return Err(ApiError::bad_request(format!(
+            "Unknown bulk action: {}",
+            req.action
+        )));
+    }
+
+    // Refuse modifying files actively owned by running workers
+    let mut active_count = 0usize;
+    let mut eligible = Vec::with_capacity(req.file_ids.len());
     for id in &req.file_ids {
+        if let Some(f) = state.db.get_file(id).await? {
+            if f.status == FileStatus::Processing || state.workers.is_file_active(id).await {
+                active_count += 1;
+            } else {
+                eligible.push(id.clone());
+            }
+        }
+    }
+
+    if active_count > 0 && eligible.is_empty() {
+        return Err(ApiError::conflict(format!(
+            "All {active_count} selected file(s) are currently being processed by active workers"
+        )));
+    }
+
+    let mut affected = 0usize;
+    for id in &eligible {
         match req.action.as_str() {
             "requeue" => {
-                state.db.update_file_status(id, FileStatus::Queued, None).await?;
+                state
+                    .db
+                    .update_file_status(id, FileStatus::Queued, None)
+                    .await?;
                 affected += 1;
             }
             "skip" => {
-                state.db.update_file_status(id, FileStatus::Skipped, None).await?;
+                state
+                    .db
+                    .update_file_status(id, FileStatus::Skipped, None)
+                    .await?;
                 affected += 1;
             }
             "hold" => {
-                state.db.update_file_status(id, FileStatus::Hold, None).await?;
+                state
+                    .db
+                    .update_file_status(id, FileStatus::Hold, None)
+                    .await?;
                 affected += 1;
             }
             "health_check" => {
-                state.db.update_file_health(id, HealthStatus::Queued, None).await?;
+                state
+                    .db
+                    .update_file_health(id, HealthStatus::Queued, None)
+                    .await?;
                 affected += 1;
             }
             "delete" => {
@@ -522,11 +607,14 @@ async fn bulk_file_action(
                     affected += 1;
                 }
             }
-            other => return Err(ApiError::bad_request(format!("Unknown bulk action: {other}"))),
+            _ => unreachable!(),
         }
     }
     state.workers.notify_work();
-    Ok(Json(json!({ "affected": affected })))
+    Ok(Json(json!({
+        "affected": affected,
+        "skippedActive": active_count,
+    })))
 }
 
 // Jobs
@@ -570,9 +658,28 @@ async fn get_job_log(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<serde_json::Value> {
-    let path = state.workers.report_path(&id);
-    let content = fs::read_to_string(&path).await.unwrap_or_default();
-    Ok(Json(json!({ "jobId": id, "log": content })))
+    // Strictly validate job ID as UUID and confirm the job record exists in SQLite
+    let parsed_id = Uuid::parse_str(&id)
+        .map_err(|_| ApiError::bad_request("Invalid job ID format; expected UUID"))?;
+    let canonical_id = parsed_id.to_string();
+
+    state
+        .db
+        .get_job(&canonical_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Job not found"))?;
+
+    let reports_dir = state.workers.reports_dir();
+    let candidate = state.workers.report_path(&canonical_id);
+
+    let content = match (fs::canonicalize(&reports_dir).await, fs::canonicalize(&candidate).await) {
+        (Ok(canon_dir), Ok(canon_file)) if canon_file.starts_with(&canon_dir) => {
+            fs::read_to_string(&canon_file).await.unwrap_or_default()
+        }
+        _ => String::new(),
+    };
+
+    Ok(Json(json!({ "jobId": canonical_id, "log": content })))
 }
 
 async fn cancel_job(
@@ -700,7 +807,65 @@ async fn list_directory(Query(q): Query<FsListParams>) -> ApiResult<DirectoryLis
     }))
 }
 
-// Static web UI serving with SPA fallback
+#[derive(Debug, PartialEq, Eq)]
+enum WebAssetResolution {
+    File(PathBuf),
+    SpaFallback(PathBuf),
+    Forbidden,
+}
+
+/// Strictly resolve a request URI path within `web_dir`, rejecting absolute paths, parent-dir
+/// traversal, backslashes, null bytes, and symlinks escaping `web_dir`.
+fn resolve_safe_web_asset(web_dir: &Path, uri_path: &str) -> WebAssetResolution {
+    if uri_path.contains('\0') || uri_path.contains('\\') {
+        return WebAssetResolution::Forbidden;
+    }
+
+    let Ok(canon_root) = std::fs::canonicalize(web_dir) else {
+        return WebAssetResolution::Forbidden;
+    };
+
+    let stripped = uri_path.strip_prefix('/').unwrap_or(uri_path);
+    // Reject extra leading slashes like `//etc/passwd`
+    if stripped.starts_with('/') {
+        return WebAssetResolution::Forbidden;
+    }
+
+    if stripped.is_empty() {
+        return WebAssetResolution::SpaFallback(canon_root.join("index.html"));
+    }
+
+    let mut safe_rel = PathBuf::new();
+    for comp in Path::new(stripped).components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if s == ".." || s.contains("..") {
+                    return WebAssetResolution::Forbidden;
+                }
+                safe_rel.push(seg);
+            }
+            Component::CurDir => continue,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return WebAssetResolution::Forbidden;
+            }
+        }
+    }
+
+    let candidate = canon_root.join(&safe_rel);
+    if let Ok(canon_cand) = std::fs::canonicalize(&candidate) {
+        if !canon_cand.starts_with(&canon_root) {
+            return WebAssetResolution::Forbidden;
+        }
+        if canon_cand.is_file() {
+            return WebAssetResolution::File(canon_cand);
+        }
+    }
+
+    WebAssetResolution::SpaFallback(canon_root.join("index.html"))
+}
+
+// Static web UI serving with strict boundary checks and SPA fallback
 async fn serve_web_asset(State(state): State<AppState>, uri: Uri) -> Response {
     let Some(web_dir) = &state.web_dir else {
         return (
@@ -710,33 +875,72 @@ async fn serve_web_asset(State(state): State<AppState>, uri: Uri) -> Response {
             .into_response();
     };
 
-    let req_path = uri.path().trim_start_matches('/');
-    if req_path.starts_with("api/") {
+    let req_path = uri.path();
+    if req_path.starts_with("/api/") {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "Not found" }))).into_response();
     }
 
-    let candidate = if req_path.is_empty() {
-        web_dir.join("index.html")
-    } else {
-        // Prevent path traversal
-        let clean = req_path.replace("..", "");
-        let p = web_dir.join(clean);
-        if p.is_file() {
-            p
-        } else {
-            web_dir.join("index.html")
+    let target = match resolve_safe_web_asset(web_dir, req_path) {
+        WebAssetResolution::File(p) | WebAssetResolution::SpaFallback(p) => p,
+        WebAssetResolution::Forbidden => {
+            return (StatusCode::BAD_REQUEST, "Invalid path").into_response();
         }
     };
 
-    match fs::read(&candidate).await {
+    match fs::read(&target).await {
         Ok(bytes) => {
-            let mime = mime_guess::from_path(&candidate).first_or_octet_stream();
+            let mime = mime_guess::from_path(&target).first_or_octet_stream();
             ([(header::CONTENT_TYPE, mime.as_ref())], bytes).into_response()
         }
         Err(_) => (
             StatusCode::NOT_FOUND,
-            format!("UI bundle not found at {}. Run `npm run build` in web/.", candidate.display()),
+            format!(
+                "UI bundle not found at {}. Run `npm run build` in web/.",
+                target.display()
+            ),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn web_asset_resolver_blocks_traversal_and_absolute_paths() {
+        let tmp = TempDir::new().unwrap();
+        let web_dir = tmp.path().join("dist");
+        std::fs::create_dir_all(web_dir.join("assets")).unwrap();
+        std::fs::write(web_dir.join("index.html"), b"<html></html>").unwrap();
+        std::fs::write(web_dir.join("assets/app.js"), b"console.log(1)").unwrap();
+
+        assert_eq!(
+            resolve_safe_web_asset(&web_dir, "/..//etc/passwd"),
+            WebAssetResolution::Forbidden
+        );
+        assert_eq!(
+            resolve_safe_web_asset(&web_dir, "//etc/passwd"),
+            WebAssetResolution::Forbidden
+        );
+        assert_eq!(
+            resolve_safe_web_asset(&web_dir, "/assets/../../etc/passwd"),
+            WebAssetResolution::Forbidden
+        );
+        assert_eq!(
+            resolve_safe_web_asset(&web_dir, "/assets\\app.js"),
+            WebAssetResolution::Forbidden
+        );
+
+        match resolve_safe_web_asset(&web_dir, "/assets/app.js") {
+            WebAssetResolution::File(p) => assert!(p.ends_with("assets/app.js")),
+            other => panic!("expected File, got {other:?}"),
+        }
+
+        match resolve_safe_web_asset(&web_dir, "/dashboard") {
+            WebAssetResolution::SpaFallback(p) => assert!(p.ends_with("index.html")),
+            other => panic!("expected SpaFallback, got {other:?}"),
+        }
     }
 }

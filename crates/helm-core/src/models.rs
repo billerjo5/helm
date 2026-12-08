@@ -235,6 +235,22 @@ pub struct TranscodeProfile {
     pub mkv_keep_languages: Vec<String>,
 }
 
+impl TranscodeProfile {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.engine == MediaEngine::Mkvtoolnix
+            && !self.target_container.eq_ignore_ascii_case("mkv")
+        {
+            return Err("MKVToolNix only produces Matroska (.mkv) outputs; set targetContainer to \"mkv\".".to_string());
+        }
+        if self.engine == MediaEngine::Handbrake
+            && self.target_codec.eq_ignore_ascii_case("copy")
+        {
+            return Err("HandBrakeCLI does not support video stream copy; choose a video codec or use FFmpeg/MKVToolNix.".to_string());
+        }
+        Ok(())
+    }
+}
+
 impl Default for TranscodeProfile {
     fn default() -> Self {
         Self {
@@ -332,12 +348,21 @@ fn default_health_mode() -> HealthCheckMode {
     HealthCheckMode::Quick
 }
 
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateLibraryRequest {
     pub name: Option<String>,
     pub source_paths: Option<Vec<String>>,
     pub cache_dir: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub output_dir: Option<Option<String>>,
     pub container_filter: Option<Vec<String>>,
     pub exclude_patterns: Option<Vec<String>>,
@@ -348,6 +373,7 @@ pub struct UpdateLibraryRequest {
     pub schedule: Option<Vec<bool>>,
     pub health_check_mode: Option<HealthCheckMode>,
     pub transcode_profile: Option<TranscodeProfile>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub flow_id: Option<Option<String>>,
 }
 
@@ -378,6 +404,9 @@ pub struct MediaFile {
     pub probe_json: Option<serde_json::Value>,
     pub staged_cache_path: Option<String>,
     pub staged_size_bytes: Option<i64>,
+    pub staged_source_size_bytes: Option<i64>,
+    pub staged_source_mtime_ms: Option<i64>,
+    pub output_path: Option<String>,
     pub last_error: Option<String>,
     pub created_at: String,
     pub updated_at: String,
@@ -597,4 +626,39 @@ pub struct ScanResult {
     pub updated: usize,
     pub removed: usize,
     pub errors: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_library_distinguishes_omitted_and_null_output_dir() {
+        let omitted: UpdateLibraryRequest = serde_json::from_str(r#"{"name":"A"}"#).unwrap();
+        assert_eq!(omitted.output_dir, None);
+
+        let cleared: UpdateLibraryRequest =
+            serde_json::from_str(r#"{"outputDir":null}"#).unwrap();
+        assert_eq!(cleared.output_dir, Some(None));
+
+        let set: UpdateLibraryRequest =
+            serde_json::from_str(r#"{"outputDir":"/out"}"#).unwrap();
+        assert_eq!(set.output_dir, Some(Some("/out".to_string())));
+    }
+
+    #[test]
+    fn transcode_profile_validates_engine_constraints() {
+        let mut mkv_mp4 = TranscodeProfile::default();
+        mkv_mp4.engine = MediaEngine::Mkvtoolnix;
+        mkv_mp4.target_container = "mp4".into();
+        assert!(mkv_mp4.validate().is_err());
+
+        mkv_mp4.target_container = "mkv".into();
+        assert!(mkv_mp4.validate().is_ok());
+
+        let mut hb_copy = TranscodeProfile::default();
+        hb_copy.engine = MediaEngine::Handbrake;
+        hb_copy.target_codec = "copy".into();
+        assert!(hb_copy.validate().is_err());
+    }
 }

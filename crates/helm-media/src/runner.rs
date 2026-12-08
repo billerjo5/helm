@@ -74,14 +74,90 @@ pub fn resolve_ffmpeg_video_encoder(
     (sw.to_string(), false)
 }
 
+pub fn resolve_handbrake_video_encoder(
+    target_codec: &str,
+    hw_pref: HwAccelPreference,
+    caps: &NodeCapabilities,
+) -> Result<(String, bool)> {
+    let codec = target_codec.to_lowercase();
+    if codec == "copy" {
+        return Err(anyhow!(
+            "HandBrakeCLI does not support video stream copy; select a codec or use FFmpeg/MKVToolNix"
+        ));
+    }
+
+    let normalized = match codec.as_str() {
+        "h265" | "hevc" | "x265" => "hevc",
+        "av1" => "av1",
+        _ => "h264",
+    };
+
+    let hw_candidates: Vec<&str> = match hw_pref {
+        HwAccelPreference::Cpu => vec![],
+        HwAccelPreference::Nvenc => vec!["nvenc"],
+        HwAccelPreference::Vaapi => vec![], // HandBrake uses QSV/NVENC/VCE/VT, not generic VAAPI
+        HwAccelPreference::Qsv => vec!["qsv"],
+        HwAccelPreference::Amf => vec!["amf"],
+        HwAccelPreference::Videotoolbox => vec!["videotoolbox"],
+        HwAccelPreference::Auto => vec!["nvenc", "qsv", "amf", "videotoolbox"],
+    };
+
+    for backend in hw_candidates {
+        let probe_key = format!("{normalized}_{backend}");
+        if !caps.hw_encoders.iter().any(|e| e == &probe_key) {
+            continue;
+        }
+        let hb_enc = match (normalized, backend) {
+            ("hevc", "nvenc") => Some("nvenc_h265"),
+            ("h264", "nvenc") => Some("nvenc_h264"),
+            ("av1", "nvenc") => Some("nvenc_av1"),
+            ("hevc", "qsv") => Some("qsv_h265"),
+            ("h264", "qsv") => Some("qsv_h264"),
+            ("av1", "qsv") => Some("qsv_av1"),
+            ("hevc", "amf") => Some("vce_h265"),
+            ("h264", "amf") => Some("vce_h264"),
+            ("av1", "amf") => Some("vce_av1"),
+            ("hevc", "videotoolbox") => Some("vt_h265"),
+            ("h264", "videotoolbox") => Some("vt_h264"),
+            _ => None,
+        };
+        if let Some(enc) = hb_enc {
+            return Ok((enc.to_string(), true));
+        }
+    }
+
+    let sw = match normalized {
+        "hevc" => "x265",
+        "av1" => "svt_av1",
+        _ => "x264",
+    };
+    Ok((sw.to_string(), false))
+}
+
+/// Exact single source of truth for whether a transcode profile will run on GPU on a given node.
+pub fn profile_uses_gpu(profile: &TranscodeProfile, caps: &NodeCapabilities) -> bool {
+    match profile.engine {
+        MediaEngine::Mkvtoolnix => false,
+        MediaEngine::Ffmpeg => {
+            resolve_ffmpeg_video_encoder(&profile.target_codec, profile.hw_accel, caps).1
+        }
+        MediaEngine::Handbrake => {
+            resolve_handbrake_video_encoder(&profile.target_codec, profile.hw_accel, caps)
+                .map(|(_, gpu)| gpu)
+                .unwrap_or(false)
+        }
+    }
+}
+
 pub fn build_transcode_command(
     input: &Path,
     output: &Path,
     profile: &TranscodeProfile,
     caps: &NodeCapabilities,
-) -> BuiltCommand {
+) -> Result<BuiltCommand> {
+    profile.validate().map_err(|msg| anyhow!(msg))?;
     match profile.engine {
-        MediaEngine::Ffmpeg => build_ffmpeg_command(input, output, profile, caps),
+        MediaEngine::Ffmpeg => Ok(build_ffmpeg_command(input, output, profile, caps)),
         MediaEngine::Handbrake => build_handbrake_command(input, output, profile, caps),
         MediaEngine::Mkvtoolnix => build_mkvmerge_command(input, output, profile),
     }
@@ -230,7 +306,10 @@ pub fn build_handbrake_command(
     output: &Path,
     profile: &TranscodeProfile,
     caps: &NodeCapabilities,
-) -> BuiltCommand {
+) -> Result<BuiltCommand> {
+    let (encoder, uses_gpu) =
+        resolve_handbrake_video_encoder(&profile.target_codec, profile.hw_accel, caps)?;
+
     let mut args = vec![
         "--json".to_string(),
         "-i".to_string(),
@@ -245,22 +324,6 @@ pub fn build_handbrake_command(
         }
     }
 
-    let (encoder, uses_gpu) = match (profile.target_codec.to_lowercase().as_str(), profile.hw_accel) {
-        ("hevc" | "h265", HwAccelPreference::Nvenc | HwAccelPreference::Auto)
-            if caps.hw_encoders.iter().any(|e| e == "hevc_nvenc") =>
-        {
-            ("nvenc_h265".to_string(), true)
-        }
-        ("h264", HwAccelPreference::Nvenc | HwAccelPreference::Auto)
-            if caps.hw_encoders.iter().any(|e| e == "h264_nvenc") =>
-        {
-            ("nvenc_h264".to_string(), true)
-        }
-        ("av1", _) => ("svt_av1".to_string(), false),
-        ("hevc" | "h265", _) => ("x265".to_string(), false),
-        _ => ("x264".to_string(), false),
-    };
-
     args.extend([
         "-e".to_string(),
         encoder,
@@ -274,6 +337,55 @@ pub fn build_handbrake_command(
         args.extend(["-f".to_string(), "av_mp4".to_string()]);
     }
 
+    // Honor audio mode explicitly so presets do not silently override user selection
+    match profile.audio_mode.as_str() {
+        "aac_stereo" => {
+            args.extend([
+                "--all-audio".to_string(),
+                "-E".to_string(),
+                "av_aac".to_string(),
+                "-6".to_string(),
+                "stereo".to_string(),
+                "-B".to_string(),
+                "192".to_string(),
+            ]);
+        }
+        "aac_51" => {
+            args.extend([
+                "--all-audio".to_string(),
+                "-E".to_string(),
+                "av_aac".to_string(),
+                "-6".to_string(),
+                "5point1".to_string(),
+                "-B".to_string(),
+                "384".to_string(),
+            ]);
+        }
+        "opus" => {
+            args.extend([
+                "--all-audio".to_string(),
+                "-E".to_string(),
+                "opus".to_string(),
+                "-B".to_string(),
+                "160".to_string(),
+            ]);
+        }
+        _ => {
+            args.extend([
+                "--all-audio".to_string(),
+                "-E".to_string(),
+                "copy".to_string(),
+            ]);
+        }
+    }
+
+    // Honor subtitle stripping explicitly
+    if profile.strip_subtitles {
+        args.extend(["--subtitle".to_string(), "none".to_string()]);
+    } else {
+        args.push("--all-subtitles".to_string());
+    }
+
     for extra in &profile.extra_args {
         if !extra.trim().is_empty() {
             args.push(extra.clone());
@@ -281,19 +393,26 @@ pub fn build_handbrake_command(
     }
 
     let preview = format!("HandBrakeCLI {}", shell_join(&args));
-    BuiltCommand {
+    Ok(BuiltCommand {
         binary: "HandBrakeCLI".to_string(),
         args,
         preview,
         uses_gpu,
-    }
+    })
 }
 
 pub fn build_mkvmerge_command(
     input: &Path,
     output: &Path,
     profile: &TranscodeProfile,
-) -> BuiltCommand {
+) -> Result<BuiltCommand> {
+    if !profile.target_container.eq_ignore_ascii_case("mkv") {
+        return Err(anyhow!(
+            "MKVToolNix only outputs Matroska (.mkv); refusing target container '{}'",
+            profile.target_container
+        ));
+    }
+
     let mut args = vec!["-o".to_string(), output.to_string_lossy().to_string()];
 
     if profile.strip_subtitles {
@@ -316,12 +435,12 @@ pub fn build_mkvmerge_command(
     args.push(input.to_string_lossy().to_string());
 
     let preview = format!("mkvmerge {}", shell_join(&args));
-    BuiltCommand {
+    Ok(BuiltCommand {
         binary: "mkvmerge".to_string(),
         args,
         preview,
         uses_gpu: false,
-    }
+    })
 }
 
 pub async fn run_transcode(
@@ -696,5 +815,41 @@ mod tests {
 
         assert_eq!(parse_mkvmerge_progress_line("Progress: 73%"), Some(73.0));
         assert_eq!(parse_mkvmerge_progress_line("Multiplexing took 2s"), None);
+    }
+
+    #[test]
+    fn handbrake_honors_audio_subtitles_and_rejects_copy() {
+        let caps = NodeCapabilities::default();
+        let mut prof = TranscodeProfile {
+            engine: MediaEngine::Handbrake,
+            target_codec: "copy".into(),
+            ..Default::default()
+        };
+        assert!(build_transcode_command(Path::new("a.mp4"), Path::new("b.mkv"), &prof, &caps).is_err());
+
+        prof.target_codec = "hevc".into();
+        prof.audio_mode = "aac_stereo".into();
+        prof.strip_subtitles = true;
+        let built = build_transcode_command(Path::new("a.mp4"), Path::new("b.mkv"), &prof, &caps).unwrap();
+        assert!(built.args.contains(&"av_aac".to_string()));
+        assert!(built.args.contains(&"stereo".to_string()));
+        assert!(built.args.contains(&"--subtitle".to_string()));
+        assert!(built.args.contains(&"none".to_string()));
+    }
+
+    #[test]
+    fn mkvtoolnix_rejects_mp4_target() {
+        let prof = TranscodeProfile {
+            engine: MediaEngine::Mkvtoolnix,
+            target_container: "mp4".into(),
+            ..Default::default()
+        };
+        assert!(build_transcode_command(
+            Path::new("a.mp4"),
+            Path::new("b.mp4"),
+            &prof,
+            &NodeCapabilities::default()
+        )
+        .is_err());
     }
 }

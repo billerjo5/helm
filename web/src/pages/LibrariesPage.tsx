@@ -486,7 +486,19 @@ export function LibrariesPage() {
                     <label className="block text-[11px] text-slate-400 mb-1">Media Engine</label>
                     <Select
                       value={draft.transcodeProfile.engine}
-                      onChange={(e) => setProfile({ engine: e.target.value as MediaEngine })}
+                      onChange={(e) => {
+                        const nextEngine = e.target.value as MediaEngine;
+                        const patch: Partial<TranscodeProfile> = { engine: nextEngine };
+                        if (nextEngine === 'mkvtoolnix') {
+                          patch.targetContainer = 'mkv';
+                        } else if (
+                          nextEngine === 'handbrake' &&
+                          draft.transcodeProfile.targetCodec === 'copy'
+                        ) {
+                          patch.targetCodec = 'hevc';
+                        }
+                        setProfile(patch);
+                      }}
                     >
                       <option value="ffmpeg">FFmpeg</option>
                       <option value="handbrake">HandBrakeCLI</option>
@@ -504,7 +516,9 @@ export function LibrariesPage() {
                       <option value="hevc">HEVC (H.265)</option>
                       <option value="av1">AV1</option>
                       <option value="h264">H.264 (AVC)</option>
-                      <option value="copy">Copy (Remux only)</option>
+                      {draft.transcodeProfile.engine !== 'handbrake' && (
+                        <option value="copy">Copy (Remux only)</option>
+                      )}
                     </Select>
                   </div>
 
@@ -513,9 +527,12 @@ export function LibrariesPage() {
                     <Select
                       value={draft.transcodeProfile.targetContainer}
                       onChange={(e) => setProfile({ targetContainer: e.target.value })}
+                      disabled={draft.transcodeProfile.engine === 'mkvtoolnix'}
                     >
                       <option value="mkv">MKV</option>
-                      <option value="mp4">MP4</option>
+                      {draft.transcodeProfile.engine !== 'mkvtoolnix' && (
+                        <option value="mp4">MP4</option>
+                      )}
                     </Select>
                   </div>
 
