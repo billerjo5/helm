@@ -1,0 +1,732 @@
+import { useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  Folder,
+  FolderSearch,
+  Layers,
+  Plus,
+  RefreshCw,
+  Save,
+  Trash2,
+} from 'lucide-react';
+import { helmApi } from '../api/helm';
+import { useLiveEvents } from '../hooks/useLiveEvents';
+import type {
+  HealthCheckMode,
+  HwAccelPreference,
+  Library,
+  MediaEngine,
+  TranscodeProfile,
+} from '../types/helm';
+import {
+  Badge,
+  Button,
+  EmptyState,
+  Input,
+  Panel,
+  PanelHeader,
+  Select,
+  Switch,
+} from '../components/ui';
+import { DirectoryPickerModal } from '../components/DirectoryPickerModal';
+import { useToast } from '../components/Toast';
+
+const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+const DEFAULT_PROFILE: TranscodeProfile = {
+  enabled: true,
+  engine: 'ffmpeg',
+  targetCodec: 'hevc',
+  targetContainer: 'mkv',
+  hwAccel: 'auto',
+  quality: 24,
+  preset: 'medium',
+  audioMode: 'copy',
+  stripSubtitles: false,
+  skipIfAlreadyTargetCodec: true,
+  rejectIfLarger: true,
+  durationTolerancePct: 5,
+  extraArgs: [],
+  handbrakePreset: 'Fast 1080p30',
+  mkvKeepLanguages: [],
+};
+
+interface LibraryDraft {
+  id?: string;
+  name: string;
+  sourcePaths: string[];
+  cacheDir: string;
+  outputDir: string;
+  containerFilterText: string;
+  excludePatternsText: string;
+  folderWatch: boolean;
+  scanIntervalSecs: number;
+  paused: boolean;
+  stagingMode: boolean;
+  schedule: boolean[];
+  healthCheckMode: HealthCheckMode;
+  transcodeProfile: TranscodeProfile;
+}
+
+function toDraft(lib?: Library): LibraryDraft {
+  if (!lib) {
+    return {
+      name: 'New Library',
+      sourcePaths: [''],
+      cacheDir: '/tmp/helm-cache',
+      outputDir: '',
+      containerFilterText: 'mkv, mp4, mov, m4v, avi, ts, m2ts, webm',
+      excludePatternsText: '',
+      folderWatch: true,
+      scanIntervalSecs: 3600,
+      paused: false,
+      stagingMode: true,
+      schedule: Array(168).fill(true),
+      healthCheckMode: 'quick',
+      transcodeProfile: { ...DEFAULT_PROFILE },
+    };
+  }
+  return {
+    id: lib.id,
+    name: lib.name,
+    sourcePaths: lib.sourcePaths.length ? lib.sourcePaths : [''],
+    cacheDir: lib.cacheDir,
+    outputDir: lib.outputDir ?? '',
+    containerFilterText: lib.containerFilter.join(', '),
+    excludePatternsText: lib.excludePatterns.join(', '),
+    folderWatch: lib.folderWatch,
+    scanIntervalSecs: lib.scanIntervalSecs,
+    paused: lib.paused,
+    stagingMode: lib.stagingMode,
+    schedule: lib.schedule.length === 168 ? [...lib.schedule] : Array(168).fill(true),
+    healthCheckMode: lib.healthCheckMode,
+    transcodeProfile: { ...DEFAULT_PROFILE, ...lib.transcodeProfile },
+  };
+}
+
+export function LibrariesPage() {
+  const qc = useQueryClient();
+  const { notify } = useToast();
+  const { scanStates } = useLiveEvents();
+
+  const { data: libraries = [] } = useQuery({
+    queryKey: ['libraries'],
+    queryFn: helmApi.listLibraries,
+  });
+
+  const [draft, setDraft] = useState<LibraryDraft | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [pickerTarget, setPickerTarget] = useState<
+    | { kind: 'source'; idx: number; initial?: string }
+    | { kind: 'cache'; initial?: string }
+    | { kind: 'output'; initial?: string }
+    | null
+  >(null);
+
+  const selectedLib = draft?.id ? libraries.find((l) => l.id === draft.id) : undefined;
+
+  const handleSave = async () => {
+    if (!draft) return;
+    const sources = draft.sourcePaths.map((s) => s.trim()).filter(Boolean);
+    if (!draft.name.trim() || sources.length === 0 || !draft.cacheDir.trim()) {
+      notify('error', 'Name, at least one source path, and cache directory are required');
+      return;
+    }
+    setSaving(true);
+    try {
+      const payload = {
+        name: draft.name.trim(),
+        sourcePaths: sources,
+        cacheDir: draft.cacheDir.trim(),
+        outputDir: draft.outputDir.trim() || null,
+        containerFilter: draft.containerFilterText
+          .split(',')
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean),
+        excludePatterns: draft.excludePatternsText
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+        folderWatch: draft.folderWatch,
+        scanIntervalSecs: draft.scanIntervalSecs,
+        paused: draft.paused,
+        stagingMode: draft.stagingMode,
+        schedule: draft.schedule,
+        healthCheckMode: draft.healthCheckMode,
+        transcodeProfile: draft.transcodeProfile,
+      };
+      const saved = draft.id
+        ? await helmApi.updateLibrary(draft.id, payload)
+        : await helmApi.createLibrary(payload);
+      setDraft(toDraft(saved));
+      notify('success', draft.id ? 'Library updated' : 'Library created', saved.name);
+      qc.invalidateQueries({ queryKey: ['libraries'] });
+      qc.invalidateQueries({ queryKey: ['dashboard'] });
+    } catch (e) {
+      notify('error', 'Save failed', e instanceof Error ? e.message : undefined);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDelete = async (id: string, name: string) => {
+    if (!window.confirm(`Delete library "${name}" from Helm DB? (Your media files on disk are NOT deleted.)`)) {
+      return;
+    }
+    try {
+      await helmApi.deleteLibrary(id);
+      if (draft?.id === id) setDraft(null);
+      notify('info', 'Library deleted', name);
+      qc.invalidateQueries({ queryKey: ['libraries'] });
+      qc.invalidateQueries({ queryKey: ['dashboard'] });
+    } catch (e) {
+      notify('error', 'Delete failed', e instanceof Error ? e.message : undefined);
+    }
+  };
+
+  const handleScan = async (id: string, name: string, fresh: boolean) => {
+    try {
+      const res = await helmApi.scanLibrary(id, fresh);
+      notify(
+        'success',
+        `${fresh ? 'Fresh scan' : 'Scan'} complete: ${name}`,
+        `${res.scanned} files (${res.added} added, ${res.updated} updated, ${res.removed} removed)`,
+      );
+      qc.invalidateQueries({ queryKey: ['files'] });
+      qc.invalidateQueries({ queryKey: ['dashboard'] });
+    } catch (e) {
+      notify('error', 'Scan failed', e instanceof Error ? e.message : undefined);
+    }
+  };
+
+  const setProfile = (patch: Partial<TranscodeProfile>) => {
+    setDraft((prev) =>
+      prev ? { ...prev, transcodeProfile: { ...prev.transcodeProfile, ...patch } } : prev,
+    );
+  };
+
+  return (
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+      {/* Sidebar list */}
+      <Panel className="lg:col-span-4 overflow-hidden h-fit">
+        <PanelHeader
+          title="Libraries"
+          subtitle={`${libraries.length} configured`}
+          icon={<Layers className="h-4 w-4 text-cyan-400" />}
+          action={
+            <Button variant="primary" size="xs" onClick={() => setDraft(toDraft())}>
+              <Plus className="h-3.5 w-3.5" /> New
+            </Button>
+          }
+        />
+        <div className="p-3 space-y-2">
+          {libraries.length === 0 ? (
+            <EmptyState
+              icon={<Layers className="h-5 w-5" />}
+              title="No libraries yet"
+              description="Click New to add a media folder."
+            />
+          ) : (
+            libraries.map((lib) => {
+              const active = draft?.id === lib.id;
+              const scan = scanStates[lib.id];
+              return (
+                <div
+                  key={lib.id}
+                  onClick={() => setDraft(toDraft(lib))}
+                  className={`rounded-xl border p-3 transition-colors cursor-pointer ${
+                    active
+                      ? 'border-cyan-500/60 bg-cyan-500/10'
+                      : 'border-slate-800/80 bg-[#090d14] hover:border-slate-700'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-100 truncate">
+                      {lib.name}
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <Badge variant="cyan">{lib.transcodeProfile.engine}</Badge>
+                      {lib.paused && <Badge variant="amber">Paused</Badge>}
+                    </div>
+                  </div>
+                  <div className="mt-1 text-[11px] font-mono text-slate-400 truncate">
+                    {scan?.running ? scan.message : lib.sourcePaths.join(', ')}
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+      </Panel>
+
+      {/* Editor */}
+      <div className="lg:col-span-8">
+        {!draft ? (
+          <Panel>
+            <EmptyState
+              icon={<Layers className="h-6 w-6" />}
+              title="Select a library or create a new one"
+              description="Configure source folders, cache directory, FFmpeg / HandBrakeCLI / MKVToolNix encoding rules, health checks, and 7×24 schedules."
+              action={
+                <Button variant="primary" onClick={() => setDraft(toDraft())}>
+                  <Plus className="h-4 w-4" /> Create Library
+                </Button>
+              }
+            />
+          </Panel>
+        ) : (
+          <Panel>
+            <PanelHeader
+              title={draft.id ? `Edit Library: ${draft.name}` : 'Create New Library'}
+              subtitle={
+                selectedLib
+                  ? `ID: ${selectedLib.id}`
+                  : 'Changes take effect immediately after saving'
+              }
+              action={
+                <div className="flex items-center gap-1.5">
+                  {draft.id && (
+                    <>
+                      <Button
+                        variant="secondary"
+                        size="xs"
+                        onClick={() => handleScan(draft.id!, draft.name, false)}
+                      >
+                        <FolderSearch className="h-3.5 w-3.5" /> Scan New
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="xs"
+                        onClick={() => handleScan(draft.id!, draft.name, true)}
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" /> Fresh Scan
+                      </Button>
+                      <Button
+                        variant="danger"
+                        size="xs"
+                        onClick={() => handleDelete(draft.id!, draft.name)}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </Button>
+                    </>
+                  )}
+                  <Button variant="primary" size="xs" disabled={saving} onClick={handleSave}>
+                    <Save className="h-3.5 w-3.5" /> {saving ? 'Saving…' : 'Save'}
+                  </Button>
+                </div>
+              }
+            />
+
+            <div className="p-4 space-y-6">
+              {/* Basics & Paths */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-400 mb-1">
+                    Library Name
+                  </label>
+                  <Input
+                    value={draft.name}
+                    onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-400 mb-1">
+                    Health Check Mode
+                  </label>
+                  <Select
+                    value={draft.healthCheckMode}
+                    onChange={(e) =>
+                      setDraft({ ...draft, healthCheckMode: e.target.value as HealthCheckMode })
+                    }
+                  >
+                    <option value="quick">Quick (ffprobe container & stream validation)</option>
+                    <option value="thorough">Thorough (Full FFmpeg frame decode)</option>
+                    <option value="off">Off</option>
+                  </Select>
+                </div>
+              </div>
+
+              {/* Source Paths */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <label className="text-[11px] font-medium text-slate-400">
+                    Source Directories
+                  </label>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    onClick={() =>
+                      setDraft({ ...draft, sourcePaths: [...draft.sourcePaths, ''] })
+                    }
+                  >
+                    <Plus className="h-3 w-3" /> Add Path
+                  </Button>
+                </div>
+                {draft.sourcePaths.map((p, idx) => (
+                  <div key={idx} className="flex items-center gap-2">
+                    <Input
+                      className="font-mono"
+                      placeholder="/media/movies"
+                      value={p}
+                      onChange={(e) => {
+                        const next = [...draft.sourcePaths];
+                        next[idx] = e.target.value;
+                        setDraft({ ...draft, sourcePaths: next });
+                      }}
+                    />
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      onClick={() => setPickerTarget({ kind: 'source', idx, initial: p })}
+                    >
+                      <Folder className="h-3.5 w-3.5" /> Browse
+                    </Button>
+                    {draft.sourcePaths.length > 1 && (
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        onClick={() =>
+                          setDraft({
+                            ...draft,
+                            sourcePaths: draft.sourcePaths.filter((_, i) => i !== idx),
+                          })
+                        }
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </Button>
+                    )}
+                  </div>
+                ))}
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-400 mb-1">
+                    Transcode Cache Directory
+                  </label>
+                  <div className="flex gap-2">
+                    <Input
+                      className="font-mono"
+                      value={draft.cacheDir}
+                      onChange={(e) => setDraft({ ...draft, cacheDir: e.target.value })}
+                    />
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      onClick={() =>
+                        setPickerTarget({ kind: 'cache', initial: draft.cacheDir })
+                      }
+                    >
+                      <Folder className="h-3.5 w-3.5" />
+                    </Button>
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-400 mb-1">
+                    Output Directory (optional — blank replaces original)
+                  </label>
+                  <div className="flex gap-2">
+                    <Input
+                      className="font-mono"
+                      placeholder="Leave blank to replace in place"
+                      value={draft.outputDir}
+                      onChange={(e) => setDraft({ ...draft, outputDir: e.target.value })}
+                    />
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      onClick={() =>
+                        setPickerTarget({ kind: 'output', initial: draft.outputDir || '/' })
+                      }
+                    >
+                      <Folder className="h-3.5 w-3.5" />
+                    </Button>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-5 pt-1">
+                <Switch
+                  checked={draft.stagingMode}
+                  onChange={(v) => setDraft({ ...draft, stagingMode: v })}
+                  label="Staging Mode (require approval before replace)"
+                />
+                <Switch
+                  checked={draft.folderWatch}
+                  onChange={(v) => setDraft({ ...draft, folderWatch: v })}
+                  label="Real-time Folder Watch"
+                />
+                <Switch
+                  checked={draft.paused}
+                  onChange={(v) => setDraft({ ...draft, paused: v })}
+                  label="Pause Library"
+                />
+              </div>
+
+              {/* Transcode Profile */}
+              <div className="rounded-xl border border-slate-800 bg-[#090d14] p-4 space-y-4">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <div className="text-xs font-semibold text-slate-100">
+                      Transcode Profile
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      Choose FFmpeg, HandBrakeCLI, or MKVToolNix (Phase 2 adds full Flow Studio graphs)
+                    </div>
+                  </div>
+                  <Switch
+                    checked={draft.transcodeProfile.enabled}
+                    onChange={(v) => setProfile({ enabled: v })}
+                    label="Enabled"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">Media Engine</label>
+                    <Select
+                      value={draft.transcodeProfile.engine}
+                      onChange={(e) => {
+                        const nextEngine = e.target.value as MediaEngine;
+                        const patch: Partial<TranscodeProfile> = { engine: nextEngine };
+                        if (nextEngine === 'mkvtoolnix') {
+                          patch.targetContainer = 'mkv';
+                        } else if (
+                          nextEngine === 'handbrake' &&
+                          draft.transcodeProfile.targetCodec === 'copy'
+                        ) {
+                          patch.targetCodec = 'hevc';
+                        }
+                        setProfile(patch);
+                      }}
+                    >
+                      <option value="ffmpeg">FFmpeg</option>
+                      <option value="handbrake">HandBrakeCLI</option>
+                      <option value="mkvtoolnix">MKVToolNix (Remux / Track Filter)</option>
+                    </Select>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">Target Codec</label>
+                    <Select
+                      value={draft.transcodeProfile.targetCodec}
+                      onChange={(e) => setProfile({ targetCodec: e.target.value })}
+                      disabled={draft.transcodeProfile.engine === 'mkvtoolnix'}
+                    >
+                      <option value="hevc">HEVC (H.265)</option>
+                      <option value="av1">AV1</option>
+                      <option value="h264">H.264 (AVC)</option>
+                      {draft.transcodeProfile.engine !== 'handbrake' && (
+                        <option value="copy">Copy (Remux only)</option>
+                      )}
+                    </Select>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">Container</label>
+                    <Select
+                      value={draft.transcodeProfile.targetContainer}
+                      onChange={(e) => setProfile({ targetContainer: e.target.value })}
+                      disabled={draft.transcodeProfile.engine === 'mkvtoolnix'}
+                    >
+                      <option value="mkv">MKV</option>
+                      {draft.transcodeProfile.engine !== 'mkvtoolnix' && (
+                        <option value="mp4">MP4</option>
+                      )}
+                    </Select>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      Hardware Acceleration
+                    </label>
+                    <Select
+                      value={draft.transcodeProfile.hwAccel}
+                      onChange={(e) =>
+                        setProfile({ hwAccel: e.target.value as HwAccelPreference })
+                      }
+                      disabled={draft.transcodeProfile.engine === 'mkvtoolnix'}
+                    >
+                      <option value="auto">Auto (NVENC → VAAPI → QSV → CPU)</option>
+                      <option value="nvenc">NVIDIA NVENC</option>
+                      <option value="vaapi">Linux VAAPI</option>
+                      <option value="qsv">Intel QSV</option>
+                      <option value="amf">AMD AMF</option>
+                      <option value="videotoolbox">Apple VideoToolbox</option>
+                      <option value="cpu">CPU Software Only</option>
+                    </Select>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      Quality (CRF / CQ)
+                    </label>
+                    <Input
+                      type="number"
+                      min={10}
+                      max={45}
+                      value={draft.transcodeProfile.quality}
+                      onChange={(e) => setProfile({ quality: Number(e.target.value) || 24 })}
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">Audio Mode</label>
+                    <Select
+                      value={draft.transcodeProfile.audioMode}
+                      onChange={(e) => setProfile({ audioMode: e.target.value })}
+                    >
+                      <option value="copy">Copy Original Audio</option>
+                      <option value="aac_stereo">AAC Stereo (192k)</option>
+                      <option value="aac_51">AAC 5.1 (384k)</option>
+                      <option value="opus">Opus (160k)</option>
+                    </Select>
+                  </div>
+                </div>
+
+                {draft.transcodeProfile.engine === 'handbrake' && (
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      HandBrakeCLI Preset Name
+                    </label>
+                    <Input
+                      value={draft.transcodeProfile.handbrakePreset ?? ''}
+                      onChange={(e) => setProfile({ handbrakePreset: e.target.value })}
+                      placeholder="Fast 1080p30"
+                    />
+                  </div>
+                )}
+
+                <div className="flex flex-wrap gap-5">
+                  <Switch
+                    checked={draft.transcodeProfile.skipIfAlreadyTargetCodec}
+                    onChange={(v) => setProfile({ skipIfAlreadyTargetCodec: v })}
+                    label="Skip if already target codec & container"
+                  />
+                  <Switch
+                    checked={draft.transcodeProfile.rejectIfLarger}
+                    onChange={(v) => setProfile({ rejectIfLarger: v })}
+                    label="Reject output if larger than original"
+                  />
+                  <Switch
+                    checked={draft.transcodeProfile.stripSubtitles}
+                    onChange={(v) => setProfile({ stripSubtitles: v })}
+                    label="Strip subtitle tracks"
+                  />
+                </div>
+              </div>
+
+              {/* Filters */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-400 mb-1">
+                    Included Extensions (comma-separated)
+                  </label>
+                  <Input
+                    className="font-mono"
+                    value={draft.containerFilterText}
+                    onChange={(e) => setDraft({ ...draft, containerFilterText: e.target.value })}
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-400 mb-1">
+                    Exclude Path Substrings (comma-separated)
+                  </label>
+                  <Input
+                    className="font-mono"
+                    placeholder="sample, trailers, .recycle"
+                    value={draft.excludePatternsText}
+                    onChange={(e) => setDraft({ ...draft, excludePatternsText: e.target.value })}
+                  />
+                </div>
+              </div>
+
+              {/* 7x24 Schedule */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <label className="text-[11px] font-medium text-slate-400">
+                    Active Schedule (7 × 24 hours — cyan = active)
+                  </label>
+                  <div className="flex gap-1.5">
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => setDraft({ ...draft, schedule: Array(168).fill(true) })}
+                    >
+                      Always On
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      onClick={() =>
+                        setDraft({
+                          ...draft,
+                          schedule: Array.from({ length: 168 }, (_, i) => {
+                            const h = i % 24;
+                            return h >= 22 || h < 7;
+                          }),
+                        })
+                      }
+                    >
+                      Overnight (22–07)
+                    </Button>
+                  </div>
+                </div>
+                <div className="overflow-x-auto rounded-lg border border-slate-800 bg-[#080b11] p-2.5">
+                  <div className="min-w-[520px] space-y-1">
+                    {DAYS.map((day, dIdx) => (
+                      <div key={day} className="flex items-center gap-1">
+                        <span className="w-8 text-[10px] font-mono text-slate-400">{day}</span>
+                        <div className="grid grid-cols-24 gap-0.5 flex-1">
+                          {Array.from({ length: 24 }, (_, h) => {
+                            const idx = dIdx * 24 + h;
+                            const on = draft.schedule[idx];
+                            return (
+                              <button
+                                key={h}
+                                type="button"
+                                title={`${day} ${String(h).padStart(2, '0')}:00`}
+                                onClick={() => {
+                                  const next = [...draft.schedule];
+                                  next[idx] = !next[idx];
+                                  setDraft({ ...draft, schedule: next });
+                                }}
+                                className={`h-4 rounded-[3px] transition-colors cursor-pointer ${
+                                  on
+                                    ? 'bg-cyan-500/75 hover:bg-cyan-400'
+                                    : 'bg-slate-800/80 hover:bg-slate-700'
+                                }`}
+                              />
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </Panel>
+        )}
+      </div>
+
+      <DirectoryPickerModal
+        open={pickerTarget !== null}
+        initialPath={pickerTarget?.initial}
+        onClose={() => setPickerTarget(null)}
+        onSelect={(selected) => {
+          if (!draft || !pickerTarget) return;
+          if (pickerTarget.kind === 'source') {
+            const next = [...draft.sourcePaths];
+            next[pickerTarget.idx] = selected;
+            setDraft({ ...draft, sourcePaths: next });
+          } else if (pickerTarget.kind === 'cache') {
+            setDraft({ ...draft, cacheDir: selected });
+          } else {
+            setDraft({ ...draft, outputDir: selected });
+          }
+        }}
+      />
+    </div>
+  );
+}

@@ -1,136 +1,55 @@
-# Tdarr Helm
+# Helm
 
-A crisp, high-density dark media-operations web UI for **Tdarr** (built for Tdarr v3+ / `/api/v2`).
+**Helm** is a clean-room, open-source media transcoding, health-checking, and workflow automation platform built in **Rust** (`axum` + `tokio` + SQLite WAL) with a crisp dark **React + TypeScript** operations console.
 
-Tdarr Helm runs completely alongside Tdarr as a standalone web app + zero-dependency reverse proxy (`server.mjs`), talking only to Tdarr's versioned `/api/v2` API (default port `8266`). It never modifies Tdarr's files or container, so Tdarr updates never overwrite your UI — and the stock UI on `:8265` stays intact as a one-click fallback.
+> **Status:** Active development — **Phase 1 (Core Single-Host Engine)** is live and functional. Phase 2 (Native Flow Studio & Simulator), Phase 3 (Distributed Linux/Windows Worker Nodes), and Phase 4 (Plugins, Auth & Integrations) follow next.
 
----
+## Key Features (Phase 1)
 
-## Features
+- **Single-Binary Rust Server + Embedded Worker:** Low RAM footprint (~15–30 MB idle), SQLite WAL database (`VACUUM INTO` hot backups), no external DB required.
+- **Pluggable Media Engines:** Native runners for **FFmpeg / `ffprobe`**, **HandBrakeCLI**, and **MKVToolNix** (`mkvmerge` / `mkvpropedit`).
+- **Auto-Verified GPU Acceleration:** Live micro-probe verification for NVIDIA NVENC, VAAPI, QSV, AMF, and VideoToolbox (with automatic CPU fallback).
+- **Safe File Replacement & Staging Queue:** All transcodes write to an isolated cache, pass post-encode `ffprobe` + duration + size verification, and either hold in Staging for manual approval or replace originals via `fsync` + atomic swap.
+- **Real-Time Ops UI (SSE):** Live progress bars, FPS, speed, ETA, streaming job logs, CPU/RAM/GPU telemetry, library scanner + real-time folder watcher, 7×24 schedules, and codec/resolution analytics.
 
-- **Live Ops Dashboard:** KPI overview, live active workers (progress bars, FPS, ETA, elapsed time, one-click streaming **Live Log**, Cancel, Force Kill), inline Node CPU/RAM telemetry & worker limit steppers, Staged quick-verdict queue, Automation quick-launch, and paused-library quick-enable banners.
-- **Queues & Files:** Unified tabs for **Staged**, **All Files**, **Transcode Queue / Done / Errors**, **Health Queue / Healthy / Errors**, and **Hold** — with bulk actions and a slide-over **File & Media Inspector** (`ffProbe` streams, per-file job reports, rescan, and 30s sample creation).
-- **Flows Studio:** Visual React Flow graph editor dynamically populated from Tdarr's live Community & Local flow plugin and template catalogs. Dynamically renders all input types (`text`, `textarea`, `dropdown`, `switch`, `directory` with live server folder picker) and evaluates Tdarr `displayConditions`, plus Auto-Layout (**Tidy**), Lock/Unlock, Duplicate, Templates, and Flow JSON Import/Export.
-- **Automations:** Create, edit, delete, and trigger Tdarr 3.x automations on demand with direct jumps to their linked Flow.
-- **Libraries:** Source/Cache/Output directory pickers (Linux & Windows path aware), Flow assignment, classic plugin stack ordering, codec/resolution/folder filters, interactive 7×24 schedule grid, and live Scan Find New / Scan Fresh / Folder Watch controls.
-- **Nodes, Reports & Logs, Plugins, Analytics & System:** Node configuration & inline logs, colorized streaming job report drawer, filterable Server & Node logs, Flow & Classic plugin browser/editor, codec/resolution/latency charts, backups, config history restore, duplicate finder, and a built-in **API Update Compatibility Monitor**.
+## Quick Start (Local Linux / Windows)
 
----
+### Prerequisites
+- Rust toolchain (`stable`) + Node.js 22+
+- `ffmpeg` and `ffprobe` on `PATH` (optional: `HandBrakeCLI`, `mkvpropedit`, `mkvmerge`)
 
-## Requirements
-
-- A running **Tdarr Server** (v3+ / `/api/v2`, default port `8266`)
-- **Either** [Node.js 22+](https://nodejs.org/) **or** Docker / Docker Compose
-
----
-
-## Quick Start
-
-### Option 1: Docker Compose (Linux, macOS, Windows)
+### Build & Run
 
 ```bash
-git clone https://github.com/billerjo5/tdarr-helm.git
-cd tdarr-helm
-docker compose up -d --build
+# 1. Build Web UI
+cd web && npm install && npm run build && cd ..
+
+# 2. Check host media tools & GPU encoders
+cargo run --release --bin helm -- doctor
+
+# 3. Start Helm on http://localhost:8484
+cargo run --release --bin helm -- server
 ```
 
-Open **`http://localhost:8267`**.
-
-Edit `compose.yaml` if your Tdarr Server is on a different host or port:
-
-```yaml
-environment:
-  - PORT=8267
-  - TDARR_SERVER_URL=http://host.docker.internal:8266
-  - TDARR_STOCK_UI_PORT=8265
-  # Optional if Tdarr auth is enabled:
-  # - TDARR_API_KEY=your_tdarr_api_key
-```
-
----
-
-### Option 2: Native Node.js (Linux / macOS)
+### Docker Compose
 
 ```bash
-git clone https://github.com/billerjo5/tdarr-helm.git
-cd tdarr-helm
-npm install
-npm run build
-npm start
+docker compose -f docker/compose.yaml up -d --build
 ```
 
-Open **`http://localhost:8267`**.
-
-For development with hot reload:
+## CLI Reference
 
 ```bash
-npm run dev
+helm server [--host 0.0.0.0] [--port 8484] [--data-dir ./data] [--web-dir ./web/dist]
+helm doctor [--json]
 ```
 
-#### Run as a Linux `systemd --user` Service
+## Workspace Structure
 
-If you cloned the repo into `~/Projects/tdarr-helm` (adjust paths in `tdarr-helm.service` if stored elsewhere):
-
-```bash
-mkdir -p ~/.config/systemd/user
-cp tdarr-helm.service ~/.config/systemd/user/tdarr-helm.service
-systemctl --user daemon-reload
-systemctl --user enable --now tdarr-helm.service
-```
-
-To check status or logs:
-
-```bash
-systemctl --user status tdarr-helm.service
-journalctl --user -u tdarr-helm.service -f
-```
-
-*(Optional: run `loginctl enable-linger "$USER"` if you want the service to start at boot before graphical login.)*
-
----
-
-### Option 3: Native Node.js (Windows PowerShell)
-
-```powershell
-git clone https://github.com/billerjo5/tdarr-helm.git
-cd tdarr-helm
-npm install
-npm run build
-
-# Optional overrides (defaults shown):
-$env:PORT = "8267"
-$env:TDARR_SERVER_URL = "http://127.0.0.1:8266"
-$env:TDARR_STOCK_UI_PORT = "8265"
-
-npm start
-```
-
-Open **`http://localhost:8267`**. To run it persistently in the background on Windows, use **Docker Desktop**, **PM2**, **NSSM**, or **Windows Task Scheduler**.
-
----
-
-## Configuration (Environment Variables)
-
-| Variable | Default | Description |
-| --- | --- | --- |
-| `PORT` | `8267` | Port Tdarr Helm listens on |
-| `HOST` | `0.0.0.0` | Bind address |
-| `TDARR_SERVER_URL` | `http://127.0.0.1:8266` | Upstream Tdarr Server URL (all `/api/*` requests are proxied here) |
-| `TDARR_STOCK_UI_PORT` | `8265` | Port used by the **Stock UI ↗** fallback button in the top bar |
-| `TDARR_API_KEY` | *(empty)* | Optional API key injected as `x-api-key` if your Tdarr Server has auth enabled |
-
----
-
-## Update Resilience & Checking After Tdarr Upgrades
-
-Tdarr Helm is designed to survive Tdarr upgrades with minimal maintenance:
-
-1. **Merge-safe writes:** Database updates fetch the latest record from `/api/v2/cruddb` and merge only modified fields so newly added upstream options are preserved.
-2. **Dynamic plugin schemas:** Flow plugins, classic plugins, and templates are loaded dynamically from Tdarr at runtime.
-3. **API Drift Check:** After updating Tdarr, verify every endpoint Tdarr Helm uses against Tdarr's live OpenAPI 3.0.3 schema:
-
-```bash
-npm run check:drift
-```
-
-Or open **System & API → API Update Check** right inside the UI.
+- `crates/helm-core` — Shared domain models & SSE live event types
+- `crates/helm-db` — SQLite WAL store, embedded migrations & backup support
+- `crates/helm-media` — FFmpeg, `ffprobe`, HandBrakeCLI, MKVToolNix runners, GPU detector & atomic file replacement
+- `crates/helm-worker` — Embedded worker slot scheduler, telemetry & staging verdict commit
+- `crates/helm-server` — Axum REST API (`/api/v1/*`), SSE event stream, library scanner & `notify` folder watcher
+- `crates/helm-cli` — Unified `helm` CLI binary
+- `web/` — React 19 + TypeScript + Tailwind + Recharts operations console

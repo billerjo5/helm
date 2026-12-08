@@ -1,0 +1,132 @@
+use std::path::PathBuf;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use helm_media::detect_capabilities;
+use helm_server::{run_server, ServerConfig};
+use tracing_subscriber::EnvFilter;
+
+#[derive(Parser)]
+#[command(
+    name = "helm",
+    version,
+    about = "Helm — Open-source media transcoding, health-checking & automation engine"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Start the Helm server (API, Web UI, scanner, scheduler & embedded worker)
+    Server {
+        #[arg(long, env = "HELM_HOST", default_value = "0.0.0.0")]
+        host: String,
+        #[arg(long, env = "HELM_PORT", default_value_t = 8484)]
+        port: u16,
+        #[arg(long, env = "HELM_DATA_DIR", default_value = "./data")]
+        data_dir: PathBuf,
+        #[arg(long, env = "HELM_WEB_DIR")]
+        web_dir: Option<PathBuf>,
+    },
+    /// Inspect local media tools (FFmpeg, HandBrakeCLI, MKVToolNix) and GPU encoders
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start a standalone remote worker node (Phase 3)
+    Node {
+        #[arg(long, env = "HELM_SERVER_URL")]
+        server: String,
+        #[arg(long, env = "HELM_NODE_TOKEN")]
+        token: Option<String>,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Server {
+            host,
+            port,
+            data_dir,
+            web_dir,
+        } => {
+            let resolved_web_dir = web_dir.or_else(|| {
+                let candidates = [
+                    PathBuf::from("./web/dist"),
+                    PathBuf::from("/usr/local/share/helm/web"),
+                ];
+                candidates.into_iter().find(|p| p.join("index.html").exists())
+            });
+            run_server(ServerConfig {
+                host,
+                port,
+                data_dir,
+                web_dir: resolved_web_dir,
+            })
+            .await?;
+        }
+        Commands::Doctor { json } => {
+            let caps = detect_capabilities().await;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&caps)?);
+            } else {
+                println!("Helm Doctor — Host Media Capabilities");
+                println!("  CPU Cores   : {}", caps.cpu_cores);
+                println!(
+                    "  FFmpeg      : {}",
+                    caps.ffmpeg_version.as_deref().unwrap_or("NOT FOUND")
+                );
+                println!(
+                    "  FFprobe     : {}",
+                    caps.ffprobe_version.as_deref().unwrap_or("NOT FOUND")
+                );
+                println!(
+                    "  HandBrakeCLI: {}",
+                    caps.handbrake_version.as_deref().unwrap_or("not installed (optional)")
+                );
+                println!(
+                    "  mkvpropedit : {}",
+                    caps.mkvpropedit_version.as_deref().unwrap_or("not installed (optional)")
+                );
+                println!(
+                    "  mkvmerge    : {}",
+                    caps.mkvmerge_version.as_deref().unwrap_or("not installed (optional)")
+                );
+                println!(
+                    "  GPUs        : {}",
+                    if caps.gpus.is_empty() {
+                        "none detected".to_string()
+                    } else {
+                        caps.gpus.join(", ")
+                    }
+                );
+                println!(
+                    "  HW Encoders : {}",
+                    if caps.hw_encoders.is_empty() {
+                        "none verified (CPU fallback active)".to_string()
+                    } else {
+                        caps.hw_encoders.join(", ")
+                    }
+                );
+            }
+        }
+        Commands::Node { server, token: _ } => {
+            eprintln!(
+                "Standalone remote `helm node` agent (connecting to {server}) is scheduled for Phase 3. Use `helm server` for the embedded local worker right now."
+            );
+            std::process::exit(1);
+        }
+    }
+
+    Ok(())
+}
