@@ -1,4 +1,6 @@
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
@@ -11,6 +13,52 @@ use crate::probe::{probe_file, MediaProbeSummary};
 pub struct VerifiedOutput {
     pub size_bytes: i64,
     pub probe: MediaProbeSummary,
+}
+
+static RESERVED_DESTINATIONS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+/// RAII guard that reserves a destination path in-process before copying or moving any bytes,
+/// preventing concurrent workers (e.g. `Movie.mp4` and `Movie.avi` -> `Movie.mkv`) from colliding.
+pub struct DestinationReservation {
+    key: PathBuf,
+}
+
+impl DestinationReservation {
+    pub fn acquire(destination_path: &Path) -> Result<Self> {
+        let key = normalize_reservation_key(destination_path);
+        let set = RESERVED_DESTINATIONS.get_or_init(|| Mutex::new(HashSet::new()));
+        let mut guard = set
+            .lock()
+            .map_err(|_| anyhow!("destination reservation lock poisoned"))?;
+        if !guard.insert(key.clone()) {
+            return Err(anyhow!(
+                "Destination path is already reserved by another active commit: {}",
+                destination_path.display()
+            ));
+        }
+        Ok(Self { key })
+    }
+}
+
+impl Drop for DestinationReservation {
+    fn drop(&mut self) {
+        if let Some(set) = RESERVED_DESTINATIONS.get() {
+            if let Ok(mut guard) = set.lock() {
+                guard.remove(&self.key);
+            }
+        }
+    }
+}
+
+fn normalize_reservation_key(path: &Path) -> PathBuf {
+    if let Some(parent) = path.parent() {
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            if let Some(name) = path.file_name() {
+                return canon_parent.join(name);
+            }
+        }
+    }
+    path.to_path_buf()
 }
 
 fn container_matches_target(detected: Option<&str>, target_container: &str) -> bool {
@@ -88,8 +136,8 @@ pub async fn verify_output_file(
 }
 
 /// Compute target path when replacing a file or writing into `output_dir`.
-/// When `output_dir` is set, preserves the sanitized relative subdirectories so files with the same
-/// basename in different source folders do not collide.
+/// When `output_dir` is set, preserves sanitized relative subdirectories so files with the same
+/// basename in different folders do not collide.
 pub fn compute_destination_path(
     original_path: &Path,
     relative_path: &str,
@@ -138,33 +186,41 @@ fn sync_parent_dir(dir: &Path) -> Result<()> {
 
 #[cfg(not(unix))]
 fn sync_parent_dir(_dir: &Path) -> Result<()> {
-    // Windows NTFS/SMB does not support FlushFileBuffers on directory handles without special flags.
     Ok(())
 }
 
-/// Safely replace `original_path` with `cache_file` using temp copy + fsync + collision-safe commit +
-/// parent directory fsync.
+/// Safely replace `original_path` (or write a guarded `output_dir` target) with `cache_file`
+/// using destination reservation + temp copy + fsync + collision-safe commit + parent dir fsync.
 ///
 /// Guarantees:
-/// - Never overwrites an unrelated existing file when `destination_path != original_path`.
-/// - Never deletes `original_path` until `destination_path` and its directory entry are durable.
+/// - Reserves `destination_path` before copying any bytes so concurrent workers cannot collide.
+/// - Refuses to overwrite an unrelated existing file (or symlink) when `destination_path` is
+///   neither `original_path` nor this file's own `owned_previous_output`.
+/// - Allows guarded atomic replacement when rerunning an existing owned `output_path`.
+/// - Never deletes `original_path` (or an older owned output) until `destination_path` and its
+///   directory entry are durable.
 pub async fn replace_file_safely(
     original_path: &Path,
     cache_file: &Path,
     destination_path: &Path,
     remove_original_if_different: bool,
+    owned_previous_output: Option<&Path>,
 ) -> Result<PathBuf> {
     let dest_dir = destination_path
         .parent()
         .ok_or_else(|| anyhow!("destination path has no parent"))?;
     fs::create_dir_all(dest_dir).await?;
 
-    let is_new_target = destination_path != original_path;
+    // Reserve destination BEFORE moving any bytes
+    let _reservation = DestinationReservation::acquire(destination_path)?;
 
-    // Early collision check before copying bytes
-    if is_new_target && fs::try_exists(destination_path).await.unwrap_or(false) {
+    let is_owned_target = destination_path == original_path
+        || owned_previous_output.is_some_and(|prev| prev == destination_path);
+
+    // Check symlink_metadata (catches regular files, dirs, AND broken symlinks) before copying bytes
+    if !is_owned_target && fs::symlink_metadata(destination_path).await.is_ok() {
         return Err(anyhow!(
-            "Destination already exists and is not the source file: {} (refusing to overwrite)",
+            "Destination already exists and is not owned by this source file: {} (refusing to overwrite)",
             destination_path.display()
         ));
     }
@@ -196,9 +252,9 @@ pub async fn replace_file_safely(
     .await??;
 
     // Commit temp file into final destination.
-    // When targeting a different filename than original_path, prefer atomic non-overwriting hard_link
-    // so concurrent writers or pre-existing unrelated files can NEVER be clobbered.
-    let commit_res: Result<()> = if is_new_target {
+    // For non-owned new targets, use atomic non-overwriting hard_link on Unix so pre-existing or
+    // externally created files can NEVER be clobbered.
+    let commit_res: Result<()> = if !is_owned_target {
         let tmp_c = tmp_dest.clone();
         let dst_c = destination_path.to_path_buf();
         tokio::task::spawn_blocking(move || -> Result<()> {
@@ -210,16 +266,16 @@ pub async fn replace_file_safely(
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     let _ = std::fs::remove_file(&tmp_c);
                     Err(anyhow!(
-                        "Destination already exists and is not the source file: {} (refusing to overwrite)",
+                        "Destination already exists and is not owned by this source file: {} (refusing to overwrite)",
                         dst_c.display()
                     ))
                 }
                 Err(_) => {
-                    // Fallback for filesystems without hard link support (e.g., some SMB/FAT mounts)
-                    if dst_c.exists() {
+                    // Fallback only for filesystems that do not support hard links (e.g., some SMB/FAT mounts)
+                    if std::fs::symlink_metadata(&dst_c).is_ok() {
                         let _ = std::fs::remove_file(&tmp_c);
                         return Err(anyhow!(
-                            "Destination already exists and is not the source file: {} (refusing to overwrite)",
+                            "Destination already exists and is not owned by this source file: {} (refusing to overwrite)",
                             dst_c.display()
                         ));
                     }
@@ -251,7 +307,7 @@ pub async fn replace_file_safely(
     let dir_to_sync = dest_dir.to_path_buf();
     tokio::task::spawn_blocking(move || sync_parent_dir(&dir_to_sync)).await??;
 
-    // If extension changed (e.g. .mp4 -> .mkv), remove old file only AFTER new entry is durable
+    // If extension changed in-place (e.g. .mp4 -> .mkv), remove old file only AFTER new entry is durable
     if remove_original_if_different
         && original_path != destination_path
         && fs::metadata(original_path).await.is_ok()
@@ -260,6 +316,20 @@ pub async fn replace_file_safely(
         if let Some(orig_dir) = original_path.parent() {
             let orig_dir_owned = orig_dir.to_path_buf();
             let _ = tokio::task::spawn_blocking(move || sync_parent_dir(&orig_dir_owned)).await;
+        }
+    }
+
+    // If an output_dir rerun changed extensions (e.g. old output was .mp4, new is .mkv), remove old owned output
+    if let Some(prev_out) = owned_previous_output {
+        if prev_out != destination_path
+            && prev_out != original_path
+            && fs::metadata(prev_out).await.is_ok()
+        {
+            let _ = fs::remove_file(prev_out).await;
+            if let Some(prev_dir) = prev_out.parent() {
+                let prev_dir_owned = prev_dir.to_path_buf();
+                let _ = tokio::task::spawn_blocking(move || sync_parent_dir(&prev_dir_owned)).await;
+            }
         }
     }
 
@@ -291,12 +361,43 @@ mod tests {
         std::fs::write(&existing_mkv, b"unrelated existing mkv").unwrap();
         std::fs::write(&cache, b"new encoded mkv").unwrap();
 
-        let err = replace_file_safely(&src, &cache, &existing_mkv, true)
+        let err = replace_file_safely(&src, &cache, &existing_mkv, true, None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("refusing to overwrite"));
         assert_eq!(std::fs::read(&existing_mkv).unwrap(), b"unrelated existing mkv");
         assert!(src.exists());
+    }
+
+    #[tokio::test]
+    async fn allows_guarded_rerun_replacing_owned_previous_output() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("src").join("Movie.mp4");
+        let out = tmp.path().join("out").join("Movie.mkv");
+        let cache = tmp.path().join("cache.mkv");
+        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+
+        std::fs::write(&src, b"original mp4").unwrap();
+        std::fs::write(&out, b"previous helm output").unwrap();
+        std::fs::write(&cache, b"updated helm output").unwrap();
+
+        let final_path = replace_file_safely(&src, &cache, &out, false, Some(&out))
+            .await
+            .unwrap();
+        assert_eq!(final_path, out);
+        assert_eq!(std::fs::read(&out).unwrap(), b"updated helm output");
+        assert!(src.exists(), "source must remain untouched in output_dir mode");
+    }
+
+    #[test]
+    fn destination_reservation_blocks_concurrent_collision() {
+        let tmp = TempDir::new().unwrap();
+        let dest = tmp.path().join("Movie.mkv");
+        let guard = DestinationReservation::acquire(&dest).unwrap();
+        assert!(DestinationReservation::acquire(&dest).is_err());
+        drop(guard);
+        assert!(DestinationReservation::acquire(&dest).is_ok());
     }
 
     #[test]
@@ -397,7 +498,7 @@ mod tests {
             .is_err());
 
         let dest = compute_destination_path(&src, "sample.mp4", "mkv", None);
-        let final_path = replace_file_safely(&src, &cache, &dest, true).await.unwrap();
+        let final_path = replace_file_safely(&src, &cache, &dest, true, None).await.unwrap();
         assert_eq!(final_path, tmp.path().join("sample.mkv"));
         assert!(final_path.exists());
         assert!(!src.exists());

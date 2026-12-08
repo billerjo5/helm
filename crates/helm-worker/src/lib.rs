@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{anyhow, Result};
@@ -15,7 +15,7 @@ use sysinfo::System;
 use tokio::fs::{self, OpenOptions};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use tokio::sync::{broadcast, mpsc, watch, Notify, RwLock};
+use tokio::sync::{broadcast, mpsc, watch, Mutex, MutexGuard, Notify, RwLock};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
@@ -29,6 +29,21 @@ struct ActiveJob {
     cancel_tx: watch::Sender<bool>,
 }
 
+/// RAII lease preventing workers or concurrent HTTP actions from touching a file while a slow
+/// operation (rescan probe or staging commit) is in progress.
+pub struct FileLeaseGuard {
+    file_id: String,
+    busy_files: Arc<StdMutex<HashMap<String, String>>>,
+}
+
+impl Drop for FileLeaseGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.busy_files.lock() {
+            guard.remove(&self.file_id);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct WorkerManager {
     db: Database,
@@ -36,6 +51,8 @@ pub struct WorkerManager {
     data_dir: PathBuf,
     version: String,
     active_jobs: Arc<RwLock<HashMap<String, ActiveJob>>>,
+    busy_files: Arc<StdMutex<HashMap<String, String>>>,
+    state_lock: Arc<Mutex<()>>,
     capabilities: Arc<RwLock<NodeCapabilities>>,
     wake: Arc<Notify>,
 }
@@ -98,6 +115,8 @@ impl WorkerManager {
             data_dir,
             version,
             active_jobs: Arc::new(RwLock::new(HashMap::new())),
+            busy_files: Arc::new(StdMutex::new(HashMap::new())),
+            state_lock: Arc::new(Mutex::new(())),
             capabilities: Arc::new(RwLock::new(caps)),
             wake: Arc::new(Notify::new()),
         })
@@ -111,20 +130,92 @@ impl WorkerManager {
         self.capabilities.read().await.clone()
     }
 
+    pub async fn lock_state(&self) -> MutexGuard<'_, ()> {
+        self.state_lock.lock().await
+    }
+
     pub async fn is_file_active(&self, file_id: &str) -> bool {
-        self.active_jobs
+        let in_jobs = self
+            .active_jobs
             .read()
             .await
             .values()
-            .any(|j| j.file_id == file_id)
+            .any(|j| j.file_id == file_id);
+        if in_jobs {
+            return true;
+        }
+        self.busy_files
+            .lock()
+            .map(|g| g.contains_key(file_id))
+            .unwrap_or(false)
+    }
+
+    pub async fn acquire_file_lease(&self, file_id: &str) -> Result<FileLeaseGuard> {
+        let _guard = self.state_lock.lock().await;
+        if self.is_file_active(file_id).await {
+            return Err(anyhow!(
+                "File is currently owned by an active worker or operation; try again once it finishes"
+            ));
+        }
+        let mut library_id = String::new();
+        if let Some(f) = self.db.get_file(file_id).await? {
+            if f.status == FileStatus::Processing {
+                return Err(anyhow!(
+                    "File is currently being processed by an active worker"
+                ));
+            }
+            library_id = f.library_id;
+        }
+        let mut busy = self
+            .busy_files
+            .lock()
+            .map_err(|_| anyhow!("busy_files lock poisoned"))?;
+        if busy.contains_key(file_id) {
+            return Err(anyhow!("File is currently locked by another operation"));
+        }
+        busy.insert(file_id.to_string(), library_id);
+        Ok(FileLeaseGuard {
+            file_id: file_id.to_string(),
+            busy_files: self.busy_files.clone(),
+        })
+    }
+
+    async fn locked_file_ids(&self) -> Vec<String> {
+        let mut ids: HashSet<String> = self
+            .active_jobs
+            .read()
+            .await
+            .values()
+            .map(|j| j.file_id.clone())
+            .collect();
+        if let Ok(busy) = self.busy_files.lock() {
+            ids.extend(busy.keys().cloned());
+        }
+        ids.into_iter().collect()
     }
 
     pub async fn is_library_active(&self, library_id: &str) -> bool {
-        self.active_jobs
+        let in_jobs = self
+            .active_jobs
             .read()
             .await
             .values()
-            .any(|j| j.library_id == library_id)
+            .any(|j| j.library_id == library_id);
+        if in_jobs {
+            return true;
+        }
+        let in_busy = self
+            .busy_files
+            .lock()
+            .map(|g| g.values().any(|lid| lid == library_id))
+            .unwrap_or(false);
+        if in_busy {
+            return true;
+        }
+        self.db
+            .has_processing_files_in_library(library_id)
+            .await
+            .unwrap_or(false)
     }
 
     pub async fn redetect_capabilities(&self) -> Result<NodeCapabilities> {
@@ -218,6 +309,10 @@ impl WorkerManager {
     }
 
     async fn dispatch_tick(&self) -> Result<()> {
+        // Hold state_lock across DB claim + active_jobs registration so HTTP mutations/deletions
+        // can NEVER race with a worker claiming a file or library.
+        let _state_guard = self.state_lock.lock().await;
+
         let Some(node) = self.db.get_node(EMBEDDED_NODE_ID).await? else {
             return Ok(());
         };
@@ -267,7 +362,8 @@ impl WorkerManager {
             .collect();
 
         while running_health < node.worker_limits.health_check && !health_libs.is_empty() {
-            let Some(file) = self.db.claim_next_health_file(&health_libs).await? else {
+            let exclude = self.locked_file_ids().await;
+            let Some(file) = self.db.claim_next_health_file(&health_libs, &exclude).await? else {
                 break;
             };
             if let Some(lib) = active_libs.get(&file.library_id).cloned() {
@@ -293,7 +389,8 @@ impl WorkerManager {
         }
 
         while running_gpu < node.worker_limits.transcode_gpu && !gpu_libs.is_empty() {
-            let Some(file) = self.db.claim_next_transcode_file(&gpu_libs).await? else {
+            let exclude = self.locked_file_ids().await;
+            let Some(file) = self.db.claim_next_transcode_file(&gpu_libs, &exclude).await? else {
                 break;
             };
             if let Some(lib) = active_libs.get(&file.library_id).cloned() {
@@ -304,7 +401,8 @@ impl WorkerManager {
         }
 
         while running_cpu < node.worker_limits.transcode_cpu && !cpu_libs.is_empty() {
-            let Some(file) = self.db.claim_next_transcode_file(&cpu_libs).await? else {
+            let exclude = self.locked_file_ids().await;
+            let Some(file) = self.db.claim_next_transcode_file(&cpu_libs, &exclude).await? else {
                 break;
             };
             if let Some(lib) = active_libs.get(&file.library_id).cloned() {
@@ -817,9 +915,7 @@ impl WorkerManager {
     }
 
     pub async fn apply_staging_verdict(&self, file_id: &str, approve: bool) -> Result<MediaFile> {
-        if self.is_file_active(file_id).await {
-            return Err(anyhow!("File is currently being processed by an active worker"));
-        }
+        let _lease = self.acquire_file_lease(file_id).await?;
 
         let file = self
             .db
@@ -915,10 +1011,27 @@ impl WorkerManager {
             &lib.transcode_profile.target_container,
             output_dir_opt,
         );
-        let remove_old = output_dir_opt.is_none();
+        let dest_str = dest_path.to_string_lossy().to_string();
 
-        let final_path =
-            replace_file_safely(orig_path, cache_output, &dest_path, remove_old).await?;
+        // Refuse overwriting a destination owned by another indexed media file in SQLite
+        if self.db.has_other_file_using_path(&file.id, &dest_str).await? {
+            return Err(anyhow!(
+                "Destination path {} is already owned by another indexed file; refusing to overwrite",
+                dest_path.display()
+            ));
+        }
+
+        let remove_old = output_dir_opt.is_none();
+        let owned_previous_output = file.output_path.as_deref().map(Path::new);
+
+        let final_path = replace_file_safely(
+            orig_path,
+            cache_output,
+            &dest_path,
+            remove_old,
+            owned_previous_output,
+        )
+        .await?;
 
         if output_dir_opt.is_some() {
             // Keep source file indexed identity intact and link output_path so rescans do not

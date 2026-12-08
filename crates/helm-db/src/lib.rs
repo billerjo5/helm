@@ -288,44 +288,39 @@ impl Database {
     pub async fn upsert_scanned_file(&self, input: UpsertScannedFile) -> Result<(MediaFile, bool)> {
         let now = Utc::now().to_rfc3339();
         if let Some(existing) = self.get_file_by_path(&input.abs_path).await? {
-            let content_changed =
-                existing.size_bytes != input.size_bytes || existing.mtime_ms != input.mtime_ms;
-            let probe_succeeded = input.probe_json.is_some();
+            let probe_ok = if input.probe_json.is_some() { 1i64 } else { 0i64 };
 
-            // If an incomplete copy previously failed probing and now became valid after changing,
-            // restore its error states without disturbing active, held, staged, completed, or skipped files.
-            let next_status = if content_changed
-                && probe_succeeded
-                && existing.status == FileStatus::Error
-            {
-                input.initial_status
-            } else {
-                existing.status
-            };
-            let next_health = if content_changed
-                && probe_succeeded
-                && matches!(existing.health_status, HealthStatus::Error | HealthStatus::Corrupted)
-            {
-                input.initial_health_status
-            } else {
-                existing.health_status
-            };
-            let clear_err = next_status != FileStatus::Error
-                && !matches!(next_health, HealthStatus::Error | HealthStatus::Corrupted);
-
+            // Atomic SQL conditional update:
+            // - Never writes stale status/health_status from an earlier read (cannot undo worker claims).
+            // - Skips rows actively being processed by a worker.
+            // - Only resets failed error/corrupted states when live SQLite row size/mtime changed
+            //   AND the fresh probe succeeded.
             sqlx::query(
                 r#"
                 UPDATE media_files SET
                     relative_path = ?, file_name = ?, extension = ?,
                     size_bytes = ?, mtime_ms = ?,
-                    status = ?, health_status = ?,
-                    last_error = CASE WHEN ? = 1 THEN NULL ELSE last_error END,
+                    status = CASE
+                        WHEN ? = 1 AND (size_bytes != ? OR mtime_ms != ?) AND status = 'error'
+                        THEN ?
+                        ELSE status
+                    END,
+                    health_status = CASE
+                        WHEN ? = 1 AND (size_bytes != ? OR mtime_ms != ?) AND health_status IN ('error', 'corrupted')
+                        THEN ?
+                        ELSE health_status
+                    END,
+                    last_error = CASE
+                        WHEN ? = 1 AND (size_bytes != ? OR mtime_ms != ?) AND (status = 'error' OR health_status IN ('error', 'corrupted'))
+                        THEN NULL
+                        ELSE last_error
+                    END,
                     container = ?, video_codec = ?, video_width = ?, video_height = ?,
                     video_bit_depth = ?, hdr_format = ?,
                     audio_codecs_json = ?, subtitle_codecs_json = ?,
                     duration_secs = ?, bitrate_bps = ?, probe_json = ?,
                     updated_at = ?
-                WHERE id = ?
+                WHERE id = ? AND status != 'processing'
                 "#,
             )
             .bind(&input.relative_path)
@@ -333,9 +328,17 @@ impl Database {
             .bind(&input.extension)
             .bind(input.size_bytes)
             .bind(input.mtime_ms)
-            .bind(next_status.as_str())
-            .bind(next_health.as_str())
-            .bind(if clear_err { 1i64 } else { 0i64 })
+            .bind(probe_ok)
+            .bind(input.size_bytes)
+            .bind(input.mtime_ms)
+            .bind(input.initial_status.as_str())
+            .bind(probe_ok)
+            .bind(input.size_bytes)
+            .bind(input.mtime_ms)
+            .bind(input.initial_health_status.as_str())
+            .bind(probe_ok)
+            .bind(input.size_bytes)
+            .bind(input.mtime_ms)
             .bind(&input.container)
             .bind(&input.video_codec)
             .bind(input.video_width)
@@ -422,6 +425,55 @@ impl Database {
             .execute(&self.pool)
             .await?;
         Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn delete_file_if_idle(&self, id: &str) -> Result<bool> {
+        let res = sqlx::query("DELETE FROM media_files WHERE id = ? AND status != 'processing'")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn update_file_status_if_idle(
+        &self,
+        id: &str,
+        status: FileStatus,
+        last_error: Option<&str>,
+    ) -> Result<bool> {
+        let now = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            "UPDATE media_files SET status = ?, last_error = ?, updated_at = ? WHERE id = ? AND status != 'processing'",
+        )
+        .bind(status.as_str())
+        .bind(last_error)
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn has_processing_files_in_library(&self, library_id: &str) -> Result<bool> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM media_files WHERE library_id = ? AND status = 'processing'",
+        )
+        .bind(library_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count > 0)
+    }
+
+    pub async fn has_other_file_using_path(&self, file_id: &str, path: &str) -> Result<bool> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM media_files WHERE id != ? AND (abs_path = ? OR output_path = ?)",
+        )
+        .bind(file_id)
+        .bind(path)
+        .bind(path)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count > 0)
     }
 
     pub async fn list_files(&self, query: FileQuery) -> Result<PagedResult<MediaFile>> {
@@ -660,20 +712,37 @@ impl Database {
         Ok(())
     }
 
-    pub async fn claim_next_transcode_file(&self, allowed_library_ids: &[String]) -> Result<Option<MediaFile>> {
+    pub async fn claim_next_transcode_file(
+        &self,
+        allowed_library_ids: &[String],
+        exclude_file_ids: &[String],
+    ) -> Result<Option<MediaFile>> {
         if allowed_library_ids.is_empty() {
             return Ok(None);
         }
-        let placeholders = allowed_library_ids
+        let lib_ph = allowed_library_ids
             .iter()
             .map(|_| "?")
             .collect::<Vec<_>>()
             .join(", ");
+        let excl_clause = if exclude_file_ids.is_empty() {
+            String::new()
+        } else {
+            let ex_ph = exclude_file_ids
+                .iter()
+                .map(|_| "?")
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(" AND id NOT IN ({ex_ph})")
+        };
         let sql = format!(
-            "SELECT * FROM media_files WHERE status = 'queued' AND library_id IN ({placeholders}) ORDER BY created_at ASC LIMIT 1"
+            "SELECT * FROM media_files WHERE status = 'queued' AND library_id IN ({lib_ph}){excl_clause} ORDER BY created_at ASC LIMIT 1"
         );
         let mut q = sqlx::query(&sql);
         for id in allowed_library_ids {
+            q = q.bind(id);
+        }
+        for id in exclude_file_ids {
             q = q.bind(id);
         }
         let Some(row) = q.fetch_optional(&self.pool).await? else {
@@ -695,20 +764,37 @@ impl Database {
         }
     }
 
-    pub async fn claim_next_health_file(&self, allowed_library_ids: &[String]) -> Result<Option<MediaFile>> {
+    pub async fn claim_next_health_file(
+        &self,
+        allowed_library_ids: &[String],
+        exclude_file_ids: &[String],
+    ) -> Result<Option<MediaFile>> {
         if allowed_library_ids.is_empty() {
             return Ok(None);
         }
-        let placeholders = allowed_library_ids
+        let lib_ph = allowed_library_ids
             .iter()
             .map(|_| "?")
             .collect::<Vec<_>>()
             .join(", ");
+        let excl_clause = if exclude_file_ids.is_empty() {
+            String::new()
+        } else {
+            let ex_ph = exclude_file_ids
+                .iter()
+                .map(|_| "?")
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(" AND id NOT IN ({ex_ph})")
+        };
         let sql = format!(
-            "SELECT * FROM media_files WHERE health_status = 'queued' AND status != 'processing' AND library_id IN ({placeholders}) ORDER BY created_at ASC LIMIT 1"
+            "SELECT * FROM media_files WHERE health_status = 'queued' AND status != 'processing' AND library_id IN ({lib_ph}){excl_clause} ORDER BY created_at ASC LIMIT 1"
         );
         let mut q = sqlx::query(&sql);
         for id in allowed_library_ids {
+            q = q.bind(id);
+        }
+        for id in exclude_file_ids {
             q = q.bind(id);
         }
         let Some(row) = q.fetch_optional(&self.pool).await? else {
@@ -1333,7 +1419,7 @@ mod tests {
         assert_eq!(file.status, FileStatus::Queued);
 
         let claimed = db
-            .claim_next_transcode_file(&[lib.id.clone()])
+            .claim_next_transcode_file(&[lib.id.clone()], &[])
             .await
             .unwrap()
             .unwrap();
@@ -1342,10 +1428,38 @@ mod tests {
 
         // Claiming again returns None while already processing
         assert!(db
-            .claim_next_transcode_file(&[lib.id.clone()])
+            .claim_next_transcode_file(&[lib.id.clone()], &[])
             .await
             .unwrap()
             .is_none());
+
+        // A concurrent scan upsert must NOT overwrite 'processing' back to 'queued'
+        let (after_scan, _) = db
+            .upsert_scanned_file(UpsertScannedFile {
+                library_id: lib.id.clone(),
+                abs_path: "/media/movies/test.mkv".into(),
+                relative_path: "test.mkv".into(),
+                file_name: "test.mkv".into(),
+                extension: "mkv".into(),
+                size_bytes: 1_000_000,
+                mtime_ms: 123456,
+                initial_status: FileStatus::Queued,
+                initial_health_status: HealthStatus::Queued,
+                container: Some("matroska".into()),
+                video_codec: Some("h264".into()),
+                video_width: Some(1920),
+                video_height: Some(1080),
+                video_bit_depth: Some(8),
+                hdr_format: None,
+                audio_codecs: vec!["aac".into()],
+                subtitle_codecs: vec!["subrip".into()],
+                duration_secs: Some(120.0),
+                bitrate_bps: Some(5_000_000),
+                probe_json: Some(serde_json::json!({"ok": true})),
+            })
+            .await
+            .unwrap();
+        assert_eq!(after_scan.status, FileStatus::Processing);
 
         let summary = db.dashboard_summary("0.1.0", 10).await.unwrap();
         assert_eq!(summary.total_files, 1);
@@ -1437,7 +1551,7 @@ mod tests {
 
         // Claim health check and insert running health_check job, then simulate server restart
         let claimed = db
-            .claim_next_health_file(&[lib.id.clone()])
+            .claim_next_health_file(&[lib.id.clone()], &[])
             .await
             .unwrap()
             .unwrap();

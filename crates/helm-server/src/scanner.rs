@@ -12,8 +12,9 @@ use tokio::sync::{broadcast, mpsc, RwLock, Semaphore};
 use tracing::{info, warn};
 use walkdir::WalkDir;
 
-fn collect_excluded_dirs(all_libraries: &[Library]) -> Vec<PathBuf> {
+fn collect_excluded_dirs(all_libraries: &[Library], current_lib: &Library) -> Vec<PathBuf> {
     let mut out = Vec::new();
+    // Always exclude every library's cache_dir so transcode temp/staged files are never indexed.
     for l in all_libraries {
         if !l.cache_dir.trim().is_empty() {
             let p = PathBuf::from(l.cache_dir.trim());
@@ -22,14 +23,17 @@ fn collect_excluded_dirs(all_libraries: &[Library]) -> Vec<PathBuf> {
             }
             out.push(p);
         }
-        if let Some(out_dir) = &l.output_dir {
-            if !out_dir.trim().is_empty() {
-                let p = PathBuf::from(out_dir.trim());
-                if let Ok(canon) = std::fs::canonicalize(&p) {
-                    out.push(canon);
-                }
-                out.push(p);
+    }
+    // Only exclude THIS library's own output_dir (if nested inside its own source_paths).
+    // Never exclude another library's output_dir, since a downstream library may explicitly
+    // use that folder as its source_path.
+    if let Some(out_dir) = &current_lib.output_dir {
+        if !out_dir.trim().is_empty() {
+            let p = PathBuf::from(out_dir.trim());
+            if let Ok(canon) = std::fs::canonicalize(&p) {
+                out.push(canon);
             }
+            out.push(p);
         }
     }
     out
@@ -61,10 +65,9 @@ pub async fn scan_library(
         message: format!("Scanning {}...", lib.name),
     });
 
-    // Exclude ALL libraries' cache_dir and output_dir paths automatically so workers never
-    // index or re-encode their own cache/staged outputs.
+    // Exclude all libraries' cache_dir paths and only this library's own output_dir.
     let all_libs = db.list_libraries().await.unwrap_or_else(|_| vec![lib.clone()]);
-    let excluded_dirs = collect_excluded_dirs(&all_libs);
+    let excluded_dirs = collect_excluded_dirs(&all_libs, lib);
 
     let exts: HashSet<String> = lib
         .container_filter
@@ -91,6 +94,13 @@ pub async fn scan_library(
                     warn!(
                         root = %root.display(),
                         "Source root is missing or not a directory; preserving existing DB records for this root"
+                    );
+                    continue;
+                }
+                if is_under_any_dir(&root, &excluded_dirs) {
+                    warn!(
+                        root = %root.display(),
+                        "Source root overlaps an excluded cache/output directory; skipping without deleting existing DB records"
                     );
                     continue;
                 }
@@ -518,5 +528,89 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(files.total, 1);
+    }
+
+    #[tokio::test]
+    async fn another_library_output_dir_does_not_empty_downstream_source_library() {
+        let tmp = TempDir::new().unwrap();
+        let db = Database::connect(&tmp.path().join("helm.db")).await.unwrap();
+        let (tx, _) = broadcast::channel(32);
+
+        let src_a = tmp.path().join("raw");
+        let converted = tmp.path().join("converted");
+        let cache_a = tmp.path().join("cache_a");
+        let cache_b = tmp.path().join("cache_b");
+        std::fs::create_dir_all(&src_a).unwrap();
+        std::fs::create_dir_all(&converted).unwrap();
+        std::fs::create_dir_all(&cache_a).unwrap();
+        std::fs::create_dir_all(&cache_b).unwrap();
+
+        // Create a real tiny valid video in /converted
+        let sample = converted.join("clip.mkv");
+        let gen = tokio::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=64x64:d=0.5",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+            ])
+            .arg(&sample)
+            .output()
+            .await
+            .unwrap();
+        assert!(gen.status.success());
+
+        // Library A writes outputs to `converted`
+        let _lib_a = db
+            .create_library(CreateLibraryRequest {
+                name: "LibA".into(),
+                source_paths: vec![src_a.to_string_lossy().to_string()],
+                cache_dir: cache_a.to_string_lossy().to_string(),
+                output_dir: Some(converted.to_string_lossy().to_string()),
+                container_filter: default_container_filter(),
+                exclude_patterns: vec![],
+                folder_watch: false,
+                scan_interval_secs: 3600,
+                paused: false,
+                staging_mode: true,
+                schedule: default_schedule(),
+                health_check_mode: HealthCheckMode::Quick,
+                transcode_profile: TranscodeProfile::default(),
+                flow_id: None,
+            })
+            .await
+            .unwrap();
+
+        // Library B explicitly uses `converted` as its source
+        let lib_b = db
+            .create_library(CreateLibraryRequest {
+                name: "LibB".into(),
+                source_paths: vec![converted.to_string_lossy().to_string()],
+                cache_dir: cache_b.to_string_lossy().to_string(),
+                output_dir: None,
+                container_filter: default_container_filter(),
+                exclude_patterns: vec![],
+                folder_watch: false,
+                scan_interval_secs: 3600,
+                paused: false,
+                staging_mode: true,
+                schedule: default_schedule(),
+                health_check_mode: HealthCheckMode::Quick,
+                transcode_profile: TranscodeProfile::default(),
+                flow_id: None,
+            })
+            .await
+            .unwrap();
+
+        let res = scan_library(&db, &tx, &lib_b, false).await.unwrap();
+        assert_eq!(res.scanned, 1);
+        assert_eq!(res.added, 1);
     }
 }

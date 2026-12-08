@@ -269,6 +269,40 @@ async fn get_library(
     Ok(Json(lib))
 }
 
+fn normalize_path_for_compare(raw: &str) -> PathBuf {
+    let p = PathBuf::from(raw.trim());
+    std::fs::canonicalize(&p).unwrap_or(p)
+}
+
+fn validate_library_paths(
+    source_paths: &[String],
+    cache_dir: &str,
+    output_dir: Option<&str>,
+) -> Result<(), ApiError> {
+    let cache = normalize_path_for_compare(cache_dir);
+    let out = output_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_path_for_compare);
+
+    for src_raw in source_paths {
+        let src = normalize_path_for_compare(src_raw);
+        if src == cache || src.starts_with(&cache) {
+            return Err(ApiError::bad_request(
+                "Source path cannot equal or be inside the library's cache directory",
+            ));
+        }
+        if let Some(out_p) = &out {
+            if src == *out_p || src.starts_with(out_p) {
+                return Err(ApiError::bad_request(
+                    "Source path cannot equal or be inside the library's own output directory",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn create_library(
     State(state): State<AppState>,
     Json(req): Json<CreateLibraryRequest>,
@@ -282,6 +316,7 @@ async fn create_library(
     if req.cache_dir.trim().is_empty() {
         return Err(ApiError::bad_request("Cache directory is required"));
     }
+    validate_library_paths(&req.source_paths, &req.cache_dir, req.output_dir.as_deref())?;
     if let Err(msg) = req.transcode_profile.validate() {
         return Err(ApiError::bad_request(msg));
     }
@@ -297,6 +332,19 @@ async fn update_library(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<UpdateLibraryRequest>,
 ) -> ApiResult<Library> {
+    let existing = state
+        .db
+        .get_library(&id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Library not found"))?;
+    let next_sources = req.source_paths.as_deref().unwrap_or(&existing.source_paths);
+    let next_cache = req.cache_dir.as_deref().unwrap_or(&existing.cache_dir);
+    let next_out: Option<&str> = match &req.output_dir {
+        Some(opt) => opt.as_deref(),
+        None => existing.output_dir.as_deref(),
+    };
+    validate_library_paths(next_sources, next_cache, next_out)?;
+
     if let Some(profile) = &req.transcode_profile {
         if let Err(msg) = profile.validate() {
             return Err(ApiError::bad_request(msg));
@@ -316,14 +364,17 @@ async fn delete_library(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<serde_json::Value> {
-    if state.workers.is_library_active(&id).await {
-        return Err(ApiError::conflict(
-            "Cannot delete library while jobs are actively running in it; cancel active jobs first",
-        ));
-    }
-    let deleted = state.db.delete_library(&id).await?;
-    if !deleted {
-        return Err(ApiError::not_found("Library not found"));
+    {
+        let _guard = state.workers.lock_state().await;
+        if state.workers.is_library_active(&id).await {
+            return Err(ApiError::conflict(
+                "Cannot delete library while jobs are actively running in it; cancel active jobs first",
+            ));
+        }
+        let deleted = state.db.delete_library(&id).await?;
+        if !deleted {
+            return Err(ApiError::not_found("Library not found"));
+        }
     }
     let _ = state.watchers.sync_watchers().await;
     Ok(Json(json!({ "deleted": true })))
@@ -412,6 +463,7 @@ async fn delete_file(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<serde_json::Value> {
+    let _guard = state.workers.lock_state().await;
     let file = state
         .db
         .get_file(&id)
@@ -419,9 +471,11 @@ async fn delete_file(
         .ok_or_else(|| ApiError::not_found("File not found"))?;
     ensure_file_not_active(&state, &file).await?;
 
-    let deleted = state.db.delete_file(&id).await?;
+    let deleted = state.db.delete_file_if_idle(&id).await?;
     if !deleted {
-        return Err(ApiError::not_found("File not found"));
+        return Err(ApiError::conflict(
+            "File is currently owned by an active worker; cancel the running job before deleting it",
+        ));
     }
     Ok(Json(json!({ "deleted": true })))
 }
@@ -430,19 +484,25 @@ async fn requeue_file(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<MediaFile> {
-    let file = state
-        .db
-        .get_file(&id)
-        .await?
-        .ok_or_else(|| ApiError::not_found("File not found"))?;
-    ensure_file_not_active(&state, &file).await?;
+    let updated = {
+        let _guard = state.workers.lock_state().await;
+        let file = state
+            .db
+            .get_file(&id)
+            .await?
+            .ok_or_else(|| ApiError::not_found("File not found"))?;
+        ensure_file_not_active(&state, &file).await?;
 
-    state
-        .db
-        .update_file_status(&file.id, FileStatus::Queued, None)
-        .await?;
+        if !state
+            .db
+            .update_file_status_if_idle(&file.id, FileStatus::Queued, None)
+            .await?
+        {
+            return Err(ApiError::conflict("File is currently being processed"));
+        }
+        state.db.get_file(&file.id).await?.unwrap()
+    };
     state.workers.notify_work();
-    let updated = state.db.get_file(&file.id).await?.unwrap();
     Ok(Json(updated))
 }
 
@@ -450,19 +510,22 @@ async fn queue_health_check(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<MediaFile> {
-    let file = state
-        .db
-        .get_file(&id)
-        .await?
-        .ok_or_else(|| ApiError::not_found("File not found"))?;
-    ensure_file_not_active(&state, &file).await?;
+    let updated = {
+        let _guard = state.workers.lock_state().await;
+        let file = state
+            .db
+            .get_file(&id)
+            .await?
+            .ok_or_else(|| ApiError::not_found("File not found"))?;
+        ensure_file_not_active(&state, &file).await?;
 
-    state
-        .db
-        .update_file_health(&file.id, HealthStatus::Queued, None)
-        .await?;
+        state
+            .db
+            .update_file_health(&file.id, HealthStatus::Queued, None)
+            .await?;
+        state.db.get_file(&file.id).await?.unwrap()
+    };
     state.workers.notify_work();
-    let updated = state.db.get_file(&file.id).await?.unwrap();
     Ok(Json(updated))
 }
 
@@ -470,12 +533,19 @@ async fn rescan_file(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<MediaFile> {
+    // Hold an exclusive per-file lease across ffprobe + DB upsert so no worker or concurrent
+    // mutation can race with this rescan.
+    let _lease = state
+        .workers
+        .acquire_file_lease(&id)
+        .await
+        .map_err(ApiError::conflict)?;
+
     let file = state
         .db
         .get_file(&id)
         .await?
         .ok_or_else(|| ApiError::not_found("File not found"))?;
-    ensure_file_not_active(&state, &file).await?;
 
     let path = Path::new(&file.abs_path);
     let meta = fs::metadata(path)
@@ -522,13 +592,6 @@ async fn file_staging_verdict(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<StagingVerdictRequest>,
 ) -> ApiResult<MediaFile> {
-    let file = state
-        .db
-        .get_file(&id)
-        .await?
-        .ok_or_else(|| ApiError::not_found("File not found"))?;
-    ensure_file_not_active(&state, &file).await?;
-
     let updated = state
         .workers
         .apply_staging_verdict(&id, req.approve)
@@ -552,64 +615,74 @@ async fn bulk_file_action(
         )));
     }
 
-    // Refuse modifying files actively owned by running workers
-    let mut active_count = 0usize;
-    let mut eligible = Vec::with_capacity(req.file_ids.len());
-    for id in &req.file_ids {
-        if let Some(f) = state.db.get_file(id).await? {
-            if f.status == FileStatus::Processing || state.workers.is_file_active(id).await {
-                active_count += 1;
-            } else {
-                eligible.push(id.clone());
-            }
-        }
-    }
+    let (affected, active_count) = {
+        let _guard = state.workers.lock_state().await;
 
-    if active_count > 0 && eligible.is_empty() {
-        return Err(ApiError::conflict(format!(
-            "All {active_count} selected file(s) are currently being processed by active workers"
-        )));
-    }
-
-    let mut affected = 0usize;
-    for id in &eligible {
-        match req.action.as_str() {
-            "requeue" => {
-                state
-                    .db
-                    .update_file_status(id, FileStatus::Queued, None)
-                    .await?;
-                affected += 1;
-            }
-            "skip" => {
-                state
-                    .db
-                    .update_file_status(id, FileStatus::Skipped, None)
-                    .await?;
-                affected += 1;
-            }
-            "hold" => {
-                state
-                    .db
-                    .update_file_status(id, FileStatus::Hold, None)
-                    .await?;
-                affected += 1;
-            }
-            "health_check" => {
-                state
-                    .db
-                    .update_file_health(id, HealthStatus::Queued, None)
-                    .await?;
-                affected += 1;
-            }
-            "delete" => {
-                if state.db.delete_file(id).await? {
-                    affected += 1;
+        let mut active_count = 0usize;
+        let mut eligible = Vec::with_capacity(req.file_ids.len());
+        for id in &req.file_ids {
+            if let Some(f) = state.db.get_file(id).await? {
+                if f.status == FileStatus::Processing || state.workers.is_file_active(id).await {
+                    active_count += 1;
+                } else {
+                    eligible.push(id.clone());
                 }
             }
-            _ => unreachable!(),
         }
-    }
+
+        if active_count > 0 && eligible.is_empty() {
+            return Err(ApiError::conflict(format!(
+                "All {active_count} selected file(s) are currently being processed by active workers"
+            )));
+        }
+
+        let mut affected = 0usize;
+        for id in &eligible {
+            match req.action.as_str() {
+                "requeue" => {
+                    if state
+                        .db
+                        .update_file_status_if_idle(id, FileStatus::Queued, None)
+                        .await?
+                    {
+                        affected += 1;
+                    }
+                }
+                "skip" => {
+                    if state
+                        .db
+                        .update_file_status_if_idle(id, FileStatus::Skipped, None)
+                        .await?
+                    {
+                        affected += 1;
+                    }
+                }
+                "hold" => {
+                    if state
+                        .db
+                        .update_file_status_if_idle(id, FileStatus::Hold, None)
+                        .await?
+                    {
+                        affected += 1;
+                    }
+                }
+                "health_check" => {
+                    state
+                        .db
+                        .update_file_health(id, HealthStatus::Queued, None)
+                        .await?;
+                    affected += 1;
+                }
+                "delete" => {
+                    if state.db.delete_file_if_idle(id).await? {
+                        affected += 1;
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        (affected, active_count)
+    };
     state.workers.notify_work();
     Ok(Json(json!({
         "affected": affected,
