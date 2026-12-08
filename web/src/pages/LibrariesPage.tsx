@@ -66,6 +66,7 @@ interface LibraryDraft {
   schedule: boolean[];
   healthCheckMode: HealthCheckMode;
   transcodeProfile: TranscodeProfile;
+  flowId: string;
 }
 
 function toDraft(lib?: Library): LibraryDraft {
@@ -84,6 +85,7 @@ function toDraft(lib?: Library): LibraryDraft {
       schedule: Array(168).fill(true),
       healthCheckMode: 'quick',
       transcodeProfile: { ...DEFAULT_PROFILE },
+      flowId: '',
     };
   }
   return {
@@ -101,6 +103,7 @@ function toDraft(lib?: Library): LibraryDraft {
     schedule: lib.schedule.length === 168 ? [...lib.schedule] : Array(168).fill(true),
     healthCheckMode: lib.healthCheckMode,
     transcodeProfile: { ...DEFAULT_PROFILE, ...lib.transcodeProfile },
+    flowId: lib.flowId ?? '',
   };
 }
 
@@ -112,6 +115,11 @@ export function LibrariesPage() {
   const { data: libraries = [] } = useQuery({
     queryKey: ['libraries'],
     queryFn: helmApi.listLibraries,
+  });
+
+  const { data: flows = [] } = useQuery({
+    queryKey: ['flows'],
+    queryFn: helmApi.listFlows,
   });
 
   const [draft, setDraft] = useState<LibraryDraft | null>(null);
@@ -154,6 +162,7 @@ export function LibrariesPage() {
         schedule: draft.schedule,
         healthCheckMode: draft.healthCheckMode,
         transcodeProfile: draft.transcodeProfile,
+        flowId: draft.flowId.trim() || null,
       };
       const saved = draft.id
         ? await helmApi.updateLibrary(draft.id, payload)
@@ -463,15 +472,47 @@ export function LibrariesPage() {
                 />
               </div>
 
+              {/* Flow Assignment */}
+              <div className="rounded-xl border border-slate-800 bg-[#090d14] p-4 space-y-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <div className="text-xs font-semibold text-slate-100">
+                      Processing Pipeline (Flow Studio vs. Quick Profile)
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      Assign a visual Flow Studio graph for conditional branching, or leave unset to use the quick Transcode Profile below.
+                    </div>
+                  </div>
+                  {draft.flowId && <Badge variant="cyan">Flow Active</Badge>}
+                </div>
+                <Select
+                  value={draft.flowId}
+                  onChange={(e) => setDraft({ ...draft, flowId: e.target.value })}
+                >
+                  <option value="">Use Built-In Transcode Profile (Quick Mode)</option>
+                  {flows.map((f) => (
+                    <option key={f.id} value={f.id}>
+                      Flow: {f.name} (v{f.version})
+                    </option>
+                  ))}
+                </Select>
+              </div>
+
               {/* Transcode Profile */}
-              <div className="rounded-xl border border-slate-800 bg-[#090d14] p-4 space-y-4">
+              <div
+                className={`rounded-xl border border-slate-800 bg-[#090d14] p-4 space-y-4 ${
+                  draft.flowId ? 'opacity-55' : ''
+                }`}
+              >
                 <div className="flex items-center justify-between">
                   <div>
                     <div className="text-xs font-semibold text-slate-100">
-                      Transcode Profile
+                      Quick Transcode Profile
                     </div>
                     <div className="text-[11px] text-slate-400">
-                      Choose FFmpeg, HandBrakeCLI, or MKVToolNix (Phase 2 adds full Flow Studio graphs)
+                      {draft.flowId
+                        ? 'Overridden by the assigned Flow Studio graph above.'
+                        : 'Direct FFmpeg, HandBrakeCLI, or MKVToolNix settings when no Flow is assigned.'}
                     </div>
                   </div>
                   <Switch

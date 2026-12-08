@@ -523,15 +523,199 @@ pub struct UpdateNodeRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct FlowPosition {
+    pub x: f64,
+    pub y: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowNode {
+    pub id: String,
+    pub block_type: String,
+    pub label: String,
+    pub position: FlowPosition,
+    #[serde(default)]
+    pub config: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowEdge {
+    pub id: String,
+    pub source: String,
+    pub source_handle: String,
+    pub target: String,
+    #[serde(default = "default_target_handle")]
+    pub target_handle: String,
+}
+
+fn default_target_handle() -> String {
+    "in".to_string()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowGraph {
+    #[serde(default)]
+    pub nodes: Vec<FlowNode>,
+    #[serde(default)]
+    pub edges: Vec<FlowEdge>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FlowRecord {
     pub id: String,
     pub name: String,
     pub description: String,
     pub version: i32,
-    pub graph_json: serde_json::Value,
+    pub graph: FlowGraph,
     pub is_template: bool,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateFlowRequest {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub graph: FlowGraph,
+    #[serde(default)]
+    pub is_template: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateFlowRequest {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub graph: Option<FlowGraph>,
+    pub is_template: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockSelectOption {
+    pub value: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockInputField {
+    pub key: String,
+    pub label: String,
+    pub input_type: String, // "text" | "number" | "select" | "switch" | "textarea"
+    pub default_value: serde_json::Value,
+    #[serde(default)]
+    pub placeholder: Option<String>,
+    #[serde(default)]
+    pub help: Option<String>,
+    #[serde(default)]
+    pub options: Vec<BlockSelectOption>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockPort {
+    pub id: String,
+    pub label: String,
+    pub tone: String, // "cyan" | "emerald" | "amber" | "rose" | "slate"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockDefinition {
+    pub block_type: String,
+    pub name: String,
+    pub category: String, // "entry" | "condition" | "ffmpeg" | "media" | "output" | "control"
+    pub description: String,
+    pub has_input: bool,
+    pub inputs: Vec<BlockInputField>,
+    pub outputs: Vec<BlockPort>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SimulatedStep {
+    pub node_id: String,
+    pub block_type: String,
+    pub label: String,
+    pub branch_taken: Option<String>,
+    pub summary: String,
+    pub command_preview: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowSimulationResult {
+    pub file_id: String,
+    pub file_name: String,
+    pub visited_steps: Vec<SimulatedStep>,
+    pub final_outcome: String, // "replace" | "stage" | "skip" | "fail" | "no_terminal_action"
+    pub uses_gpu: bool,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SimulateFlowRequest {
+    pub file_id: String,
+    /// Optional unsaved graph from the Flow Studio canvas to simulate before saving.
+    pub graph: Option<FlowGraph>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationRecord {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub trigger_type: String, // "manual" | "interval" | "event"
+    pub trigger_config: serde_json::Value,
+    pub action_type: String, // "scan_library" | "requeue_errors" | "queue_health_checks" | "http_webhook"
+    pub target_library_id: Option<String>,
+    pub flow_id: Option<String>,
+    pub action_config: serde_json::Value,
+    pub last_run_at: Option<String>,
+    pub last_status: Option<String>,
+    pub last_message: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateAutomationRequest {
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub trigger_type: String,
+    #[serde(default)]
+    pub trigger_config: serde_json::Value,
+    pub action_type: String,
+    pub target_library_id: Option<String>,
+    pub flow_id: Option<String>,
+    #[serde(default)]
+    pub action_config: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateAutomationRequest {
+    pub name: Option<String>,
+    pub enabled: Option<bool>,
+    pub trigger_type: Option<String>,
+    pub trigger_config: Option<serde_json::Value>,
+    pub action_type: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub target_library_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub flow_id: Option<Option<String>>,
+    pub action_config: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

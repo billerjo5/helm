@@ -1,0 +1,950 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  addEdge,
+  Background,
+  Controls,
+  MiniMap,
+  ReactFlow,
+  ReactFlowProvider,
+  useEdgesState,
+  useNodesState,
+  type Connection,
+  type Edge,
+  type Node,
+} from '@xyflow/react';
+import {
+  Copy,
+  Download,
+  FlaskConical,
+  GitBranch,
+  LayoutGrid,
+  Play,
+  Plus,
+  Save,
+  Search,
+  Sparkles,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import { helmApi } from '../api/helm';
+import type {
+  BlockDefinition,
+  FlowGraph,
+  FlowRecord,
+  FlowSimulationResult,
+} from '../types/helm';
+import { HelmFlowNode, type HelmCanvasNodeData } from '../components/HelmFlowNode';
+import { Badge, Button, EmptyState, Input, Select, Switch, Textarea } from '../components/ui';
+import { useToast } from '../components/Toast';
+import { generateId } from '../lib/format';
+
+const EMPTY_BLOCKS: BlockDefinition[] = [];
+const EMPTY_FLOWS: FlowRecord[] = [];
+const NODE_TYPES = { helmNode: HelmFlowNode };
+
+const CATEGORIES = ['condition', 'ffmpeg', 'media', 'output', 'control', 'entry'] as const;
+
+function buildDefaultConfig(def: BlockDefinition): Record<string, unknown> {
+  const cfg: Record<string, unknown> = {};
+  for (const inp of def.inputs) {
+    cfg[inp.key] = inp.defaultValue;
+  }
+  return cfg;
+}
+
+function hydrateNodes(
+  graph: FlowGraph,
+  blockMap: Map<string, BlockDefinition>,
+  sim: FlowSimulationResult | null,
+): Node<HelmCanvasNodeData>[] {
+  const simIdx = new Map<string, { order: number; branch: string | null }>();
+  if (sim) {
+    sim.visitedSteps.forEach((s, idx) => {
+      simIdx.set(s.nodeId, { order: idx + 1, branch: s.branchTaken });
+    });
+  }
+  return graph.nodes.map((n) => {
+    const trace = simIdx.get(n.id);
+    return {
+      id: n.id,
+      type: 'helmNode',
+      position: { x: n.position.x, y: n.position.y },
+      data: {
+        blockType: n.blockType,
+        label: n.label,
+        config: { ...(n.config ?? {}) },
+        schema: blockMap.get(n.blockType),
+        simOrder: trace?.order,
+        simBranch: trace?.branch,
+      },
+    };
+  });
+}
+
+function hydrateEdges(graph: FlowGraph, sim: FlowSimulationResult | null): Edge[] {
+  const visitedEdges = new Set<string>();
+  if (sim) {
+    for (let i = 0; i + 1 < sim.visitedSteps.length; i++) {
+      const a = sim.visitedSteps[i];
+      const b = sim.visitedSteps[i + 1];
+      visitedEdges.add(`${a.nodeId}:${a.branchTaken ?? ''}->${b.nodeId}`);
+    }
+  }
+  return graph.edges.map((e) => {
+    const active = visitedEdges.has(`${e.source}:${e.sourceHandle}->${e.target}`);
+    return {
+      id: e.id,
+      source: e.source,
+      sourceHandle: e.sourceHandle,
+      target: e.target,
+      targetHandle: e.targetHandle || 'in',
+      animated: active,
+      style: active ? { stroke: '#34d399', strokeWidth: 2.5 } : undefined,
+    };
+  });
+}
+
+function serializeGraph(nodes: Node<HelmCanvasNodeData>[], edges: Edge[]): FlowGraph {
+  return {
+    nodes: nodes.map((n) => ({
+      id: n.id,
+      blockType: n.data.blockType,
+      label: n.data.label,
+      position: { x: Math.round(n.position.x), y: Math.round(n.position.y) },
+      config: n.data.config ?? {},
+    })),
+    edges: edges.map((e) => ({
+      id: e.id,
+      source: e.source,
+      sourceHandle: e.sourceHandle || 'out',
+      target: e.target,
+      targetHandle: e.targetHandle || 'in',
+    })),
+  };
+}
+
+function autoLayoutNodes(
+  nodes: Node<HelmCanvasNodeData>[],
+  edges: Edge[],
+): Node<HelmCanvasNodeData>[] {
+  const entry = nodes.find((n) => n.data.blockType === 'input_file') ?? nodes[0];
+  if (!entry) return nodes;
+
+  const adj = new Map<string, string[]>();
+  for (const e of edges) {
+    const arr = adj.get(e.source) ?? [];
+    arr.push(e.target);
+    adj.set(e.source, arr);
+  }
+
+  const depth = new Map<string, number>();
+  const queue: string[] = [entry.id];
+  depth.set(entry.id, 0);
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    const d = depth.get(cur) ?? 0;
+    for (const nxt of adj.get(cur) ?? []) {
+      const prev = depth.get(nxt);
+      if (prev === undefined || prev < d + 1) {
+        depth.set(nxt, d + 1);
+        queue.push(nxt);
+      }
+    }
+  }
+
+  const columns = new Map<number, Node<HelmCanvasNodeData>[]>();
+  let fallbackCol = 0;
+  for (const n of nodes) {
+    const d = depth.get(n.id) ?? ++fallbackCol;
+    const list = columns.get(d) ?? [];
+    list.push(n);
+    columns.set(d, list);
+  }
+
+  const posMap = new Map<string, { x: number; y: number }>();
+  for (const [col, list] of columns.entries()) {
+    list.forEach((n, idx) => {
+      posMap.set(n.id, { x: 60 + col * 300, y: 60 + idx * 170 });
+    });
+  }
+
+  return nodes.map((n) => ({
+    ...n,
+    position: posMap.get(n.id) ?? n.position,
+  }));
+}
+
+function FlowStudioInner() {
+  const qc = useQueryClient();
+  const { notify } = useToast();
+
+  const { data: blocksData } = useQuery({
+    queryKey: ['blocks'],
+    queryFn: helmApi.listBlocks,
+    staleTime: 60_000,
+  });
+  const blocks = blocksData ?? EMPTY_BLOCKS;
+
+  const { data: flowsData } = useQuery({
+    queryKey: ['flows'],
+    queryFn: helmApi.listFlows,
+  });
+  const flows = flowsData ?? EMPTY_FLOWS;
+
+  const { data: filesPage } = useQuery({
+    queryKey: ['files', 'simulator-picker'],
+    queryFn: () => helmApi.listFiles({ limit: 100 }),
+  });
+  const sampleFiles = filesPage?.items ?? [];
+
+  const blockMap = useMemo(() => {
+    const m = new Map<string, BlockDefinition>();
+    for (const b of blocks) m.set(b.blockType, b);
+    return m;
+  }, [blocks]);
+  const blockMapRef = useRef(blockMap);
+  blockMapRef.current = blockMap;
+
+  const [selectedFlowId, setSelectedFlowId] = useState<string>('');
+  const [flowName, setFlowName] = useState('');
+  const [flowDesc, setFlowDesc] = useState('');
+  const [dirty, setDirty] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [blockSearch, setBlockSearch] = useState('');
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [rightTab, setRightTab] = useState<'inspector' | 'simulator'>('inspector');
+  const [simFileId, setSimFileId] = useState('');
+  const [simulating, setSimulating] = useState(false);
+  const [simResult, setSimResult] = useState<FlowSimulationResult | null>(null);
+
+  const [nodes, setNodes, onNodesChange] = useNodesState<Node<HelmCanvasNodeData>>([]);
+  const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
+
+  const activeFlow = useMemo(
+    () => flows.find((f) => f.id === selectedFlowId) ?? null,
+    [flows, selectedFlowId],
+  );
+
+  // Auto-select first flow when loaded
+  useEffect(() => {
+    if (!selectedFlowId && flows.length > 0) {
+      setSelectedFlowId(flows[0].id);
+    }
+  }, [flows, selectedFlowId]);
+
+  // Auto-select first sample file for simulator
+  useEffect(() => {
+    if (!simFileId && sampleFiles.length > 0) {
+      setSimFileId(sampleFiles[0].id);
+    }
+  }, [sampleFiles, simFileId]);
+
+  // Hydrate canvas when switching active flow
+  const hydratedFlowKey = useRef<string>('');
+  useEffect(() => {
+    if (!activeFlow) return;
+    const key = `${activeFlow.id}:${activeFlow.version}`;
+    if (hydratedFlowKey.current === key) return;
+    hydratedFlowKey.current = key;
+    setFlowName(activeFlow.name);
+    setFlowDesc(activeFlow.description);
+    setNodes(hydrateNodes(activeFlow.graph, blockMapRef.current, null));
+    setEdges(hydrateEdges(activeFlow.graph, null));
+    setSelectedNodeId(null);
+    setSimResult(null);
+    setDirty(false);
+  }, [activeFlow, setNodes, setEdges]);
+
+  // Attach block schemas once catalog arrives (guarded to prevent re-render loops)
+  useEffect(() => {
+    if (blockMap.size === 0) return;
+    setNodes((prev) => {
+      let changed = false;
+      const next = prev.map((n) => {
+        const schema = blockMap.get(n.data.blockType);
+        if (schema && n.data.schema !== schema) {
+          changed = true;
+          return { ...n, data: { ...n.data, schema } };
+        }
+        return n;
+      });
+      return changed ? next : prev;
+    });
+  }, [blockMap, setNodes]);
+
+  // Apply simulation trace highlights onto canvas nodes & edges (no-op when unchanged)
+  useEffect(() => {
+    const simIdx = new Map<string, { order: number; branch: string | null }>();
+    const visitedEdges = new Set<string>();
+    if (simResult) {
+      simResult.visitedSteps.forEach((s, i) => {
+        simIdx.set(s.nodeId, { order: i + 1, branch: s.branchTaken });
+        if (i + 1 < simResult.visitedSteps.length) {
+          const nextStep = simResult.visitedSteps[i + 1];
+          visitedEdges.add(`${s.nodeId}:${s.branchTaken ?? ''}->${nextStep.nodeId}`);
+        }
+      });
+    }
+    setNodes((prev) => {
+      let changed = false;
+      const next = prev.map((n) => {
+        const t = simIdx.get(n.id);
+        const nextOrder = t?.order;
+        const nextBranch = t?.branch;
+        if (n.data.simOrder === nextOrder && n.data.simBranch === nextBranch) return n;
+        changed = true;
+        return {
+          ...n,
+          data: {
+            ...n.data,
+            simOrder: nextOrder,
+            simBranch: nextBranch,
+          },
+        };
+      });
+      return changed ? next : prev;
+    });
+    setEdges((prev) => {
+      let changed = false;
+      const next = prev.map((e) => {
+        const active = visitedEdges.has(`${e.source}:${e.sourceHandle ?? ''}->${e.target}`);
+        if (Boolean(e.animated) === active) return e;
+        changed = true;
+        return {
+          ...e,
+          animated: active,
+          style: active ? { stroke: '#34d399', strokeWidth: 2.5 } : undefined,
+        };
+      });
+      return changed ? next : prev;
+    });
+  }, [simResult, setNodes, setEdges]);
+
+  const onConnect = useCallback(
+    (connection: Connection) => {
+      if (!connection.source || !connection.target) return;
+      const sh = connection.sourceHandle || 'out';
+      // Enforce single outgoing edge per output port (replaces previous connection from same port)
+      setEdges((eds) => {
+        const filtered = eds.filter(
+          (e) => !(e.source === connection.source && (e.sourceHandle || 'out') === sh),
+        );
+        return addEdge(
+          {
+            ...connection,
+            id: `e-${generateId(6)}`,
+            sourceHandle: sh,
+            targetHandle: connection.targetHandle || 'in',
+          },
+          filtered,
+        );
+      });
+      setDirty(true);
+    },
+    [setEdges],
+  );
+
+  const addBlockNode = (def: BlockDefinition) => {
+    const id = `n-${generateId(6)}`;
+    const x = 180 + (nodes.length % 4) * 260;
+    const y = 120 + Math.floor(nodes.length / 4) * 160;
+    const newNode: Node<HelmCanvasNodeData> = {
+      id,
+      type: 'helmNode',
+      position: { x, y },
+      data: {
+        blockType: def.blockType,
+        label: def.name,
+        config: buildDefaultConfig(def),
+        schema: def,
+      },
+    };
+    setNodes((prev) => [...prev, newNode]);
+    setSelectedNodeId(id);
+    setRightTab('inspector');
+    setDirty(true);
+  };
+
+  const selectedNode = useMemo(
+    () => nodes.find((n) => n.id === selectedNodeId) ?? null,
+    [nodes, selectedNodeId],
+  );
+
+  const updateSelectedNode = (patch: { label?: string; config?: Record<string, unknown> }) => {
+    if (!selectedNodeId) return;
+    setNodes((prev) =>
+      prev.map((n) => {
+        if (n.id !== selectedNodeId) return n;
+        return {
+          ...n,
+          data: {
+            ...n.data,
+            label: patch.label !== undefined ? patch.label : n.data.label,
+            config: patch.config !== undefined ? patch.config : n.data.config,
+          },
+        };
+      }),
+    );
+    setDirty(true);
+  };
+
+  const deleteSelectedNode = () => {
+    if (!selectedNodeId) return;
+    if (selectedNode?.data.blockType === 'input_file') {
+      notify('warn', 'Cannot delete Input File entry node');
+      return;
+    }
+    setNodes((prev) => prev.filter((n) => n.id !== selectedNodeId));
+    setEdges((prev) =>
+      prev.filter((e) => e.source !== selectedNodeId && e.target !== selectedNodeId),
+    );
+    setSelectedNodeId(null);
+    setDirty(true);
+  };
+
+  const handleSave = async () => {
+    if (!activeFlow) return;
+    setSaving(true);
+    try {
+      const graph = serializeGraph(nodes, edges);
+      const updated = await helmApi.updateFlow(activeFlow.id, {
+        name: flowName.trim() || activeFlow.name,
+        description: flowDesc,
+        graph,
+      });
+      hydratedFlowKey.current = `${updated.id}:${updated.version}`;
+      setDirty(false);
+      notify('success', 'Flow saved', `${updated.name} (v${updated.version})`);
+      qc.invalidateQueries({ queryKey: ['flows'] });
+    } catch (e) {
+      notify('error', 'Flow validation failed', e instanceof Error ? e.message : undefined);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleCreateNew = async () => {
+    try {
+      const created = await helmApi.createFlow({
+        name: `Custom Flow ${flows.length + 1}`,
+        description: 'New custom Helm processing flow',
+        graph: {
+          nodes: [
+            {
+              id: 'n1',
+              blockType: 'input_file',
+              label: 'Input File',
+              position: { x: 80, y: 180 },
+              config: {},
+            },
+          ],
+          edges: [],
+        },
+      });
+      qc.invalidateQueries({ queryKey: ['flows'] });
+      setSelectedFlowId(created.id);
+      notify('success', 'Created new flow', created.name);
+    } catch (e) {
+      notify('error', 'Failed to create flow', e instanceof Error ? e.message : undefined);
+    }
+  };
+
+  const handleDuplicate = async () => {
+    if (!activeFlow) return;
+    try {
+      const created = await helmApi.createFlow({
+        name: `${flowName || activeFlow.name} (Copy)`,
+        description: flowDesc,
+        graph: serializeGraph(nodes, edges),
+        isTemplate: false,
+      });
+      qc.invalidateQueries({ queryKey: ['flows'] });
+      setSelectedFlowId(created.id);
+      notify('success', 'Duplicated flow', created.name);
+    } catch (e) {
+      notify('error', 'Duplicate failed', e instanceof Error ? e.message : undefined);
+    }
+  };
+
+  const handleDeleteFlow = async () => {
+    if (!activeFlow) return;
+    if (!window.confirm(`Delete flow "${activeFlow.name}"?`)) return;
+    try {
+      await helmApi.deleteFlow(activeFlow.id);
+      notify('info', 'Flow deleted', activeFlow.name);
+      setSelectedFlowId('');
+      qc.invalidateQueries({ queryKey: ['flows'] });
+    } catch (e) {
+      notify('error', 'Delete failed', e instanceof Error ? e.message : undefined);
+    }
+  };
+
+  const handleExportJson = () => {
+    if (!activeFlow) return;
+    const payload = {
+      name: flowName,
+      description: flowDesc,
+      graph: serializeGraph(nodes, edges),
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${(flowName || 'helm-flow').toLowerCase().replace(/[^a-z0-9]+/g, '-')}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleImportJson = async (file: File) => {
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const graph: FlowGraph = parsed.graph ?? parsed;
+      const created = await helmApi.createFlow({
+        name: parsed.name || file.name.replace(/\.json$/i, ''),
+        description: parsed.description || 'Imported flow JSON',
+        graph,
+      });
+      qc.invalidateQueries({ queryKey: ['flows'] });
+      setSelectedFlowId(created.id);
+      notify('success', 'Imported flow', created.name);
+    } catch (e) {
+      notify('error', 'Import failed', e instanceof Error ? e.message : undefined);
+    }
+  };
+
+  const handleSimulate = async () => {
+    if (!activeFlow || !simFileId) {
+      notify('warn', 'Select an indexed file first to run the Flow Simulator');
+      return;
+    }
+    setSimulating(true);
+    try {
+      const res = await helmApi.simulateFlow(
+        activeFlow.id,
+        simFileId,
+        serializeGraph(nodes, edges),
+      );
+      setSimResult(res);
+      setRightTab('simulator');
+    } catch (e) {
+      notify('error', 'Simulation failed', e instanceof Error ? e.message : undefined);
+    } finally {
+      setSimulating(false);
+    }
+  };
+
+  const filteredBlocks = useMemo(() => {
+    const q = blockSearch.trim().toLowerCase();
+    return blocks.filter(
+      (b) =>
+        b.blockType !== 'input_file' &&
+        (!q ||
+          b.name.toLowerCase().includes(q) ||
+          b.category.toLowerCase().includes(q) ||
+          b.description.toLowerCase().includes(q)),
+    );
+  }, [blocks, blockSearch]);
+
+  return (
+    <div className="flex flex-col h-[calc(100vh-5.5rem)] gap-3">
+      {/* Top Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-[#0d1119] px-3 py-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Select
+            className="!w-64"
+            value={selectedFlowId}
+            onChange={(e) => setSelectedFlowId(e.target.value)}
+          >
+            {flows.map((f) => (
+              <option key={f.id} value={f.id}>
+                {f.isTemplate ? '★ ' : ''}
+                {f.name} (v{f.version})
+              </option>
+            ))}
+          </Select>
+          <Input
+            className="!w-52"
+            value={flowName}
+            onChange={(e) => {
+              setFlowName(e.target.value);
+              setDirty(true);
+            }}
+            placeholder="Flow name"
+          />
+          {dirty && <Badge variant="amber">Unsaved</Badge>}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Button variant="secondary" size="xs" onClick={handleCreateNew}>
+            <Plus className="h-3.5 w-3.5" /> New
+          </Button>
+          <Button variant="secondary" size="xs" onClick={handleDuplicate} disabled={!activeFlow}>
+            <Copy className="h-3.5 w-3.5" /> Duplicate
+          </Button>
+          <Button
+            variant="secondary"
+            size="xs"
+            onClick={() => {
+              setNodes((prev) => autoLayoutNodes(prev, edges));
+              setDirty(true);
+            }}
+          >
+            <LayoutGrid className="h-3.5 w-3.5" /> Tidy
+          </Button>
+          <Button variant="secondary" size="xs" onClick={handleExportJson} disabled={!activeFlow}>
+            <Download className="h-3.5 w-3.5" /> Export
+          </Button>
+          <label className="inline-flex items-center gap-1 rounded-lg border border-slate-700/80 bg-slate-800/90 px-2 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700/90 cursor-pointer">
+            <Upload className="h-3.5 w-3.5" /> Import
+            <input
+              type="file"
+              accept=".json"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) handleImportJson(f);
+                e.target.value = '';
+              }}
+            />
+          </label>
+          <Button
+            variant="secondary"
+            size="xs"
+            onClick={() => setRightTab('simulator')}
+          >
+            <FlaskConical className="h-3.5 w-3.5 text-emerald-400" /> Simulator
+          </Button>
+          <Button variant="danger" size="xs" onClick={handleDeleteFlow} disabled={!activeFlow}>
+            <Trash2 className="h-3.5 w-3.5" />
+          </Button>
+          <Button variant="primary" size="xs" onClick={handleSave} disabled={saving || !activeFlow}>
+            <Save className="h-3.5 w-3.5" /> {saving ? 'Saving…' : 'Save Flow'}
+          </Button>
+        </div>
+      </div>
+
+      {/* Main 3-Pane Workspace */}
+      <div className="flex-1 grid grid-cols-12 gap-3 min-h-0">
+        {/* Left Palette */}
+        <div className="col-span-3 xl:col-span-2 rounded-xl border border-slate-800 bg-[#0d1119] flex flex-col min-h-0 overflow-hidden">
+          <div className="border-b border-slate-800 p-2.5">
+            <div className="relative">
+              <Search className="h-3.5 w-3.5 text-slate-500 absolute left-2.5 top-2" />
+              <Input
+                className="!pl-8"
+                placeholder="Filter blocks…"
+                value={blockSearch}
+                onChange={(e) => setBlockSearch(e.target.value)}
+              />
+            </div>
+          </div>
+          <div className="flex-1 overflow-y-auto p-2 space-y-3">
+            {CATEGORIES.map((cat) => {
+              const items = filteredBlocks.filter((b) => b.category === cat);
+              if (items.length === 0) return null;
+              return (
+                <div key={cat} className="space-y-1">
+                  <div className="px-1 text-[10px] font-mono uppercase tracking-wider text-slate-500">
+                    {cat}
+                  </div>
+                  {items.map((def) => (
+                    <button
+                      key={def.blockType}
+                      onClick={() => addBlockNode(def)}
+                      title={def.description}
+                      className="w-full rounded-lg border border-slate-800/80 bg-[#090d14] px-2.5 py-1.5 text-left hover:border-cyan-500/50 hover:bg-slate-800/60 transition-colors cursor-pointer"
+                    >
+                      <div className="text-[11.5px] font-medium text-slate-200 truncate">
+                        + {def.name}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Center Canvas */}
+        <div className="col-span-6 xl:col-span-7 rounded-xl border border-slate-800 bg-[#07090e] overflow-hidden relative">
+          <ReactFlow
+            nodes={nodes}
+            edges={edges}
+            nodeTypes={NODE_TYPES}
+            onNodesChange={(changes) => {
+              onNodesChange(changes);
+              if (changes.some((c) => c.type === 'position' || c.type === 'remove')) {
+                setDirty(true);
+              }
+            }}
+            onEdgesChange={(changes) => {
+              onEdgesChange(changes);
+              if (changes.some((c) => c.type === 'remove')) {
+                setDirty(true);
+              }
+            }}
+            onConnect={onConnect}
+            onNodeClick={(_, node) => {
+              setSelectedNodeId(node.id);
+              setRightTab('inspector');
+            }}
+            onPaneClick={() => setSelectedNodeId(null)}
+            fitView
+            deleteKeyCode={['Backspace', 'Delete']}
+          >
+            <Background color="#1e293b" gap={20} size={1} />
+            <Controls />
+            <MiniMap nodeColor="#1e293b" />
+          </ReactFlow>
+        </div>
+
+        {/* Right Panel: Inspector or Simulator */}
+        <div className="col-span-3 rounded-xl border border-slate-800 bg-[#0d1119] flex flex-col min-h-0 overflow-hidden">
+          <div className="flex border-b border-slate-800">
+            <button
+              onClick={() => setRightTab('inspector')}
+              className={`flex-1 py-2 text-xs font-medium cursor-pointer border-b-2 transition-colors ${
+                rightTab === 'inspector'
+                  ? 'border-cyan-400 text-cyan-200 bg-cyan-500/5'
+                  : 'border-transparent text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Inspector
+            </button>
+            <button
+              onClick={() => setRightTab('simulator')}
+              className={`flex-1 py-2 text-xs font-medium cursor-pointer border-b-2 transition-colors ${
+                rightTab === 'simulator'
+                  ? 'border-emerald-400 text-emerald-200 bg-emerald-500/5'
+                  : 'border-transparent text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Dry-Run Simulator
+            </button>
+          </div>
+
+          <div className="flex-1 overflow-y-auto p-3 space-y-3">
+            {rightTab === 'inspector' ? (
+              selectedNode ? (
+                <>
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <Badge variant="cyan">{selectedNode.data.schema?.category ?? 'node'}</Badge>
+                      <div className="mt-1 text-xs font-semibold text-slate-100">
+                        {selectedNode.data.schema?.name ?? selectedNode.data.blockType}
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-slate-400">
+                        {selectedNode.data.schema?.description}
+                      </p>
+                    </div>
+                    {selectedNode.data.blockType !== 'input_file' && (
+                      <Button variant="danger" size="xs" onClick={deleteSelectedNode}>
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </Button>
+                    )}
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">Display Label</label>
+                    <Input
+                      value={selectedNode.data.label}
+                      onChange={(e) => updateSelectedNode({ label: e.target.value })}
+                    />
+                  </div>
+
+                  {(selectedNode.data.schema?.inputs ?? []).map((field) => {
+                    const val =
+                      selectedNode.data.config[field.key] !== undefined
+                        ? selectedNode.data.config[field.key]
+                        : field.defaultValue;
+                    const setVal = (nextVal: unknown) =>
+                      updateSelectedNode({
+                        config: { ...selectedNode.data.config, [field.key]: nextVal },
+                      });
+
+                    return (
+                      <div key={field.key} className="space-y-1">
+                        {field.inputType !== 'switch' && (
+                          <label className="block text-[11px] text-slate-400">
+                            {field.label}
+                          </label>
+                        )}
+                        {field.inputType === 'select' && (
+                          <Select
+                            value={String(val ?? '')}
+                            onChange={(e) => setVal(e.target.value)}
+                          >
+                            {field.options.map((o) => (
+                              <option key={o.value} value={o.value}>
+                                {o.label}
+                              </option>
+                            ))}
+                          </Select>
+                        )}
+                        {field.inputType === 'text' && (
+                          <Input
+                            value={String(val ?? '')}
+                            placeholder={field.placeholder ?? undefined}
+                            onChange={(e) => setVal(e.target.value)}
+                          />
+                        )}
+                        {field.inputType === 'textarea' && (
+                          <Textarea
+                            rows={3}
+                            value={String(val ?? '')}
+                            placeholder={field.placeholder ?? undefined}
+                            onChange={(e) => setVal(e.target.value)}
+                          />
+                        )}
+                        {field.inputType === 'number' && (
+                          <Input
+                            type="number"
+                            value={Number(val ?? 0)}
+                            onChange={(e) => setVal(Number(e.target.value))}
+                          />
+                        )}
+                        {field.inputType === 'switch' && (
+                          <Switch
+                            checked={Boolean(val)}
+                            onChange={(checked) => setVal(checked)}
+                            label={field.label}
+                          />
+                        )}
+                        {field.help && (
+                          <div className="text-[10.5px] text-slate-500">{field.help}</div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </>
+              ) : (
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      Flow Description
+                    </label>
+                    <Textarea
+                      rows={3}
+                      value={flowDesc}
+                      onChange={(e) => {
+                        setFlowDesc(e.target.value);
+                        setDirty(true);
+                      }}
+                    />
+                  </div>
+                  <EmptyState
+                    icon={<GitBranch className="h-5 w-5" />}
+                    title="Select a block"
+                    description="Click any node on the canvas to configure its parameters, or add blocks from the left palette."
+                  />
+                </div>
+              )
+            ) : (
+              <div className="space-y-3">
+                <div className="text-[11px] text-slate-400">
+                  Dry-run this flow against any indexed file's real <code className="text-cyan-300">ffprobe</code> metadata without touching disk.
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">Test Media File</label>
+                  <Select
+                    value={simFileId}
+                    onChange={(e) => setSimFileId(e.target.value)}
+                  >
+                    {sampleFiles.length === 0 ? (
+                      <option value="">No scanned files yet</option>
+                    ) : (
+                      sampleFiles.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {f.fileName} ({f.videoCodec ?? '?'} {f.videoHeight ?? '?'}p)
+                        </option>
+                      ))
+                    )}
+                  </Select>
+                </div>
+                <div className="flex gap-2">
+                  <Button
+                    variant="primary"
+                    className="flex-1"
+                    disabled={simulating || !simFileId || !activeFlow}
+                    onClick={handleSimulate}
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    {simulating ? 'Simulating…' : 'Run Dry-Run'}
+                  </Button>
+                  {simResult && (
+                    <Button variant="ghost" size="xs" onClick={() => setSimResult(null)}>
+                      Clear
+                    </Button>
+                  )}
+                </div>
+
+                {simResult && (
+                  <div className="space-y-2.5 pt-2 border-t border-slate-800">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Badge
+                        variant={
+                          simResult.finalOutcome === 'replace' || simResult.finalOutcome === 'stage'
+                            ? 'emerald'
+                            : simResult.finalOutcome === 'fail'
+                              ? 'rose'
+                              : 'amber'
+                        }
+                      >
+                        Outcome: {simResult.finalOutcome}
+                      </Badge>
+                      <Badge variant={simResult.usesGpu ? 'violet' : 'neutral'}>
+                        <Sparkles className="h-3 w-3" />
+                        {simResult.usesGpu ? 'GPU Slot' : 'CPU Slot'}
+                      </Badge>
+                    </div>
+
+                    {simResult.warnings.map((w, i) => (
+                      <div
+                        key={i}
+                        className="rounded-lg border border-amber-500/35 bg-amber-500/10 p-2 text-[11px] text-amber-200"
+                      >
+                        {w}
+                      </div>
+                    ))}
+
+                    <div className="space-y-1.5">
+                      {simResult.visitedSteps.map((st, idx) => (
+                        <div
+                          key={`${st.nodeId}-${idx}`}
+                          className="rounded-lg border border-slate-800 bg-[#090d14] p-2 text-[11px] space-y-1"
+                        >
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="font-semibold text-slate-200 truncate">
+                              {idx + 1}. {st.label}
+                            </span>
+                            {st.branchTaken && <Badge variant="cyan">{st.branchTaken}</Badge>}
+                          </div>
+                          <div className="text-slate-400">{st.summary}</div>
+                          {st.commandPreview && (
+                            <pre className="mt-1 rounded bg-[#05070b] p-1.5 text-[10px] font-mono text-cyan-300 overflow-x-auto whitespace-pre-wrap break-all">
+                              {st.commandPreview}
+                            </pre>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function FlowsPage() {
+  return (
+    <ReactFlowProvider>
+      <FlowStudioInner />
+    </ReactFlowProvider>
+  );
+}

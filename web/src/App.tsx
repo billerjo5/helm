@@ -11,34 +11,43 @@ import {
   Terminal,
   Wifi,
   WifiOff,
+  Zap,
 } from 'lucide-react';
 import { LiveEventsProvider, useLiveEvents } from './hooks/useLiveEvents';
 import { JobReportDrawer } from './components/JobReportDrawer';
 import { DashboardPage } from './pages/DashboardPage';
 import { FilesPage } from './pages/FilesPage';
 import { LibrariesPage } from './pages/LibrariesPage';
+import { FlowsPage } from './pages/FlowsPage';
+import { AutomationsPage } from './pages/AutomationsPage';
 import { NodesPage } from './pages/NodesPage';
 import { ReportsPage } from './pages/ReportsPage';
 import { AnalyticsPage } from './pages/AnalyticsPage';
 import { SettingsPage } from './pages/SettingsPage';
 import type { Job } from './types/helm';
-import { Badge, Button, EmptyState, Panel } from './components/ui';
+import { Badge, Button, Panel } from './components/ui';
 
 type NavKey =
   | 'dashboard'
   | 'files'
   | 'libraries'
   | 'flows'
+  | 'automations'
   | 'nodes'
   | 'reports'
   | 'analytics'
   | 'settings';
 
-const NAV_ITEMS: { key: NavKey; label: string; icon: React.ComponentType<{ className?: string }>; badge?: string }[] = [
+const NAV_ITEMS: {
+  key: NavKey;
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+}[] = [
   { key: 'dashboard', label: 'Dashboard', icon: Activity },
   { key: 'files', label: 'Queues & Files', icon: FileVideo },
   { key: 'libraries', label: 'Libraries', icon: Layers },
-  { key: 'flows', label: 'Flow Studio', icon: GitBranch, badge: 'P2' },
+  { key: 'flows', label: 'Flow Studio', icon: GitBranch },
+  { key: 'automations', label: 'Automations', icon: Zap },
   { key: 'nodes', label: 'Worker Nodes', icon: Server },
   { key: 'reports', label: 'Jobs & Logs', icon: Terminal },
   { key: 'analytics', label: 'Analytics', icon: BarChart3 },
@@ -61,10 +70,7 @@ class ViewErrorBoundary extends React.Component<
         <Panel className="p-6 text-center space-y-3">
           <div className="text-sm font-semibold text-rose-300">View crashed</div>
           <div className="text-xs font-mono text-slate-400">{this.state.error.message}</div>
-          <Button
-            variant="secondary"
-            onClick={() => this.setState({ error: null })}
-          >
+          <Button variant="secondary" onClick={() => this.setState({ error: null })}>
             Retry View
           </Button>
         </Panel>
@@ -111,7 +117,6 @@ function HelmShell() {
                   <Icon className={`h-4 w-4 ${active ? 'text-cyan-400' : 'text-slate-500'}`} />
                   {item.label}
                 </span>
-                {item.badge && <Badge variant="neutral">{item.badge}</Badge>}
               </button>
             );
           })}
@@ -147,7 +152,7 @@ function HelmShell() {
         </header>
 
         <main className="flex-1 overflow-y-auto p-5">
-          <div className="mx-auto max-w-7xl">
+          <div className={activeTab === 'flows' ? 'h-full' : 'mx-auto max-w-7xl'}>
             <ViewErrorBoundary key={activeTab}>
               {activeTab === 'dashboard' && (
                 <DashboardPage
@@ -157,20 +162,8 @@ function HelmShell() {
               )}
               {activeTab === 'files' && <FilesPage onOpenJobLog={setSelectedJob} />}
               {activeTab === 'libraries' && <LibrariesPage />}
-              {activeTab === 'flows' && (
-                <Panel>
-                  <EmptyState
-                    icon={<GitBranch className="h-6 w-6 text-cyan-400" />}
-                    title="Native Flow Studio — Coming in Phase 2"
-                    description="Phase 1 runs Libraries using your configured FFmpeg / HandBrakeCLI / MKVToolNix transcode profiles. Phase 2 introduces Helm's native DAG Flow Engine, 25+ built-in condition/encoder/remux/notify blocks, and dry-run Flow Simulator right here."
-                    action={
-                      <Button variant="primary" onClick={() => setActiveTab('libraries')}>
-                        Configure Library Profiles
-                      </Button>
-                    }
-                  />
-                </Panel>
-              )}
+              {activeTab === 'flows' && <FlowsPage />}
+              {activeTab === 'automations' && <AutomationsPage />}
               {activeTab === 'nodes' && <NodesPage />}
               {activeTab === 'reports' && <ReportsPage onOpenJobLog={setSelectedJob} />}
               {activeTab === 'analytics' && <AnalyticsPage />}

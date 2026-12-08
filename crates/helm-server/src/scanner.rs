@@ -219,7 +219,9 @@ pub async fn scan_library(
 
     let sem = Arc::new(Semaphore::new(4));
     let mut handles = Vec::new();
-    let initial_status = if lib.transcode_profile.enabled {
+    let initial_status = if lib.transcode_profile.enabled
+        || lib.flow_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+    {
         FileStatus::Queued
     } else {
         FileStatus::Skipped

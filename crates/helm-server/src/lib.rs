@@ -1,3 +1,4 @@
+pub mod automations;
 pub mod scanner;
 
 use std::convert::Infallible;
@@ -17,6 +18,7 @@ use chrono::Utc;
 use futures_util::stream::Stream;
 use helm_core::*;
 use helm_db::{Database, FileQuery};
+use helm_flow::{builtin_blocks, default_flow_templates, simulate_flow, validate_flow_graph};
 use helm_media::probe_file;
 use helm_worker::WorkerManager;
 use serde::Deserialize;
@@ -30,6 +32,7 @@ use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::automations::{execute_automation, spawn_automation_loops, validate_automation_request};
 use crate::scanner::{scan_library, FolderWatchManager};
 
 pub struct ServerConfig {
@@ -58,6 +61,14 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
     let recovered = db.recover_stale_processing().await?;
     if recovered > 0 {
         warn!(recovered, "Recovered interrupted jobs back to queued");
+    }
+
+    // Seed clean-room starter Flow templates on fresh installations
+    if db.list_flows().await?.is_empty() {
+        for tpl in default_flow_templates() {
+            let _ = db.create_flow(tpl).await;
+        }
+        info!("Seeded built-in starter Flow templates");
     }
 
     let (events_tx, _) = broadcast::channel::<LiveEvent>(512);
@@ -90,6 +101,8 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
         started_at: Instant::now(),
         version,
     };
+
+    spawn_automation_loops(state.clone());
 
     // Periodic interval scanner loop
     let periodic_state = state.clone();
@@ -157,6 +170,19 @@ pub fn build_router(state: AppState) -> Router {
         .route("/jobs/{id}", get(get_job))
         .route("/jobs/{id}/log", get(get_job_log))
         .route("/jobs/{id}/cancel", post(cancel_job))
+        .route("/blocks", get(list_blocks))
+        .route("/flows", get(list_flows).post(create_flow))
+        .route(
+            "/flows/{id}",
+            get(get_flow).patch(update_flow).delete(delete_flow),
+        )
+        .route("/flows/{id}/simulate", post(simulate_flow_handler))
+        .route("/automations", get(list_automations).post(create_automation))
+        .route(
+            "/automations/{id}",
+            patch(update_automation).delete(delete_automation),
+        )
+        .route("/automations/{id}/run", post(run_automation_now))
         .route("/nodes", get(list_nodes))
         .route("/nodes/{id}", patch(update_node))
         .route("/nodes/{id}/redetect", post(redetect_node))
@@ -320,6 +346,11 @@ async fn create_library(
     if let Err(msg) = req.transcode_profile.validate() {
         return Err(ApiError::bad_request(msg));
     }
+    if let Some(fid) = req.flow_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        if state.db.get_flow(fid).await?.is_none() {
+            return Err(ApiError::bad_request(format!("Flow '{fid}' does not exist")));
+        }
+    }
 
     let lib = state.db.create_library(req).await?;
     let _ = state.watchers.sync_watchers().await;
@@ -350,11 +381,19 @@ async fn update_library(
             return Err(ApiError::bad_request(msg));
         }
     }
-    let lib = state
-        .db
-        .update_library(&id, req)
-        .await?
-        .ok_or_else(|| ApiError::not_found("Library not found"))?;
+    let lib = {
+        let _guard = state.workers.lock_state().await;
+        if let Some(Some(fid)) = &req.flow_id {
+            if !fid.trim().is_empty() && state.db.get_flow(fid).await?.is_none() {
+                return Err(ApiError::bad_request(format!("Flow '{fid}' does not exist")));
+            }
+        }
+        state
+            .db
+            .update_library(&id, req)
+            .await?
+            .ok_or_else(|| ApiError::not_found("Library not found"))?
+    };
     let _ = state.watchers.sync_watchers().await;
     state.workers.notify_work();
     Ok(Json(lib))
@@ -761,6 +800,185 @@ async fn cancel_job(
 ) -> ApiResult<serde_json::Value> {
     let signalled = state.workers.cancel_job(&id).await;
     Ok(Json(json!({ "cancelled": signalled })))
+}
+
+// Flows & Blocks
+async fn list_blocks() -> ApiResult<Vec<BlockDefinition>> {
+    Ok(Json(builtin_blocks()))
+}
+
+async fn list_flows(State(state): State<AppState>) -> ApiResult<Vec<FlowRecord>> {
+    Ok(Json(state.db.list_flows().await?))
+}
+
+async fn get_flow(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<FlowRecord> {
+    let flow = state
+        .db
+        .get_flow(&id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Flow not found"))?;
+    Ok(Json(flow))
+}
+
+async fn create_flow(
+    State(state): State<AppState>,
+    Json(req): Json<CreateFlowRequest>,
+) -> ApiResult<FlowRecord> {
+    if req.name.trim().is_empty() {
+        return Err(ApiError::bad_request("Flow name is required"));
+    }
+    if let Err(msg) = validate_flow_graph(&req.graph) {
+        return Err(ApiError::bad_request(msg));
+    }
+    Ok(Json(state.db.create_flow(req).await?))
+}
+
+async fn update_flow(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<UpdateFlowRequest>,
+) -> ApiResult<FlowRecord> {
+    if let Some(graph) = &req.graph {
+        if let Err(msg) = validate_flow_graph(graph) {
+            return Err(ApiError::bad_request(msg));
+        }
+    }
+    let flow = state
+        .db
+        .update_flow(&id, req)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Flow not found"))?;
+    Ok(Json(flow))
+}
+
+async fn delete_flow(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<serde_json::Value> {
+    let _guard = state.workers.lock_state().await;
+    let refs = state.db.count_libraries_using_flow(&id).await?;
+    if refs > 0 {
+        return Err(ApiError::conflict(format!(
+            "Cannot delete flow while {refs} library(ies) still reference it; unassign it first"
+        )));
+    }
+    let deleted = state.db.delete_flow(&id).await?;
+    if !deleted {
+        return Err(ApiError::not_found("Flow not found"));
+    }
+    Ok(Json(json!({ "deleted": true })))
+}
+
+async fn simulate_flow_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<SimulateFlowRequest>,
+) -> ApiResult<FlowSimulationResult> {
+    let graph = match req.graph {
+        Some(g) => g,
+        None => {
+            state
+                .db
+                .get_flow(&id)
+                .await?
+                .ok_or_else(|| ApiError::not_found("Flow not found"))?
+                .graph
+        }
+    };
+    let file = state
+        .db
+        .get_file(&req.file_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("File not found"))?;
+    let cache_dir = state
+        .db
+        .get_library(&file.library_id)
+        .await?
+        .map(|l| l.cache_dir)
+        .unwrap_or_else(|| "/tmp/helm-cache".to_string());
+    let caps = state.workers.capabilities().await;
+    let sim = simulate_flow(&graph, &file, &cache_dir, &caps).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    Ok(Json(sim))
+}
+
+// Automations
+async fn list_automations(State(state): State<AppState>) -> ApiResult<Vec<AutomationRecord>> {
+    Ok(Json(state.db.list_automations().await?))
+}
+
+async fn create_automation(
+    State(state): State<AppState>,
+    Json(req): Json<CreateAutomationRequest>,
+) -> ApiResult<AutomationRecord> {
+    if req.name.trim().is_empty() {
+        return Err(ApiError::bad_request("Automation name is required"));
+    }
+    if let Err(msg) = validate_automation_request(
+        &req.trigger_type,
+        &req.action_type,
+        req.target_library_id.as_deref(),
+        &req.action_config,
+    ) {
+        return Err(ApiError::bad_request(msg));
+    }
+    Ok(Json(state.db.create_automation(req).await?))
+}
+
+async fn update_automation(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<UpdateAutomationRequest>,
+) -> ApiResult<AutomationRecord> {
+    let existing = state
+        .db
+        .get_automation(&id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Automation not found"))?;
+    let next_trigger = req.trigger_type.as_deref().unwrap_or(&existing.trigger_type);
+    let next_action = req.action_type.as_deref().unwrap_or(&existing.action_type);
+    let next_lib: Option<&str> = match &req.target_library_id {
+        Some(opt) => opt.as_deref(),
+        None => existing.target_library_id.as_deref(),
+    };
+    let next_cfg = req.action_config.as_ref().unwrap_or(&existing.action_config);
+    if let Err(msg) = validate_automation_request(next_trigger, next_action, next_lib, next_cfg) {
+        return Err(ApiError::bad_request(msg));
+    }
+    let updated = state
+        .db
+        .update_automation(&id, req)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Automation not found"))?;
+    Ok(Json(updated))
+}
+
+async fn delete_automation(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<serde_json::Value> {
+    let deleted = state.db.delete_automation(&id).await?;
+    if !deleted {
+        return Err(ApiError::not_found("Automation not found"));
+    }
+    Ok(Json(json!({ "deleted": true })))
+}
+
+async fn run_automation_now(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<serde_json::Value> {
+    let auto = state
+        .db
+        .get_automation(&id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Automation not found"))?;
+    let message = execute_automation(&state, &auto)
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    Ok(Json(json!({ "ok": true, "message": message })))
 }
 
 // Nodes

@@ -141,19 +141,19 @@ export function SettingsPage() {
               Rust server, SQLite WAL, scanner & watcher, FFmpeg/HandBrakeCLI/MKVToolNix runners, health checks, staging & atomic swap, SSE live UI.
             </p>
           </div>
-          <div className="rounded-xl border border-slate-800 bg-[#090d14] p-3">
+          <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/8 p-3">
             <div className="flex items-center justify-between">
-              <span className="font-semibold text-slate-200">Phase 2 — Native Flow Studio</span>
-              <Badge variant="cyan">Next</Badge>
+              <span className="font-semibold text-emerald-200">Phase 2 — Native Flow Studio</span>
+              <Badge variant="emerald">Active</Badge>
             </div>
-            <p className="mt-1 text-slate-400">
-              DAG flow engine, 25+ built-in condition/transcode/remux/notify blocks, dry-run Flow Simulator, and event/cron automations.
+            <p className="mt-1 text-slate-300">
+              DAG flow engine, 25 built-in condition/encoder/remux/notify blocks, dry-run Flow Simulator, and interval/event/manual automations.
             </p>
           </div>
           <div className="rounded-xl border border-slate-800 bg-[#090d14] p-3">
             <div className="flex items-center justify-between">
               <span className="font-semibold text-slate-200">Phase 3 — Distributed Nodes</span>
-              <Badge variant="neutral">Planned</Badge>
+              <Badge variant="cyan">Next</Badge>
             </div>
             <p className="mt-1 text-slate-400">
               Standalone Linux & Windows `helm node` agents supporting Mapped Storage (SMB/NFS) and HTTP Relay transfer.

@@ -1,0 +1,1300 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{anyhow, Result};
+use helm_core::{
+    FlowGraph, FlowNode, FlowSimulationResult, HealthCheckMode, HwAccelPreference, Library,
+    MediaEngine, MediaFile, NodeCapabilities, SimulatedStep, TranscodeProfile,
+};
+use helm_media::{
+    build_transcode_command, probe_file, run_health_check, run_transcode, verify_output_file,
+    MediaProbeSummary, RunProgress,
+};
+use regex::RegexBuilder;
+use serde_json::json;
+use tokio::fs;
+use tokio::sync::{mpsc, watch};
+use uuid::Uuid;
+
+use crate::catalog::{parse_hw_pref, validate_flow_graph};
+
+const MAX_FLOW_STEPS: usize = 200;
+
+#[derive(Debug, Clone)]
+struct FfmpegBuilderState {
+    container: String,
+    hw_accel: HwAccelPreference,
+    codec: String,
+    quality: u8,
+    preset: String,
+    max_height: i64,
+    audio_mode: String,
+    strip_subtitles: bool,
+    extra_args: Vec<String>,
+}
+
+impl Default for FfmpegBuilderState {
+    fn default() -> Self {
+        Self {
+            container: "mkv".to_string(),
+            hw_accel: HwAccelPreference::Auto,
+            codec: "hevc".to_string(),
+            quality: 24,
+            preset: "medium".to_string(),
+            max_height: 0,
+            audio_mode: "copy".to_string(),
+            strip_subtitles: false,
+            extra_args: Vec::new(),
+        }
+    }
+}
+
+impl FfmpegBuilderState {
+    fn to_profile(&self, source_height: Option<i64>, duration_tol_pct: f64) -> TranscodeProfile {
+        let mut extra = self.extra_args.clone();
+        if self.max_height > 0 && source_height.is_some_and(|h| h > self.max_height) {
+            // Only inject -vf scale when user hasn't already provided a -vf filter
+            if !extra.iter().any(|a| a == "-vf" || a == "-filter:v") {
+                extra.push("-vf".to_string());
+                extra.push(format!("scale=-2:{}", self.max_height));
+            }
+        }
+        TranscodeProfile {
+            enabled: true,
+            engine: MediaEngine::Ffmpeg,
+            target_codec: self.codec.clone(),
+            target_container: self.container.clone(),
+            hw_accel: self.hw_accel,
+            quality: self.quality,
+            preset: self.preset.clone(),
+            audio_mode: self.audio_mode.clone(),
+            strip_subtitles: self.strip_subtitles,
+            skip_if_already_target_codec: false,
+            reject_if_larger: false, // Handled explicitly by compare_output_size block in flows
+            duration_tolerance_pct: duration_tol_pct,
+            extra_args: extra,
+            handbrake_preset: None,
+            mkv_keep_languages: vec![],
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct WorkingState {
+    path: PathBuf,
+    is_modified: bool,
+    extension: String,
+    size_bytes: i64,
+    original_size_bytes: i64,
+    video_codec: Option<String>,
+    video_width: Option<i64>,
+    video_height: Option<i64>,
+    video_bit_depth: Option<i64>,
+    hdr_format: Option<String>,
+    audio_codecs: Vec<String>,
+    subtitle_codecs: Vec<String>,
+    duration_secs: Option<f64>,
+    bitrate_bps: Option<i64>,
+    latest_probe: Option<MediaProbeSummary>,
+    last_command: Option<String>,
+}
+
+impl WorkingState {
+    fn from_media_file(file: &MediaFile, current_size: i64) -> Self {
+        Self {
+            path: PathBuf::from(&file.abs_path),
+            is_modified: false,
+            extension: file.extension.to_lowercase(),
+            size_bytes: current_size,
+            original_size_bytes: current_size,
+            video_codec: file.video_codec.clone(),
+            video_width: file.video_width,
+            video_height: file.video_height,
+            video_bit_depth: file.video_bit_depth,
+            hdr_format: file.hdr_format.clone(),
+            audio_codecs: file.audio_codecs.clone(),
+            subtitle_codecs: file.subtitle_codecs.clone(),
+            duration_secs: file.duration_secs,
+            bitrate_bps: file.bitrate_bps,
+            latest_probe: None,
+            last_command: None,
+        }
+    }
+
+    fn apply_verified(&mut self, path: PathBuf, ext: &str, size_bytes: i64, probe: MediaProbeSummary) {
+        self.path = path;
+        self.is_modified = true;
+        self.extension = ext.to_lowercase();
+        self.size_bytes = size_bytes;
+        self.video_codec = probe.video_codec.clone();
+        self.video_width = probe.video_width;
+        self.video_height = probe.video_height;
+        self.video_bit_depth = probe.video_bit_depth;
+        self.hdr_format = probe.hdr_format.clone();
+        self.audio_codecs = probe.audio_codecs.clone();
+        self.subtitle_codecs = probe.subtitle_codecs.clone();
+        self.duration_secs = probe.duration_secs;
+        self.bitrate_bps = probe.bitrate_bps;
+        self.latest_probe = Some(probe);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingWebhook {
+    pub url: String,
+    pub event_name: String,
+}
+
+#[derive(Debug)]
+pub enum FlowExecutionOutcome {
+    Replace {
+        cache_file: PathBuf,
+        target_container: String,
+        size_bytes: i64,
+        probe: MediaProbeSummary,
+        last_command: Option<String>,
+        post_webhooks: Vec<PendingWebhook>,
+    },
+    Stage {
+        cache_file: PathBuf,
+        target_container: String,
+        size_bytes: i64,
+        probe: MediaProbeSummary,
+        last_command: Option<String>,
+        post_webhooks: Vec<PendingWebhook>,
+    },
+    Skip {
+        reason: String,
+        post_webhooks: Vec<PendingWebhook>,
+    },
+    Fail {
+        message: String,
+    },
+}
+
+fn cfg_str<'a>(node: &'a FlowNode, key: &str, default: &'a str) -> &'a str {
+    node.config
+        .get(key)
+        .and_then(|v| v.as_str())
+        .unwrap_or(default)
+}
+
+fn cfg_f64(node: &FlowNode, key: &str, default: f64) -> f64 {
+    node.config
+        .get(key)
+        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+        .unwrap_or(default)
+}
+
+fn cfg_bool(node: &FlowNode, key: &str, default: bool) -> bool {
+    node.config
+        .get(key)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(default)
+}
+
+fn normalize_codec(c: &str) -> &str {
+    match c {
+        "h265" | "hevc" | "x265" => "hevc",
+        "h264" | "avc" | "x264" => "h264",
+        "dca" | "dts" => "dts",
+        other => other,
+    }
+}
+
+fn evaluate_condition(node: &FlowNode, file: &MediaFile, st: &WorkingState) -> Result<(&'static str, String)> {
+    match node.block_type.as_str() {
+        "check_video_codec" => {
+            let list: Vec<String> = cfg_str(node, "codecs", "hevc, av1")
+                .split(',')
+                .map(|s| normalize_codec(s.trim().to_lowercase().as_str()).to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let curr_raw = st.video_codec.as_deref().unwrap_or("unknown").to_lowercase();
+            let curr = normalize_codec(&curr_raw);
+            let matched = list.iter().any(|c| c == curr);
+            Ok((
+                if matched { "match" } else { "other" },
+                format!(
+                    "Video codec '{}' {} [{}]",
+                    curr_raw,
+                    if matched { "matched" } else { "did not match" },
+                    list.join(", ")
+                ),
+            ))
+        }
+        "check_resolution" => {
+            let op = cfg_str(node, "operator", "gte");
+            let threshold = cfg_f64(node, "height", 1080.0) as i64;
+            let actual = st.video_height.unwrap_or(0);
+            let ok = match op {
+                "gt" => actual > threshold,
+                "lte" => actual <= threshold,
+                "lt" => actual < threshold,
+                _ => actual >= threshold,
+            };
+            Ok((
+                if ok { "true" } else { "false" },
+                format!("Video height {actual}px {op} {threshold}px -> {ok}"),
+            ))
+        }
+        "check_hdr" => {
+            let mode = cfg_str(node, "mode", "any_hdr");
+            let hdr = st.hdr_format.as_deref().unwrap_or("").to_lowercase();
+            let depth = st.video_bit_depth.unwrap_or(8);
+            let ok = match mode {
+                "dolby_vision" => hdr.contains("dolby"),
+                "hdr10" => hdr.contains("hdr10"),
+                "10bit_plus" => depth >= 10,
+                "sdr" => hdr.is_empty(),
+                _ => !hdr.is_empty(),
+            };
+            Ok((
+                if ok { "true" } else { "false" },
+                format!(
+                    "HDR={:?}, bitDepth={depth} vs mode '{mode}' -> {ok}",
+                    st.hdr_format.as_deref().unwrap_or("SDR")
+                ),
+            ))
+        }
+        "check_container" => {
+            let list: Vec<String> = cfg_str(node, "containers", "mkv")
+                .split(',')
+                .map(|s| s.trim().trim_start_matches('.').to_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let curr = st.extension.to_lowercase();
+            let matched = list.iter().any(|c| c == &curr);
+            Ok((
+                if matched { "match" } else { "other" },
+                format!(
+                    "Container '.{curr}' {} [{}]",
+                    if matched { "matched" } else { "did not match" },
+                    list.join(", ")
+                ),
+            ))
+        }
+        "check_audio_codec" => {
+            let list: Vec<String> = cfg_str(node, "codecs", "dts, truehd")
+                .split(',')
+                .map(|s| normalize_codec(s.trim().to_lowercase().as_str()).to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let matched = st.audio_codecs.iter().any(|ac| {
+                let lower = ac.to_lowercase();
+                let norm = normalize_codec(lower.as_str());
+                list.iter().any(|t| t == norm)
+            });
+            Ok((
+                if matched { "match" } else { "other" },
+                format!(
+                    "Audio streams [{}] {} [{}]",
+                    st.audio_codecs.join(", "),
+                    if matched { "matched" } else { "did not match" },
+                    list.join(", ")
+                ),
+            ))
+        }
+        "check_file_size" => {
+            let op = cfg_str(node, "operator", "gt");
+            let threshold_mb = cfg_f64(node, "sizeMb", 500.0);
+            let actual_mb = st.size_bytes as f64 / (1024.0 * 1024.0);
+            let ok = match op {
+                "lt" => actual_mb < threshold_mb,
+                _ => actual_mb > threshold_mb,
+            };
+            Ok((
+                if ok { "true" } else { "false" },
+                format!("Size {actual_mb:.1} MB {op} {threshold_mb:.1} MB -> {ok}"),
+            ))
+        }
+        "check_bitrate" => {
+            let op = cfg_str(node, "operator", "gt");
+            let threshold_kbps = cfg_f64(node, "bitrateKbps", 8000.0);
+            let actual_kbps = st.bitrate_bps.unwrap_or(0) as f64 / 1000.0;
+            let ok = match op {
+                "lt" => actual_kbps < threshold_kbps,
+                _ => actual_kbps > threshold_kbps,
+            };
+            Ok((
+                if ok { "true" } else { "false" },
+                format!("Bitrate {actual_kbps:.0} kbps {op} {threshold_kbps:.0} kbps -> {ok}"),
+            ))
+        }
+        "check_path_regex" => {
+            let pat = cfg_str(node, "pattern", "");
+            let filename_only = cfg_bool(node, "filenameOnly", false);
+            let target = if filename_only {
+                &file.file_name
+            } else {
+                &file.relative_path
+            };
+            let re = RegexBuilder::new(pat)
+                .size_limit(1 << 20)
+                .build()
+                .map_err(|e| anyhow!("invalid regex '{pat}': {e}"))?;
+            let matched = re.is_match(target);
+            Ok((
+                if matched { "match" } else { "other" },
+                format!("Regex /{pat}/ against '{target}' -> {matched}"),
+            ))
+        }
+        "compare_output_size" => {
+            let max_pct = cfg_f64(node, "maxSizePct", 99.0);
+            let min_pct = cfg_f64(node, "minSizePct", 5.0);
+            let pct = if st.original_size_bytes > 0 {
+                (st.size_bytes as f64 / st.original_size_bytes as f64) * 100.0
+            } else {
+                100.0
+            };
+            let ok = pct <= max_pct && pct >= min_pct;
+            Ok((
+                if ok { "pass" } else { "fail" },
+                format!("Output is {pct:.1}% of original (allowed {min_pct:.0}%–{max_pct:.0}%) -> {ok}"),
+            ))
+        }
+        other => Err(anyhow!("Not a condition block: {other}")),
+    }
+}
+
+fn next_node_id<'a>(
+    edges_by_src: &HashMap<(&'a str, &'a str), &'a str>,
+    node_id: &'a str,
+    port: &'a str,
+) -> Option<&'a str> {
+    edges_by_src.get(&(node_id, port)).copied()
+}
+
+fn build_handbrake_profile(node: &FlowNode) -> TranscodeProfile {
+    TranscodeProfile {
+        enabled: true,
+        engine: MediaEngine::Handbrake,
+        target_codec: cfg_str(node, "codec", "hevc").to_string(),
+        target_container: cfg_str(node, "container", "mkv").to_string(),
+        hw_accel: parse_hw_pref(cfg_str(node, "hwAccel", "auto")),
+        quality: cfg_f64(node, "quality", 24.0).clamp(0.0, 51.0) as u8,
+        preset: String::new(),
+        audio_mode: cfg_str(node, "audioMode", "copy").to_string(),
+        strip_subtitles: cfg_bool(node, "stripSubtitles", false),
+        skip_if_already_target_codec: false,
+        reject_if_larger: false,
+        duration_tolerance_pct: 5.0,
+        extra_args: vec![],
+        handbrake_preset: Some(cfg_str(node, "preset", "Fast 1080p30").to_string()),
+        mkv_keep_languages: vec![],
+    }
+}
+
+fn build_mkv_profile(node: &FlowNode) -> TranscodeProfile {
+    let langs: Vec<String> = cfg_str(node, "keepLanguages", "")
+        .split(',')
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    TranscodeProfile {
+        enabled: true,
+        engine: MediaEngine::Mkvtoolnix,
+        target_codec: "copy".to_string(),
+        target_container: "mkv".to_string(),
+        hw_accel: HwAccelPreference::Cpu,
+        quality: 24,
+        preset: String::new(),
+        audio_mode: "copy".to_string(),
+        strip_subtitles: cfg_bool(node, "stripSubtitles", false),
+        skip_if_already_target_codec: false,
+        reject_if_larger: false,
+        duration_tolerance_pct: 5.0,
+        extra_args: vec![],
+        handbrake_preset: None,
+        mkv_keep_languages: langs,
+    }
+}
+
+/// Dry-run a Flow against a MediaFile's stored ffprobe metadata without spawning external commands,
+/// touching disk, or sending webhooks.
+pub fn simulate_flow(
+    graph: &FlowGraph,
+    file: &MediaFile,
+    cache_dir: &str,
+    caps: &NodeCapabilities,
+) -> Result<FlowSimulationResult> {
+    validate_flow_graph(graph).map_err(|e| anyhow!(e))?;
+
+    let node_map: HashMap<&str, &FlowNode> =
+        graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let mut edges_by_src: HashMap<(&str, &str), &str> = HashMap::new();
+    for e in &graph.edges {
+        edges_by_src.insert((e.source.as_str(), e.source_handle.as_str()), e.target.as_str());
+    }
+
+    let entry = graph
+        .nodes
+        .iter()
+        .find(|n| n.block_type == "input_file")
+        .ok_or_else(|| anyhow!("No input_file node"))?;
+
+    let mut st = WorkingState::from_media_file(file, file.size_bytes);
+    let mut ff = FfmpegBuilderState::default();
+    let mut visited = Vec::new();
+    let mut warnings = Vec::new();
+    let mut uses_gpu = false;
+    let mut final_outcome = "no_terminal_action".to_string();
+
+    let mut current_id = Some(entry.id.as_str());
+    let mut steps = 0usize;
+
+    while let Some(nid) = current_id {
+        steps += 1;
+        if steps > MAX_FLOW_STEPS {
+            warnings.push("Simulation hit max step limit (200)".to_string());
+            break;
+        }
+        let node = node_map[nid];
+        let mut branch_taken: Option<String> = None;
+        let mut cmd_preview: Option<String> = None;
+        let summary: String;
+
+        match node.block_type.as_str() {
+            "input_file" => {
+                summary = format!(
+                    "Loaded {} ({:?} {}p, {} bytes)",
+                    file.file_name,
+                    file.video_codec.as_deref().unwrap_or("unknown"),
+                    file.video_height.unwrap_or(0),
+                    file.size_bytes
+                );
+                branch_taken = Some("out".into());
+                current_id = next_node_id(&edges_by_src, nid, "out");
+            }
+            "comment" => {
+                summary = format!("Note: {}", cfg_str(node, "note", "(empty)"));
+                branch_taken = Some("out".into());
+                current_id = next_node_id(&edges_by_src, nid, "out");
+            }
+            "stop_skip" => {
+                summary = format!("Skip: {}", cfg_str(node, "reason", "Skipped by flow"));
+                if final_outcome == "no_terminal_action" {
+                    final_outcome = "skip".to_string();
+                }
+                current_id = None;
+            }
+            "fail_flow" => {
+                summary = format!("Fail: {}", cfg_str(node, "message", "Flow failed"));
+                final_outcome = "fail".to_string();
+                current_id = None;
+            }
+            "check_video_codec"
+            | "check_resolution"
+            | "check_hdr"
+            | "check_container"
+            | "check_audio_codec"
+            | "check_file_size"
+            | "check_bitrate"
+            | "check_path_regex"
+            | "compare_output_size" => {
+                let (port, desc) = evaluate_condition(node, file, &st)?;
+                summary = desc;
+                branch_taken = Some(port.to_string());
+                current_id = next_node_id(&edges_by_src, nid, port);
+            }
+            "ffmpeg_begin" => {
+                ff = FfmpegBuilderState {
+                    container: cfg_str(node, "container", "mkv").to_lowercase(),
+                    hw_accel: parse_hw_pref(cfg_str(node, "hwAccel", "auto")),
+                    ..Default::default()
+                };
+                summary = format!(
+                    "Initialized FFmpeg builder (container={}, hwAccel={:?})",
+                    ff.container, ff.hw_accel
+                );
+                branch_taken = Some("out".into());
+                current_id = next_node_id(&edges_by_src, nid, "out");
+            }
+            "ffmpeg_video" => {
+                ff.codec = cfg_str(node, "codec", "hevc").to_string();
+                ff.quality = cfg_f64(node, "quality", 24.0).clamp(0.0, 51.0) as u8;
+                ff.preset = cfg_str(node, "preset", "medium").to_string();
+                ff.max_height = cfg_f64(node, "maxHeight", 0.0) as i64;
+                summary = format!(
+                    "Video: codec={}, Q={}, preset={}{}",
+                    ff.codec,
+                    ff.quality,
+                    ff.preset,
+                    if ff.max_height > 0 {
+                        format!(", maxHeight={}p", ff.max_height)
+                    } else {
+                        String::new()
+                    }
+                );
+                branch_taken = Some("out".into());
+                current_id = next_node_id(&edges_by_src, nid, "out");
+            }
+            "ffmpeg_audio" => {
+                ff.audio_mode = cfg_str(node, "audioMode", "copy").to_string();
+                summary = format!("Audio mode: {}", ff.audio_mode);
+                branch_taken = Some("out".into());
+                current_id = next_node_id(&edges_by_src, nid, "out");
+            }
+            "ffmpeg_subtitles" => {
+                ff.strip_subtitles = cfg_bool(node, "stripSubtitles", false);
+                summary = if ff.strip_subtitles {
+                    "Subtitles: strip all".into()
+                } else {
+                    "Subtitles: copy".into()
+                };
+                branch_taken = Some("out".into());
+                current_id = next_node_id(&edges_by_src, nid, "out");
+            }
+            "ffmpeg_custom_args" => {
+                let raw = cfg_str(node, "args", "");
+                let tokens: Vec<String> = raw.split_whitespace().map(str::to_string).collect();
+                ff.extra_args.extend(tokens.clone());
+                summary = format!("Appended {} extra arg(s)", tokens.len());
+                branch_taken = Some("out".into());
+                current_id = next_node_id(&edges_by_src, nid, "out");
+            }
+            "ffmpeg_execute" => {
+                let tol = cfg_f64(node, "durationTolerancePct", 5.0);
+                let prof = ff.to_profile(st.video_height, tol);
+                let sim_out = PathBuf::from(cache_dir).join(format!("helm-sim.{}", prof.target_container));
+                match build_transcode_command(&st.path, &sim_out, &prof, caps) {
+                    Ok(built) => {
+                        if built.uses_gpu {
+                            uses_gpu = true;
+                        }
+                        cmd_preview = Some(built.preview.clone());
+                        // Simulate realistic output state for downstream blocks
+                        st.path = sim_out;
+                        st.is_modified = true;
+                        st.extension = prof.target_container.clone();
+                        if prof.target_codec != "copy" {
+                            st.video_codec = Some(prof.target_codec.clone());
+                            st.size_bytes = ((st.size_bytes as f64) * 0.65) as i64;
+                        }
+                        summary = format!(
+                            "Would execute FFmpeg ({}) -> simulated size ~65%",
+                            if built.uses_gpu { "GPU" } else { "CPU" }
+                        );
+                        branch_taken = Some("success".into());
+                        current_id = next_node_id(&edges_by_src, nid, "success");
+                    }
+                    Err(e) => {
+                        summary = format!("Invalid FFmpeg config: {e}");
+                        warnings.push(summary.clone());
+                        branch_taken = Some("error".into());
+                        current_id = next_node_id(&edges_by_src, nid, "error");
+                    }
+                }
+            }
+            "handbrake_encode" => {
+                let prof = build_handbrake_profile(node);
+                let sim_out = PathBuf::from(cache_dir).join(format!("helm-sim.{}", prof.target_container));
+                if caps.handbrake_version.is_none() {
+                    warnings.push("HandBrakeCLI is not installed on this host".to_string());
+                }
+                match build_transcode_command(&st.path, &sim_out, &prof, caps) {
+                    Ok(built) => {
+                        if built.uses_gpu {
+                            uses_gpu = true;
+                        }
+                        cmd_preview = Some(built.preview.clone());
+                        st.path = sim_out;
+                        st.is_modified = true;
+                        st.extension = prof.target_container.clone();
+                        st.video_codec = Some(prof.target_codec.clone());
+                        st.size_bytes = ((st.size_bytes as f64) * 0.65) as i64;
+                        summary = format!(
+                            "Would execute HandBrakeCLI ({})",
+                            if built.uses_gpu { "GPU" } else { "CPU" }
+                        );
+                        branch_taken = Some("success".into());
+                        current_id = next_node_id(&edges_by_src, nid, "success");
+                    }
+                    Err(e) => {
+                        summary = format!("Invalid HandBrakeCLI config: {e}");
+                        warnings.push(summary.clone());
+                        branch_taken = Some("error".into());
+                        current_id = next_node_id(&edges_by_src, nid, "error");
+                    }
+                }
+            }
+            "mkvtoolnix_remux" => {
+                let prof = build_mkv_profile(node);
+                let sim_out = PathBuf::from(cache_dir).join("helm-sim.mkv");
+                if caps.mkvmerge_version.is_none() {
+                    warnings.push("mkvmerge is not installed on this host".to_string());
+                }
+                match build_transcode_command(&st.path, &sim_out, &prof, caps) {
+                    Ok(built) => {
+                        cmd_preview = Some(built.preview.clone());
+                        st.path = sim_out;
+                        st.is_modified = true;
+                        st.extension = "mkv".to_string();
+                        summary = "Would remux into MKV via mkvmerge".to_string();
+                        branch_taken = Some("success".into());
+                        current_id = next_node_id(&edges_by_src, nid, "success");
+                    }
+                    Err(e) => {
+                        summary = format!("Invalid MKVToolNix config: {e}");
+                        branch_taken = Some("error".into());
+                        current_id = next_node_id(&edges_by_src, nid, "error");
+                    }
+                }
+            }
+            "health_check" => {
+                let mode = cfg_str(node, "mode", "quick");
+                summary = format!("Would run '{mode}' health check (assuming healthy in dry-run)");
+                branch_taken = Some("healthy".into());
+                current_id = next_node_id(&edges_by_src, nid, "healthy");
+            }
+            "replace_original" => {
+                if !st.is_modified {
+                    warnings.push("Replace Original reached before any encode/remux block produced a working file".into());
+                }
+                summary = "Would verify source unchanged and atomically commit output".to_string();
+                final_outcome = "replace".to_string();
+                branch_taken = Some("done".into());
+                current_id = next_node_id(&edges_by_src, nid, "done");
+            }
+            "stage_for_approval" => {
+                if !st.is_modified {
+                    warnings.push("Hold in Staging reached before any encode/remux block produced a working file".into());
+                }
+                summary = "Would hold verified output in Staging Queue for approval".to_string();
+                final_outcome = "stage".to_string();
+                branch_taken = Some("done".into());
+                current_id = next_node_id(&edges_by_src, nid, "done");
+            }
+            "http_webhook" => {
+                let url = cfg_str(node, "url", "");
+                let ev = cfg_str(node, "eventName", "helm.flow.completed");
+                summary = if url.trim().is_empty() {
+                    "Webhook skipped (URL empty)".to_string()
+                } else {
+                    format!("Would POST '{ev}' JSON to {url}")
+                };
+                branch_taken = Some("out".into());
+                current_id = next_node_id(&edges_by_src, nid, "out");
+            }
+            other => {
+                summary = format!("Unknown block '{other}'");
+                current_id = None;
+            }
+        }
+
+        visited.push(SimulatedStep {
+            node_id: node.id.clone(),
+            block_type: node.block_type.clone(),
+            label: node.label.clone(),
+            branch_taken,
+            summary,
+            command_preview: cmd_preview,
+        });
+    }
+
+    Ok(FlowSimulationResult {
+        file_id: file.id.clone(),
+        file_name: file.file_name.clone(),
+        visited_steps: visited,
+        final_outcome,
+        uses_gpu,
+        warnings,
+    })
+}
+
+/// Execute a validated FlowGraph on a real media file, streaming progress & logs and cleaning up
+/// intermediate cache files automatically.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_flow(
+    job_id: &str,
+    graph: &FlowGraph,
+    file: &MediaFile,
+    lib: &Library,
+    source_size_bytes: i64,
+    caps: &NodeCapabilities,
+    ptx: mpsc::UnboundedSender<RunProgress>,
+    ltx: mpsc::UnboundedSender<String>,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<FlowExecutionOutcome> {
+    validate_flow_graph(graph).map_err(|e| anyhow!("Invalid flow graph: {e}"))?;
+
+    let node_map: HashMap<&str, &FlowNode> =
+        graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let mut edges_by_src: HashMap<(&str, &str), &str> = HashMap::new();
+    for e in &graph.edges {
+        edges_by_src.insert((e.source.as_str(), e.source_handle.as_str()), e.target.as_str());
+    }
+
+    let entry = graph
+        .nodes
+        .iter()
+        .find(|n| n.block_type == "input_file")
+        .ok_or_else(|| anyhow!("Flow has no input_file node"))?;
+
+    let cache_dir = PathBuf::from(&lib.cache_dir);
+    fs::create_dir_all(&cache_dir).await?;
+
+    let mut st = WorkingState::from_media_file(file, source_size_bytes);
+    let mut ff = FfmpegBuilderState::default();
+    let mut created_cache_files: Vec<PathBuf> = Vec::new();
+    let mut post_webhooks: Vec<PendingWebhook> = Vec::new();
+    let mut pending_commit: Option<&'static str> = None; // "replace" | "stage"
+
+    let mut current_id = Some(entry.id.as_str());
+    let mut steps = 0usize;
+
+    let result: Result<FlowExecutionOutcome> = async {
+        while let Some(nid) = current_id {
+            if *cancel_rx.borrow() {
+                return Err(anyhow!("Job cancelled by user"));
+            }
+            steps += 1;
+            if steps > MAX_FLOW_STEPS {
+                return Err(anyhow!("Flow exceeded maximum step limit ({MAX_FLOW_STEPS})"));
+            }
+
+            let node = node_map[nid];
+            let _ = ltx.send(format!(
+                "[helm:flow] Step {steps}: {} ({})",
+                node.label, node.block_type
+            ));
+
+            match node.block_type.as_str() {
+                "input_file" => {
+                    current_id = next_node_id(&edges_by_src, nid, "out");
+                }
+                "comment" => {
+                    current_id = next_node_id(&edges_by_src, nid, "out");
+                }
+                "stop_skip" => {
+                    let reason = cfg_str(node, "reason", "Skipped by flow").to_string();
+                    let _ = ltx.send(format!("[helm:flow] Stopping cleanly: {reason}"));
+                    return Ok(FlowExecutionOutcome::Skip {
+                        reason,
+                        post_webhooks: std::mem::take(&mut post_webhooks),
+                    });
+                }
+                "fail_flow" => {
+                    let msg = cfg_str(node, "message", "Flow failed").to_string();
+                    return Ok(FlowExecutionOutcome::Fail { message: msg });
+                }
+                "check_video_codec"
+                | "check_resolution"
+                | "check_hdr"
+                | "check_container"
+                | "check_audio_codec"
+                | "check_file_size"
+                | "check_bitrate"
+                | "check_path_regex"
+                | "compare_output_size" => {
+                    let (port, desc) = evaluate_condition(node, file, &st)?;
+                    let _ = ltx.send(format!("[helm:flow]   -> {desc} (branch: {port})"));
+                    current_id = next_node_id(&edges_by_src, nid, port);
+                }
+                "ffmpeg_begin" => {
+                    ff = FfmpegBuilderState {
+                        container: cfg_str(node, "container", "mkv").to_lowercase(),
+                        hw_accel: parse_hw_pref(cfg_str(node, "hwAccel", "auto")),
+                        ..Default::default()
+                    };
+                    current_id = next_node_id(&edges_by_src, nid, "out");
+                }
+                "ffmpeg_video" => {
+                    ff.codec = cfg_str(node, "codec", "hevc").to_string();
+                    ff.quality = cfg_f64(node, "quality", 24.0).clamp(0.0, 51.0) as u8;
+                    ff.preset = cfg_str(node, "preset", "medium").to_string();
+                    ff.max_height = cfg_f64(node, "maxHeight", 0.0) as i64;
+                    current_id = next_node_id(&edges_by_src, nid, "out");
+                }
+                "ffmpeg_audio" => {
+                    ff.audio_mode = cfg_str(node, "audioMode", "copy").to_string();
+                    current_id = next_node_id(&edges_by_src, nid, "out");
+                }
+                "ffmpeg_subtitles" => {
+                    ff.strip_subtitles = cfg_bool(node, "stripSubtitles", false);
+                    current_id = next_node_id(&edges_by_src, nid, "out");
+                }
+                "ffmpeg_custom_args" => {
+                    let raw = cfg_str(node, "args", "");
+                    ff.extra_args
+                        .extend(raw.split_whitespace().map(str::to_string));
+                    current_id = next_node_id(&edges_by_src, nid, "out");
+                }
+                "ffmpeg_execute" => {
+                    let tol = cfg_f64(node, "durationTolerancePct", 5.0);
+                    let prof = ff.to_profile(st.video_height, tol);
+                    let ext = prof.target_container.trim().trim_start_matches('.');
+                    let ext = if ext.is_empty() { "mkv" } else { ext };
+                    let out_path = cache_dir.join(format!("helm-{job_id}-s{steps}-{}.{ext}", Uuid::new_v4().simple()));
+                    created_cache_files.push(out_path.clone());
+
+                    let built = build_transcode_command(&st.path, &out_path, &prof, caps)?;
+                    st.last_command = Some(built.preview.clone());
+                    let run_res = run_transcode(
+                        &built,
+                        MediaEngine::Ffmpeg,
+                        st.duration_secs,
+                        ptx.clone(),
+                        ltx.clone(),
+                        cancel_rx.clone(),
+                    )
+                    .await;
+
+                    match run_res {
+                        Ok(_) => match verify_output_file(&out_path, st.size_bytes, st.duration_secs, &prof).await {
+                            Ok(v) => {
+                                st.apply_verified(out_path, ext, v.size_bytes, v.probe);
+                                current_id = next_node_id(&edges_by_src, nid, "success");
+                            }
+                            Err(err) => {
+                                let _ = ltx.send(format!("[helm:flow] Verification failed: {err}"));
+                                if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                                    current_id = Some(err_next);
+                                } else {
+                                    return Err(err);
+                                }
+                            }
+                        },
+                        Err(err) => {
+                            if err.to_string().contains("cancelled") {
+                                return Err(err);
+                            }
+                            let _ = ltx.send(format!("[helm:flow] FFmpeg failed: {err}"));
+                            if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                                current_id = Some(err_next);
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+                "handbrake_encode" => {
+                    let prof = build_handbrake_profile(node);
+                    let ext = prof.target_container.trim().trim_start_matches('.');
+                    let ext = if ext.is_empty() { "mkv" } else { ext };
+                    let out_path = cache_dir.join(format!("helm-{job_id}-s{steps}-{}.{ext}", Uuid::new_v4().simple()));
+                    created_cache_files.push(out_path.clone());
+
+                    let built = build_transcode_command(&st.path, &out_path, &prof, caps)?;
+                    st.last_command = Some(built.preview.clone());
+                    let run_res = run_transcode(
+                        &built,
+                        MediaEngine::Handbrake,
+                        st.duration_secs,
+                        ptx.clone(),
+                        ltx.clone(),
+                        cancel_rx.clone(),
+                    )
+                    .await;
+
+                    match run_res {
+                        Ok(_) => match verify_output_file(&out_path, st.size_bytes, st.duration_secs, &prof).await {
+                            Ok(v) => {
+                                st.apply_verified(out_path, ext, v.size_bytes, v.probe);
+                                current_id = next_node_id(&edges_by_src, nid, "success");
+                            }
+                            Err(err) => {
+                                let _ = ltx.send(format!("[helm:flow] Verification failed: {err}"));
+                                if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                                    current_id = Some(err_next);
+                                } else {
+                                    return Err(err);
+                                }
+                            }
+                        },
+                        Err(err) => {
+                            if err.to_string().contains("cancelled") {
+                                return Err(err);
+                            }
+                            let _ = ltx.send(format!("[helm:flow] HandBrakeCLI failed: {err}"));
+                            if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                                current_id = Some(err_next);
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+                "mkvtoolnix_remux" => {
+                    let prof = build_mkv_profile(node);
+                    let out_path = cache_dir.join(format!("helm-{job_id}-s{steps}-{}.mkv", Uuid::new_v4().simple()));
+                    created_cache_files.push(out_path.clone());
+
+                    let built = build_transcode_command(&st.path, &out_path, &prof, caps)?;
+                    st.last_command = Some(built.preview.clone());
+                    let run_res = run_transcode(
+                        &built,
+                        MediaEngine::Mkvtoolnix,
+                        st.duration_secs,
+                        ptx.clone(),
+                        ltx.clone(),
+                        cancel_rx.clone(),
+                    )
+                    .await;
+
+                    match run_res {
+                        Ok(_) => match verify_output_file(&out_path, st.size_bytes, st.duration_secs, &prof).await {
+                            Ok(v) => {
+                                st.apply_verified(out_path, "mkv", v.size_bytes, v.probe);
+                                current_id = next_node_id(&edges_by_src, nid, "success");
+                            }
+                            Err(err) => {
+                                let _ = ltx.send(format!("[helm:flow] Verification failed: {err}"));
+                                if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                                    current_id = Some(err_next);
+                                } else {
+                                    return Err(err);
+                                }
+                            }
+                        },
+                        Err(err) => {
+                            if err.to_string().contains("cancelled") {
+                                return Err(err);
+                            }
+                            let _ = ltx.send(format!("[helm:flow] MKVToolNix failed: {err}"));
+                            if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                                current_id = Some(err_next);
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+                "health_check" => {
+                    let mode = HealthCheckMode::from_str_lossy(cfg_str(node, "mode", "quick"));
+                    match run_health_check(
+                        &st.path,
+                        mode,
+                        st.duration_secs,
+                        ptx.clone(),
+                        ltx.clone(),
+                        cancel_rx.clone(),
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            current_id = next_node_id(&edges_by_src, nid, "healthy");
+                        }
+                        Err(err) => {
+                            if err.to_string().contains("cancelled") {
+                                return Err(err);
+                            }
+                            let _ = ltx.send(format!("[helm:flow] Health check failed: {err}"));
+                            if let Some(bad_next) = next_node_id(&edges_by_src, nid, "corrupted") {
+                                current_id = Some(bad_next);
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+                "replace_original" => {
+                    pending_commit = Some("replace");
+                    current_id = next_node_id(&edges_by_src, nid, "done");
+                }
+                "stage_for_approval" => {
+                    pending_commit = Some("stage");
+                    current_id = next_node_id(&edges_by_src, nid, "done");
+                }
+                "http_webhook" => {
+                    let url = cfg_str(node, "url", "").trim().to_string();
+                    let event_name = cfg_str(node, "eventName", "helm.flow.completed").to_string();
+                    if !url.is_empty() {
+                        post_webhooks.push(PendingWebhook { url, event_name });
+                    }
+                    current_id = next_node_id(&edges_by_src, nid, "out");
+                }
+                other => {
+                    return Err(anyhow!("Unsupported block type '{other}'"));
+                }
+            }
+        }
+
+        // Terminal commit decision
+        match pending_commit {
+            Some("replace") => {
+                if !st.is_modified {
+                    return Ok(FlowExecutionOutcome::Skip {
+                        reason: "Flow reached Replace Original without modifying the file".into(),
+                        post_webhooks,
+                    });
+                }
+                let probe = match st.latest_probe {
+                    Some(p) => p,
+                    None => probe_file(&st.path).await?,
+                };
+                Ok(FlowExecutionOutcome::Replace {
+                    cache_file: st.path.clone(),
+                    target_container: st.extension.clone(),
+                    size_bytes: st.size_bytes,
+                    probe,
+                    last_command: st.last_command.clone(),
+                    post_webhooks,
+                })
+            }
+            Some("stage") => {
+                if !st.is_modified {
+                    return Ok(FlowExecutionOutcome::Skip {
+                        reason: "Flow reached Hold in Staging without modifying the file".into(),
+                        post_webhooks,
+                    });
+                }
+                let probe = match st.latest_probe {
+                    Some(p) => p,
+                    None => probe_file(&st.path).await?,
+                };
+                Ok(FlowExecutionOutcome::Stage {
+                    cache_file: st.path.clone(),
+                    target_container: st.extension.clone(),
+                    size_bytes: st.size_bytes,
+                    probe,
+                    last_command: st.last_command.clone(),
+                    post_webhooks,
+                })
+            }
+            _ => Ok(FlowExecutionOutcome::Skip {
+                reason: "Flow finished without a Replace or Stage action".into(),
+                post_webhooks,
+            }),
+        }
+    }
+    .await;
+
+    // Clean up ALL intermediate cache files, keeping only the winning final cache_file (if any)
+    let keep_path: Option<&Path> = match &result {
+        Ok(FlowExecutionOutcome::Replace { cache_file, .. })
+        | Ok(FlowExecutionOutcome::Stage { cache_file, .. }) => Some(cache_file.as_path()),
+        _ => None,
+    };
+    for p in created_cache_files {
+        if keep_path.is_some_and(|kp| kp == p.as_path()) {
+            continue;
+        }
+        let _ = fs::remove_file(&p).await;
+    }
+
+    result
+}
+
+/// Dispatch post-commit/post-stage webhooks safely with strict http(s) scheme check and timeout.
+pub async fn send_webhook(
+    url: &str,
+    event_name: &str,
+    payload: serde_json::Value,
+) -> Result<()> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return Err(anyhow!("Webhook URL must start with http:// or https://"));
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()?;
+    let resp = client
+        .post(trimmed)
+        .json(&json!({
+            "event": event_name,
+            "source": "helm",
+            "data": payload,
+        }))
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        return Err(anyhow!("Webhook returned HTTP {}", resp.status()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::{flow_uses_gpu, validate_flow_graph};
+    use crate::templates::default_flow_templates;
+    use helm_core::{default_container_filter, default_schedule, FileStatus, HealthStatus};
+    use tempfile::TempDir;
+    use tokio::process::Command;
+
+    fn sample_file(codec: &str, abs_path: &str) -> MediaFile {
+        MediaFile {
+            id: "f1".into(),
+            library_id: "l1".into(),
+            abs_path: abs_path.into(),
+            relative_path: "Movies/Sample.mp4".into(),
+            file_name: "Sample.mp4".into(),
+            extension: "mp4".into(),
+            size_bytes: 100_000_000,
+            original_size_bytes: 100_000_000,
+            mtime_ms: 1000,
+            status: FileStatus::Queued,
+            health_status: HealthStatus::Queued,
+            container: Some("mp4".into()),
+            video_codec: Some(codec.into()),
+            video_width: Some(1920),
+            video_height: Some(1080),
+            video_bit_depth: Some(8),
+            hdr_format: None,
+            audio_codecs: vec!["aac".into()],
+            subtitle_codecs: vec![],
+            duration_secs: Some(120.0),
+            bitrate_bps: Some(6_000_000),
+            probe_json: None,
+            staged_cache_path: None,
+            staged_size_bytes: None,
+            staged_source_size_bytes: None,
+            staged_source_mtime_ms: None,
+            output_path: None,
+            last_error: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn all_default_templates_are_valid_dags() {
+        for tpl in default_flow_templates() {
+            validate_flow_graph(&tpl.graph)
+                .unwrap_or_else(|e| panic!("Template '{}' failed validation: {e}", tpl.name));
+        }
+    }
+
+    #[test]
+    fn validator_rejects_cycles() {
+        let mut tpl = default_flow_templates().remove(0);
+        // Add cycle edge from n5 back to n4
+        tpl.graph.edges.push(helm_core::FlowEdge {
+            id: "cycle".into(),
+            source: "n5".into(),
+            source_handle: "out".into(),
+            target: "n4".into(),
+            target_handle: "in".into(),
+        });
+        assert!(validate_flow_graph(&tpl.graph).is_err());
+    }
+
+    #[test]
+    fn dry_run_simulator_branches_and_predicts_gpu() {
+        let tpl = default_flow_templates().remove(0); // HEVC GPU / Auto Transcode (Staged)
+        let caps = NodeCapabilities {
+            hw_encoders: vec!["hevc_nvenc".into()],
+            ..Default::default()
+        };
+        assert!(flow_uses_gpu(&tpl.graph, &caps));
+
+        // H.264 file takes transcode -> stage path using hevc_nvenc
+        let sim_h264 = simulate_flow(&tpl.graph, &sample_file("h264", "/media/Sample.mp4"), "/cache", &caps).unwrap();
+        assert_eq!(sim_h264.final_outcome, "stage");
+        assert!(sim_h264.uses_gpu);
+        assert!(sim_h264
+            .visited_steps
+            .iter()
+            .any(|s| s.command_preview.as_deref().unwrap_or("").contains("hevc_nvenc")));
+
+        // HEVC file skips immediately
+        let sim_hevc = simulate_flow(&tpl.graph, &sample_file("hevc", "/media/Sample.mp4"), "/cache", &caps).unwrap();
+        assert_eq!(sim_hevc.final_outcome, "skip");
+        assert!(!sim_hevc.uses_gpu);
+    }
+
+    #[tokio::test]
+    async fn live_flow_execution_transcodes_synthetic_clip_to_staged_hevc() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("sample.mp4");
+        let cache = tmp.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+
+        let gen = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=duration=2:size=320x240:rate=24",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-b:v",
+                "1800k",
+            ])
+            .arg(&src)
+            .output()
+            .await
+            .unwrap();
+        assert!(gen.status.success());
+
+        let probe = probe_file(&src).await.unwrap();
+        let orig_size = std::fs::metadata(&src).unwrap().len() as i64;
+        let mut mf = sample_file("h264", &src.to_string_lossy());
+        mf.size_bytes = orig_size;
+        mf.original_size_bytes = orig_size;
+        mf.duration_secs = probe.duration_secs;
+        mf.video_width = probe.video_width;
+        mf.video_height = probe.video_height;
+
+        let lib = Library {
+            id: "l1".into(),
+            name: "Test".into(),
+            source_paths: vec![tmp.path().to_string_lossy().to_string()],
+            cache_dir: cache.to_string_lossy().to_string(),
+            output_dir: None,
+            container_filter: default_container_filter(),
+            exclude_patterns: vec![],
+            folder_watch: false,
+            scan_interval_secs: 3600,
+            paused: false,
+            staging_mode: true,
+            schedule: default_schedule(),
+            health_check_mode: HealthCheckMode::Off,
+            transcode_profile: TranscodeProfile::default(),
+            flow_id: Some("flow1".into()),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        let mut tpl = default_flow_templates().remove(0);
+        // Set preset ultrafast + CPU so test runs identically on any machine
+        for n in &mut tpl.graph.nodes {
+            if n.block_type == "ffmpeg_begin" {
+                n.config.insert("hwAccel".into(), json!("cpu"));
+            }
+            if n.block_type == "ffmpeg_video" {
+                n.config.insert("preset".into(), json!("ultrafast"));
+                n.config.insert("quality".into(), json!(30));
+            }
+        }
+
+        let (ptx, _prx) = mpsc::unbounded_channel();
+        let (ltx, _lrx) = mpsc::unbounded_channel();
+        let (_ctx, crx) = watch::channel(false);
+
+        let outcome = execute_flow(
+            "test-job",
+            &tpl.graph,
+            &mf,
+            &lib,
+            orig_size,
+            &NodeCapabilities::default(),
+            ptx,
+            ltx,
+            crx,
+        )
+        .await
+        .unwrap();
+
+        match outcome {
+            FlowExecutionOutcome::Stage {
+                cache_file,
+                size_bytes,
+                probe,
+                ..
+            } => {
+                assert!(cache_file.exists());
+                assert!(size_bytes < orig_size);
+                assert_eq!(probe.video_codec.as_deref(), Some("hevc"));
+            }
+            other => panic!("Expected Stage outcome, got {other:?}"),
+        }
+    }
+}
