@@ -1,0 +1,30 @@
+services:
+  helm:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: helm
+    restart: unless-stopped
+    ports:
+      - "8484:8484"
+    environment:
+      HELM_HOST: 0.0.0.0
+      HELM_PORT: 8484
+      HELM_DATA_DIR: /data
+      RUST_LOG: info
+    volumes:
+      - ./data:/data
+      # Mount your media libraries & transcode cache:
+      # - /path/to/media:/media
+      # - /path/to/cache:/cache
+    # Uncomment for Linux VAAPI / Intel QSV:
+    # devices:
+    #   - /dev/dri:/dev/dri
+    # Uncomment for NVIDIA NVENC (requires nvidia-container-toolkit):
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu, video]

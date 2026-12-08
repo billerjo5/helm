@@ -1,0 +1,145 @@
+import { useEffect, useState } from 'react';
+import { Folder, ArrowUp, X, Check, Loader2 } from 'lucide-react';
+import { helmApi } from '../api/helm';
+import type { DirectoryListing } from '../types/helm';
+import { Button, Input } from './ui';
+
+export function DirectoryPickerModal({
+  open,
+  initialPath,
+  title = 'Select Server Directory',
+  onClose,
+  onSelect,
+}: {
+  open: boolean;
+  initialPath?: string;
+  title?: string;
+  onClose: () => void;
+  onSelect: (path: string) => void;
+}) {
+  const [currentPath, setCurrentPath] = useState(initialPath || '/');
+  const [manualPath, setManualPath] = useState(initialPath || '/');
+  const [listing, setListing] = useState<DirectoryListing | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadDir = async (p: string) => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await helmApi.listDir(p);
+      setListing(res);
+      setCurrentPath(res.path);
+      setManualPath(res.path);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to list directory');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (open) {
+      loadDir(initialPath || '/');
+    }
+  }, [open, initialPath]);
+
+  if (!open) return null;
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
+      <div className="w-full max-w-xl rounded-xl border border-slate-700/80 bg-[#0d1119] shadow-2xl overflow-hidden flex flex-col max-h-[80vh]">
+        <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
+          <div className="flex items-center gap-2">
+            <Folder className="h-4 w-4 text-cyan-400" />
+            <h3 className="text-sm font-semibold text-slate-100">{title}</h3>
+          </div>
+          <button
+            onClick={onClose}
+            className="text-slate-400 hover:text-slate-200 cursor-pointer"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="border-b border-slate-800/80 p-3 flex items-center gap-2 bg-[#090c12]">
+          <Button
+            variant="secondary"
+            size="xs"
+            disabled={!listing?.parent || loading}
+            onClick={() => listing?.parent && loadDir(listing.parent)}
+          >
+            <ArrowUp className="h-3.5 w-3.5" />
+            Up
+          </Button>
+          <form
+            className="flex-1 flex gap-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              loadDir(manualPath);
+            }}
+          >
+            <Input
+              value={manualPath}
+              onChange={(e) => setManualPath(e.target.value)}
+              className="font-mono"
+              placeholder="/path/to/media"
+            />
+            <Button type="submit" variant="secondary" size="xs">
+              Go
+            </Button>
+          </form>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-2 space-y-0.5 min-h-[260px]">
+          {loading ? (
+            <div className="flex items-center justify-center py-12 text-xs text-slate-400 gap-2">
+              <Loader2 className="h-4 w-4 animate-spin text-cyan-400" />
+              Reading directory…
+            </div>
+          ) : error ? (
+            <div className="p-4 text-xs text-rose-300 bg-rose-500/10 border border-rose-500/30 rounded-lg">
+              {error}
+            </div>
+          ) : listing && listing.entries.length > 0 ? (
+            listing.entries.map((entry) => (
+              <button
+                key={entry.path}
+                onClick={() => loadDir(entry.path)}
+                className="w-full flex items-center gap-2.5 rounded-lg px-3 py-1.5 text-left text-xs text-slate-200 hover:bg-slate-800/80 transition-colors cursor-pointer"
+              >
+                <Folder className="h-3.5 w-3.5 text-cyan-400/80 shrink-0" />
+                <span className="truncate font-mono">{entry.name}</span>
+              </button>
+            ))
+          ) : (
+            <div className="py-10 text-center text-xs text-slate-500">
+              No subdirectories here.
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center justify-between border-t border-slate-800 px-4 py-3 bg-[#090c12]">
+          <span className="text-[11px] font-mono text-slate-400 truncate max-w-[65%]">
+            {currentPath}
+          </span>
+          <div className="flex items-center gap-2">
+            <Button variant="ghost" onClick={onClose}>
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              onClick={() => {
+                onSelect(currentPath);
+                onClose();
+              }}
+            >
+              <Check className="h-3.5 w-3.5" />
+              Use Folder
+            </Button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,17 @@
+[package]
+name = "helm-worker"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+helm-core.workspace = true
+helm-db.workspace = true
+helm-media.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sysinfo.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

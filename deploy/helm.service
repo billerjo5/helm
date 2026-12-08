@@ -1,0 +1,19 @@
+[Unit]
+Description=Helm — Media Transcoding & Operations Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Projects/helm
+Environment=HELM_HOST=0.0.0.0
+Environment=HELM_PORT=8484
+Environment=HELM_DATA_DIR=%h/Projects/helm/data
+Environment=HELM_WEB_DIR=%h/Projects/helm/web/dist
+Environment=RUST_LOG=info
+ExecStart=%h/Projects/helm/target/release/helm server
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
