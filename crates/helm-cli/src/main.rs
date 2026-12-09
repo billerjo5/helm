@@ -2,8 +2,10 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use helm_core::StorageMode;
 use helm_media::detect_capabilities;
 use helm_server::{run_server, ServerConfig};
+use helm_worker::agent::{run_remote_node, RemoteNodeConfig};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -35,12 +37,26 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Start a standalone remote worker node (Phase 3)
+    /// Start a standalone remote worker node (Linux or Windows)
     Node {
+        /// Base URL of the Helm server (e.g. http://192.168.1.50:8484)
         #[arg(long, env = "HELM_SERVER_URL")]
         server: String,
+        /// Enrollment token (first join) or persistent node token (optional if already enrolled in --data-dir)
         #[arg(long, env = "HELM_NODE_TOKEN")]
         token: Option<String>,
+        /// Friendly display name for this worker node (defaults to system hostname)
+        #[arg(long, env = "HELM_NODE_NAME")]
+        name: Option<String>,
+        /// Storage mode: "relay" (zero-mount HTTP streaming) or "direct" (mapped SMB/NFS paths)
+        #[arg(long, env = "HELM_STORAGE_MODE", default_value = "relay")]
+        storage_mode: String,
+        /// Directory for persisted node credentials
+        #[arg(long, env = "HELM_NODE_DATA_DIR", default_value = "./helm-node-data")]
+        data_dir: PathBuf,
+        /// Local scratch cache directory for HTTP Relay downloads and encodes
+        #[arg(long, env = "HELM_NODE_CACHE_DIR")]
+        cache_dir: Option<PathBuf>,
     },
 }
 
@@ -120,11 +136,26 @@ async fn main() -> Result<()> {
                 );
             }
         }
-        Commands::Node { server, token: _ } => {
-            eprintln!(
-                "Standalone remote `helm node` agent (connecting to {server}) is scheduled for Phase 3. Use `helm server` for the embedded local worker right now."
-            );
-            std::process::exit(1);
+        Commands::Node {
+            server,
+            token,
+            name,
+            storage_mode,
+            data_dir,
+            cache_dir,
+        } => {
+            let mode = StorageMode::from_str_lossy(&storage_mode.to_lowercase());
+            let resolved_cache = cache_dir.unwrap_or_else(|| data_dir.join("cache"));
+            run_remote_node(RemoteNodeConfig {
+                server_url: server,
+                token,
+                name,
+                storage_mode: mode,
+                data_dir,
+                cache_dir: resolved_cache,
+                version: env!("CARGO_PKG_VERSION").to_string(),
+            })
+            .await?;
         }
     }
 

@@ -2,9 +2,11 @@ import type {
   AnalyticsSummary,
   AutomationRecord,
   BlockDefinition,
+  CreateEnrollmentTokenResponse,
   CreateLibraryRequest,
   DashboardSummary,
   DirectoryListing,
+  EnrollmentTokenRecord,
   FlowGraph,
   FlowRecord,
   FlowSimulationResult,
@@ -14,8 +16,10 @@ import type {
   NodeCapabilities,
   NodeRecord,
   PagedResult,
+  PathMapping,
   ScanResult,
   StorageMode,
+  TestPathMappingsResponse,
   WorkerLimits,
 } from '../types/helm';
 
@@ -125,13 +129,15 @@ export const helmApi = {
       method: 'POST',
     }),
 
-  // Nodes
+  // Nodes & Enrollment Tokens
   listNodes: () => apiFetch<NodeRecord[]>('/api/v1/nodes'),
   updateNode: (
     id: string,
     body: {
       name?: string;
       workerLimits?: WorkerLimits;
+      pathMappings?: PathMapping[];
+      allowedLibraryIds?: string[];
       storageMode?: StorageMode;
       paused?: boolean;
       priority?: number;
@@ -141,9 +147,35 @@ export const helmApi = {
       method: 'PATCH',
       body: JSON.stringify(body),
     }),
+  deleteNode: (id: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/v1/nodes/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
   redetectNode: (id: string) =>
     apiFetch<NodeCapabilities>(`/api/v1/nodes/${encodeURIComponent(id)}/redetect`, {
       method: 'POST',
+    }),
+  testNodeMappings: (id: string, serverPaths: string[] = []) =>
+    apiFetch<TestPathMappingsResponse>(
+      `/api/v1/nodes/${encodeURIComponent(id)}/test-mappings`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ serverPaths }),
+      },
+    ),
+  listEnrollmentTokens: () => apiFetch<EnrollmentTokenRecord[]>('/api/v1/nodes/tokens'),
+  createEnrollmentToken: (body: { label: string; maxUses?: number | null; expiresInHours?: number | null }) =>
+    apiFetch<CreateEnrollmentTokenResponse>('/api/v1/nodes/tokens', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  revokeEnrollmentToken: (id: string) =>
+    apiFetch<{ revoked: boolean }>(`/api/v1/nodes/tokens/${encodeURIComponent(id)}/revoke`, {
+      method: 'POST',
+    }),
+  deleteEnrollmentToken: (id: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/v1/nodes/tokens/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
     }),
 
   // System

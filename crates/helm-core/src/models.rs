@@ -504,18 +504,21 @@ pub struct NodeRecord {
     pub capabilities: NodeCapabilities,
     pub worker_limits: WorkerLimits,
     pub path_mappings: Vec<PathMapping>,
+    #[serde(default)]
+    pub allowed_library_ids: Vec<String>,
     pub paused: bool,
     pub priority: i32,
     pub last_seen_at: String,
     pub metrics: NodeMetrics,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateNodeRequest {
     pub name: Option<String>,
     pub worker_limits: Option<WorkerLimits>,
     pub path_mappings: Option<Vec<PathMapping>>,
+    pub allowed_library_ids: Option<Vec<String>>,
     pub storage_mode: Option<StorageMode>,
     pub paused: Option<bool>,
     pub priority: Option<i32>,

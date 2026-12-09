@@ -1,4 +1,5 @@
 pub mod automations;
+pub mod nodes_ws;
 pub mod scanner;
 
 use std::convert::Infallible;
@@ -8,11 +9,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{header, StatusCode, Uri};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
 use futures_util::stream::Stream;
@@ -184,8 +185,30 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/automations/{id}/run", post(run_automation_now))
         .route("/nodes", get(list_nodes))
-        .route("/nodes/{id}", patch(update_node))
+        .route("/nodes/ws", get(nodes_ws::node_ws_upgrade))
+        .route(
+            "/nodes/tokens",
+            get(list_enrollment_tokens).post(create_enrollment_token),
+        )
+        .route(
+            "/nodes/tokens/{id}",
+            delete(delete_enrollment_token),
+        )
+        .route(
+            "/nodes/tokens/{id}/revoke",
+            post(revoke_enrollment_token),
+        )
+        .route("/nodes/{id}", patch(update_node).delete(delete_node))
         .route("/nodes/{id}/redetect", post(redetect_node))
+        .route("/nodes/{id}/test-mappings", post(test_node_mappings))
+        .route(
+            "/relay/jobs/{job_id}/source",
+            get(nodes_ws::relay_download_source),
+        )
+        .route(
+            "/relay/jobs/{job_id}/output",
+            put(nodes_ws::relay_upload_output).layer(DefaultBodyLimit::disable()),
+        )
         .route("/system/capabilities", get(get_capabilities))
         .route("/system/settings", get(get_settings).put(put_settings))
         .route("/system/backup", post(create_backup))
@@ -981,7 +1004,7 @@ async fn run_automation_now(
     Ok(Json(json!({ "ok": true, "message": message })))
 }
 
-// Nodes
+// Nodes & Enrollment Tokens
 async fn list_nodes(State(state): State<AppState>) -> ApiResult<Vec<NodeRecord>> {
     Ok(Json(state.db.list_nodes().await?))
 }
@@ -996,16 +1019,90 @@ async fn update_node(
         .update_node(&id, req)
         .await?
         .ok_or_else(|| ApiError::not_found("Node not found"))?;
+    state.workers.push_node_config_update(&node).await;
     state.workers.notify_work();
     Ok(Json(node))
 }
 
+async fn delete_node(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<serde_json::Value> {
+    if id == helm_worker::EMBEDDED_NODE_ID {
+        return Err(ApiError::bad_request(
+            "Cannot delete the embedded local node",
+        ));
+    }
+    if state.workers.is_remote_node_connected(&id).await {
+        return Err(ApiError::conflict(
+            "Cannot remove a node while it is online; stop the remote agent first",
+        ));
+    }
+    let deleted = state.db.delete_node(&id).await?;
+    if !deleted {
+        return Err(ApiError::not_found("Node not found"));
+    }
+    Ok(Json(json!({ "deleted": true })))
+}
+
 async fn redetect_node(
     State(state): State<AppState>,
-    AxumPath(_id): AxumPath<String>,
+    AxumPath(id): AxumPath<String>,
 ) -> ApiResult<NodeCapabilities> {
-    let caps = state.workers.redetect_capabilities().await?;
+    let caps = state
+        .workers
+        .redetect_node_capabilities(&id)
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
     Ok(Json(caps))
+}
+
+async fn test_node_mappings(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<TestPathMappingsRequest>,
+) -> ApiResult<TestPathMappingsResponse> {
+    let res = state
+        .workers
+        .test_node_path_mappings(&id, req.server_paths)
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    Ok(Json(res))
+}
+
+async fn list_enrollment_tokens(
+    State(state): State<AppState>,
+) -> ApiResult<Vec<EnrollmentTokenRecord>> {
+    Ok(Json(state.db.list_enrollment_tokens().await?))
+}
+
+async fn create_enrollment_token(
+    State(state): State<AppState>,
+    Json(req): Json<CreateEnrollmentTokenRequest>,
+) -> ApiResult<CreateEnrollmentTokenResponse> {
+    Ok(Json(state.db.create_enrollment_token(req).await?))
+}
+
+async fn revoke_enrollment_token(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<serde_json::Value> {
+    let ok = state.db.revoke_enrollment_token(&id).await?;
+    if !ok {
+        return Err(ApiError::not_found("Enrollment token not found"));
+    }
+    Ok(Json(json!({ "revoked": true })))
+}
+
+async fn delete_enrollment_token(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<serde_json::Value> {
+    let ok = state.db.delete_enrollment_token(&id).await?;
+    if !ok {
+        return Err(ApiError::not_found("Enrollment token not found"));
+    }
+    Ok(Json(json!({ "deleted": true })))
 }
 
 // System
@@ -1233,5 +1330,330 @@ mod tests {
             WebAssetResolution::SpaFallback(p) => assert!(p.ends_with("index.html")),
             other => panic!("expected SpaFallback, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn end_to_end_remote_relay_node_enrolls_transcodes_and_stages() {
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("server-data");
+        let media_dir = tmp.path().join("media");
+        let cache_dir = tmp.path().join("server-cache");
+        let node_data = tmp.path().join("node-data");
+        let node_cache = tmp.path().join("node-cache");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        // Generate a tiny 2s synthetic H.264 clip
+        let src_file = media_dir.join("remote_sample.mp4");
+        let gen = tokio::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=duration=2:size=320x240:rate=24",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-b:v",
+                "1800k",
+            ])
+            .arg(&src_file)
+            .output()
+            .await
+            .unwrap();
+        assert!(gen.status.success());
+
+        let db = Database::connect(&data_dir.join("helm.db")).await.unwrap();
+        let (events_tx, _) = broadcast::channel::<LiveEvent>(256);
+        let workers = WorkerManager::new(
+            db.clone(),
+            events_tx.clone(),
+            data_dir.clone(),
+            "0.1.0-test".into(),
+        )
+        .await
+        .unwrap();
+
+        // Pause the embedded worker so ONLY the remote Relay node can process the file
+        db.update_node(
+            helm_worker::EMBEDDED_NODE_ID,
+            UpdateNodeRequest {
+                paused: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // Create library with CPU ultrafast HEVC profile and staging enabled
+        let mut profile = TranscodeProfile::default();
+        profile.hw_accel = HwAccelPreference::Cpu;
+        profile.preset = "ultrafast".into();
+        profile.quality = 30;
+        profile.reject_if_larger = false;
+
+        let lib = db
+            .create_library(CreateLibraryRequest {
+                name: "Remote Test Lib".into(),
+                source_paths: vec![media_dir.to_string_lossy().to_string()],
+                cache_dir: cache_dir.to_string_lossy().to_string(),
+                output_dir: None,
+                container_filter: default_container_filter(),
+                exclude_patterns: vec![],
+                folder_watch: false,
+                scan_interval_secs: 0,
+                paused: false,
+                staging_mode: true,
+                schedule: default_schedule(),
+                health_check_mode: HealthCheckMode::Off,
+                transcode_profile: profile,
+                flow_id: None,
+            })
+            .await
+            .unwrap();
+
+        let scan_res = scan_library(&db, &events_tx, &lib, false).await.unwrap();
+        assert_eq!(scan_res.added, 1);
+
+        let token_resp = db
+            .create_enrollment_token(CreateEnrollmentTokenRequest {
+                label: "Test Relay Worker".into(),
+                max_uses: Some(1),
+                expires_in_hours: Some(1),
+            })
+            .await
+            .unwrap();
+
+        workers.start_background_loops();
+        let watchers = FolderWatchManager::new(db.clone(), events_tx.clone(), Arc::new(|| {}));
+        let state = AppState {
+            db: db.clone(),
+            workers: workers.clone(),
+            watchers,
+            events: events_tx,
+            data_dir: data_dir.clone(),
+            web_dir: None,
+            started_at: Instant::now(),
+            version: "0.1.0-test".into(),
+        };
+
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let server_url = format!("http://{addr}");
+
+        // Verify unauthorized relay request is rejected with 401
+        let http = reqwest::Client::new();
+        let unauth = http
+            .get(format!("{server_url}/api/v1/relay/jobs/fake-job/source"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Spawn the real standalone remote node agent in HTTP Relay mode
+        let agent_handle = tokio::spawn(helm_worker::agent::run_remote_node(
+            helm_worker::agent::RemoteNodeConfig {
+                server_url: server_url.clone(),
+                token: Some(token_resp.token.clone()),
+                name: Some("E2E-Relay-Node".into()),
+                storage_mode: StorageMode::Relay,
+                data_dir: node_data.clone(),
+                cache_dir: node_cache.clone(),
+                version: "0.1.0-test".into(),
+            },
+        ));
+
+        // Poll until the remote node enrolls, pulls via HTTP Relay, transcodes, uploads, and stages!
+        let mut staged_file: Option<MediaFile> = None;
+        for _ in 0..80 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let page = db
+                .list_files(FileQuery {
+                    library_id: Some(lib.id.clone()),
+                    status: None,
+                    health_status: None,
+                    search: None,
+                    limit: 10,
+                    offset: 0,
+                })
+                .await
+                .unwrap();
+            if let Some(f) = page.items.into_iter().next() {
+                if f.status == FileStatus::Staged {
+                    staged_file = Some(f);
+                    break;
+                }
+                if f.status == FileStatus::Error {
+                    panic!("Remote relay transcode failed: {:?}", f.last_error);
+                }
+            }
+        }
+
+        let staged = staged_file.expect("Remote relay node did not finish staging within timeout");
+        assert!(staged.staged_cache_path.is_some());
+        assert!(Path::new(staged.staged_cache_path.as_deref().unwrap()).exists());
+
+        // Verify persistent node credentials were saved and node is online
+        assert!(node_data.join("node-credentials.json").exists());
+        let nodes = db.list_nodes().await.unwrap();
+        let remote = nodes
+            .iter()
+            .find(|n| !n.is_embedded && n.name == "E2E-Relay-Node")
+            .expect("Remote node should be registered");
+        assert_eq!(remote.status, "online");
+
+        // Verify jobs table records the remote node ID
+        let jobs = db.list_jobs(10, None, Some(&staged.id)).await.unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].node_id, remote.id);
+        assert_eq!(jobs[0].status, JobStatus::Staged);
+
+        // Verify live path-mapping test endpoint responds cleanly
+        let map_res = workers
+            .test_node_path_mappings(&remote.id, vec![])
+            .await
+            .unwrap();
+        assert_eq!(map_res.storage_mode, StorageMode::Relay);
+        assert!(!map_res.checks.is_empty());
+
+        agent_handle.abort();
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn remote_node_disconnect_requeues_in_flight_job() {
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let media_dir = tmp.path().join("media");
+        let cache_dir = tmp.path().join("cache");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let src = media_dir.join("clip.mp4");
+        std::fs::write(&src, b"dummy video bytes for disconnect test").unwrap();
+
+        let db = Database::connect(&data_dir.join("helm.db")).await.unwrap();
+        let (events_tx, _) = broadcast::channel::<LiveEvent>(64);
+        let workers = WorkerManager::new(
+            db.clone(),
+            events_tx.clone(),
+            data_dir,
+            "0.1.0-test".into(),
+        )
+        .await
+        .unwrap();
+
+        // Pause embedded worker so our simulated remote node gets the job
+        db.update_node(
+            helm_worker::EMBEDDED_NODE_ID,
+            UpdateNodeRequest {
+                paused: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let lib = db
+            .create_library(CreateLibraryRequest {
+                name: "Disconnect Test".into(),
+                source_paths: vec![media_dir.to_string_lossy().to_string()],
+                cache_dir: cache_dir.to_string_lossy().to_string(),
+                output_dir: None,
+                container_filter: default_container_filter(),
+                exclude_patterns: vec![],
+                folder_watch: false,
+                scan_interval_secs: 0,
+                paused: false,
+                staging_mode: true,
+                schedule: default_schedule(),
+                health_check_mode: HealthCheckMode::Off,
+                transcode_profile: TranscodeProfile::default(),
+                flow_id: None,
+            })
+            .await
+            .unwrap();
+
+        let (file, _) = db
+            .upsert_scanned_file(helm_db::UpsertScannedFile {
+                library_id: lib.id.clone(),
+                abs_path: src.to_string_lossy().to_string(),
+                relative_path: "clip.mp4".into(),
+                file_name: "clip.mp4".into(),
+                extension: "mp4".into(),
+                size_bytes: 37,
+                mtime_ms: 1000,
+                initial_status: FileStatus::Queued,
+                initial_health_status: HealthStatus::Unscanned,
+                container: Some("mp4".into()),
+                video_codec: Some("h264".into()),
+                video_width: Some(1280),
+                video_height: Some(720),
+                video_bit_depth: Some(8),
+                hdr_format: None,
+                audio_codecs: vec!["aac".into()],
+                subtitle_codecs: vec![],
+                duration_secs: Some(10.0),
+                bitrate_bps: Some(1000),
+                probe_json: None,
+            })
+            .await
+            .unwrap();
+
+        let tok = db
+            .create_enrollment_token(CreateEnrollmentTokenRequest {
+                label: "DropNode".into(),
+                max_uses: Some(1),
+                expires_in_hours: Some(1),
+            })
+            .await
+            .unwrap();
+
+        let (node, _, mut rx, session_id) = workers
+            .authenticate_and_register_remote_node(
+                None,
+                "Dropping-Worker".into(),
+                tok.token,
+                "linux".into(),
+                "x86_64".into(),
+                "0.1.0".into(),
+                StorageMode::Relay,
+                NodeCapabilities::default(),
+            )
+            .await
+            .unwrap();
+
+        workers.start_background_loops();
+
+        // Wait for AssignJob message on the remote node's channel
+        let assigned = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for AssignJob")
+            .expect("channel closed");
+        assert!(matches!(assigned, ServerToNodeMsg::AssignJob { .. }));
+
+        let mid = db.get_file(&file.id).await.unwrap().unwrap();
+        assert_eq!(mid.status, FileStatus::Processing);
+
+        // Simulate abrupt node disconnect -> job should be reaped and file requeued
+        workers.unregister_remote_node(&node.id, session_id).await;
+
+        let after_file = db.get_file(&file.id).await.unwrap().unwrap();
+        assert_eq!(after_file.status, FileStatus::Queued);
+        let after_node = db.get_node(&node.id).await.unwrap().unwrap();
+        assert_eq!(after_node.status, "offline");
+        let jobs = db.list_jobs(10, None, Some(&file.id)).await.unwrap();
+        assert_eq!(jobs[0].status, JobStatus::Failed);
     }
 }
