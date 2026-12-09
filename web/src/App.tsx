@@ -56,7 +56,7 @@ const NAV_ITEMS: {
   { key: 'dashboard', label: 'Dashboard', icon: Activity },
   { key: 'files', label: 'Queues & Files', icon: FileVideo },
   { key: 'libraries', label: 'Libraries', icon: Layers },
-  { key: 'flows', label: 'Flow Studio', icon: GitBranch },
+  { key: 'flows', label: 'Flows', icon: GitBranch },
   { key: 'automations', label: 'Automations', icon: Zap },
   { key: 'nodes', label: 'Worker Nodes', icon: Server },
   { key: 'plugins', label: 'Plugins', icon: Puzzle },

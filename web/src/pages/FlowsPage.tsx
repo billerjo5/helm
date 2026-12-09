@@ -14,11 +14,14 @@ import {
   type Node,
 } from '@xyflow/react';
 import {
+  ArrowLeft,
   Copy,
   Download,
   FlaskConical,
   GitBranch,
+  Layers,
   LayoutGrid,
+  Pencil,
   Play,
   Plus,
   Save,
@@ -33,15 +36,59 @@ import type {
   FlowGraph,
   FlowRecord,
   FlowSimulationResult,
+  Library,
 } from '../types/helm';
 import { HelmFlowNode, type HelmCanvasNodeData } from '../components/HelmFlowNode';
-import { Badge, Button, EmptyState, Input, Select, Switch, Textarea } from '../components/ui';
+import {
+  Badge,
+  Button,
+  EmptyState,
+  Input,
+  Panel,
+  PanelHeader,
+  Select,
+  Switch,
+  Textarea,
+} from '../components/ui';
 import { useToast } from '../components/Toast';
-import { generateId } from '../lib/format';
+import { formatRelativeTime, generateId } from '../lib/format';
 
 const EMPTY_BLOCKS: BlockDefinition[] = [];
 const EMPTY_FLOWS: FlowRecord[] = [];
+const EMPTY_LIBRARIES: Library[] = [];
 const NODE_TYPES = { helmNode: HelmFlowNode };
+
+function summarizeFlowHighlights(
+  flow: FlowRecord,
+): { label: string; variant: 'cyan' | 'emerald' | 'amber' | 'violet' | 'neutral' }[] {
+  const types = new Set(flow.graph.nodes.map((n) => n.blockType));
+  const tags: { label: string; variant: 'cyan' | 'emerald' | 'amber' | 'violet' | 'neutral' }[] = [];
+  if (types.has('ffmpeg_execute') || types.has('ffmpeg_begin')) {
+    tags.push({ label: 'FFmpeg', variant: 'violet' });
+  }
+  if (types.has('handbrake_encode')) {
+    tags.push({ label: 'HandBrake', variant: 'cyan' });
+  }
+  if (types.has('mkvtoolnix_remux')) {
+    tags.push({ label: 'MKVToolNix', variant: 'cyan' });
+  }
+  if (types.has('health_check')) {
+    tags.push({ label: 'Health Check', variant: 'emerald' });
+  }
+  if (types.has('external_plugin')) {
+    tags.push({ label: 'Plugin', variant: 'violet' });
+  }
+  if (types.has('stage_for_approval')) {
+    tags.push({ label: 'Staging', variant: 'amber' });
+  }
+  if (types.has('replace_original')) {
+    tags.push({ label: 'Replace', variant: 'emerald' });
+  }
+  if (types.has('notify_integration') || types.has('http_webhook')) {
+    tags.push({ label: 'Notify', variant: 'neutral' });
+  }
+  return tags;
+}
 
 const CATEGORIES = ['condition', 'ffmpeg', 'media', 'plugin', 'output', 'control', 'entry'] as const;
 
@@ -231,11 +278,25 @@ function FlowStudioInner() {
   });
   const blocks = blocksData ?? EMPTY_BLOCKS;
 
-  const { data: flowsData } = useQuery({
+  const { data: flowsData, isLoading: flowsLoading } = useQuery({
     queryKey: ['flows'],
     queryFn: helmApi.listFlows,
   });
   const flows = flowsData ?? EMPTY_FLOWS;
+
+  const { data: librariesData } = useQuery({
+    queryKey: ['libraries'],
+    queryFn: helmApi.listLibraries,
+  });
+  const libraries = librariesData ?? EMPTY_LIBRARIES;
+
+  const { data: authStatus } = useQuery({
+    queryKey: ['auth-status'],
+    queryFn: helmApi.authStatus,
+  });
+  const canWrite =
+    !authStatus?.authEnabled ||
+    (authStatus?.user?.role !== 'viewer' && Boolean(authStatus?.authenticated));
 
   const { data: filesPage } = useQuery({
     queryKey: ['files', 'simulator-picker'],
@@ -251,7 +312,21 @@ function FlowStudioInner() {
   const blockMapRef = useRef(blockMap);
   blockMapRef.current = blockMap;
 
+  const librariesByFlow = useMemo(() => {
+    const m = new Map<string, Library[]>();
+    for (const lib of libraries) {
+      if (!lib.flowId) continue;
+      const arr = m.get(lib.flowId) ?? [];
+      arr.push(lib);
+      m.set(lib.flowId, arr);
+    }
+    return m;
+  }, [libraries]);
+
+  // Empty `selectedFlowId` shows the Flows Overview; selecting a flow opens the Flow Studio editor.
   const [selectedFlowId, setSelectedFlowId] = useState<string>('');
+  const [overviewSearch, setOverviewSearch] = useState('');
+  const [overviewFilter, setOverviewFilter] = useState<'all' | 'custom' | 'templates'>('all');
   const [flowName, setFlowName] = useState('');
   const [flowDesc, setFlowDesc] = useState('');
   const [dirty, setDirty] = useState(false);
@@ -271,13 +346,6 @@ function FlowStudioInner() {
     [flows, selectedFlowId],
   );
 
-  // Auto-select first flow when loaded
-  useEffect(() => {
-    if (!selectedFlowId && flows.length > 0) {
-      setSelectedFlowId(flows[0].id);
-    }
-  }, [flows, selectedFlowId]);
-
   // Auto-select first sample file for simulator
   useEffect(() => {
     if (!simFileId && sampleFiles.length > 0) {
@@ -285,10 +353,13 @@ function FlowStudioInner() {
     }
   }, [sampleFiles, simFileId]);
 
-  // Hydrate canvas when switching active flow
+  // Hydrate canvas when opening or switching active flow
   const hydratedFlowKey = useRef<string>('');
   useEffect(() => {
-    if (!activeFlow) return;
+    if (!activeFlow) {
+      hydratedFlowKey.current = '';
+      return;
+    }
     const key = `${activeFlow.id}:${activeFlow.version}`;
     if (hydratedFlowKey.current === key) return;
     hydratedFlowKey.current = key;
@@ -470,6 +541,7 @@ function FlowStudioInner() {
   };
 
   const handleCreateNew = async () => {
+    if (selectedFlowId && !confirmDiscardIfDirty('create a new flow')) return;
     try {
       const created = await helmApi.createFlow({
         name: `Custom Flow ${flows.length + 1}`,
@@ -487,7 +559,9 @@ function FlowStudioInner() {
           edges: [],
         },
       });
+      qc.setQueryData<FlowRecord[]>(['flows'], (old) => [...(old ?? []), created]);
       qc.invalidateQueries({ queryKey: ['flows'] });
+      hydratedFlowKey.current = '';
       setSelectedFlowId(created.id);
       notify('success', 'Created new flow', created.name);
     } catch (e) {
@@ -495,16 +569,42 @@ function FlowStudioInner() {
     }
   };
 
-  const handleDuplicate = async () => {
-    if (!activeFlow) return;
+  const confirmDiscardIfDirty = (actionLabel: string) => {
+    if (!dirty) return true;
+    return window.confirm(`You have unsaved changes. Discard them and ${actionLabel}?`);
+  };
+
+  const openFlowInEditor = (flowId: string) => {
+    if (selectedFlowId && flowId !== selectedFlowId && !confirmDiscardIfDirty('switch flows')) {
+      return;
+    }
+    hydratedFlowKey.current = '';
+    setSelectedFlowId(flowId);
+  };
+
+  const backToOverview = () => {
+    if (!confirmDiscardIfDirty('return to the Flows overview')) return;
+    hydratedFlowKey.current = '';
+    setSelectedFlowId('');
+    setSelectedNodeId(null);
+    setSimResult(null);
+    setDirty(false);
+  };
+
+  const handleDuplicateFlow = async (flow: FlowRecord, useCanvas = false) => {
+    if (!useCanvas && selectedFlowId && !confirmDiscardIfDirty('duplicate and open the copy')) {
+      return;
+    }
     try {
       const created = await helmApi.createFlow({
-        name: `${flowName || activeFlow.name} (Copy)`,
-        description: flowDesc,
-        graph: serializeGraph(nodes, edges),
+        name: `${(useCanvas ? flowName : flow.name) || flow.name} (Copy)`,
+        description: useCanvas ? flowDesc : flow.description,
+        graph: useCanvas ? serializeGraph(nodes, edges) : flow.graph,
         isTemplate: false,
       });
+      qc.setQueryData<FlowRecord[]>(['flows'], (old) => [...(old ?? []), created]);
       qc.invalidateQueries({ queryKey: ['flows'] });
+      hydratedFlowKey.current = '';
       setSelectedFlowId(created.id);
       notify('success', 'Duplicated flow', created.name);
     } catch (e) {
@@ -512,36 +612,56 @@ function FlowStudioInner() {
     }
   };
 
-  const handleDeleteFlow = async () => {
+  const handleDuplicate = async () => {
     if (!activeFlow) return;
-    if (!window.confirm(`Delete flow "${activeFlow.name}"?`)) return;
+    await handleDuplicateFlow(activeFlow, true);
+  };
+
+  const handleDeleteFlowByRecord = async (flow: FlowRecord) => {
+    const assigned = librariesByFlow.get(flow.id) ?? [];
+    const extra =
+      assigned.length > 0
+        ? `\n\nNote: This flow is currently assigned to ${assigned.map((l) => l.name).join(', ')}.`
+        : '';
+    if (!window.confirm(`Delete flow "${flow.name}"?${extra}`)) return;
     try {
-      await helmApi.deleteFlow(activeFlow.id);
-      notify('info', 'Flow deleted', activeFlow.name);
-      setSelectedFlowId('');
+      await helmApi.deleteFlow(flow.id);
+      notify('info', 'Flow deleted', flow.name);
+      if (selectedFlowId === flow.id) {
+        hydratedFlowKey.current = '';
+        setSelectedFlowId('');
+        setDirty(false);
+      }
       qc.invalidateQueries({ queryKey: ['flows'] });
+      qc.invalidateQueries({ queryKey: ['libraries'] });
     } catch (e) {
       notify('error', 'Delete failed', e instanceof Error ? e.message : undefined);
     }
   };
 
-  const handleExportJson = () => {
+  const handleDeleteFlow = async () => {
     if (!activeFlow) return;
-    const payload = {
-      name: flowName,
-      description: flowDesc,
-      graph: serializeGraph(nodes, edges),
-    };
+    await handleDeleteFlowByRecord(activeFlow);
+  };
+
+  const exportFlowJson = (name: string, description: string, graph: FlowGraph) => {
+    const payload = { name, description, graph };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${(flowName || 'helm-flow').toLowerCase().replace(/[^a-z0-9]+/g, '-')}.json`;
+    a.download = `${(name || 'helm-flow').toLowerCase().replace(/[^a-z0-9]+/g, '-')}.json`;
     a.click();
     URL.revokeObjectURL(url);
   };
 
+  const handleExportJson = () => {
+    if (!activeFlow) return;
+    exportFlowJson(flowName, flowDesc, serializeGraph(nodes, edges));
+  };
+
   const handleImportJson = async (file: File) => {
+    if (selectedFlowId && !confirmDiscardIfDirty('import a flow')) return;
     try {
       const text = await file.text();
       const parsed = JSON.parse(text);
@@ -551,7 +671,9 @@ function FlowStudioInner() {
         description: parsed.description || 'Imported flow JSON',
         graph,
       });
+      qc.setQueryData<FlowRecord[]>(['flows'], (old) => [...(old ?? []), created]);
       qc.invalidateQueries({ queryKey: ['flows'] });
+      hydratedFlowKey.current = '';
       setSelectedFlowId(created.id);
       notify('success', 'Imported flow', created.name);
     } catch (e) {
@@ -592,15 +714,240 @@ function FlowStudioInner() {
     );
   }, [blocks, blockSearch]);
 
+  const filteredFlows = useMemo(() => {
+    const q = overviewSearch.trim().toLowerCase();
+    return flows.filter((f) => {
+      if (overviewFilter === 'custom' && f.isTemplate) return false;
+      if (overviewFilter === 'templates' && !f.isTemplate) return false;
+      if (!q) return true;
+      const inMeta =
+        f.name.toLowerCase().includes(q) || f.description.toLowerCase().includes(q);
+      const inNodes = f.graph.nodes.some(
+        (n) =>
+          n.label.toLowerCase().includes(q) || n.blockType.toLowerCase().includes(q),
+      );
+      return inMeta || inNodes;
+    });
+  }, [flows, overviewSearch, overviewFilter]);
+
+  const customCount = useMemo(() => flows.filter((f) => !f.isTemplate).length, [flows]);
+  const templateCount = useMemo(() => flows.filter((f) => f.isTemplate).length, [flows]);
+
+  if (!activeFlow) {
+    return (
+      <div className="mx-auto max-w-7xl space-y-5">
+        <Panel>
+          <PanelHeader
+            title="Flows"
+            subtitle="Visual media-processing DAGs — open any flow to edit its pipeline or run the Dry-Run Simulator"
+            icon={<GitBranch className="h-4 w-4 text-cyan-400" />}
+            action={
+              canWrite ? (
+                <div className="flex items-center gap-2">
+                  <label className="inline-flex items-center gap-1 rounded-lg border border-slate-700/80 bg-slate-800/90 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700/90 cursor-pointer">
+                    <Upload className="h-3.5 w-3.5" /> Import JSON
+                    <input
+                      type="file"
+                      accept=".json"
+                      className="hidden"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        if (f) handleImportJson(f);
+                        e.target.value = '';
+                      }}
+                    />
+                  </label>
+                  <Button variant="primary" size="xs" onClick={handleCreateNew}>
+                    <Plus className="h-3.5 w-3.5" /> New Flow
+                  </Button>
+                </div>
+              ) : (
+                <Badge variant="neutral">Read-only</Badge>
+              )
+            }
+          />
+          <div className="p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="relative w-full sm:w-80">
+              <Search className="h-3.5 w-3.5 text-slate-500 absolute left-2.5 top-2.5" />
+              <Input
+                className="!pl-8"
+                placeholder="Search flows by name, description, or block…"
+                value={overviewSearch}
+                onChange={(e) => setOverviewSearch(e.target.value)}
+              />
+            </div>
+
+            <div className="flex items-center gap-1.5 text-xs">
+              {(
+                [
+                  { id: 'all', label: `All (${flows.length})` },
+                  { id: 'custom', label: `Custom (${customCount})` },
+                  { id: 'templates', label: `Templates (${templateCount})` },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setOverviewFilter(tab.id)}
+                  className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                    overviewFilter === tab.id
+                      ? 'border-cyan-500/40 bg-cyan-500/15 text-cyan-200'
+                      : 'border-slate-800 bg-[#090d14] text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </Panel>
+
+        <Panel>
+          <PanelHeader
+            title={`Your Flows (${filteredFlows.length})`}
+            subtitle="Click a flow to open the visual Flow Studio editor"
+          />
+          <div className="p-4">
+            {flowsLoading ? (
+              <div className="py-10 text-center text-xs font-mono text-slate-400">
+                Loading flows…
+              </div>
+            ) : filteredFlows.length === 0 ? (
+              <EmptyState
+                icon={<GitBranch className="h-7 w-7 text-slate-500" />}
+                title={flows.length === 0 ? 'No flows created yet' : 'No flows match your filter'}
+                description={
+                  flows.length === 0
+                    ? 'Create your first visual transcoding, remuxing, or health-check pipeline.'
+                    : 'Try clearing the search query or switching the filter tab above.'
+                }
+                action={
+                  flows.length === 0 && canWrite ? (
+                    <Button variant="primary" size="sm" onClick={handleCreateNew}>
+                      <Plus className="h-3.5 w-3.5" /> Create Flow
+                    </Button>
+                  ) : undefined
+                }
+              />
+            ) : (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                {filteredFlows.map((flow) => {
+                  const assignedLibs = librariesByFlow.get(flow.id) ?? [];
+                  const highlights = summarizeFlowHighlights(flow);
+                  return (
+                    <div
+                      key={flow.id}
+                      onClick={() => openFlowInEditor(flow.id)}
+                      className="group rounded-xl border border-slate-800 bg-[#090d14] hover:border-cyan-500/45 transition-colors p-4 flex flex-col justify-between gap-3 cursor-pointer"
+                    >
+                      <div className="space-y-2">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-sm font-semibold text-slate-100 group-hover:text-cyan-200 transition-colors truncate">
+                                {flow.name}
+                              </span>
+                              <Badge variant="neutral" className="font-mono">
+                                v{flow.version}
+                              </Badge>
+                              {flow.isTemplate && <Badge variant="violet">★ Template</Badge>}
+                            </div>
+                            <p className="text-xs text-slate-400 mt-1 line-clamp-2">
+                              {flow.description || 'No description'}
+                            </p>
+                          </div>
+                        </div>
+
+                        {highlights.length > 0 && (
+                          <div className="flex flex-wrap gap-1">
+                            {highlights.map((tag) => (
+                              <Badge key={tag.label} variant={tag.variant}>
+                                {tag.label}
+                              </Badge>
+                            ))}
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-400">
+                          <span className="font-mono">
+                            {flow.graph.nodes.length} blocks · {flow.graph.edges.length} edges
+                          </span>
+                          <span>updated {formatRelativeTime(flow.updatedAt)}</span>
+                          {assignedLibs.length > 0 ? (
+                            <span className="inline-flex items-center gap-1 text-cyan-300">
+                              <Layers className="h-3 w-3" />
+                              {assignedLibs.map((l) => l.name).join(', ')}
+                            </span>
+                          ) : (
+                            <span className="text-slate-500">Unassigned</span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div
+                        className="flex items-center justify-end gap-1.5 border-t border-slate-800/80 pt-2.5"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <Button
+                          variant="primary"
+                          size="xs"
+                          onClick={() => openFlowInEditor(flow.id)}
+                        >
+                          <Pencil className="h-3.5 w-3.5" /> Open Editor
+                        </Button>
+                        {canWrite && (
+                          <Button
+                            variant="secondary"
+                            size="xs"
+                            onClick={() => handleDuplicateFlow(flow, false)}
+                            title="Duplicate flow"
+                          >
+                            <Copy className="h-3.5 w-3.5" /> Duplicate
+                          </Button>
+                        )}
+                        <Button
+                          variant="secondary"
+                          size="xs"
+                          onClick={() => exportFlowJson(flow.name, flow.description, flow.graph)}
+                          title="Export JSON"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                        </Button>
+                        {canWrite && (
+                          <Button
+                            variant="danger"
+                            size="xs"
+                            onClick={() => handleDeleteFlowByRecord(flow)}
+                            title="Delete flow"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </Panel>
+      </div>
+    );
+  }
+
   return (
     <div className="flex flex-col h-[calc(100vh-5.5rem)] gap-3">
       {/* Top Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-[#0d1119] px-3 py-2">
         <div className="flex flex-wrap items-center gap-2">
+          <Button variant="ghost" size="xs" onClick={backToOverview}>
+            <ArrowLeft className="h-3.5 w-3.5" /> All Flows
+          </Button>
+          <div className="h-4 w-px bg-slate-800" />
           <Select
-            className="!w-64"
+            className="!w-60"
             value={selectedFlowId}
-            onChange={(e) => setSelectedFlowId(e.target.value)}
+            onChange={(e) => openFlowInEditor(e.target.value)}
           >
             {flows.map((f) => (
               <option key={f.id} value={f.id}>
@@ -612,6 +959,7 @@ function FlowStudioInner() {
           <Input
             className="!w-52"
             value={flowName}
+            disabled={!canWrite}
             onChange={(e) => {
               setFlowName(e.target.value);
               setDirty(true);
@@ -622,38 +970,44 @@ function FlowStudioInner() {
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          <Button variant="secondary" size="xs" onClick={handleCreateNew}>
-            <Plus className="h-3.5 w-3.5" /> New
-          </Button>
-          <Button variant="secondary" size="xs" onClick={handleDuplicate} disabled={!activeFlow}>
-            <Copy className="h-3.5 w-3.5" /> Duplicate
-          </Button>
-          <Button
-            variant="secondary"
-            size="xs"
-            onClick={() => {
-              setNodes((prev) => autoLayoutNodes(prev, edges));
-              setDirty(true);
-            }}
-          >
-            <LayoutGrid className="h-3.5 w-3.5" /> Tidy
-          </Button>
+          {canWrite && (
+            <>
+              <Button variant="secondary" size="xs" onClick={handleCreateNew}>
+                <Plus className="h-3.5 w-3.5" /> New
+              </Button>
+              <Button variant="secondary" size="xs" onClick={handleDuplicate} disabled={!activeFlow}>
+                <Copy className="h-3.5 w-3.5" /> Duplicate
+              </Button>
+              <Button
+                variant="secondary"
+                size="xs"
+                onClick={() => {
+                  setNodes((prev) => autoLayoutNodes(prev, edges));
+                  setDirty(true);
+                }}
+              >
+                <LayoutGrid className="h-3.5 w-3.5" /> Tidy
+              </Button>
+            </>
+          )}
           <Button variant="secondary" size="xs" onClick={handleExportJson} disabled={!activeFlow}>
             <Download className="h-3.5 w-3.5" /> Export
           </Button>
-          <label className="inline-flex items-center gap-1 rounded-lg border border-slate-700/80 bg-slate-800/90 px-2 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700/90 cursor-pointer">
-            <Upload className="h-3.5 w-3.5" /> Import
-            <input
-              type="file"
-              accept=".json"
-              className="hidden"
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) handleImportJson(f);
-                e.target.value = '';
-              }}
-            />
-          </label>
+          {canWrite && (
+            <label className="inline-flex items-center gap-1 rounded-lg border border-slate-700/80 bg-slate-800/90 px-2 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700/90 cursor-pointer">
+              <Upload className="h-3.5 w-3.5" /> Import
+              <input
+                type="file"
+                accept=".json"
+                className="hidden"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) handleImportJson(f);
+                  e.target.value = '';
+                }}
+              />
+            </label>
+          )}
           <Button
             variant="secondary"
             size="xs"
@@ -661,12 +1015,16 @@ function FlowStudioInner() {
           >
             <FlaskConical className="h-3.5 w-3.5 text-emerald-400" /> Simulator
           </Button>
-          <Button variant="danger" size="xs" onClick={handleDeleteFlow} disabled={!activeFlow}>
-            <Trash2 className="h-3.5 w-3.5" />
-          </Button>
-          <Button variant="primary" size="xs" onClick={handleSave} disabled={saving || !activeFlow}>
-            <Save className="h-3.5 w-3.5" /> {saving ? 'Saving…' : 'Save Flow'}
-          </Button>
+          {canWrite && (
+            <>
+              <Button variant="danger" size="xs" onClick={handleDeleteFlow} disabled={!activeFlow}>
+                <Trash2 className="h-3.5 w-3.5" />
+              </Button>
+              <Button variant="primary" size="xs" onClick={handleSave} disabled={saving || !activeFlow}>
+                <Save className="h-3.5 w-3.5" /> {saving ? 'Saving…' : 'Save Flow'}
+              </Button>
+            </>
+          )}
         </div>
       </div>
 
