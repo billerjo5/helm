@@ -50,6 +50,121 @@ impl Default for FfmpegBuilderState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FilterComplexKind {
+    None,
+    AudioOnly,
+    VideoOrUnknown,
+}
+
+fn is_explicit_audio_stream_pad(pad: &str) -> bool {
+    let clean = pad.trim().trim_end_matches('?');
+    let parts: Vec<&str> = clean.split(':').collect();
+    match parts.as_slice() {
+        [idx, "a"] => !idx.is_empty() && idx.chars().all(|c| c.is_ascii_digit()),
+        [idx, "a", sub] => {
+            !idx.is_empty()
+                && idx.chars().all(|c| c.is_ascii_digit())
+                && !sub.is_empty()
+                && sub.chars().all(|c| c.is_ascii_digit())
+        }
+        _ => false,
+    }
+}
+
+fn is_audio_to_video_filter(filter_name: &str) -> bool {
+    matches!(
+        filter_name.to_ascii_lowercase().as_str(),
+        "abitscope"
+            | "adrawgraph"
+            | "agraphmonitor"
+            | "ahistogram"
+            | "aphasemeter"
+            | "avectorscope"
+            | "showcqt"
+            | "showcwt"
+            | "showfreqs"
+            | "showspatial"
+            | "showspectrum"
+            | "showspectrumpic"
+            | "showvolume"
+            | "showwaves"
+            | "showwavespic"
+    )
+}
+
+/// Returns `true` only when `raw` is a syntactically explicit audio-only FFmpeg filtergraph:
+/// every semicolon-separated chain consumes only explicit audio stream specifiers (`[0:a]`,
+/// `[0:a:0]`) or pads produced by prior audio-only chains, and no filter converts audio to video.
+fn is_audio_only_filtergraph(raw: &str) -> bool {
+    let graph = raw.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+    if graph.is_empty() {
+        return false;
+    }
+
+    let mut known_audio_pads: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for chain_raw in graph.split(';') {
+        let mut s = chain_raw.trim();
+        if s.is_empty() {
+            return false;
+        }
+
+        let mut input_count = 0usize;
+        while s.starts_with('[') {
+            let Some(end) = s.find(']') else {
+                return false;
+            };
+            let pad = s[1..end].trim();
+            if pad.is_empty() {
+                return false;
+            }
+            if !is_explicit_audio_stream_pad(pad) && !known_audio_pads.contains(pad) {
+                return false;
+            }
+            input_count += 1;
+            s = s[end + 1..].trim_start();
+        }
+        if input_count == 0 {
+            return false;
+        }
+
+        let mut output_pads: Vec<String> = Vec::new();
+        while s.ends_with(']') {
+            let Some(start) = s.rfind('[') else {
+                return false;
+            };
+            let pad = s[start + 1..s.len() - 1].trim();
+            if pad.is_empty() || pad.contains(':') {
+                return false;
+            }
+            output_pads.push(pad.to_string());
+            s = s[..start].trim_end();
+        }
+
+        if s.is_empty() || s.contains('[') || s.contains(']') {
+            return false;
+        }
+
+        for filt in s.split(',') {
+            let f = filt.trim();
+            if f.is_empty() {
+                return false;
+            }
+            let name = f.split(['=', '@']).next().unwrap_or("").trim();
+            if name.is_empty() || is_audio_to_video_filter(name) {
+                return false;
+            }
+        }
+
+        for pad in output_pads {
+            known_audio_pads.insert(pad);
+        }
+    }
+
+    true
+}
+
 impl FfmpegBuilderState {
     fn has_custom_video_scale(&self) -> bool {
         self.extra_args.iter().any(|a| {
@@ -59,13 +174,32 @@ impl FfmpegBuilderState {
         })
     }
 
-    fn has_filter_complex(&self) -> bool {
-        self.extra_args.iter().any(|a| {
-            matches!(
-                a.as_str(),
-                "-filter_complex" | "-lavfi" | "-filter_complex_script"
-            )
-        })
+    fn filter_complex_kind(&self) -> FilterComplexKind {
+        let mut found = false;
+        let mut i = 0;
+        while i < self.extra_args.len() {
+            let arg = self.extra_args[i].as_str();
+            if arg == "-filter_complex_script" {
+                return FilterComplexKind::VideoOrUnknown;
+            }
+            if arg == "-filter_complex" || arg == "-lavfi" {
+                found = true;
+                let Some(val) = self.extra_args.get(i + 1) else {
+                    return FilterComplexKind::VideoOrUnknown;
+                };
+                if !is_audio_only_filtergraph(val) {
+                    return FilterComplexKind::VideoOrUnknown;
+                }
+                i += 2;
+                continue;
+            }
+            i += 1;
+        }
+        if found {
+            FilterComplexKind::AudioOnly
+        } else {
+            FilterComplexKind::None
+        }
     }
 
     fn has_custom_video_codec(&self) -> bool {
@@ -93,20 +227,29 @@ impl FfmpegBuilderState {
         })
     }
 
-    fn to_profile(&self, source_height: Option<i64>, duration_tol_pct: f64) -> TranscodeProfile {
+    fn to_profile(
+        &self,
+        source_height: Option<i64>,
+        duration_tol_pct: f64,
+    ) -> Result<TranscodeProfile> {
         let mut extra = self.extra_args.clone();
-        if !self.codec.eq_ignore_ascii_case("copy")
-            && self.max_height > 0
-            && source_height.is_some_and(|h| h > self.max_height)
-        {
-            // Only inject -vf scale when user hasn't already provided a video filter/scale arg
-            // (do not suppress video resizing for -filter_complex, which may be audio-only)
-            if !self.has_custom_video_scale() {
-                extra.push("-vf".to_string());
-                extra.push(format!("scale=-2:{}", self.max_height));
+        if !self.codec.eq_ignore_ascii_case("copy") && self.max_height > 0 {
+            if self.filter_complex_kind() == FilterComplexKind::VideoOrUnknown {
+                return Err(anyhow!(
+                    "Cannot combine maxHeight ({}p) with a video or script -filter_complex graph; set maxHeight to 0 and include scaling in -filter_complex",
+                    self.max_height
+                ));
+            }
+            if source_height.is_some_and(|h| h > self.max_height) {
+                // Only inject -vf scale when user hasn't already provided a simple video filter/scale arg
+                // (audio-only -filter_complex graphs safely keep -vf scaling)
+                if !self.has_custom_video_scale() {
+                    extra.push("-vf".to_string());
+                    extra.push(format!("scale=-2:{}", self.max_height));
+                }
             }
         }
-        TranscodeProfile {
+        Ok(TranscodeProfile {
             enabled: true,
             engine: MediaEngine::Ffmpeg,
             target_codec: self.codec.clone(),
@@ -122,7 +265,7 @@ impl FfmpegBuilderState {
             extra_args: extra,
             handbrake_preset: None,
             mkv_keep_languages: vec![],
-        }
+        })
     }
 }
 
@@ -666,12 +809,15 @@ pub fn simulate_flow(
             }
             "ffmpeg_execute" => {
                 let tol = cfg_f64(node, "durationTolerancePct", 5.0);
-                let prof = ff.to_profile(st.video_height, tol);
-                let ext = prof.target_container.trim().trim_start_matches('.');
-                let ext = if ext.is_empty() { "mkv" } else { ext };
-                let sim_out = PathBuf::from(cache_dir).join(format!("helm-sim.{ext}"));
-                match build_transcode_command(&st.path, &sim_out, &prof, caps) {
-                    Ok(built) => {
+                let built_res = ff.to_profile(st.video_height, tol).and_then(|prof| {
+                    let ext = prof.target_container.trim().trim_start_matches('.');
+                    let ext = if ext.is_empty() { "mkv" } else { ext }.to_string();
+                    let sim_out = PathBuf::from(cache_dir).join(format!("helm-sim.{ext}"));
+                    let built = build_transcode_command(&st.path, &sim_out, &prof, caps)?;
+                    Ok((prof, ext, sim_out, built))
+                });
+                match built_res {
+                    Ok((prof, ext, sim_out, built)) => {
                         if built.uses_gpu {
                             uses_gpu = true;
                         }
@@ -686,7 +832,9 @@ pub fn simulate_flow(
 
                         let custom_vcodec = ff.has_custom_video_codec();
                         let custom_vscale = ff.has_custom_video_scale();
-                        let has_filter_complex = ff.has_filter_complex();
+                        let fc_kind = ff.filter_complex_kind();
+                        let has_video_fc = fc_kind == FilterComplexKind::VideoOrUnknown;
+                        let has_any_fc = fc_kind != FilterComplexKind::None;
                         let custom_hdr = ff.has_custom_hdr_args();
                         let custom_audio = ff.has_custom_audio_args();
                         let is_video_copy = prof.target_codec.eq_ignore_ascii_case("copy");
@@ -703,7 +851,7 @@ pub fn simulate_flow(
                             st.bitrate_bps = st.bitrate_bps.map(|b| ((b as f64) * 0.65) as i64);
                         }
 
-                        if custom_vscale || has_filter_complex {
+                        if custom_vscale || has_video_fc {
                             uncertainty.resolution = true;
                             uncertainty.hdr = true;
                         } else if !is_video_copy && !custom_vcodec && ff.max_height > 0 && !uncertainty.resolution {
@@ -722,7 +870,7 @@ pub fn simulate_flow(
                             uncertainty.hdr = true;
                         }
 
-                        if custom_audio || has_filter_complex {
+                        if custom_audio || has_any_fc {
                             uncertainty.audio_codecs = true;
                         } else {
                             match prof.audio_mode.as_str() {
@@ -1045,7 +1193,18 @@ pub async fn execute_flow(
                 }
                 "ffmpeg_execute" => {
                     let tol = cfg_f64(node, "durationTolerancePct", 5.0);
-                    let prof = ff.to_profile(st.video_height, tol);
+                    let prof = match ff.to_profile(st.video_height, tol) {
+                        Ok(p) => p,
+                        Err(err) => {
+                            let _ = ltx.send(format!("[helm:flow] Invalid FFmpeg config: {err}"));
+                            if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                                current_id = Some(err_next);
+                                continue;
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    };
                     let ext = prof.target_container.trim().trim_start_matches('.');
                     let ext = if ext.is_empty() { "mkv" } else { ext };
                     let out_path = cache_dir.join(format!("helm-{job_id}-s{steps}-{}.{ext}", Uuid::new_v4().simple()));
@@ -1779,17 +1938,107 @@ mod tests {
         let mkv_sim = simulate_flow(&mkv_graph, &dts_file, "/cache", &NodeCapabilities::default()).unwrap();
         assert!(mkv_sim.warnings.iter().any(|w| w.contains("Post-MKV Audio")));
 
-        // 4. Audio-only -filter_complex must NOT disable maxHeight video scaling in to_profile
+        // 4. Audio-only -filter_complex keeps maxHeight video scaling, whereas video/unknown
+        //    -filter_complex + maxHeight is rejected cleanly (and succeeds when maxHeight == 0)
         let mut fc_builder = FfmpegBuilderState::default();
         fc_builder.codec = "hevc".into();
         fc_builder.max_height = 1080;
         fc_builder.extra_args = vec!["-filter_complex".into(), "[0:a]loudnorm[a]".into()];
-        let prof = fc_builder.to_profile(Some(2160), 5.0);
+        let prof = fc_builder.to_profile(Some(2160), 5.0).unwrap();
         assert!(
             prof.extra_args.windows(2).any(|w| w[0] == "-vf" && w[1] == "scale=-2:1080"),
             "Audio-only -filter_complex should keep -vf scale=-2:1080, got {:?}",
             prof.extra_args
         );
+
+        let mut multi_audio_fc = FfmpegBuilderState::default();
+        multi_audio_fc.codec = "hevc".into();
+        multi_audio_fc.max_height = 1080;
+        multi_audio_fc.extra_args = vec![
+            "-filter_complex".into(),
+            "[0:a]asplit=2[a1][a2];[a1]loudnorm[aout]".into(),
+        ];
+        assert!(multi_audio_fc.to_profile(Some(2160), 5.0).is_ok());
+
+        let mut video_fc = FfmpegBuilderState::default();
+        video_fc.codec = "hevc".into();
+        video_fc.max_height = 1080;
+        video_fc.extra_args = vec![
+            "-filter_complex".into(),
+            "[0:v]hflip[v]".into(),
+            "-map".into(),
+            "[v]".into(),
+        ];
+        assert!(
+            video_fc.to_profile(Some(2160), 5.0).is_err(),
+            "Video -filter_complex combined with maxHeight should be rejected"
+        );
+        video_fc.max_height = 0;
+        let video_fc_prof = video_fc.to_profile(Some(2160), 5.0).unwrap();
+        assert!(!video_fc_prof.extra_args.iter().any(|a| a == "-vf"));
+
+        let mut a2v_fc = FfmpegBuilderState::default();
+        a2v_fc.codec = "hevc".into();
+        a2v_fc.max_height = 1080;
+        a2v_fc.extra_args = vec![
+            "-filter_complex".into(),
+            "[0:a]showwaves=s=1280x720[v]".into(),
+        ];
+        assert!(a2v_fc.to_profile(Some(2160), 5.0).is_err());
+
+        // Simulator routes conflicting video -filter_complex + maxHeight to error branch with warning
+        let conflict_fc_graph = FlowGraph {
+            nodes: vec![
+                helm_core::FlowNode {
+                    id: "n1".into(),
+                    block_type: "input_file".into(),
+                    label: "In".into(),
+                    position: helm_core::FlowPosition { x: 0.0, y: 0.0 },
+                    config: serde_json::Map::new(),
+                },
+                helm_core::FlowNode {
+                    id: "n2".into(),
+                    block_type: "ffmpeg_video".into(),
+                    label: "Vid".into(),
+                    position: helm_core::FlowPosition { x: 100.0, y: 0.0 },
+                    config: serde_json::from_value(json!({"codec": "hevc", "maxHeight": 1080})).unwrap(),
+                },
+                helm_core::FlowNode {
+                    id: "n3".into(),
+                    block_type: "ffmpeg_custom_args".into(),
+                    label: "Video FC".into(),
+                    position: helm_core::FlowPosition { x: 200.0, y: 0.0 },
+                    config: serde_json::from_value(json!({"args": "-filter_complex [0:v]hflip[v] -map [v]"})).unwrap(),
+                },
+                helm_core::FlowNode {
+                    id: "n4".into(),
+                    block_type: "ffmpeg_execute".into(),
+                    label: "Exec".into(),
+                    position: helm_core::FlowPosition { x: 300.0, y: 0.0 },
+                    config: serde_json::Map::new(),
+                },
+                helm_core::FlowNode {
+                    id: "n5".into(),
+                    block_type: "fail_flow".into(),
+                    label: "Fail".into(),
+                    position: helm_core::FlowPosition { x: 400.0, y: 0.0 },
+                    config: serde_json::from_value(json!({"message": "bad config"})).unwrap(),
+                },
+            ],
+            edges: vec![
+                helm_core::FlowEdge { id: "e1".into(), source: "n1".into(), source_handle: "out".into(), target: "n2".into(), target_handle: "in".into() },
+                helm_core::FlowEdge { id: "e2".into(), source: "n2".into(), source_handle: "out".into(), target: "n3".into(), target_handle: "in".into() },
+                helm_core::FlowEdge { id: "e3".into(), source: "n3".into(), source_handle: "out".into(), target: "n4".into(), target_handle: "in".into() },
+                helm_core::FlowEdge { id: "e4".into(), source: "n4".into(), source_handle: "error".into(), target: "n5".into(), target_handle: "in".into() },
+            ],
+        };
+        let conflict_sim =
+            simulate_flow(&conflict_fc_graph, &f4k, "/cache", &NodeCapabilities::default()).unwrap();
+        assert_eq!(conflict_sim.final_outcome, "fail");
+        assert!(conflict_sim
+            .warnings
+            .iter()
+            .any(|w| w.contains("Cannot combine maxHeight")));
 
         // 5. Chained HandBrake -> FFmpeg maxHeight must NOT clear resolution uncertainty
         let chained_graph = FlowGraph {
