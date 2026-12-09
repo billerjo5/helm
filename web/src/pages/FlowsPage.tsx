@@ -278,7 +278,13 @@ function FlowStudioInner() {
   });
   const blocks = blocksData ?? EMPTY_BLOCKS;
 
-  const { data: flowsData, isLoading: flowsLoading } = useQuery({
+  const {
+    data: flowsData,
+    isLoading: flowsLoading,
+    isError: flowsIsError,
+    error: flowsError,
+    refetch: refetchFlows,
+  } = useQuery({
     queryKey: ['flows'],
     queryFn: helmApi.listFlows,
   });
@@ -439,6 +445,7 @@ function FlowStudioInner() {
 
   const onConnect = useCallback(
     (connection: Connection) => {
+      if (!canWrite) return;
       if (!connection.source || !connection.target) return;
       const sh = connection.sourceHandle || 'out';
       // Enforce single outgoing edge per output port (replaces previous connection from same port)
@@ -458,10 +465,11 @@ function FlowStudioInner() {
       });
       setDirty(true);
     },
-    [setEdges],
+    [canWrite, setEdges],
   );
 
   const addBlockNode = (def: BlockDefinition) => {
+    if (!canWrite) return;
     const id = `n-${generateId(6)}`;
     const x = 180 + (nodes.length % 4) * 260;
     const y = 120 + Math.floor(nodes.length / 4) * 160;
@@ -488,7 +496,7 @@ function FlowStudioInner() {
   );
 
   const updateSelectedNode = (patch: { label?: string; config?: Record<string, unknown> }) => {
-    if (!selectedNodeId) return;
+    if (!canWrite || !selectedNodeId) return;
     setNodes((prev) =>
       prev.map((n) => {
         if (n.id !== selectedNodeId) return n;
@@ -506,7 +514,7 @@ function FlowStudioInner() {
   };
 
   const deleteSelectedNode = () => {
-    if (!selectedNodeId) return;
+    if (!canWrite || !selectedNodeId) return;
     if (selectedNode?.data.blockType === 'input_file') {
       notify('warn', 'Cannot delete Input File entry node');
       return;
@@ -812,6 +820,21 @@ function FlowStudioInner() {
               <div className="py-10 text-center text-xs font-mono text-slate-400">
                 Loading flows…
               </div>
+            ) : flowsIsError ? (
+              <EmptyState
+                icon={<GitBranch className="h-7 w-7 text-rose-400" />}
+                title="Failed to load flows"
+                description={
+                  flowsError instanceof Error
+                    ? flowsError.message
+                    : 'Could not reach the Helm server to load flows.'
+                }
+                action={
+                  <Button variant="secondary" size="sm" onClick={() => void refetchFlows()}>
+                    Retry
+                  </Button>
+                }
+              />
             ) : filteredFlows.length === 0 ? (
               <EmptyState
                 icon={<GitBranch className="h-7 w-7 text-slate-500" />}
@@ -1044,6 +1067,11 @@ function FlowStudioInner() {
             </div>
           </div>
           <div className="flex-1 overflow-y-auto p-2 space-y-3">
+            {!canWrite && (
+              <div className="rounded-lg border border-slate-800 bg-[#090d14] p-2 text-[11px] text-slate-400">
+                Read-only mode — click any node on the canvas to inspect its configuration.
+              </div>
+            )}
             {CATEGORIES.map((cat) => {
               const items = filteredBlocks.filter((b) => b.category === cat);
               if (items.length === 0) return null;
@@ -1055,9 +1083,11 @@ function FlowStudioInner() {
                   {items.map((def) => (
                     <button
                       key={def.blockType}
+                      type="button"
+                      disabled={!canWrite}
                       onClick={() => addBlockNode(def)}
                       title={def.description}
-                      className="w-full rounded-lg border border-slate-800/80 bg-[#090d14] px-2.5 py-1.5 text-left hover:border-cyan-500/50 hover:bg-slate-800/60 transition-colors cursor-pointer"
+                      className="w-full rounded-lg border border-slate-800/80 bg-[#090d14] px-2.5 py-1.5 text-left hover:border-cyan-500/50 hover:bg-slate-800/60 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:border-slate-800/80 disabled:hover:bg-[#090d14]"
                     >
                       <div className="text-[11.5px] font-medium text-slate-200 truncate">
                         + {def.name}
@@ -1076,23 +1106,34 @@ function FlowStudioInner() {
             nodes={nodes}
             edges={edges}
             nodeTypes={NODE_TYPES}
+            nodesDraggable={canWrite}
+            nodesConnectable={canWrite}
             onNodesChange={(changes) => {
-              // Never allow keyboard Delete/Backspace to remove the Input File entry node
+              // Never allow keyboard Delete/Backspace to remove the Input File entry node,
+              // and block mutating node changes in read-only viewer mode while keeping selection.
               const entryIds = new Set(
                 nodes.filter((n) => n.data.blockType === 'input_file').map((n) => n.id),
               );
-              const safeChanges = changes.filter(
-                (c) => !(c.type === 'remove' && entryIds.has(c.id)),
-              );
+              const safeChanges = changes.filter((c) => {
+                if (c.type === 'remove' && entryIds.has(c.id)) return false;
+                if (!canWrite && (c.type === 'position' || c.type === 'remove' || c.type === 'add' || c.type === 'replace')) {
+                  return false;
+                }
+                return true;
+              });
               if (safeChanges.length === 0) return;
               onNodesChange(safeChanges);
-              if (safeChanges.some((c) => c.type === 'position' || c.type === 'remove')) {
+              if (canWrite && safeChanges.some((c) => c.type === 'position' || c.type === 'remove')) {
                 setDirty(true);
               }
             }}
             onEdgesChange={(changes) => {
-              onEdgesChange(changes);
-              if (changes.some((c) => c.type === 'remove')) {
+              const safeChanges = canWrite
+                ? changes
+                : changes.filter((c) => c.type === 'select');
+              if (safeChanges.length === 0) return;
+              onEdgesChange(safeChanges);
+              if (canWrite && safeChanges.some((c) => c.type === 'remove')) {
                 setDirty(true);
               }
             }}
@@ -1103,7 +1144,7 @@ function FlowStudioInner() {
             }}
             onPaneClick={() => setSelectedNodeId(null)}
             fitView
-            deleteKeyCode={['Backspace', 'Delete']}
+            deleteKeyCode={canWrite ? ['Backspace', 'Delete'] : null}
           >
             <Background color="#1e293b" gap={20} size={1} />
             <Controls />
@@ -1150,7 +1191,7 @@ function FlowStudioInner() {
                         {selectedNode.data.schema?.description}
                       </p>
                     </div>
-                    {selectedNode.data.blockType !== 'input_file' && (
+                    {canWrite && selectedNode.data.blockType !== 'input_file' && (
                       <Button variant="danger" size="xs" onClick={deleteSelectedNode}>
                         <Trash2 className="h-3.5 w-3.5" />
                       </Button>
@@ -1161,6 +1202,7 @@ function FlowStudioInner() {
                     <label className="block text-[11px] text-slate-400 mb-1">Display Label</label>
                     <Input
                       value={selectedNode.data.label}
+                      disabled={!canWrite}
                       onChange={(e) => updateSelectedNode({ label: e.target.value })}
                     />
                   </div>
@@ -1185,6 +1227,7 @@ function FlowStudioInner() {
                         {field.inputType === 'select' && (
                           <Select
                             value={String(val ?? '')}
+                            disabled={!canWrite}
                             onChange={(e) => setVal(e.target.value)}
                           >
                             {field.options.map((o) => (
@@ -1197,6 +1240,7 @@ function FlowStudioInner() {
                         {field.inputType === 'text' && (
                           <Input
                             value={String(val ?? '')}
+                            disabled={!canWrite}
                             placeholder={field.placeholder ?? undefined}
                             onChange={(e) => setVal(e.target.value)}
                           />
@@ -1205,6 +1249,7 @@ function FlowStudioInner() {
                           <Textarea
                             rows={3}
                             value={String(val ?? '')}
+                            disabled={!canWrite}
                             placeholder={field.placeholder ?? undefined}
                             onChange={(e) => setVal(e.target.value)}
                           />
@@ -1213,12 +1258,14 @@ function FlowStudioInner() {
                           <Input
                             type="number"
                             value={Number(val ?? 0)}
+                            disabled={!canWrite}
                             onChange={(e) => setVal(Number(e.target.value))}
                           />
                         )}
                         {field.inputType === 'switch' && (
                           <Switch
                             checked={Boolean(val)}
+                            disabled={!canWrite}
                             onChange={(checked) => setVal(checked)}
                             label={field.label}
                           />
@@ -1239,6 +1286,7 @@ function FlowStudioInner() {
                     <Textarea
                       rows={3}
                       value={flowDesc}
+                      disabled={!canWrite}
                       onChange={(e) => {
                         setFlowDesc(e.target.value);
                         setDirty(true);
@@ -1278,8 +1326,9 @@ function FlowStudioInner() {
                   <Button
                     variant="primary"
                     className="flex-1"
-                    disabled={simulating || !simFileId || !activeFlow}
+                    disabled={!canWrite || simulating || !simFileId || !activeFlow}
                     onClick={handleSimulate}
+                    title={!canWrite ? 'Operator or admin role required to run simulations' : undefined}
                   >
                     <Play className="h-3.5 w-3.5" />
                     {simulating ? 'Simulating…' : 'Run Dry-Run'}
