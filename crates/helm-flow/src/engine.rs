@@ -581,10 +581,11 @@ fn evaluate_condition(node: &FlowNode, file: &MediaFile, st: &WorkingState) -> R
                 ));
             };
             let (label, stats_opt) = match metric {
+                "vmaf_neg" => ("VMAF NEG", summary.vmaf_neg.as_ref()),
                 "ssimulacra2" => ("SSIMULACRA2", summary.ssimulacra2.as_ref()),
                 "ssim" => ("SSIM", summary.ssim.as_ref()),
                 "cambi" => ("CAMBI", summary.cambi.as_ref()),
-                _ => ("VMAF NEG", summary.vmaf_neg.as_ref()),
+                other => return Err(anyhow!("Unsupported quality metric '{other}'")),
             };
             let Some(stats) = stats_opt else {
                 return Ok((
@@ -593,17 +594,19 @@ fn evaluate_condition(node: &FlowNode, file: &MediaFile, st: &WorkingState) -> R
                 ));
             };
             let actual = match stat {
+                "mean" => stats.mean,
                 "min" => stats.min,
                 "p5" => stats.p5,
                 "p95" => stats.p95,
                 "max" => stats.max,
-                _ => stats.mean,
+                other => return Err(anyhow!("Unsupported quality stat '{other}'")),
             };
             let ok = match op {
+                "gte" => actual >= threshold,
                 "gt" => actual > threshold,
                 "lte" => actual <= threshold,
                 "lt" => actual < threshold,
-                _ => actual >= threshold,
+                other => return Err(anyhow!("Unsupported quality operator '{other}'")),
             };
             let fmt_val = if metric == "ssim" {
                 format!("{actual:.4}")
@@ -750,6 +753,7 @@ pub fn simulate_flow(
     let mut uncertainty = SimUncertainty::default();
     let mut sim_measured_metrics: std::collections::HashSet<&'static str> =
         std::collections::HashSet::new();
+    let mut sim_metrics_plugin_uncertain = false;
 
     let mut current_id = Some(entry.id.as_str());
     let mut steps = 0usize;
@@ -831,10 +835,17 @@ pub fn simulate_flow(
                 let op = cfg_str(node, "operator", "gte");
                 let threshold = cfg_f64(node, "threshold", 93.0);
                 if sim_measured_metrics.contains(metric) {
-                    warnings.push(format!(
-                        "Node '{}' checks {} ({stat} {op} {threshold}) which requires real frame scoring (assuming 'pass' in dry-run).",
-                        node.label, metric
-                    ));
+                    if sim_metrics_plugin_uncertain {
+                        warnings.push(format!(
+                            "Node '{}' checks {} after an external plugin; if that plugin outputs a new working file, previously measured quality metrics will be invalidated and remeasurement will be required.",
+                            node.label, metric
+                        ));
+                    } else {
+                        warnings.push(format!(
+                            "Node '{}' checks {} ({stat} {op} {threshold}) which requires real frame scoring (assuming 'pass' in dry-run).",
+                            node.label, metric
+                        ));
+                    }
                     summary = format!(
                         "Would evaluate {metric} ({stat}) {op} {threshold} (assuming pass in dry-run)"
                     );
@@ -927,6 +938,7 @@ pub fn simulate_flow(
                         st.is_modified = true;
                         st.extension = ext.to_lowercase();
                         sim_measured_metrics.clear();
+                        sim_metrics_plugin_uncertain = false;
                         uncertainty.size = true;
                         uncertainty.bitrate = true;
 
@@ -1028,6 +1040,7 @@ pub fn simulate_flow(
                         st.is_modified = true;
                         st.extension = ext.to_lowercase();
                         sim_measured_metrics.clear();
+                        sim_metrics_plugin_uncertain = false;
                         st.video_codec = Some(prof.target_codec.to_lowercase());
                         st.size_bytes = ((st.size_bytes as f64) * 0.65) as i64;
                         st.bitrate_bps = st.bitrate_bps.map(|b| ((b as f64) * 0.65) as i64);
@@ -1086,6 +1099,7 @@ pub fn simulate_flow(
                         st.is_modified = true;
                         st.extension = "mkv".to_string();
                         sim_measured_metrics.clear();
+                        sim_metrics_plugin_uncertain = false;
                         uncertainty.size = true;
                         uncertainty.bitrate = true;
                         if !prof.mkv_keep_languages.is_empty() && !st.audio_codecs.is_empty() {
@@ -1132,6 +1146,7 @@ pub fn simulate_flow(
                     );
                 }
                 sim_measured_metrics.clear();
+                sim_metrics_plugin_uncertain = false;
                 let mut names = Vec::new();
                 if vmaf_neg {
                     sim_measured_metrics.insert("vmaf_neg");
@@ -1198,6 +1213,9 @@ pub fn simulate_flow(
             }
             "external_plugin" => {
                 let slug = cfg_str(node, "pluginSlug", "").trim();
+                if !sim_measured_metrics.is_empty() {
+                    sim_metrics_plugin_uncertain = true;
+                }
                 warnings.push(format!(
                     "External plugin '{slug}' is not executed during dry-run simulation (assuming 'pass' branch)"
                 ));
@@ -1430,6 +1448,7 @@ pub async fn execute_flow_with_context(
                         Ok(_) => match verify_output_file(&out_path, st.size_bytes, st.duration_secs, &prof).await {
                             Ok(v) => {
                                 st.apply_verified(out_path, ext, v.size_bytes, v.probe);
+                                flow_variables.remove("qualityMetrics");
                                 current_id = next_node_id(&edges_by_src, nid, "success");
                             }
                             Err(err) => {
@@ -1477,6 +1496,7 @@ pub async fn execute_flow_with_context(
                         Ok(_) => match verify_output_file(&out_path, st.size_bytes, st.duration_secs, &prof).await {
                             Ok(v) => {
                                 st.apply_verified(out_path, ext, v.size_bytes, v.probe);
+                                flow_variables.remove("qualityMetrics");
                                 current_id = next_node_id(&edges_by_src, nid, "success");
                             }
                             Err(err) => {
@@ -1522,6 +1542,7 @@ pub async fn execute_flow_with_context(
                         Ok(_) => match verify_output_file(&out_path, st.size_bytes, st.duration_secs, &prof).await {
                             Ok(v) => {
                                 st.apply_verified(out_path, "mkv", v.size_bytes, v.probe);
+                                flow_variables.remove("qualityMetrics");
                                 current_id = next_node_id(&edges_by_src, nid, "success");
                             }
                             Err(err) => {
@@ -1575,22 +1596,28 @@ pub async fn execute_flow_with_context(
                     }
                 }
                 "measure_quality" => {
+                    // Always invalidate any previous measurement before starting a new one so a
+                    // failed remeasurement never leaves stale upstream scores active.
+                    st.quality_metrics = None;
+                    flow_variables.remove("qualityMetrics");
+
                     let opts = QualityMeasureOptions {
                         vmaf_neg: cfg_bool(node, "vmafNeg", true),
                         cambi: cfg_bool(node, "cambi", true),
                         ssim: cfg_bool(node, "ssim", true),
                         ssimulacra2: cfg_bool(node, "ssimulacra2", false),
-                        sampling_mode: SamplingMode::from_str_lossy(cfg_str(
+                        sampling_mode: SamplingMode::from_str_strict(cfg_str(
                             node,
                             "samplingMode",
                             "segments",
-                        )),
+                        ))?,
                         sample_segments: cfg_f64(node, "sampleSegments", 5.0).clamp(1.0, 20.0) as u32,
                         segment_secs: cfg_f64(node, "segmentSecs", 5.0).clamp(1.0, 60.0),
                         subsample_n: cfg_f64(node, "subsampleN", 10.0).clamp(1.0, 120.0) as u32,
                         ssimulacra2_stride: cfg_f64(node, "ssimulacra2Stride", 5.0).clamp(1.0, 60.0)
                             as u32,
                         vmaf_model: cfg_str(node, "vmafModel", "auto").to_string(),
+                        scratch_dir: Some(cache_dir.clone()),
                         ..Default::default()
                     };
                     let ref_path = Path::new(&file.abs_path);
@@ -1742,8 +1769,11 @@ pub async fn execute_flow_with_context(
                                                 verified.size_bytes,
                                                 verified.probe,
                                             );
+                                            flow_variables.remove("qualityMetrics");
                                             for (k, v) in res.variables {
-                                                flow_variables.insert(k, v);
+                                                if k != "qualityMetrics" {
+                                                    flow_variables.insert(k, v);
+                                                }
                                             }
                                         }
                                         Err(err) => {
@@ -1759,7 +1789,9 @@ pub async fn execute_flow_with_context(
                                     }
                                 } else {
                                     for (k, v) in res.variables {
-                                        flow_variables.insert(k, v);
+                                        if k != "qualityMetrics" {
+                                            flow_variables.insert(k, v);
+                                        }
                                     }
                                 }
                             }
@@ -2677,6 +2709,93 @@ mod tests {
             ..caps_no_vmaf
         };
         assert!(flow_node_has_required_tools(&with_vmaf, &caps_with_vmaf));
+
+        // Reject invalid check_quality_metric operator (e.g. "<=" instead of "lte")
+        let bad_op_graph = FlowGraph {
+            nodes: vec![
+                FlowNode {
+                    id: "n1".into(),
+                    block_type: "input_file".into(),
+                    label: "Input".into(),
+                    position: FlowPosition { x: 0.0, y: 0.0 },
+                    config: serde_json::Map::new(),
+                },
+                FlowNode {
+                    id: "n2".into(),
+                    block_type: "check_quality_metric".into(),
+                    label: "Check CAMBI".into(),
+                    position: FlowPosition { x: 200.0, y: 0.0 },
+                    config: json!({
+                        "metric": "cambi",
+                        "stat": "mean",
+                        "operator": "<=",
+                        "threshold": 5.0
+                    })
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+                },
+            ],
+            edges: vec![FlowEdge {
+                id: "e1".into(),
+                source: "n1".into(),
+                source_handle: "out".into(),
+                target: "n2".into(),
+                target_handle: "in".into(),
+            }],
+        };
+        assert!(validate_flow_graph(&bad_op_graph).is_err());
+
+        // Simulator warns when check_quality_metric follows an external plugin after measure_quality
+        let plugin_between = FlowGraph {
+            nodes: vec![
+                FlowNode {
+                    id: "n1".into(),
+                    block_type: "input_file".into(),
+                    label: "Input".into(),
+                    position: FlowPosition { x: 0.0, y: 0.0 },
+                    config: serde_json::Map::new(),
+                },
+                FlowNode {
+                    id: "n2".into(),
+                    block_type: "measure_quality".into(),
+                    label: "Measure".into(),
+                    position: FlowPosition { x: 200.0, y: 0.0 },
+                    config: json!({ "vmafNeg": false, "cambi": false, "ssim": true, "ssimulacra2": false })
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                },
+                FlowNode {
+                    id: "n3".into(),
+                    block_type: "external_plugin".into(),
+                    label: "Plugin".into(),
+                    position: FlowPosition { x: 400.0, y: 0.0 },
+                    config: json!({ "pluginSlug": "my-plugin" }).as_object().cloned().unwrap(),
+                },
+                FlowNode {
+                    id: "n4".into(),
+                    block_type: "check_quality_metric".into(),
+                    label: "Check SSIM".into(),
+                    position: FlowPosition { x: 600.0, y: 0.0 },
+                    config: json!({ "metric": "ssim", "stat": "mean", "operator": "gte", "threshold": 0.95 })
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                },
+            ],
+            edges: vec![
+                FlowEdge { id: "e1".into(), source: "n1".into(), source_handle: "out".into(), target: "n2".into(), target_handle: "in".into() },
+                FlowEdge { id: "e2".into(), source: "n2".into(), source_handle: "done".into(), target: "n3".into(), target_handle: "in".into() },
+                FlowEdge { id: "e3".into(), source: "n3".into(), source_handle: "pass".into(), target: "n4".into(), target_handle: "in".into() },
+            ],
+        };
+        let sim = simulate_flow(&plugin_between, &sample_file("h264", "/tmp/a.mp4"), "/tmp", &caps_with_vmaf).unwrap();
+        assert!(
+            sim.warnings.iter().any(|w| w.contains("remeasurement will be required")),
+            "expected post-plugin metric invalidation warning, got {:?}",
+            sim.warnings
+        );
     }
 
     #[tokio::test]

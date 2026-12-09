@@ -95,6 +95,8 @@ pub enum RemoteJobResult {
         reason: String,
         #[serde(default)]
         post_webhooks: Vec<RemoteWebhook>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quality_metrics: Option<QualityMetricsSummary>,
     },
     TranscodeOutput {
         target_container: String,
@@ -114,6 +116,8 @@ pub enum RemoteJobResult {
         error: String,
         #[serde(default)]
         cancelled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quality_metrics: Option<QualityMetricsSummary>,
     },
 }
 

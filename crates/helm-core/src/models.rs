@@ -454,6 +454,18 @@ pub struct QualityMetricStats {
     pub frames: usize,
 }
 
+impl QualityMetricStats {
+    pub fn is_valid(&self) -> bool {
+        self.frames > 0
+            && self.mean.is_finite()
+            && self.min.is_finite()
+            && self.p5.is_finite()
+            && self.p95.is_finite()
+            && self.max.is_finite()
+            && self.min <= self.max + 1e-6
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct QualityMetricsSummary {
@@ -470,6 +482,48 @@ pub struct QualityMetricsSummary {
     pub duration_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vmaf_model: Option<String>,
+}
+
+impl QualityMetricsSummary {
+    /// Return a sanitized copy if at least one valid metric with finite statistics is present.
+    pub fn sanitized(&self) -> Option<Self> {
+        let vmaf_neg = self.vmaf_neg.clone().filter(QualityMetricStats::is_valid);
+        let cambi = self.cambi.clone().filter(QualityMetricStats::is_valid);
+        let ssim = self.ssim.clone().filter(QualityMetricStats::is_valid);
+        let ssimulacra2 = self
+            .ssimulacra2
+            .clone()
+            .filter(QualityMetricStats::is_valid);
+        if vmaf_neg.is_none() && cambi.is_none() && ssim.is_none() && ssimulacra2.is_none() {
+            return None;
+        }
+        let sampling_mode = match self.sampling_mode.as_str() {
+            "segments" | "subsample" | "full" => self.sampling_mode.clone(),
+            _ => "segments".to_string(),
+        };
+        let frames_evaluated = [
+            vmaf_neg.as_ref().map(|s| s.frames).unwrap_or(0),
+            cambi.as_ref().map(|s| s.frames).unwrap_or(0),
+            ssim.as_ref().map(|s| s.frames).unwrap_or(0),
+            ssimulacra2.as_ref().map(|s| s.frames).unwrap_or(0),
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+        Some(Self {
+            vmaf_neg,
+            cambi,
+            ssim,
+            ssimulacra2,
+            sampling_mode,
+            frames_evaluated,
+            duration_ms: self.duration_ms,
+            vmaf_model: self
+                .vmaf_model
+                .clone()
+                .filter(|m| matches!(m.as_str(), "vmaf_v0.6.1neg" | "vmaf_4k_v0.6.1neg")),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

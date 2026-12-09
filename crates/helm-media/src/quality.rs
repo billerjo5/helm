@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::BufReader as StdBufReader;
+use std::io::{BufRead, BufReader as StdBufReader};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,8 +16,11 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 
-use crate::probe::MediaProbeSummary;
+use crate::probe::{probe_file, MediaProbeSummary};
 use crate::runner::RunProgress;
+
+const FULL_CHUNK_SECS: f64 = 10.0;
+const SUBSAMPLE_CHUNK_SECS: f64 = 60.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SamplingMode {
@@ -27,12 +30,19 @@ pub enum SamplingMode {
 }
 
 impl SamplingMode {
-    pub fn from_str_lossy(s: &str) -> Self {
+    pub fn from_str_strict(s: &str) -> Result<Self> {
         match s.trim().to_lowercase().as_str() {
-            "subsample" => Self::Subsample,
-            "full" => Self::Full,
-            _ => Self::Segments,
+            "segments" => Ok(Self::Segments),
+            "subsample" => Ok(Self::Subsample),
+            "full" => Ok(Self::Full),
+            other => Err(anyhow!(
+                "Invalid samplingMode '{other}' (expected 'segments', 'subsample', or 'full')"
+            )),
         }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        Self::from_str_strict(s).unwrap_or(Self::Segments)
     }
 
     pub fn as_str(&self) -> &'static str {
@@ -57,6 +67,8 @@ pub struct QualityMeasureOptions {
     pub ssimulacra2_stride: u32,
     pub vmaf_model: String,
     pub threads: usize,
+    /// Optional root directory for bounded temporary Y4M/JSON scratch files (e.g. library cache dir).
+    pub scratch_dir: Option<PathBuf>,
 }
 
 impl Default for QualityMeasureOptions {
@@ -76,16 +88,36 @@ impl Default for QualityMeasureOptions {
             ssimulacra2_stride: 5,
             vmaf_model: "auto".to_string(),
             threads,
+            scratch_dir: None,
         }
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
     }
 }
 
 /// Locate the standalone `vmaf` binary, checking `$VMAF_BIN`, `$PATH`, and common user/system paths.
 /// Necessary because systemd user services often omit `~/.local/bin` from `PATH`.
+/// Skips non-executable candidates so a stray file earlier in PATH cannot shadow a valid binary.
 pub fn resolve_vmaf_binary() -> Option<PathBuf> {
     if let Some(env_bin) = std::env::var_os("VMAF_BIN") {
         let p = PathBuf::from(env_bin);
-        if p.is_file() {
+        if is_executable_file(&p) {
             return Some(p);
         }
     }
@@ -94,7 +126,7 @@ pub fn resolve_vmaf_binary() -> Option<PathBuf> {
     if let Some(paths) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&paths) {
             let candidate = dir.join(bin_name);
-            if candidate.is_file() {
+            if is_executable_file(&candidate) {
                 return Some(candidate);
             }
         }
@@ -107,7 +139,7 @@ pub fn resolve_vmaf_binary() -> Option<PathBuf> {
     fallbacks.push(PathBuf::from("/usr/local/bin").join(bin_name));
     fallbacks.push(PathBuf::from("/usr/bin").join(bin_name));
 
-    fallbacks.into_iter().find(|p| p.is_file())
+    fallbacks.into_iter().find(|p| is_executable_file(p))
 }
 
 /// Compute mean, min, p5, p95, max, and frame count from per-frame metric values.
@@ -163,8 +195,23 @@ fn select_vmaf_model(requested: &str, ref_height: i64) -> &'static str {
     }
 }
 
-fn parse_fps_from_probe(probe: &MediaProbeSummary) -> Option<f64> {
-    let streams = probe.raw_json.get("streams")?.as_array()?;
+#[derive(Debug, Clone, Default)]
+struct VideoStreamMetadata {
+    stream_index: Option<i64>,
+    fps_ratio: Option<String>,
+    fps_f64: Option<f64>,
+    color_primaries: Option<String>,
+    color_space: Option<String>,
+    color_transfer: Option<String>,
+    color_range: Option<String>,
+}
+
+fn extract_primary_video_metadata(probe: &MediaProbeSummary) -> VideoStreamMetadata {
+    let mut meta = VideoStreamMetadata::default();
+    let Some(streams) = probe.raw_json.get("streams").and_then(|v| v.as_array()) else {
+        return meta;
+    };
+
     for s in streams {
         if s.get("codec_type").and_then(|v| v.as_str()) != Some("video") {
             continue;
@@ -178,22 +225,153 @@ fn parse_fps_from_probe(probe: &MediaProbeSummary) -> Option<f64> {
         if attached {
             continue;
         }
+
+        meta.stream_index = s.get("index").and_then(|v| v.as_i64());
+
         for key in ["avg_frame_rate", "r_frame_rate"] {
             if let Some(rate) = s.get(key).and_then(|v| v.as_str()) {
-                if let Some((num, den)) = rate.split_once('/') {
-                    if let (Ok(n), Ok(d)) = (num.parse::<f64>(), den.parse::<f64>()) {
+                if let Some((num_s, den_s)) = rate.split_once('/') {
+                    if let (Ok(n), Ok(d)) = (num_s.parse::<f64>(), den_s.parse::<f64>()) {
                         if d > 0.0 && n > 0.0 {
                             let fps = n / d;
-                            if fps.is_finite() && fps >= 1.0 && fps <= 240.0 {
-                                return Some(fps);
+                            if fps.is_finite() && (1.0..=240.0).contains(&fps) {
+                                meta.fps_ratio = Some(format!("{}/{}", num_s.trim(), den_s.trim()));
+                                meta.fps_f64 = Some(fps);
+                                break;
                             }
                         }
                     }
                 }
             }
         }
+
+        let str_field = |k: &str| {
+            s.get(k)
+                .and_then(|v| v.as_str())
+                .map(|x| x.trim().to_lowercase())
+                .filter(|x| !x.is_empty() && x != "unknown" && x != "unspecified")
+        };
+
+        meta.color_primaries = str_field("color_primaries");
+        meta.color_space = str_field("color_space");
+        meta.color_transfer = str_field("color_transfer");
+        meta.color_range = str_field("color_range");
+        break;
     }
-    None
+
+    meta
+}
+
+fn parse_color_primaries(tag: Option<&str>) -> Option<ColorPrimaries> {
+    match tag? {
+        "bt709" => Some(ColorPrimaries::BT709),
+        "bt470m" => Some(ColorPrimaries::BT470M),
+        "bt470bg" => Some(ColorPrimaries::BT470BG),
+        "smpte170m" => Some(ColorPrimaries::ST170M),
+        "smpte240m" => Some(ColorPrimaries::ST240M),
+        "film" => Some(ColorPrimaries::Film),
+        "bt2020" => Some(ColorPrimaries::BT2020),
+        "smpte428" | "smpte428_1" => Some(ColorPrimaries::ST428),
+        "smpte431" => Some(ColorPrimaries::P3DCI),
+        "smpte432" => Some(ColorPrimaries::P3Display),
+        "jedec-p22" | "ebu3213" => Some(ColorPrimaries::Tech3213),
+        _ => None,
+    }
+}
+
+fn parse_matrix_coefficients(tag: Option<&str>) -> Option<MatrixCoefficients> {
+    match tag? {
+        "gbr" | "rgb" => Some(MatrixCoefficients::Identity),
+        "bt709" => Some(MatrixCoefficients::BT709),
+        "fcc" => Some(MatrixCoefficients::BT470M),
+        "bt470bg" => Some(MatrixCoefficients::BT470BG),
+        "smpte170m" => Some(MatrixCoefficients::ST170M),
+        "smpte240m" => Some(MatrixCoefficients::ST240M),
+        "ycgco" => Some(MatrixCoefficients::YCgCo),
+        "bt2020nc" | "bt2020_ncl" => Some(MatrixCoefficients::BT2020NonConstantLuminance),
+        "bt2020c" | "bt2020_cl" => Some(MatrixCoefficients::BT2020ConstantLuminance),
+        "smpte2085" => Some(MatrixCoefficients::ST2085),
+        "chroma-derived-nc" => Some(MatrixCoefficients::ChromaticityDerivedNonConstantLuminance),
+        "chroma-derived-c" => Some(MatrixCoefficients::ChromaticityDerivedConstantLuminance),
+        "ictcp" => Some(MatrixCoefficients::ICtCp),
+        _ => None,
+    }
+}
+
+fn parse_transfer_characteristic(tag: Option<&str>) -> Option<TransferCharacteristic> {
+    match tag? {
+        "bt709" | "bt1886" => Some(TransferCharacteristic::BT1886),
+        "gamma22" | "bt470m" => Some(TransferCharacteristic::BT470M),
+        "gamma28" | "bt470bg" => Some(TransferCharacteristic::BT470BG),
+        "smpte170m" => Some(TransferCharacteristic::ST170M),
+        "smpte240m" => Some(TransferCharacteristic::ST240M),
+        "linear" => Some(TransferCharacteristic::Linear),
+        "log100" => Some(TransferCharacteristic::Logarithmic100),
+        "log316" => Some(TransferCharacteristic::Logarithmic316),
+        "iec61966-2-4" => Some(TransferCharacteristic::XVYCC),
+        "bt1361e" => Some(TransferCharacteristic::BT1361E),
+        "iec61966-2-1" | "srgb" => Some(TransferCharacteristic::SRGB),
+        "bt2020-10" | "bt2020_10bit" => Some(TransferCharacteristic::BT2020Ten),
+        "bt2020-12" | "bt2020_12bit" => Some(TransferCharacteristic::BT2020Twelve),
+        "smpte2084" => Some(TransferCharacteristic::PerceptualQuantizer),
+        "smpte428" | "smpte428_1" => Some(TransferCharacteristic::ST428),
+        "arib-std-b67" => Some(TransferCharacteristic::HybridLogGamma),
+        _ => None,
+    }
+}
+
+fn build_yuv_config(
+    probe: &MediaProbeSummary,
+    meta: &VideoStreamMetadata,
+    bit_depth: u8,
+) -> YuvConfig {
+    let hdr = probe.hdr_format.as_deref().unwrap_or("").to_lowercase();
+    let height = probe.video_height.unwrap_or(1080);
+
+    let (fallback_primaries, fallback_matrix, fallback_transfer) = if hdr.contains("hlg") {
+        (
+            ColorPrimaries::BT2020,
+            MatrixCoefficients::BT2020NonConstantLuminance,
+            TransferCharacteristic::HybridLogGamma,
+        )
+    } else if hdr.contains("hdr")
+        || hdr.contains("pq")
+        || hdr.contains("dolby")
+        || hdr.contains("2084")
+    {
+        (
+            ColorPrimaries::BT2020,
+            MatrixCoefficients::BT2020NonConstantLuminance,
+            TransferCharacteristic::PerceptualQuantizer,
+        )
+    } else if height < 720 {
+        (
+            ColorPrimaries::ST170M,
+            MatrixCoefficients::ST170M,
+            TransferCharacteristic::BT1886,
+        )
+    } else {
+        (
+            ColorPrimaries::BT709,
+            MatrixCoefficients::BT709,
+            TransferCharacteristic::BT1886,
+        )
+    };
+
+    let full_range = matches!(meta.color_range.as_deref(), Some("pc" | "jpeg" | "full"));
+
+    YuvConfig {
+        bit_depth,
+        subsampling_x: 1,
+        subsampling_y: 1,
+        full_range,
+        matrix_coefficients: parse_matrix_coefficients(meta.color_space.as_deref())
+            .unwrap_or(fallback_matrix),
+        transfer_characteristics: parse_transfer_characteristic(meta.color_transfer.as_deref())
+            .unwrap_or(fallback_transfer),
+        color_primaries: parse_color_primaries(meta.color_primaries.as_deref())
+            .unwrap_or(fallback_primaries),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -204,20 +382,82 @@ struct SampleWindow {
     subsample_n: Option<u32>,
 }
 
-fn plan_windows(opts: &QualityMeasureOptions, duration_secs: Option<f64>, fps: Option<f64>) -> Vec<SampleWindow> {
+fn plan_windows(
+    opts: &QualityMeasureOptions,
+    duration_secs: Option<f64>,
+    fps: Option<f64>,
+) -> Vec<SampleWindow> {
     match opts.sampling_mode {
-        SamplingMode::Full => vec![SampleWindow {
-            start_secs: None,
-            duration_secs: None,
-            frame_limit: None,
-            subsample_n: None,
-        }],
-        SamplingMode::Subsample => vec![SampleWindow {
-            start_secs: None,
-            duration_secs: None,
-            frame_limit: None,
-            subsample_n: Some(opts.subsample_n.max(1)),
-        }],
+        SamplingMode::Full => {
+            if let Some(total) = duration_secs.filter(|d| d.is_finite() && *d > FULL_CHUNK_SECS * 1.5)
+            {
+                let mut windows = Vec::new();
+                let mut start = 0.0;
+                while start < total - 0.05 {
+                    let remaining = total - start;
+                    let is_last = remaining <= FULL_CHUNK_SECS * 1.25;
+                    let dur = if is_last { None } else { Some(FULL_CHUNK_SECS) };
+                    let frame_limit = if is_last {
+                        None
+                    } else {
+                        fps.map(|f| (f * FULL_CHUNK_SECS).round().max(1.0) as u32)
+                    };
+                    windows.push(SampleWindow {
+                        start_secs: if start == 0.0 { None } else { Some(start) },
+                        duration_secs: dur,
+                        frame_limit,
+                        subsample_n: None,
+                    });
+                    if is_last {
+                        break;
+                    }
+                    start += FULL_CHUNK_SECS;
+                }
+                windows
+            } else {
+                vec![SampleWindow {
+                    start_secs: None,
+                    duration_secs: None,
+                    frame_limit: None,
+                    subsample_n: None,
+                }]
+            }
+        }
+        SamplingMode::Subsample => {
+            let step = opts.subsample_n.max(1);
+            if let Some(total) =
+                duration_secs.filter(|d| d.is_finite() && *d > SUBSAMPLE_CHUNK_SECS * 1.5)
+            {
+                let mut windows = Vec::new();
+                let mut start = 0.0;
+                while start < total - 0.05 {
+                    let remaining = total - start;
+                    let is_last = remaining <= SUBSAMPLE_CHUNK_SECS * 1.25;
+                    windows.push(SampleWindow {
+                        start_secs: if start == 0.0 { None } else { Some(start) },
+                        duration_secs: if is_last {
+                            None
+                        } else {
+                            Some(SUBSAMPLE_CHUNK_SECS)
+                        },
+                        frame_limit: None,
+                        subsample_n: Some(step),
+                    });
+                    if is_last {
+                        break;
+                    }
+                    start += SUBSAMPLE_CHUNK_SECS;
+                }
+                windows
+            } else {
+                vec![SampleWindow {
+                    start_secs: None,
+                    duration_secs: None,
+                    frame_limit: None,
+                    subsample_n: Some(step),
+                }]
+            }
+        }
         SamplingMode::Segments => {
             let k = opts.sample_segments.clamp(1, 20);
             let seg_dur = opts.segment_secs.clamp(1.0, 60.0);
@@ -261,47 +501,6 @@ fn plan_windows(opts: &QualityMeasureOptions, duration_secs: Option<f64>, fps: O
                 })
                 .collect()
         }
-    }
-}
-
-fn infer_yuv_config(probe: &MediaProbeSummary, bit_depth: u8) -> YuvConfig {
-    let hdr = probe.hdr_format.as_deref().unwrap_or("").to_lowercase();
-    let height = probe.video_height.unwrap_or(1080);
-
-    let (primaries, matrix, transfer) = if hdr.contains("hlg") {
-        (
-            ColorPrimaries::BT2020,
-            MatrixCoefficients::BT2020NonConstantLuminance,
-            TransferCharacteristic::HybridLogGamma,
-        )
-    } else if hdr.contains("hdr") || hdr.contains("pq") || hdr.contains("dolby") || hdr.contains("2084") {
-        (
-            ColorPrimaries::BT2020,
-            MatrixCoefficients::BT2020NonConstantLuminance,
-            TransferCharacteristic::PerceptualQuantizer,
-        )
-    } else if height < 720 {
-        (
-            ColorPrimaries::ST170M,
-            MatrixCoefficients::ST170M,
-            TransferCharacteristic::BT1886,
-        )
-    } else {
-        (
-            ColorPrimaries::BT709,
-            MatrixCoefficients::BT709,
-            TransferCharacteristic::BT1886,
-        )
-    };
-
-    YuvConfig {
-        bit_depth,
-        subsampling_x: 1,
-        subsampling_y: 1,
-        full_range: false,
-        matrix_coefficients: matrix,
-        transfer_characteristics: transfer,
-        color_primaries: primaries,
     }
 }
 
@@ -367,11 +566,14 @@ async fn run_cancellable_command(
     Ok((status.code().unwrap_or(-1), out_str, err_str))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn extract_y4m_clip(
     input: &Path,
     output: &Path,
+    stream_index: Option<i64>,
     target_w: i64,
     target_h: i64,
+    target_fps_ratio: Option<&str>,
     pix_fmt: &str,
     window: &SampleWindow,
     cancel_rx: &mut watch::Receiver<bool>,
@@ -379,15 +581,25 @@ async fn extract_y4m_clip(
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-v", "error", "-nostdin", "-y"]);
     if let Some(ss) = window.start_secs {
-        cmd.args(["-ss", &format!("{ss:.3}")]);
+        cmd.args(["-ss", &format!("{ss:.6}")]);
     }
     cmd.arg("-i").arg(input);
     if let Some(dur) = window.duration_secs {
-        cmd.args(["-t", &format!("{dur:.3}")]);
+        cmd.args(["-t", &format!("{dur:.6}")]);
     }
-    cmd.args(["-map", "0:v:0", "-an", "-sn", "-dn"]);
+
+    let map_spec = match stream_index {
+        Some(idx) if idx >= 0 => format!("0:{idx}"),
+        _ => "0:v:0".to_string(),
+    };
+    cmd.args(["-map", &map_spec, "-an", "-sn", "-dn"]);
 
     let mut vf_parts: Vec<String> = Vec::new();
+    // Enforce a shared timestamp-based CFR sampling grid across both reference & distorted
+    // before any frame subsampling or scaling so VFR/CFR differences cannot drift.
+    if let Some(fps_ratio) = target_fps_ratio {
+        vf_parts.push(format!("fps=fps={fps_ratio}"));
+    }
     if let Some(n) = window.subsample_n.filter(|&n| n > 1) {
         vf_parts.push(format!("select='not(mod(n\\,{n}))',setpts=N/FRAME_RATE/TB"));
     }
@@ -399,12 +611,11 @@ async fn extract_y4m_clip(
     if let Some(frames) = window.frame_limit {
         cmd.args(["-frames:v", &frames.to_string()]);
     }
-    if window.subsample_n.is_some_and(|n| n > 1) {
-        cmd.args(["-vsync", "0"]);
-    }
+    cmd.args(["-fps_mode", "passthrough"]);
     cmd.args(["-strict", "-1", "-f", "yuv4mpegpipe"]).arg(output);
 
-    let (code, _stdout, stderr) = run_cancellable_command(cmd, "ffmpeg y4m extract", cancel_rx).await?;
+    let (code, _stdout, stderr) =
+        run_cancellable_command(cmd, "ffmpeg y4m extract", cancel_rx).await?;
     if code != 0 {
         return Err(anyhow!(
             "ffmpeg Y4M extraction failed (exit {}): {}",
@@ -415,13 +626,69 @@ async fn extract_y4m_clip(
     Ok(())
 }
 
+/// Fast O(frames) Y4M frame counter that seeks past pixel payloads without copying frame buffers.
+fn count_y4m_frames(path: &Path) -> Result<usize> {
+    let f = File::open(path).with_context(|| format!("failed to open y4m {}", path.display()))?;
+    let mut reader = StdBufReader::new(f);
+
+    let mut header = String::new();
+    let n = reader.read_line(&mut header)?;
+    if n == 0 || !header.starts_with("YUV4MPEG2 ") {
+        return Err(anyhow!("invalid Y4M header in {}", path.display()));
+    }
+
+    let mut width: Option<usize> = None;
+    let mut height: Option<usize> = None;
+    let mut bytes_per_sample: usize = 1;
+    for tok in header.trim().split_whitespace().skip(1) {
+        if let Some(w) = tok.strip_prefix('W') {
+            width = w.parse::<usize>().ok();
+        } else if let Some(h) = tok.strip_prefix('H') {
+            height = h.parse::<usize>().ok();
+        } else if let Some(c) = tok.strip_prefix('C') {
+            if c.contains("p10") || c.contains("p12") || c.contains("p14") || c.contains("p16") {
+                bytes_per_sample = 2;
+            }
+        }
+    }
+    let w = width.ok_or_else(|| anyhow!("missing Y4M width in {}", path.display()))?;
+    let h = height.ok_or_else(|| anyhow!("missing Y4M height in {}", path.display()))?;
+    // Both extracted clips are 4:2:0 (yuv420p or yuv420p10le).
+    let frame_bytes = (w * h + 2 * (w / 2) * (h / 2)) * bytes_per_sample;
+
+    let mut count = 0usize;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = reader.read_line(&mut line)?;
+        if read == 0 {
+            break;
+        }
+        if !line.starts_with("FRAME") {
+            return Err(anyhow!(
+                "corrupt Y4M frame marker '{}' in {}",
+                line.trim(),
+                path.display()
+            ));
+        }
+        reader
+            .seek_relative(frame_bytes as i64)
+            .with_context(|| format!("truncated Y4M frame {count} in {}", path.display()))?;
+        count += 1;
+    }
+
+    Ok(count)
+}
+
 #[derive(Default)]
 struct VmafParsedScores {
     vmaf: Vec<f64>,
     cambi: Vec<f64>,
     ssim: Vec<f64>,
+    frame_count: usize,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_vmaf_on_y4m(
     vmaf_bin: &Path,
     ref_y4m: &Path,
@@ -432,6 +699,7 @@ async fn run_vmaf_on_y4m(
     run_ssim: bool,
     model_version: &str,
     threads: usize,
+    expected_frames: usize,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<VmafParsedScores> {
     let mut cmd = Command::new(vmaf_bin);
@@ -475,6 +743,7 @@ async fn run_vmaf_on_y4m(
 
     let mut parsed = VmafParsedScores::default();
     if let Some(frames) = json.get("frames").and_then(|f| f.as_array()) {
+        parsed.frame_count = frames.len();
         for frame in frames {
             let Some(metrics) = frame.get("metrics") else {
                 continue;
@@ -497,28 +766,37 @@ async fn run_vmaf_on_y4m(
         }
     }
 
+    if parsed.frame_count != expected_frames {
+        return Err(anyhow!(
+            "vmaf scored {} frames but extracted window had {} frames",
+            parsed.frame_count,
+            expected_frames
+        ));
+    }
+
     Ok(parsed)
 }
 
 async fn run_ffmpeg_ssim_on_y4m(
-    ref_y4m: &Path,
-    dist_y4m: &Path,
-    stats_file: &Path,
+    work_dir: &Path,
+    ref_name: &str,
+    dist_name: &str,
+    stats_name: &str,
+    expected_frames: usize,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<Vec<f64>> {
-    let stats_escaped = stats_file
-        .to_string_lossy()
-        .replace('\\', "\\\\")
-        .replace(':', "\\:");
+    // Run inside work_dir with simple relative filenames so FFmpeg's filtergraph & filter-option
+    // parsers never encounter special characters (colons, commas, brackets, quotes, backslashes).
     let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-v", "error", "-nostdin"])
+    cmd.current_dir(work_dir)
+        .args(["-v", "error", "-nostdin"])
         .arg("-i")
-        .arg(dist_y4m)
+        .arg(dist_name)
         .arg("-i")
-        .arg(ref_y4m)
+        .arg(ref_name)
         .args([
             "-lavfi",
-            &format!("[0:v][1:v]ssim=stats_file={stats_escaped}"),
+            &format!("[0:v][1:v]ssim=stats_file={stats_name}:eof_action=endall"),
             "-f",
             "null",
             "-",
@@ -533,10 +811,19 @@ async fn run_ffmpeg_ssim_on_y4m(
         ));
     }
 
-    let text = tokio::fs::read_to_string(stats_file)
+    let stats_path = work_dir.join(stats_name);
+    let text = tokio::fs::read_to_string(&stats_path)
         .await
-        .with_context(|| format!("failed to read ssim stats {}", stats_file.display()))?;
-    Ok(parse_ffmpeg_ssim_stats(&text))
+        .with_context(|| format!("failed to read ssim stats {}", stats_path.display()))?;
+    let scores = parse_ffmpeg_ssim_stats(&text);
+    if scores.len() != expected_frames {
+        return Err(anyhow!(
+            "ffmpeg ssim scored {} frames but extracted window had {} frames",
+            scores.len(),
+            expected_frames
+        ));
+    }
+    Ok(scores)
 }
 
 fn parse_ffmpeg_ssim_stats(text: &str) -> Vec<f64> {
@@ -558,7 +845,8 @@ fn parse_ffmpeg_ssim_stats(text: &str) -> Vec<f64> {
 fn score_y4m_pair_ssimulacra2(
     ref_y4m: &Path,
     dist_y4m: &Path,
-    yuv_cfg: YuvConfig,
+    ref_cfg: YuvConfig,
+    dist_cfg: YuvConfig,
     stride: usize,
     cancel_flag: &AtomicBool,
 ) -> Result<Vec<f64>> {
@@ -591,7 +879,9 @@ fn score_y4m_pair_ssimulacra2(
 
     let bytes_per_sample = ref_dec.get_bytes_per_sample();
     if bytes_per_sample != dist_dec.get_bytes_per_sample() {
-        return Err(anyhow!("Y4M bit depth mismatch between reference and distorted"));
+        return Err(anyhow!(
+            "Y4M bit depth mismatch between reference and distorted"
+        ));
     }
 
     let chroma_w = width / 2;
@@ -605,15 +895,23 @@ fn score_y4m_pair_ssimulacra2(
             return Err(anyhow!("Job cancelled by user"));
         }
 
-        let ref_frame = match ref_dec.read_frame() {
-            Ok(f) => f,
-            Err(y4m::Error::EOF) => break,
-            Err(e) => return Err(anyhow!("reference y4m decode error: {e}")),
-        };
-        let dist_frame = match dist_dec.read_frame() {
-            Ok(f) => f,
-            Err(y4m::Error::EOF) => break,
-            Err(e) => return Err(anyhow!("distorted y4m decode error: {e}")),
+        let ref_next = ref_dec.read_frame();
+        let dist_next = dist_dec.read_frame();
+        let (ref_frame, dist_frame) = match (ref_next, dist_next) {
+            (Ok(r), Ok(d)) => (r, d),
+            (Err(y4m::Error::EOF), Err(y4m::Error::EOF)) => break,
+            (Err(y4m::Error::EOF), Ok(_)) => {
+                return Err(anyhow!(
+                    "SSIMULACRA2 frame count mismatch: distorted has extra frames after reference ended at frame {frame_idx}"
+                ));
+            }
+            (Ok(_), Err(y4m::Error::EOF)) => {
+                return Err(anyhow!(
+                    "SSIMULACRA2 frame count mismatch: reference has extra frames after distorted ended at frame {frame_idx}"
+                ));
+            }
+            (Err(e), _) => return Err(anyhow!("reference y4m decode error: {e}")),
+            (_, Err(e)) => return Err(anyhow!("distorted y4m decode error: {e}")),
         };
 
         let should_score = frame_idx % step == 0;
@@ -623,13 +921,16 @@ fn score_y4m_pair_ssimulacra2(
         }
 
         let score = if bytes_per_sample == 1 {
-            let src = y4m_frame_to_yuv_u8(&ref_frame, width, height, chroma_w, chroma_h, yuv_cfg)?;
-            let dst = y4m_frame_to_yuv_u8(&dist_frame, width, height, chroma_w, chroma_h, yuv_cfg)?;
+            let src = y4m_frame_to_yuv_u8(&ref_frame, width, height, chroma_w, chroma_h, ref_cfg)?;
+            let dst =
+                y4m_frame_to_yuv_u8(&dist_frame, width, height, chroma_w, chroma_h, dist_cfg)?;
             compute_frame_ssimulacra2(src, dst)
                 .map_err(|e| anyhow!("ssimulacra2 failed on frame {frame_idx}: {e}"))?
         } else {
-            let src = y4m_frame_to_yuv_u16(&ref_frame, width, height, chroma_w, chroma_h, yuv_cfg)?;
-            let dst = y4m_frame_to_yuv_u16(&dist_frame, width, height, chroma_w, chroma_h, yuv_cfg)?;
+            let src =
+                y4m_frame_to_yuv_u16(&ref_frame, width, height, chroma_w, chroma_h, ref_cfg)?;
+            let dst =
+                y4m_frame_to_yuv_u16(&dist_frame, width, height, chroma_w, chroma_h, dist_cfg)?;
             compute_frame_ssimulacra2(src, dst)
                 .map_err(|e| anyhow!("ssimulacra2 (10-bit) failed on frame {frame_idx}: {e}"))?
         };
@@ -656,7 +957,8 @@ fn y4m_frame_to_yuv_u8(
     y.copy_from_raw_u8(frame.get_y_plane(), w, 1);
     u.copy_from_raw_u8(frame.get_u_plane(), cw, 1);
     v.copy_from_raw_u8(frame.get_v_plane(), cw, 1);
-    Yuv::new(Frame { planes: [y, u, v] }, cfg).map_err(|e| anyhow!("Yuv<u8> construction failed: {e}"))
+    Yuv::new(Frame { planes: [y, u, v] }, cfg)
+        .map_err(|e| anyhow!("Yuv<u8> construction failed: {e}"))
 }
 
 fn y4m_frame_to_yuv_u16(
@@ -673,7 +975,8 @@ fn y4m_frame_to_yuv_u16(
     y.copy_from_raw_u8(frame.get_y_plane(), w * 2, 2);
     u.copy_from_raw_u8(frame.get_u_plane(), cw * 2, 2);
     v.copy_from_raw_u8(frame.get_v_plane(), cw * 2, 2);
-    Yuv::new(Frame { planes: [y, u, v] }, cfg).map_err(|e| anyhow!("Yuv<u16> construction failed: {e}"))
+    Yuv::new(Frame { planes: [y, u, v] }, cfg)
+        .map_err(|e| anyhow!("Yuv<u16> construction failed: {e}"))
 }
 
 /// Measure perceptual video quality metrics (VMAF NEG, CAMBI, SSIM, and pure-Rust SSIMULACRA2)
@@ -707,21 +1010,43 @@ pub async fn measure_video_quality(
         ));
     }
 
+    // Probe distorted video as well so we map its real non-attached video stream and exact color tags.
+    let dist_probe = probe_file(distorted).await?;
+    let ref_meta = extract_primary_video_metadata(ref_probe);
+    let dist_meta = extract_primary_video_metadata(&dist_probe);
+
     let raw_w = ref_probe.video_width.unwrap_or(1920).max(16);
     let raw_h = ref_probe.video_height.unwrap_or(1080).max(16);
     // Guarantee even dimensions for 4:2:0 Y4M & SSIMULACRA2.
     let target_w = (raw_w / 2) * 2;
     let target_h = (raw_h / 2) * 2;
 
-    let is_10bit = ref_probe.video_bit_depth.unwrap_or(8) > 8;
+    let is_10bit = ref_probe.video_bit_depth.unwrap_or(8) > 8
+        || dist_probe.video_bit_depth.unwrap_or(8) > 8;
     let (pix_fmt, bit_depth): (&str, u8) = if is_10bit {
         ("yuv420p10le", 10)
     } else {
         ("yuv420p", 8)
     };
-    let yuv_cfg = infer_yuv_config(ref_probe, bit_depth);
-    let fps = parse_fps_from_probe(ref_probe);
-    let windows = plan_windows(opts, ref_probe.duration_secs, fps);
+    let ref_yuv_cfg = build_yuv_config(ref_probe, &ref_meta, bit_depth);
+    let dist_yuv_cfg = build_yuv_config(&dist_probe, &dist_meta, bit_depth);
+
+    if ref_yuv_cfg.transfer_characteristics != dist_yuv_cfg.transfer_characteristics
+        || ref_yuv_cfg.color_primaries != dist_yuv_cfg.color_primaries
+        || ref_yuv_cfg.full_range != dist_yuv_cfg.full_range
+    {
+        let _ = log_tx.send(format!(
+            "[helm] Warning: color metadata differs between reference ({:?}/{:?}, full_range={}) and distorted ({:?}/{:?}, full_range={}); SSIMULACRA2 evaluates true perceptual color difference, while VMAF/SSIM compare raw YUV sample planes",
+            ref_yuv_cfg.color_primaries,
+            ref_yuv_cfg.transfer_characteristics,
+            ref_yuv_cfg.full_range,
+            dist_yuv_cfg.color_primaries,
+            dist_yuv_cfg.transfer_characteristics,
+            dist_yuv_cfg.full_range,
+        ));
+    }
+
+    let windows = plan_windows(opts, ref_probe.duration_secs, ref_meta.fps_f64);
     let model_version = select_vmaf_model(&opts.vmaf_model, target_h);
 
     let use_vmaf_cli = vmaf_bin.is_some() && (opts.vmaf_neg || opts.cambi || opts.ssim);
@@ -752,7 +1077,19 @@ pub async fn measure_video_quality(
         if windows.len() == 1 { "" } else { "s" }
     ));
 
-    let tmp_dir = tempfile::tempdir().context("failed to create temporary quality scratch dir")?;
+    let tmp_dir = if let Some(root) = opts.scratch_dir.as_deref() {
+        tokio::fs::create_dir_all(root).await?;
+        tempfile::Builder::new()
+            .prefix("helm-quality-")
+            .tempdir_in(root)
+            .with_context(|| format!("failed to create quality scratch dir in {}", root.display()))?
+    } else {
+        tempfile::Builder::new()
+            .prefix("helm-quality-")
+            .tempdir()
+            .context("failed to create temporary quality scratch dir")?
+    };
+
     let mut all_vmaf: Vec<f64> = Vec::new();
     let mut all_cambi: Vec<f64> = Vec::new();
     let mut all_ssim: Vec<f64> = Vec::new();
@@ -775,13 +1112,66 @@ pub async fn measure_video_quality(
             step: format!("Quality: decoding window {}/{}", idx + 1, total_windows),
         });
 
-        let ref_y4m = tmp_dir.path().join(format!("ref_{idx}.y4m"));
-        let dist_y4m = tmp_dir.path().join(format!("dist_{idx}.y4m"));
+        let ref_name = format!("ref_{idx}.y4m");
+        let dist_name = format!("dist_{idx}.y4m");
+        let ref_y4m = tmp_dir.path().join(&ref_name);
+        let dist_y4m = tmp_dir.path().join(&dist_name);
 
-        extract_y4m_clip(reference, &ref_y4m, target_w, target_h, pix_fmt, window, &mut cancel_rx)
-            .await?;
-        extract_y4m_clip(distorted, &dist_y4m, target_w, target_h, pix_fmt, window, &mut cancel_rx)
-            .await?;
+        extract_y4m_clip(
+            reference,
+            &ref_y4m,
+            ref_meta.stream_index,
+            target_w,
+            target_h,
+            ref_meta.fps_ratio.as_deref(),
+            pix_fmt,
+            window,
+            &mut cancel_rx,
+        )
+        .await?;
+        extract_y4m_clip(
+            distorted,
+            &dist_y4m,
+            dist_meta.stream_index,
+            target_w,
+            target_h,
+            ref_meta.fps_ratio.as_deref(),
+            pix_fmt,
+            window,
+            &mut cancel_rx,
+        )
+        .await?;
+
+        // Enforce strict equal frame counts across both extracted Y4M streams so truncated or
+        // temporally misaligned outputs never silently score only a matching prefix.
+        let ref_count_path = ref_y4m.clone();
+        let dist_count_path = dist_y4m.clone();
+        let (ref_frames, dist_frames) = tokio::task::spawn_blocking(move || {
+            let r = count_y4m_frames(&ref_count_path)?;
+            let d = count_y4m_frames(&dist_count_path)?;
+            Ok::<_, anyhow::Error>((r, d))
+        })
+        .await
+        .context("y4m frame counter panicked")??;
+
+        if ref_frames == 0 || dist_frames == 0 {
+            return Err(anyhow!(
+                "Empty extracted Y4M window {}/{} (reference={} frames, distorted={} frames)",
+                idx + 1,
+                total_windows,
+                ref_frames,
+                dist_frames
+            ));
+        }
+        if ref_frames != dist_frames {
+            return Err(anyhow!(
+                "Frame count mismatch in window {}/{}: reference has {} frames, distorted has {} frames",
+                idx + 1,
+                total_windows,
+                ref_frames,
+                dist_frames
+            ));
+        }
 
         if use_vmaf_cli {
             let _ = progress_tx.send(RunProgress {
@@ -789,7 +1179,11 @@ pub async fn measure_video_quality(
                 fps: 0.0,
                 speed: 0.0,
                 eta_secs: None,
-                step: format!("Quality: scoring VMAF/CAMBI/SSIM ({}/{})", idx + 1, total_windows),
+                step: format!(
+                    "Quality: scoring VMAF/CAMBI/SSIM ({}/{})",
+                    idx + 1,
+                    total_windows
+                ),
             });
             let out_json = tmp_dir.path().join(format!("vmaf_{idx}.json"));
             let parsed = run_vmaf_on_y4m(
@@ -802,6 +1196,7 @@ pub async fn measure_video_quality(
                 opts.ssim,
                 model_version,
                 opts.threads,
+                ref_frames,
                 &mut cancel_rx,
             )
             .await?;
@@ -815,13 +1210,24 @@ pub async fn measure_video_quality(
                 fps: 0.0,
                 speed: 0.0,
                 eta_secs: None,
-                step: format!("Quality: scoring FFmpeg SSIM ({}/{})", idx + 1, total_windows),
+                step: format!(
+                    "Quality: scoring FFmpeg SSIM ({}/{})",
+                    idx + 1,
+                    total_windows
+                ),
             });
-            let stats_path = tmp_dir.path().join(format!("ssim_{idx}.log"));
-            let ssim_scores =
-                run_ffmpeg_ssim_on_y4m(&ref_y4m, &dist_y4m, &stats_path, &mut cancel_rx).await?;
+            let stats_name = format!("ssim_{idx}.log");
+            let ssim_scores = run_ffmpeg_ssim_on_y4m(
+                tmp_dir.path(),
+                &ref_name,
+                &dist_name,
+                &stats_name,
+                ref_frames,
+                &mut cancel_rx,
+            )
+            .await?;
             all_ssim.extend(ssim_scores);
-            let _ = tokio::fs::remove_file(&stats_path).await;
+            let _ = tokio::fs::remove_file(tmp_dir.path().join(&stats_name)).await;
         }
 
         if opts.ssimulacra2 {
@@ -830,7 +1236,11 @@ pub async fn measure_video_quality(
                 fps: 0.0,
                 speed: 0.0,
                 eta_secs: None,
-                step: format!("Quality: scoring SSIMULACRA2 ({}/{})", idx + 1, total_windows),
+                step: format!(
+                    "Quality: scoring SSIMULACRA2 ({}/{})",
+                    idx + 1,
+                    total_windows
+                ),
             });
 
             let cancel_flag = Arc::new(AtomicBool::new(*cancel_rx.borrow()));
@@ -854,7 +1264,14 @@ pub async fn measure_video_quality(
             };
             let flag_for_blocking = cancel_flag.clone();
             let ssim2_res = tokio::task::spawn_blocking(move || {
-                score_y4m_pair_ssimulacra2(&ref_clone, &dist_clone, yuv_cfg, stride, &flag_for_blocking)
+                score_y4m_pair_ssimulacra2(
+                    &ref_clone,
+                    &dist_clone,
+                    ref_yuv_cfg,
+                    dist_yuv_cfg,
+                    stride,
+                    &flag_for_blocking,
+                )
             })
             .await
             .context("ssimulacra2 worker panicked")?;
@@ -862,7 +1279,7 @@ pub async fn measure_video_quality(
             all_ssimulacra2.extend(ssim2_res?);
         }
 
-        // Clean up window Y4M files immediately to keep scratch disk footprint low.
+        // Clean up window Y4M files immediately to keep scratch disk footprint bounded.
         let _ = tokio::fs::remove_file(&ref_y4m).await;
         let _ = tokio::fs::remove_file(&dist_y4m).await;
     }
@@ -924,7 +1341,10 @@ pub async fn measure_video_quality(
 
     let mut report_parts = Vec::new();
     if let Some(v) = &summary.vmaf_neg {
-        report_parts.push(format!("VMAF NEG {:.2} (p5 {:.2}, min {:.2})", v.mean, v.p5, v.min));
+        report_parts.push(format!(
+            "VMAF NEG {:.2} (p5 {:.2}, min {:.2})",
+            v.mean, v.p5, v.min
+        ));
     }
     if let Some(s2) = &summary.ssimulacra2 {
         report_parts.push(format!(
@@ -933,7 +1353,10 @@ pub async fn measure_video_quality(
         ));
     }
     if let Some(c) = &summary.cambi {
-        report_parts.push(format!("CAMBI {:.2} (p95 {:.2}, max {:.2})", c.mean, c.p95, c.max));
+        report_parts.push(format!(
+            "CAMBI {:.2} (p95 {:.2}, max {:.2})",
+            c.mean, c.p95, c.max
+        ));
     }
     if let Some(s) = &summary.ssim {
         report_parts.push(format!("SSIM {:.4} (min {:.4})", s.mean, s.min));
@@ -982,6 +1405,79 @@ mod tests {
         assert!((scores[1] - 0.9875).abs() < 1e-6);
     }
 
+    #[test]
+    fn honors_explicit_stream_color_tags_and_skips_attached_cover_art() {
+        let raw = serde_json::json!({
+            "streams": [
+                {
+                    "index": 0,
+                    "codec_type": "video",
+                    "codec_name": "mjpeg",
+                    "disposition": { "attached_pic": 1 }
+                },
+                {
+                    "index": 1,
+                    "codec_type": "video",
+                    "codec_name": "hevc",
+                    "width": 640,
+                    "height": 480,
+                    "avg_frame_rate": "24000/1001",
+                    "color_primaries": "bt709",
+                    "color_space": "bt709",
+                    "color_transfer": "bt709",
+                    "color_range": "pc",
+                    "disposition": { "attached_pic": 0 }
+                }
+            ]
+        });
+        let probe = MediaProbeSummary {
+            video_width: Some(640),
+            video_height: Some(480),
+            raw_json: raw,
+            ..Default::default()
+        };
+        let meta = extract_primary_video_metadata(&probe);
+        assert_eq!(meta.stream_index, Some(1));
+        assert_eq!(meta.fps_ratio.as_deref(), Some("24000/1001"));
+
+        let cfg = build_yuv_config(&probe, &meta, 8);
+        // Must honor explicit BT.709 & full_range even at SD 480p instead of guessing ST170M limited.
+        assert_eq!(cfg.color_primaries, ColorPrimaries::BT709);
+        assert_eq!(cfg.matrix_coefficients, MatrixCoefficients::BT709);
+        assert_eq!(cfg.transfer_characteristics, TransferCharacteristic::BT1886);
+        assert!(cfg.full_range);
+    }
+
+    #[test]
+    fn full_mode_chunks_long_videos_into_bounded_windows() {
+        let opts = QualityMeasureOptions {
+            sampling_mode: SamplingMode::Full,
+            ..Default::default()
+        };
+        let windows = plan_windows(&opts, Some(120.0), Some(24.0));
+        assert!(
+            windows.len() >= 10,
+            "expected chunked windows for 120s full scan, got {}",
+            windows.len()
+        );
+        assert!(windows[0].start_secs.is_none());
+        assert!(windows[0].duration_secs.is_some());
+        assert!(windows.last().unwrap().duration_secs.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_executable_file_rejects_non_executable_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("vmaf");
+        std::fs::write(&f, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_executable_file(&f));
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_executable_file(&f));
+    }
+
     #[tokio::test]
     async fn measure_video_quality_synthetic_clip_computes_all_four_metrics() {
         if Command::new("ffmpeg").arg("-version").output().await.is_err() {
@@ -991,7 +1487,6 @@ mod tests {
         let ref_path = dir.path().join("ref.mkv");
         let dist_path = dir.path().join("dist.mkv");
 
-        // Generate a crisp 1-second 320x180 24fps synthetic reference clip.
         let status_ref = Command::new("ffmpeg")
             .args([
                 "-v",
@@ -1014,7 +1509,6 @@ mod tests {
             .unwrap();
         assert!(status_ref.success());
 
-        // Encode a slightly compressed distorted version.
         let status_dist = Command::new("ffmpeg")
             .args(["-v", "error", "-y", "-i"])
             .arg(&ref_path)
@@ -1034,6 +1528,7 @@ mod tests {
             ssimulacra2: true,
             sampling_mode: SamplingMode::Full,
             ssimulacra2_stride: 4,
+            scratch_dir: Some(dir.path().to_path_buf()),
             ..Default::default()
         };
 
@@ -1046,7 +1541,11 @@ mod tests {
             .expect("quality measurement should succeed");
 
         let ssim = summary.ssim.expect("ssim should be computed");
-        assert!(ssim.mean > 0.85 && ssim.mean <= 1.0, "unexpected ssim: {}", ssim.mean);
+        assert!(
+            ssim.mean > 0.85 && ssim.mean <= 1.0,
+            "unexpected ssim: {}",
+            ssim.mean
+        );
         assert!(ssim.frames >= 20);
 
         let ssim2 = summary.ssimulacra2.expect("ssimulacra2 should be computed");
@@ -1059,10 +1558,79 @@ mod tests {
 
         if has_vmaf {
             let vmaf = summary.vmaf_neg.expect("vmaf_neg should be computed");
-            assert!(vmaf.mean > 50.0 && vmaf.mean <= 100.0, "unexpected vmaf: {}", vmaf.mean);
+            assert!(
+                vmaf.mean > 50.0 && vmaf.mean <= 100.0,
+                "unexpected vmaf: {}",
+                vmaf.mean
+            );
             let cambi = summary.cambi.expect("cambi should be computed");
-            assert!(cambi.mean >= 0.0 && cambi.mean <= 24.0, "unexpected cambi: {}", cambi.mean);
+            assert!(
+                cambi.mean >= 0.0 && cambi.mean <= 24.0,
+                "unexpected cambi: {}",
+                cambi.mean
+            );
             assert_eq!(summary.vmaf_model.as_deref(), Some("vmaf_v0.6.1neg"));
         }
+    }
+
+    #[tokio::test]
+    async fn measure_video_quality_rejects_truncated_mismatched_frame_counts() {
+        if Command::new("ffmpeg").arg("-version").output().await.is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ref_path = dir.path().join("ref_2s.mkv");
+        let dist_path = dir.path().join("dist_1s.mkv");
+
+        assert!(Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x120:rate=12:duration=2",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&ref_path)
+            .status()
+            .await
+            .unwrap()
+            .success());
+
+        assert!(Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&ref_path)
+            .args(["-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&dist_path)
+            .status()
+            .await
+            .unwrap()
+            .success());
+
+        let probe = probe_file(&ref_path).await.unwrap();
+        let opts = QualityMeasureOptions {
+            vmaf_neg: false,
+            cambi: false,
+            ssim: true,
+            ssimulacra2: true,
+            sampling_mode: SamplingMode::Full,
+            ..Default::default()
+        };
+        let (ptx, _prx) = mpsc::unbounded_channel();
+        let (ltx, _lrx) = mpsc::unbounded_channel();
+        let (_ctx, crx) = watch::channel(false);
+
+        let err = measure_video_quality(&ref_path, &dist_path, &probe, &opts, ptx, ltx, crx)
+            .await
+            .expect_err("truncated distorted clip must fail instead of scoring common prefix");
+        assert!(
+            err.to_string().contains("Frame count mismatch"),
+            "unexpected error: {err}"
+        );
     }
 }

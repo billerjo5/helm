@@ -758,6 +758,7 @@ async fn execute_remote_assignment(
             RemoteJobResult::Failed {
                 error: msg,
                 cancelled,
+                quality_metrics: None,
             }
         }
     };
@@ -917,6 +918,7 @@ async fn execute_local_media_work(
                     Ok(RemoteJobResult::Failed {
                         error: msg,
                         cancelled: true,
+                        quality_metrics: None,
                     })
                 } else {
                     Ok(RemoteJobResult::HealthCorrupted { error: msg })
@@ -953,6 +955,7 @@ async fn execute_local_media_work(
         return match outcome {
             FlowExecutionOutcome::Skip {
                 reason,
+                quality_metrics,
                 post_webhooks,
                 ..
             } => Ok(RemoteJobResult::Skipped {
@@ -964,8 +967,19 @@ async fn execute_local_media_work(
                         event_name: w.event_name,
                     })
                     .collect(),
+                quality_metrics,
             }),
-            FlowExecutionOutcome::Fail { message, .. } => Err(anyhow!(message)),
+            FlowExecutionOutcome::Fail {
+                message,
+                quality_metrics,
+            } => {
+                let _ = ltx.send(format!("[helm:node] Flow failed: {message}"));
+                Ok(RemoteJobResult::Failed {
+                    error: message,
+                    cancelled: false,
+                    quality_metrics,
+                })
+            }
             FlowExecutionOutcome::Stage {
                 cache_file,
                 target_container,
@@ -1044,6 +1058,7 @@ async fn execute_local_media_work(
             return Ok(RemoteJobResult::Skipped {
                 reason: format!("Already {current_codec}/{current_ext}"),
                 post_webhooks: vec![],
+                quality_metrics: None,
             });
         }
     }

@@ -858,8 +858,63 @@ pub fn validate_flow_graph(graph: &FlowGraph) -> Result<(), String> {
                     node.label
                 ));
             }
+            if let Some(raw_mode) = node.config.get("samplingMode") {
+                let valid = raw_mode
+                    .as_str()
+                    .is_some_and(|s| matches!(s, "segments" | "subsample" | "full"));
+                if !valid {
+                    return Err(format!(
+                        "Node '{}' has invalid samplingMode (expected 'segments', 'subsample', or 'full')",
+                        node.label
+                    ));
+                }
+            }
+            if let Some(raw_model) = node.config.get("vmafModel") {
+                let valid = raw_model
+                    .as_str()
+                    .is_some_and(|s| matches!(s, "auto" | "1080p" | "4k"));
+                if !valid {
+                    return Err(format!(
+                        "Node '{}' has invalid vmafModel (expected 'auto', '1080p', or '4k')",
+                        node.label
+                    ));
+                }
+            }
         }
         if node.block_type == "check_quality_metric" {
+            if let Some(raw_metric) = node.config.get("metric") {
+                let valid = raw_metric
+                    .as_str()
+                    .is_some_and(|s| matches!(s, "vmaf_neg" | "ssimulacra2" | "ssim" | "cambi"));
+                if !valid {
+                    return Err(format!(
+                        "Node '{}' has invalid metric (expected 'vmaf_neg', 'ssimulacra2', 'ssim', or 'cambi')",
+                        node.label
+                    ));
+                }
+            }
+            if let Some(raw_stat) = node.config.get("stat") {
+                let valid = raw_stat
+                    .as_str()
+                    .is_some_and(|s| matches!(s, "mean" | "min" | "p5" | "p95" | "max"));
+                if !valid {
+                    return Err(format!(
+                        "Node '{}' has invalid stat (expected 'mean', 'min', 'p5', 'p95', or 'max')",
+                        node.label
+                    ));
+                }
+            }
+            if let Some(raw_op) = node.config.get("operator") {
+                let valid = raw_op
+                    .as_str()
+                    .is_some_and(|s| matches!(s, "gte" | "gt" | "lte" | "lt"));
+                if !valid {
+                    return Err(format!(
+                        "Node '{}' has invalid operator (expected 'gte', 'gt', 'lte', or 'lt')",
+                        node.label
+                    ));
+                }
+            }
             if let Some(raw) = node.config.get("threshold") {
                 let valid = raw
                     .as_f64()

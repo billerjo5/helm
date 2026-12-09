@@ -2769,7 +2769,7 @@ impl WorkerManager {
                     .await;
                 Err(anyhow!(error))
             }
-            (JobType::HealthCheck, RemoteJobResult::Failed { error, cancelled }) => {
+            (JobType::HealthCheck, RemoteJobResult::Failed { error, cancelled, .. }) => {
                 let health = if cancelled {
                     HealthStatus::Unscanned
                 } else {
@@ -2790,8 +2790,12 @@ impl WorkerManager {
                 RemoteJobResult::Skipped {
                     reason,
                     post_webhooks,
+                    quality_metrics,
                 },
             ) => {
+                if let Some(qm) = quality_metrics.as_ref().and_then(QualityMetricsSummary::sanitized) {
+                    let _ = self.db.set_job_quality_metrics(&job_id, &qm).await;
+                }
                 let _ = ltx.send(format!("[helm:server] Remote node skipped file: {reason}"));
                 let _ = self
                     .db
@@ -2840,7 +2844,10 @@ impl WorkerManager {
                 )
                 .await
             }
-            (_, RemoteJobResult::Failed { error, cancelled }) => {
+            (_, RemoteJobResult::Failed { error, cancelled, quality_metrics }) => {
+                if let Some(qm) = quality_metrics.as_ref().and_then(QualityMetricsSummary::sanitized) {
+                    let _ = self.db.set_job_quality_metrics(&job_id, &qm).await;
+                }
                 if let Some(p) = &relay_upload_path {
                     let _ = fs::remove_file(p).await;
                 }
@@ -3049,7 +3056,8 @@ impl WorkerManager {
                 .update_job_progress(job_id, 100.0, 0.0, 0.0, Some(0.0), "Verifying on server", Some(cmd))
                 .await;
         }
-        if let Some(qm) = quality_metrics {
+        let sanitized_metrics = quality_metrics.and_then(QualityMetricsSummary::sanitized);
+        if let Some(qm) = sanitized_metrics.as_ref() {
             let _ = self.db.set_job_quality_metrics(job_id, qm).await;
         }
 
@@ -3104,10 +3112,10 @@ impl WorkerManager {
                     source_mtime_ms,
                 )
                 .await?;
-            if quality_metrics.is_some() {
+            if sanitized_metrics.is_some() {
                 let _ = self
                     .db
-                    .set_file_staged_quality_metrics(&file.id, quality_metrics)
+                    .set_file_staged_quality_metrics(&file.id, sanitized_metrics.as_ref())
                     .await;
             }
             fire_webhooks(&hooks, ltx, file, "staged", source_size, Some(verified.size_bytes)).await;

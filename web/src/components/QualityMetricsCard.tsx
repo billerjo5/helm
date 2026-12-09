@@ -44,7 +44,10 @@ export function QualityMetricBadges({
   if (!hasAny) return null;
 
   return (
-    <div className="mt-1 flex flex-wrap items-center gap-1">
+    <div
+      className="mt-1 flex flex-wrap items-center gap-1"
+      title="Badge colors reflect general visual quality guidance, not flow gate thresholds"
+    >
       {metrics.vmafNeg && (
         <Badge variant={vmafTone(metrics.vmafNeg.mean)}>
           VMAF {metrics.vmafNeg.mean.toFixed(1)}
@@ -189,6 +192,11 @@ export function QualityMetricsCard({
             lowTail={true}
           />
         )}
+      </div>
+
+      <div className="text-[10.5px] text-slate-500">
+        Colors reflect general visual quality guidance (VMAF ≥93, SSIM2 ≥75, CAMBI ≤5, SSIM ≥0.98),
+        not custom flow gate thresholds.
       </div>
     </div>
   );
