@@ -1,15 +1,17 @@
+use std::time::Duration;
 use tokio::process::Command;
 
-/// Query live GPU utilization (%) and VRAM used/total (MB).
-/// Tries `nvidia-smi` first (works on both Linux and Windows with NVIDIA drivers), then falls back
-/// to Linux DRM sysfs (`amdgpu` / Intel `i915` / `xe`) when available.
+const GPU_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Query live GPU utilization (%) and VRAM used/total (MB) with strict timeouts and `kill_on_drop`
+/// so a stalled driver utility can never hang telemetry or starve worker heartbeats.
 pub async fn query_gpu_metrics() -> (Option<f32>, Option<u64>, Option<u64>) {
     if let Some(nvidia) = query_nvidia_smi().await {
         return nvidia;
     }
     #[cfg(target_os = "linux")]
     {
-        if let Some(sysfs) = query_linux_drm_sysfs().await {
+        if let Ok(Some(sysfs)) = tokio::time::timeout(GPU_QUERY_TIMEOUT, query_linux_drm_sysfs()).await {
             return sysfs;
         }
     }
@@ -17,13 +19,16 @@ pub async fn query_gpu_metrics() -> (Option<f32>, Option<u64>, Option<u64>) {
 }
 
 async fn query_nvidia_smi() -> Option<(Option<f32>, Option<u64>, Option<u64>)> {
-    let out = Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=utilization.gpu,memory.used,memory.total",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.args([
+        "--query-gpu=utilization.gpu,memory.used,memory.total",
+        "--format=csv,noheader,nounits",
+    ])
+    .kill_on_drop(true);
+
+    let out = tokio::time::timeout(GPU_QUERY_TIMEOUT, cmd.output())
         .await
+        .ok()?
         .ok()?;
     if !out.status.success() {
         return None;

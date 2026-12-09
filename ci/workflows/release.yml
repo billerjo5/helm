@@ -74,6 +74,8 @@ jobs:
           cp target/${{ matrix.target }}/release/${{ matrix.bin_name }} dist/
           cp -r web/dist/* dist/web/
           cp README.md dist/
+          test -x dist/${{ matrix.bin_name }}
+          test -f dist/web/index.html
           tar -czf ${{ matrix.archive }} -C dist .
 
       - name: Package Windows archive
@@ -84,6 +86,8 @@ jobs:
           Copy-Item target/${{ matrix.target }}/release/${{ matrix.bin_name }} dist/
           Copy-Item -Recurse web/dist/* dist/web/
           Copy-Item README.md dist/
+          if (!(Test-Path dist/${{ matrix.bin_name }})) { throw "Missing binary in archive staging dir" }
+          if (!(Test-Path dist/web/index.html)) { throw "Missing web/index.html in archive staging dir" }
           Compress-Archive -Path dist/* -DestinationPath ${{ matrix.archive }} -Force
 
       - name: Upload release asset

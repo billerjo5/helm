@@ -2046,4 +2046,205 @@ mod tests {
         );
         assert!(up1_final.exists());
     }
+
+    #[tokio::test]
+    async fn remote_worker_cannot_bypass_flow_staging_policy_and_unused_upload_is_cleaned() {
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let media_dir = tmp.path().join("media");
+        let cache_dir = tmp.path().join("cache");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let src_mkv = media_dir.join("input.mkv");
+        let encoded_mp4 = tmp.path().join("encoded.mp4");
+        let gen = tokio::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=duration=2:size=320x240:rate=24",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+            ])
+            .arg(&encoded_mp4)
+            .output()
+            .await
+            .unwrap();
+        assert!(gen.status.success());
+        std::fs::copy(&encoded_mp4, &src_mkv).unwrap();
+
+        let db = Database::connect(&data_dir.join("helm.db")).await.unwrap();
+        let (events_tx, _) = broadcast::channel::<LiveEvent>(64);
+        let workers = WorkerManager::new(
+            db.clone(),
+            events_tx.clone(),
+            data_dir,
+            "0.1.0-test".into(),
+        )
+        .await
+        .unwrap();
+
+        db.update_node(
+            helm_worker::EMBEDDED_NODE_ID,
+            UpdateNodeRequest {
+                paused: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // Flow ONLY permits staging (`stage_for_approval`), NOT `replace_original`
+        let stage_only_flow = db
+            .create_flow(CreateFlowRequest {
+                name: "Stage Only MP4".into(),
+                description: "Staging required".into(),
+                is_template: false,
+                graph: FlowGraph {
+                    nodes: vec![
+                        FlowNode {
+                            id: "n1".into(),
+                            block_type: "input_file".into(),
+                            label: "In".into(),
+                            position: FlowPosition { x: 0.0, y: 0.0 },
+                            config: serde_json::Map::new(),
+                        },
+                        FlowNode {
+                            id: "n2".into(),
+                            block_type: "ffmpeg_begin".into(),
+                            label: "MP4".into(),
+                            position: FlowPosition { x: 100.0, y: 0.0 },
+                            config: serde_json::from_value(json!({"container": "mp4", "hwAccel": "cpu"})).unwrap(),
+                        },
+                        FlowNode {
+                            id: "n3".into(),
+                            block_type: "ffmpeg_execute".into(),
+                            label: "Exec".into(),
+                            position: FlowPosition { x: 200.0, y: 0.0 },
+                            config: serde_json::Map::new(),
+                        },
+                        FlowNode {
+                            id: "n4".into(),
+                            block_type: "stage_for_approval".into(),
+                            label: "Stage".into(),
+                            position: FlowPosition { x: 300.0, y: 0.0 },
+                            config: serde_json::Map::new(),
+                        },
+                    ],
+                    edges: vec![
+                        FlowEdge { id: "e1".into(), source: "n1".into(), source_handle: "out".into(), target: "n2".into(), target_handle: "in".into() },
+                        FlowEdge { id: "e2".into(), source: "n2".into(), source_handle: "out".into(), target: "n3".into(), target_handle: "in".into() },
+                        FlowEdge { id: "e3".into(), source: "n3".into(), source_handle: "success".into(), target: "n4".into(), target_handle: "in".into() },
+                    ],
+                },
+            })
+            .await
+            .unwrap();
+
+        let lib = db
+            .create_library(CreateLibraryRequest {
+                name: "Stage Guard Lib".into(),
+                source_paths: vec![media_dir.to_string_lossy().to_string()],
+                cache_dir: cache_dir.to_string_lossy().to_string(),
+                output_dir: None,
+                container_filter: default_container_filter(),
+                exclude_patterns: vec![],
+                folder_watch: false,
+                scan_interval_secs: 0,
+                paused: false,
+                staging_mode: true,
+                schedule: default_schedule(),
+                health_check_mode: HealthCheckMode::Off,
+                transcode_profile: TranscodeProfile::default(),
+                flow_id: Some(stage_only_flow.id.clone()),
+            })
+            .await
+            .unwrap();
+
+        scan_library(&db, &events_tx, &lib, false).await.unwrap();
+
+        let tok = db
+            .create_enrollment_token(CreateEnrollmentTokenRequest {
+                label: "RogueNode".into(),
+                max_uses: Some(1),
+                expires_in_hours: Some(1),
+            })
+            .await
+            .unwrap();
+
+        let (node, _, mut rx, _, _) = workers
+            .authenticate_and_register_remote_node(
+                None,
+                "Rogue-Worker".into(),
+                tok.token,
+                "linux".into(),
+                "x86_64".into(),
+                "0.1.0".into(),
+                StorageMode::Relay,
+                NodeCapabilities {
+                    ffmpeg_version: Some("ffmpeg 6.1".into()),
+                    ffprobe_version: Some("ffprobe 6.1".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        workers.start_background_loops();
+
+        let ServerToNodeMsg::AssignJob { assignment } =
+            tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("expected AssignJob");
+        };
+        let relay_tok = assignment.relay_token.clone().unwrap();
+
+        let (up_id, up_part, up_final) = workers
+            .begin_relay_upload(&assignment.job_id, &relay_tok, Some("mp4"))
+            .await
+            .unwrap();
+        std::fs::copy(&encoded_mp4, &up_part).unwrap();
+        workers
+            .complete_relay_upload(&assignment.job_id, &relay_tok, &up_id, &up_part, up_final.clone())
+            .await
+            .unwrap();
+
+        // Worker attempts to bypass staging by sending want_stage = false
+        workers
+            .handle_remote_job_finished(
+                &node.id,
+                assignment.job_id.clone(),
+                RemoteJobResult::TranscodeOutput {
+                    target_container: "mp4".into(),
+                    size_bytes: std::fs::metadata(&encoded_mp4).unwrap().len() as i64,
+                    cache_file_name: None,
+                    uploaded_to_relay: true,
+                    want_stage: false,
+                    last_command: None,
+                    post_webhooks: vec![],
+                },
+            )
+            .await;
+
+        // Server must reject bypass, leave original intact, mark Error, and clean up relay upload!
+        assert!(src_mkv.exists(), "original source must remain untouched");
+        assert!(!up_final.exists(), "unused relay upload must be cleaned up");
+        let after = db.get_file(&assignment.file.id).await.unwrap().unwrap();
+        assert_eq!(after.status, FileStatus::Error);
+        assert!(after
+            .last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("only permits staging"));
+    }
 }

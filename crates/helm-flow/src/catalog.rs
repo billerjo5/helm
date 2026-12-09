@@ -901,14 +901,18 @@ pub fn flow_node_has_required_tools(graph: &FlowGraph, caps: &NodeCapabilities) 
 pub struct FlowOutputVerificationSpec {
     pub allowed_containers: HashSet<String>,
     pub duration_tolerance_pct: f64,
+    pub allows_replace: bool,
+    pub allows_stage: bool,
 }
 
-/// Extract all output containers and the maximum duration tolerance configured across reachable
-/// encode/remux blocks in `graph` so server-side remote verification validates against the
-/// Flow's actual output expectations rather than the library's unused quick profile.
+/// Extract all output containers, permitted terminal actions, and the maximum duration tolerance
+/// configured across reachable blocks in `graph` so server-side remote verification validates
+/// against the Flow's actual output expectations rather than the library's unused quick profile.
 pub fn flow_output_verification_spec(graph: &FlowGraph) -> FlowOutputVerificationSpec {
     let mut allowed_containers = HashSet::new();
     let mut max_tol = 5.0_f64;
+    let mut allows_replace = false;
+    let mut allows_stage = false;
 
     let node_map: HashMap<&str, &FlowNode> =
         graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
@@ -916,6 +920,8 @@ pub fn flow_output_verification_spec(graph: &FlowGraph) -> FlowOutputVerificatio
         return FlowOutputVerificationSpec {
             allowed_containers,
             duration_tolerance_pct: max_tol,
+            allows_replace,
+            allows_stage,
         };
     };
 
@@ -976,6 +982,12 @@ pub fn flow_output_verification_spec(graph: &FlowGraph) -> FlowOutputVerificatio
             "mkvtoolnix_remux" => {
                 allowed_containers.insert("mkv".to_string());
             }
+            "replace_original" => {
+                allows_replace = true;
+            }
+            "stage_for_approval" => {
+                allows_stage = true;
+            }
             "stop_skip" | "fail_flow" => continue,
             _ => {}
         }
@@ -990,5 +1002,7 @@ pub fn flow_output_verification_spec(graph: &FlowGraph) -> FlowOutputVerificatio
     FlowOutputVerificationSpec {
         allowed_containers,
         duration_tolerance_pct: max_tol,
+        allows_replace,
+        allows_stage,
     }
 }

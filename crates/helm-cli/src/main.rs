@@ -77,10 +77,16 @@ async fn main() -> Result<()> {
             web_dir,
         } => {
             let resolved_web_dir = web_dir.or_else(|| {
-                let candidates = [
-                    PathBuf::from("./web/dist"),
-                    PathBuf::from("/usr/local/share/helm/web"),
-                ];
+                let mut candidates: Vec<PathBuf> = Vec::new();
+                if let Ok(exe) = std::env::current_exe() {
+                    if let Some(exe_dir) = exe.parent() {
+                        candidates.push(exe_dir.join("web"));
+                        candidates.push(exe_dir.join("web").join("dist"));
+                    }
+                }
+                candidates.push(PathBuf::from("./web/dist"));
+                candidates.push(PathBuf::from("./web"));
+                candidates.push(PathBuf::from("/usr/local/share/helm/web"));
                 candidates.into_iter().find(|p| p.join("index.html").exists())
             });
             run_server(ServerConfig {

@@ -13,7 +13,7 @@ use helm_media::{
     build_transcode_command, detect_capabilities, run_health_check, run_transcode,
     verify_output_file,
 };
-use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, RANGE};
+use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, RANGE};
 use serde::{Deserialize, Serialize};
 use sysinfo::System;
 use tokio::fs::{self, OpenOptions};
@@ -28,6 +28,11 @@ use crate::telemetry::query_gpu_metrics;
 use crate::{evaluate_local_path_checks, normalize_codec};
 
 const TRANSFER_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(5);
+const ERROR_BODY_MAX_BYTES: usize = 2048;
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_PING_INTERVAL: Duration = Duration::from_secs(15);
+const WS_LIVENESS_TIMEOUT: Duration = Duration::from_secs(35);
 
 #[derive(Debug, Clone)]
 pub struct RemoteNodeConfig {
@@ -351,16 +356,41 @@ async fn run_single_ws_session(
         _ => return Err(anyhow!("Unexpected non-text handshake frame")),
     }
 
-    // Writer loop forwarding outbound messages to WebSocket sink
-    let writer_task = tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
-            match serde_json::to_string(&msg) {
-                Ok(text) => {
-                    if ws_sink.send(WsMessage::Text(text.into())).await.is_err() {
-                        break;
+    // Bounded writer loop forwarding outbound messages + periodic Ping probes with a send
+    // timeout; any send failure notifies the session supervisor immediately.
+    let (ping_tx, mut ping_rx) = mpsc::channel::<()>(4);
+    let mut writer_handle = tokio::spawn(async move {
+        loop {
+            let frame_opt = tokio::select! {
+                maybe_msg = out_rx.recv() => {
+                    match maybe_msg {
+                        Some(msg) => match serde_json::to_string(&msg) {
+                            Ok(text) => Some(WsMessage::Text(text.into())),
+                            Err(e) => {
+                                warn!(error = %e, "Failed to serialize outbound node message");
+                                continue;
+                            }
+                        },
+                        None => None,
                     }
                 }
-                Err(e) => warn!(error = %e, "Failed to serialize outbound node message"),
+                maybe_ping = ping_rx.recv() => {
+                    maybe_ping.map(|_| WsMessage::Ping(Vec::new().into()))
+                }
+            };
+            let Some(frame) = frame_opt else {
+                break;
+            };
+            match tokio::time::timeout(WS_SEND_TIMEOUT, ws_sink.send(frame)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    warn!(error = %e, "WebSocket write failed; terminating session");
+                    break;
+                }
+                Err(_) => {
+                    warn!("WebSocket write timed out; terminating session");
+                    break;
+                }
             }
         }
     });
@@ -368,16 +398,30 @@ async fn run_single_ws_session(
     let active_cancels: Arc<RwLock<HashMap<String, watch::Sender<bool>>>> =
         Arc::new(RwLock::new(HashMap::new()));
 
-    // Heartbeat & telemetry loop (every 5s)
+    // Collect GPU telemetry in a decoupled background loop so a slow/hung driver utility
+    // can never block heartbeat transmission.
+    let cached_gpu: Arc<RwLock<(Option<f32>, Option<u64>, Option<u64>)>> =
+        Arc::new(RwLock::new((None, None, None)));
+    let gpu_cache_ref = cached_gpu.clone();
+    let gpu_task = tokio::spawn(async move {
+        loop {
+            let sample = query_gpu_metrics().await;
+            *gpu_cache_ref.write().await = sample;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
+
+    // Heartbeat loop (every 5s) reading only cached GPU metrics
     let hb_tx = out_tx.clone();
     let hb_cancels = active_cancels.clone();
+    let hb_gpu = cached_gpu.clone();
     let hb_task = tokio::spawn(async move {
         let mut sys = System::new_all();
         loop {
             sys.refresh_cpu_usage();
             sys.refresh_memory();
             let active_job_ids: Vec<String> = hb_cancels.read().await.keys().cloned().collect();
-            let (gpu_usage_pct, gpu_vram_used_mb, gpu_vram_total_mb) = query_gpu_metrics().await;
+            let (gpu_usage_pct, gpu_vram_used_mb, gpu_vram_total_mb) = *hb_gpu.read().await;
             let metrics = NodeMetrics {
                 cpu_usage_pct: sys.global_cpu_usage(),
                 memory_used_bytes: sys.used_memory(),
@@ -400,117 +444,147 @@ async fn run_single_ws_session(
         }
     });
 
-    // Main inbound command loop
-    while let Some(frame) = ws_source.next().await {
-        match frame {
-            Ok(WsMessage::Text(txt)) => {
-                let msg: ServerToNodeMsg = match serde_json::from_str(&txt) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        warn!(error = %e, "Ignoring invalid server message");
-                        continue;
-                    }
-                };
-                match msg {
-                    ServerToNodeMsg::ConfigUpdate {
-                        worker_limits,
-                        storage_mode,
-                        paused,
-                        ..
-                    } => {
-                        info!(?worker_limits, ?storage_mode, paused, "Applied server config update");
-                    }
-                    ServerToNodeMsg::AssignJob { assignment } => {
-                        let job_id = assignment.job_id.clone();
-                        let (cancel_tx, cancel_rx) = watch::channel(false);
-                        active_cancels.write().await.insert(job_id.clone(), cancel_tx);
+    // Main supervised session loop: watches reader, writer termination, and Ping/Pong liveness
+    let mut last_rx = Instant::now();
+    let mut ping_interval = tokio::time::interval(WS_PING_INTERVAL);
+    ping_interval.tick().await; // consume immediate first tick
+    let mut auth_rejected: Option<String> = None;
 
-                        let tx_job = out_tx.clone();
-                        let cancels_job = active_cancels.clone();
-                        let caps_job = shared_caps.read().await.clone();
-                        let http_base_job = http_base.to_string();
-                        let cache_dir_job = cache_dir.to_path_buf();
-                        let client_job = http_client.clone();
-
-                        tokio::spawn(async move {
-                            let res = execute_remote_assignment(
-                                *assignment,
-                                &http_base_job,
-                                &cache_dir_job,
-                                &caps_job,
-                                &client_job,
-                                &tx_job,
-                                cancel_rx,
-                            )
-                            .await;
-                            cancels_job.write().await.remove(&job_id);
-                            let _ = tx_job.send(NodeToServerMsg::JobFinished {
-                                job_id,
-                                result: res,
-                            });
-                        });
-                    }
-                    ServerToNodeMsg::CancelJob { job_id } => {
-                        if let Some(tx) = active_cancels.read().await.get(&job_id) {
-                            info!(job_id = %job_id, "Cancelling active remote job");
-                            let _ = tx.send(true);
-                        }
-                    }
-                    ServerToNodeMsg::RedetectCapabilities => {
-                        let tx_cap = out_tx.clone();
-                        let caps_ref = shared_caps.clone();
-                        tokio::spawn(async move {
-                            let mut c = detect_capabilities().await;
-                            let mut sys = System::new();
-                            sys.refresh_memory();
-                            c.total_memory_bytes = sys.total_memory();
-                            *caps_ref.write().await = c.clone();
-                            let _ = tx_cap.send(NodeToServerMsg::CapabilitiesUpdated {
-                                capabilities: c,
-                            });
-                        });
-                    }
-                    ServerToNodeMsg::TestPathMappings {
-                        request_id,
-                        server_paths,
-                        path_mappings,
-                    } => {
-                        let tx_map = out_tx.clone();
-                        tokio::spawn(async move {
-                            let checks =
-                                evaluate_local_path_checks(&server_paths, Some(&path_mappings))
-                                    .await;
-                            let _ = tx_map.send(NodeToServerMsg::PathMappingTestResult {
-                                request_id,
-                                checks,
-                            });
-                        });
-                    }
-                    ServerToNodeMsg::AuthError { message } => {
-                        hb_task.abort();
-                        writer_task.abort();
-                        return Ok(SessionExit::AuthRejected(message));
-                    }
-                    ServerToNodeMsg::Welcome { .. } => {}
-                }
-            }
-            Ok(WsMessage::Ping(_)) | Ok(WsMessage::Pong(_)) => {}
-            Ok(WsMessage::Close(_)) => break,
-            Err(e) => {
-                warn!(error = %e, "WebSocket read error");
+    loop {
+        tokio::select! {
+            _ = &mut writer_handle => {
+                warn!("WebSocket writer exited; reconnecting session");
                 break;
             }
-            _ => {}
+            _ = ping_interval.tick() => {
+                if last_rx.elapsed() >= WS_LIVENESS_TIMEOUT {
+                    warn!("WebSocket liveness timeout (no Pong/traffic from server); reconnecting");
+                    break;
+                }
+                if ping_tx.try_send(()).is_err() {
+                    warn!("WebSocket ping queue full; reconnecting");
+                    break;
+                }
+            }
+            maybe_frame = ws_source.next() => {
+                let Some(frame) = maybe_frame else {
+                    break;
+                };
+                last_rx = Instant::now();
+                match frame {
+                    Ok(WsMessage::Text(txt)) => {
+                        let msg: ServerToNodeMsg = match serde_json::from_str(&txt) {
+                            Ok(m) => m,
+                            Err(e) => {
+                                warn!(error = %e, "Ignoring invalid server message");
+                                continue;
+                            }
+                        };
+                        match msg {
+                            ServerToNodeMsg::ConfigUpdate {
+                                worker_limits,
+                                storage_mode,
+                                paused,
+                                ..
+                            } => {
+                                info!(?worker_limits, ?storage_mode, paused, "Applied server config update");
+                            }
+                            ServerToNodeMsg::AssignJob { assignment } => {
+                                let job_id = assignment.job_id.clone();
+                                let (cancel_tx, cancel_rx) = watch::channel(false);
+                                active_cancels.write().await.insert(job_id.clone(), cancel_tx);
+
+                                let tx_job = out_tx.clone();
+                                let cancels_job = active_cancels.clone();
+                                let caps_job = shared_caps.read().await.clone();
+                                let http_base_job = http_base.to_string();
+                                let cache_dir_job = cache_dir.to_path_buf();
+                                let client_job = http_client.clone();
+
+                                tokio::spawn(async move {
+                                    let res = execute_remote_assignment(
+                                        *assignment,
+                                        &http_base_job,
+                                        &cache_dir_job,
+                                        &caps_job,
+                                        &client_job,
+                                        &tx_job,
+                                        cancel_rx,
+                                    )
+                                    .await;
+                                    cancels_job.write().await.remove(&job_id);
+                                    let _ = tx_job.send(NodeToServerMsg::JobFinished {
+                                        job_id,
+                                        result: res,
+                                    });
+                                });
+                            }
+                            ServerToNodeMsg::CancelJob { job_id } => {
+                                if let Some(tx) = active_cancels.read().await.get(&job_id) {
+                                    info!(job_id = %job_id, "Cancelling active remote job");
+                                    let _ = tx.send(true);
+                                }
+                            }
+                            ServerToNodeMsg::RedetectCapabilities => {
+                                let tx_cap = out_tx.clone();
+                                let caps_ref = shared_caps.clone();
+                                tokio::spawn(async move {
+                                    let mut c = detect_capabilities().await;
+                                    let mut sys = System::new();
+                                    sys.refresh_memory();
+                                    c.total_memory_bytes = sys.total_memory();
+                                    *caps_ref.write().await = c.clone();
+                                    let _ = tx_cap.send(NodeToServerMsg::CapabilitiesUpdated {
+                                        capabilities: c,
+                                    });
+                                });
+                            }
+                            ServerToNodeMsg::TestPathMappings {
+                                request_id,
+                                server_paths,
+                                path_mappings,
+                            } => {
+                                let tx_map = out_tx.clone();
+                                tokio::spawn(async move {
+                                    let checks =
+                                        evaluate_local_path_checks(&server_paths, Some(&path_mappings))
+                                            .await;
+                                    let _ = tx_map.send(NodeToServerMsg::PathMappingTestResult {
+                                        request_id,
+                                        checks,
+                                    });
+                                });
+                            }
+                            ServerToNodeMsg::AuthError { message } => {
+                                auth_rejected = Some(message);
+                                break;
+                            }
+                            ServerToNodeMsg::Welcome { .. } => {}
+                        }
+                    }
+                    Ok(WsMessage::Ping(_)) | Ok(WsMessage::Pong(_)) => {}
+                    Ok(WsMessage::Close(_)) => break,
+                    Err(e) => {
+                        warn!(error = %e, "WebSocket read error");
+                        break;
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 
-    // Cancel any locally running jobs on disconnect so we don't leak orphan ffmpeg processes
+    // Cancel all locally running jobs on ANY session termination so no orphan encodes remain
     for (_, tx) in active_cancels.write().await.drain() {
         let _ = tx.send(true);
     }
     hb_task.abort();
-    writer_task.abort();
+    gpu_task.abort();
+    writer_handle.abort();
 
+    if let Some(message) = auth_rejected {
+        return Ok(SessionExit::AuthRejected(message));
+    }
     Ok(SessionExit::Disconnected { was_welcomed })
 }
 
@@ -1034,8 +1108,50 @@ async fn sleep_or_cancel(dur: Duration, cancel_rx: &mut watch::Receiver<bool>) -
     }
 }
 
+async fn read_bounded_error_body(
+    resp: reqwest::Response,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<String> {
+    let mut stream = resp.bytes_stream();
+    let mut buf: Vec<u8> = Vec::new();
+    let deadline = tokio::time::Instant::now() + ERROR_BODY_TIMEOUT;
+
+    while buf.len() < ERROR_BODY_MAX_BYTES {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let next_item = tokio::select! {
+            _ = wait_for_cancel(cancel) => return Err(anyhow!("Job cancelled by user")),
+            _ = tokio::time::sleep(remaining) => break,
+            item = stream.next() => item,
+        };
+        let Some(Ok(chunk)) = next_item else {
+            break;
+        };
+        let take = (ERROR_BODY_MAX_BYTES - buf.len()).min(chunk.len());
+        buf.extend_from_slice(&chunk[..take]);
+    }
+
+    Ok(String::from_utf8_lossy(&buf).trim().to_string())
+}
+
+/// Parse an HTTP `Content-Range: bytes <start>-<end>/<total>` header.
+fn parse_content_range(header_val: &str) -> Option<(u64, u64, u64)> {
+    let rest = header_val.trim().strip_prefix("bytes ")?;
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_s, end_s) = range_part.split_once('-')?;
+    let start: u64 = start_s.trim().parse().ok()?;
+    let end: u64 = end_s.trim().parse().ok()?;
+    let total: u64 = total_part.trim().parse().ok()?;
+    if start > end || end >= total {
+        return None;
+    }
+    Some((start, end, total))
+}
+
 /// Resumable HTTP Range download of the source media file into `dest`, actively watching
-/// `cancel_rx` and aborting stalled reads.
+/// `cancel_rx`, aborting stalled reads, validating `Content-Range`, and requiring exact length.
 async fn pull_relay_source(
     client: &reqwest::Client,
     http_base: &str,
@@ -1046,6 +1162,7 @@ async fn pull_relay_source(
     cancel_rx: &watch::Receiver<bool>,
 ) -> Result<()> {
     let url = format!("{http_base}/api/v1/relay/jobs/{job_id}/source");
+    let expected_u64 = u64::try_from(expected_size).ok();
     let mut downloaded: u64 = 0;
     let mut cancel = cancel_rx.clone();
 
@@ -1079,15 +1196,36 @@ async fn pull_relay_source(
 
         let status = resp.status();
         if !status.is_success() && status.as_u16() != 206 {
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_bounded_error_body(resp, &mut cancel).await?;
             return Err(anyhow!("Relay source download returned {status}: {body}"));
         }
 
-        // If server returned 200 OK instead of 206 Partial Content, restart file from byte 0
-        let append = downloaded > 0 && status.as_u16() == 206;
-        if !append {
+        // Validate Content-Range on 206 Partial Content before appending; restart on 200 OK
+        let append = if downloaded > 0 && status.as_u16() == 206 {
+            let cr_raw = resp
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| anyhow!("Relay 206 response missing Content-Range header"))?;
+            let (cr_start, _cr_end, cr_total) = parse_content_range(cr_raw)
+                .ok_or_else(|| anyhow!("Relay 206 response had invalid Content-Range '{cr_raw}'"))?;
+            if cr_start != downloaded {
+                return Err(anyhow!(
+                    "Relay Content-Range start mismatch: expected {downloaded}, got {cr_start}"
+                ));
+            }
+            if let Some(exp) = expected_u64.filter(|&n| n > 0) {
+                if cr_total != exp {
+                    return Err(anyhow!(
+                        "Relay Content-Range total mismatch: expected {exp}, got {cr_total}"
+                    ));
+                }
+            }
+            true
+        } else {
             downloaded = 0;
-        }
+            false
+        };
 
         let mut file = if append {
             OpenOptions::new().append(true).open(dest).await?
@@ -1111,8 +1249,16 @@ async fn pull_relay_source(
             };
             match chunk {
                 Ok(bytes) => {
+                    let next_total = downloaded.saturating_add(bytes.len() as u64);
+                    if let Some(exp) = expected_u64.filter(|&n| n > 0) {
+                        if next_total > exp {
+                            return Err(anyhow!(
+                                "Relay source exceeded expected size ({next_total} > {exp} bytes)"
+                            ));
+                        }
+                    }
                     file.write_all(&bytes).await?;
-                    downloaded += bytes.len() as u64;
+                    downloaded = next_total;
                 }
                 Err(e) => {
                     stream_err = Some(e.to_string());
@@ -1131,10 +1277,17 @@ async fn pull_relay_source(
             return Err(anyhow!("Relay source stream failed after retries: {e}"));
         }
 
-        if expected_size > 0 && (downloaded as i64) < expected_size && attempt < 5 {
-            warn!(attempt, downloaded, expected_size, "Short relay read; resuming via Range");
-            sleep_or_cancel(Duration::from_secs(1), &mut cancel).await?;
-            continue;
+        if let Some(exp) = expected_u64.filter(|&n| n > 0) {
+            if downloaded < exp {
+                if attempt < 5 {
+                    warn!(attempt, downloaded, expected = exp, "Short relay read; resuming via Range");
+                    sleep_or_cancel(Duration::from_secs(1), &mut cancel).await?;
+                    continue;
+                }
+                return Err(anyhow!(
+                    "Relay source download incomplete after final attempt ({downloaded}/{exp} bytes)"
+                ));
+            }
         }
         return Ok(());
     }
@@ -1201,7 +1354,7 @@ async fn push_relay_output(
             Ok(r) if r.status().is_success() => return Ok(()),
             Ok(r) => {
                 let st = r.status();
-                let txt = r.text().await.unwrap_or_default();
+                let txt = read_bounded_error_body(r, &mut cancel).await?;
                 if st.is_server_error() && attempt < 3 {
                     warn!(attempt, status = %st, "Relay upload transient error; retrying");
                     sleep_or_cancel(Duration::from_secs(attempt as u64), &mut cancel).await?;
@@ -1323,5 +1476,50 @@ mod tests {
         assert!(res.is_err());
         assert!(res.unwrap_err().to_string().contains("cancelled"));
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn parse_content_range_validates_bounds() {
+        assert_eq!(parse_content_range("bytes 100-199/200"), Some((100, 199, 200)));
+        assert_eq!(parse_content_range("bytes 0-0/1"), Some((0, 0, 1)));
+        assert_eq!(parse_content_range("bytes 200-199/200"), None);
+        assert_eq!(parse_content_range("bytes 0-200/200"), None);
+        assert_eq!(parse_content_range("items 0-10/20"), None);
+    }
+
+    #[tokio::test]
+    async fn short_final_download_attempt_returns_error() {
+        // Respond with 200 OK and only 5 bytes when expected_size is 100 bytes
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..6 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
+                    let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let dir = TempDir::new().unwrap();
+        let dest = dir.path().join("short.mkv");
+        let client = reqwest::Client::new();
+        let (_ctx, cancel_rx) = watch::channel(false);
+
+        let res = pull_relay_source(
+            &client,
+            &format!("http://{addr}"),
+            "job-short",
+            "tok",
+            100,
+            &dest,
+            &cancel_rx,
+        )
+        .await;
+        server.abort();
+        assert!(res.is_err());
+        assert!(res.unwrap_err().to_string().contains("incomplete"));
     }
 }

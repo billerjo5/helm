@@ -538,7 +538,7 @@ impl WorkerManager {
         };
 
         for jid in expired_job_ids {
-            self.reap_remote_job(
+            self.reap_expired_remote_job(
                 &jid,
                 "Remote node job lease expired — requeued for another worker",
             )
@@ -546,12 +546,13 @@ impl WorkerManager {
         }
 
         // Also check stale heartbeats on connected remote sessions
+        let stale_max = Duration::from_secs(REMOTE_NODE_STALE_SECS);
         let stale_nodes: Vec<(String, u64)> = {
             let sessions = self.remote_nodes.read().await;
             sessions
                 .iter()
                 .filter_map(|(nid, sess)| {
-                    if sess.last_heartbeat.elapsed() >= Duration::from_secs(REMOTE_NODE_STALE_SECS) {
+                    if sess.last_heartbeat.elapsed() >= stale_max {
                         Some((nid.clone(), sess.session_id))
                     } else {
                         None
@@ -560,8 +561,31 @@ impl WorkerManager {
                 .collect()
         };
         for (nid, sid) in stale_nodes {
-            warn!(node_id = %nid, "Remote node heartbeat timed out; marking offline");
-            self.unregister_remote_node(&nid, sid).await;
+            self.unregister_stale_remote_node(&nid, sid, stale_max)
+                .await;
+        }
+    }
+
+    /// Atomically re-check lease expiry under the write lock before reaping, so a heartbeat or
+    /// progress update that renewed the lease since the read snapshot is never discarded.
+    async fn reap_expired_remote_job(&self, job_id: &str, reason: &str) {
+        let now = Instant::now();
+        let removed = {
+            let mut guard = self.active_jobs.write().await;
+            let still_expired = guard.get(job_id).is_some_and(|job| {
+                !job.finalizing
+                    && matches!(
+                        &job.control,
+                        JobControl::Remote { lease_expires_at, .. } if *lease_expires_at <= now
+                    )
+            });
+            if !still_expired {
+                return;
+            }
+            guard.remove(job_id)
+        };
+        if let Some(job) = removed {
+            self.finish_reaped_remote_job(job_id, job, reason).await;
         }
     }
 
@@ -573,9 +597,12 @@ impl WorkerManager {
             }
             guard.remove(job_id)
         };
-        let Some(job) = removed else {
-            return;
-        };
+        if let Some(job) = removed {
+            self.finish_reaped_remote_job(job_id, job, reason).await;
+        }
+    }
+
+    async fn finish_reaped_remote_job(&self, job_id: &str, job: ActiveJob, reason: &str) {
         let JobControl::Remote {
             relay_upload_path,
             in_flight_relay_parts,
@@ -2084,6 +2111,45 @@ impl WorkerManager {
         Ok((node, issued_node_token, rx, shutdown_rx, session_id))
     }
 
+    /// Atomically re-check both session identity and heartbeat age under the write lock before
+    /// disconnecting a stale node, preventing a race against a freshly arrived heartbeat.
+    async fn unregister_stale_remote_node(
+        &self,
+        node_id: &str,
+        session_id: u64,
+        max_age: Duration,
+    ) {
+        let removed_session = {
+            let mut sessions = self.remote_nodes.write().await;
+            if sessions
+                .get(node_id)
+                .is_some_and(|s| s.session_id == session_id && s.last_heartbeat.elapsed() >= max_age)
+            {
+                sessions.remove(node_id)
+            } else {
+                None
+            }
+        };
+
+        let Some(sess) = removed_session else {
+            return;
+        };
+
+        warn!(node_id = %node_id, "Remote node heartbeat timed out; closing session and marking offline");
+        let _ = sess.shutdown_tx.send(true);
+        self.reap_jobs_for_session(
+            node_id,
+            session_id,
+            "Remote node heartbeat timed out — requeued for another worker",
+        )
+        .await;
+        let _ = self.db.set_node_status(node_id, "offline").await;
+        let _ = self.events.send(LiveEvent::NodeStatusChanged {
+            node_id: node_id.to_string(),
+            status: "offline".to_string(),
+        });
+    }
+
     pub async fn unregister_remote_node(&self, node_id: &str, session_id: u64) {
         let removed_session = {
             let mut sessions = self.remote_nodes.write().await;
@@ -2369,6 +2435,11 @@ impl WorkerManager {
             if job.finalizing {
                 return Err(anyhow!("Job is already finalizing"));
             }
+            if job.job_type != JobType::Transcode {
+                return Err(anyhow!(
+                    "Relay output upload is only permitted for transcode jobs"
+                ));
+            }
             match &mut job.control {
                 JobControl::Remote {
                     storage_mode: StorageMode::Relay,
@@ -2649,14 +2720,14 @@ impl WorkerManager {
         drop(ltx);
         let _ = log_task.await;
 
-        match final_outcome {
+        match &final_outcome {
             Ok((job_status, out_size)) => {
-                let _ = self.db.finish_job(&job_id, job_status, out_size, None).await;
+                let _ = self.db.finish_job(&job_id, *job_status, *out_size, None).await;
                 let _ = self.events.send(LiveEvent::JobFinished {
                     job_id: job_id.clone(),
                     file_id: file.id.clone(),
-                    status: job_status,
-                    output_size_bytes: out_size,
+                    status: *job_status,
+                    output_size_bytes: *out_size,
                     error_summary: None,
                 });
             }
@@ -2693,11 +2764,33 @@ impl WorkerManager {
             }
         }
 
+        // Clean up any unused relay upload (e.g. HealthOk, Skipped, Failed, or error) AND any
+        // leftover in-flight upload part files when releasing the active job.
+        let preserved_relay_file = matches!(final_outcome, Ok((JobStatus::Staged, _)))
+            && storage_mode == StorageMode::Relay;
+        if !preserved_relay_file {
+            if let Some(p) = &relay_upload_path {
+                let _ = fs::remove_file(p).await;
+            }
+        }
+
         let _ = self.events.send(LiveEvent::FileUpdated {
             file_id: file.id,
             library_id: lib.id,
         });
-        self.active_jobs.write().await.remove(&job_id);
+        let removed_job = self.active_jobs.write().await.remove(&job_id);
+        if let Some(ActiveJob {
+            control: JobControl::Remote {
+                in_flight_relay_parts,
+                ..
+            },
+            ..
+        }) = removed_job
+        {
+            for (_, part) in in_flight_relay_parts {
+                let _ = fs::remove_file(&part).await;
+            }
+        }
         self.notify_work();
     }
 
@@ -2720,7 +2813,45 @@ impl WorkerManager {
         lib: &Library,
         ltx: &mpsc::UnboundedSender<String>,
     ) -> Result<(JobStatus, Option<i64>)> {
-        // Resolve the server-side cache output path safely inside `lib.cache_dir`
+        // 1. Validate canonical container & staging policy server-side BEFORE touching files!
+        let (canonical_container, verify_profile, effective_stage) =
+            if let Some(spec) = flow_verify_spec {
+                let norm_target = sanitize_strict_container(target_container)?;
+                if spec.allowed_containers.is_empty()
+                    || !spec.allowed_containers.contains(&norm_target)
+                {
+                    return Err(anyhow!(
+                        "Remote Flow produced unexpected container '{norm_target}' (expected one of {:?})",
+                        spec.allowed_containers
+                    ));
+                }
+                if !want_stage && !spec.allows_replace {
+                    return Err(anyhow!(
+                        "Remote worker requested direct replacement, but this Flow only permits staging"
+                    ));
+                }
+                if want_stage && !spec.allows_stage {
+                    return Err(anyhow!(
+                        "Remote worker requested staging, but this Flow has no reachable staging block"
+                    ));
+                }
+                let vp = TranscodeProfile {
+                    target_container: norm_target.clone(),
+                    duration_tolerance_pct: spec.duration_tolerance_pct,
+                    reject_if_larger: false,
+                    ..Default::default()
+                };
+                (norm_target, vp, want_stage)
+            } else {
+                // Quick profile: ALWAYS derive container and staging policy from the server-saved
+                // library assignment — never trust worker-supplied overrides.
+                let canonical = sanitize_strict_container(&lib.transcode_profile.target_container)?;
+                let mut vp = lib.transcode_profile.clone();
+                vp.target_container = canonical.clone();
+                (canonical, vp, lib.staging_mode)
+            };
+
+        // 2. Resolve & isolate the server-controlled cache output path inside `lib.cache_dir`
         let cache_output: PathBuf = match storage_mode {
             StorageMode::Relay => {
                 if !uploaded_to_relay {
@@ -2733,18 +2864,36 @@ impl WorkerManager {
                     .ok_or_else(|| anyhow!("No relay output file was uploaded for job {job_id}"))?
             }
             StorageMode::Direct => {
-                let fname = cache_file_name
-                    .map(str::trim)
-                    .filter(|s| {
-                        !s.is_empty()
-                            && !s.contains('/')
-                            && !s.contains('\\')
-                            && !s.contains("..")
-                    })
-                    .ok_or_else(|| {
-                        anyhow!("Remote direct node returned invalid cache file name")
-                    })?;
-                PathBuf::from(&lib.cache_dir).join(fname)
+                let fname = validate_direct_job_filename(
+                    job_id,
+                    cache_file_name.unwrap_or(""),
+                )?;
+                let candidate = PathBuf::from(&lib.cache_dir).join(fname);
+                let meta = fs::symlink_metadata(&candidate).await.map_err(|e| {
+                    anyhow!(
+                        "Direct output file missing at {}: {e}",
+                        candidate.display()
+                    )
+                })?;
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(anyhow!(
+                        "Refusing non-regular or symlink direct output at {}",
+                        candidate.display()
+                    ));
+                }
+                // Move the job-owned output to a fresh server-controlled filename before
+                // verification so the remote worker cannot modify it post-verification.
+                let server_owned = PathBuf::from(&lib.cache_dir).join(format!(
+                    "helm-srv-{job_id}-{}.{canonical_container}",
+                    Uuid::new_v4().simple()
+                ));
+                fs::rename(&candidate, &server_owned).await.map_err(|e| {
+                    anyhow!(
+                        "Failed to take ownership of direct output {}: {e}",
+                        candidate.display()
+                    )
+                })?;
+                server_owned
             }
         };
 
@@ -2760,36 +2909,6 @@ impl WorkerManager {
             cache_output.display()
         ));
 
-        // Always verify output integrity server-side before staging or replacing the original!
-        // For Flow jobs, validate against the Flow's actual allowed containers & tolerance rather
-        // than the library's unused quick profile.
-        let verify_profile = if let Some(spec) = flow_verify_spec {
-            let norm_target = target_container
-                .trim()
-                .trim_start_matches('.')
-                .to_lowercase();
-            let norm_target = if norm_target.is_empty() {
-                "mkv".to_string()
-            } else {
-                norm_target
-            };
-            if !spec.allowed_containers.is_empty() && !spec.allowed_containers.contains(&norm_target)
-            {
-                let _ = fs::remove_file(&cache_output).await;
-                return Err(anyhow!(
-                    "Remote Flow produced unexpected container '{norm_target}' (expected one of {:?})",
-                    spec.allowed_containers
-                ));
-            }
-            TranscodeProfile {
-                target_container: norm_target,
-                duration_tolerance_pct: spec.duration_tolerance_pct,
-                reject_if_larger: false,
-                ..Default::default()
-            }
-        } else {
-            lib.transcode_profile.clone()
-        };
         let verified = match verify_output_file(
             &cache_output,
             source_size,
@@ -2822,7 +2941,7 @@ impl WorkerManager {
             })
             .collect();
 
-        if want_stage {
+        if effective_stage {
             let _ = ltx.send(format!(
                 "[helm:server] Holding verified remote output at {} in Staging Queue",
                 cache_output.display()
@@ -2845,7 +2964,7 @@ impl WorkerManager {
                 file,
                 lib,
                 &cache_output,
-                target_container,
+                &canonical_container,
                 verified.size_bytes,
                 &verified.probe,
                 source_size,
@@ -2869,6 +2988,41 @@ impl WorkerManager {
         .await;
         Ok((JobStatus::Completed, Some(verified.size_bytes)))
     }
+}
+
+fn sanitize_strict_container(raw: &str) -> Result<String> {
+    let ext = raw.trim().trim_start_matches('.').to_ascii_lowercase();
+    if ext.is_empty() || ext.len() > 10 || !ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(anyhow!(
+            "Invalid output container extension '{raw}': must be 1–10 ASCII alphanumeric characters"
+        ));
+    }
+    Ok(ext)
+}
+
+fn validate_direct_job_filename<'a>(job_id: &str, raw: &'a str) -> Result<&'a str> {
+    let fname = raw.trim();
+    if fname.is_empty()
+        || fname.contains('/')
+        || fname.contains('\\')
+        || fname.contains(':')
+        || fname.contains('\0')
+        || fname.contains("..")
+    {
+        return Err(anyhow!("Remote direct node returned invalid cache filename"));
+    }
+    let comps: Vec<_> = Path::new(fname).components().collect();
+    if comps.len() != 1 || !matches!(comps[0], std::path::Component::Normal(_)) {
+        return Err(anyhow!("Remote direct node cache filename must be a single basename"));
+    }
+    let expected_dot = format!("helm-{job_id}.");
+    let expected_dash = format!("helm-{job_id}-");
+    if !fname.starts_with(&expected_dot) && !fname.starts_with(&expected_dash) {
+        return Err(anyhow!(
+            "Remote direct node cache filename '{fname}' is not owned by job '{job_id}'"
+        ));
+    }
+    Ok(fname)
 }
 
 fn profile_node_has_required_tools(profile: &TranscodeProfile, caps: &NodeCapabilities) -> bool {
@@ -3034,4 +3188,37 @@ pub fn is_within_schedule(schedule: &[bool]) -> bool {
     let hour = now.hour() as usize;
     let idx = day * 24 + hour;
     schedule.get(idx).copied().unwrap_or(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_strict_container_blocks_traversal_and_separators() {
+        assert_eq!(sanitize_strict_container(".MKV").unwrap(), "mkv");
+        assert_eq!(sanitize_strict_container("mp4").unwrap(), "mp4");
+        assert!(sanitize_strict_container("mkv/../../escaped.mkv").is_err());
+        assert!(sanitize_strict_container(r"mkv\..\escaped.mkv").is_err());
+        assert!(sanitize_strict_container("D:mkv").is_err());
+        assert!(sanitize_strict_container("").is_err());
+        assert!(sanitize_strict_container("a.b").is_err());
+    }
+
+    #[test]
+    fn validate_direct_job_filename_enforces_job_ownership_and_basename() {
+        assert_eq!(
+            validate_direct_job_filename("job123", "helm-job123.mkv").unwrap(),
+            "helm-job123.mkv"
+        );
+        assert_eq!(
+            validate_direct_job_filename("job123", "helm-job123-s4-abc.mp4").unwrap(),
+            "helm-job123-s4-abc.mp4"
+        );
+        // Reject another job's file, Windows drive-relative paths, and path separators
+        assert!(validate_direct_job_filename("job123", "helm-other.mkv").is_err());
+        assert!(validate_direct_job_filename("job123", "D:helm-job123.mkv").is_err());
+        assert!(validate_direct_job_filename("job123", "../helm-job123.mkv").is_err());
+        assert!(validate_direct_job_filename("job123", "sub/helm-job123.mkv").is_err());
+    }
 }
