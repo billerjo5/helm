@@ -1112,6 +1112,305 @@ impl Database {
         Ok(map)
     }
 
+    // ─── Flows ───────────────────────────────────────────────────────────────
+
+    pub async fn list_flows(&self) -> Result<Vec<FlowRecord>> {
+        let rows = sqlx::query("SELECT * FROM flows ORDER BY is_template ASC, updated_at DESC")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(row_to_flow).collect()
+    }
+
+    pub async fn get_flow(&self, id: &str) -> Result<Option<FlowRecord>> {
+        let row = sqlx::query("SELECT * FROM flows WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        row.as_ref().map(row_to_flow).transpose()
+    }
+
+    pub async fn create_flow(&self, req: CreateFlowRequest) -> Result<FlowRecord> {
+        let now = Utc::now().to_rfc3339();
+        let id = Uuid::new_v4().to_string();
+        let flow = FlowRecord {
+            id,
+            name: req.name,
+            description: req.description,
+            version: 1,
+            graph: req.graph,
+            is_template: req.is_template,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        sqlx::query(
+            r#"
+            INSERT INTO flows (id, name, description, version, graph_json, is_template, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&flow.id)
+        .bind(&flow.name)
+        .bind(&flow.description)
+        .bind(flow.version)
+        .bind(serde_json::to_string(&flow.graph)?)
+        .bind(if flow.is_template { 1i64 } else { 0i64 })
+        .bind(&flow.created_at)
+        .bind(&flow.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(flow)
+    }
+
+    pub async fn update_flow(&self, id: &str, req: UpdateFlowRequest) -> Result<Option<FlowRecord>> {
+        let Some(mut flow) = self.get_flow(id).await? else {
+            return Ok(None);
+        };
+        if let Some(v) = req.name {
+            flow.name = v;
+        }
+        if let Some(v) = req.description {
+            flow.description = v;
+        }
+        if let Some(v) = req.graph {
+            flow.graph = v;
+            flow.version += 1;
+        }
+        if let Some(v) = req.is_template {
+            flow.is_template = v;
+        }
+        flow.updated_at = Utc::now().to_rfc3339();
+
+        sqlx::query(
+            r#"
+            UPDATE flows SET
+                name = ?, description = ?, version = ?, graph_json = ?,
+                is_template = ?, updated_at = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(&flow.name)
+        .bind(&flow.description)
+        .bind(flow.version)
+        .bind(serde_json::to_string(&flow.graph)?)
+        .bind(if flow.is_template { 1i64 } else { 0i64 })
+        .bind(&flow.updated_at)
+        .bind(&flow.id)
+        .execute(&self.pool)
+        .await?;
+        Ok(Some(flow))
+    }
+
+    pub async fn count_libraries_using_flow(&self, flow_id: &str) -> Result<i64> {
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM libraries WHERE flow_id = ?")
+                .bind(flow_id)
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(count)
+    }
+
+    pub async fn delete_flow(&self, id: &str) -> Result<bool> {
+        let res = sqlx::query("DELETE FROM flows WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    // ─── Automations ─────────────────────────────────────────────────────────
+
+    pub async fn list_automations(&self) -> Result<Vec<AutomationRecord>> {
+        let rows = sqlx::query("SELECT * FROM automations ORDER BY created_at DESC")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(row_to_automation).collect()
+    }
+
+    pub async fn get_automation(&self, id: &str) -> Result<Option<AutomationRecord>> {
+        let row = sqlx::query("SELECT * FROM automations WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        row.as_ref().map(row_to_automation).transpose()
+    }
+
+    pub async fn create_automation(&self, req: CreateAutomationRequest) -> Result<AutomationRecord> {
+        let now = Utc::now().to_rfc3339();
+        let id = Uuid::new_v4().to_string();
+        let rec = AutomationRecord {
+            id,
+            name: req.name,
+            enabled: req.enabled,
+            trigger_type: req.trigger_type,
+            trigger_config: if req.trigger_config.is_null() {
+                serde_json::json!({})
+            } else {
+                req.trigger_config
+            },
+            action_type: req.action_type,
+            target_library_id: req.target_library_id,
+            flow_id: req.flow_id,
+            action_config: if req.action_config.is_null() {
+                serde_json::json!({})
+            } else {
+                req.action_config
+            },
+            last_run_at: None,
+            last_status: None,
+            last_message: None,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        sqlx::query(
+            r#"
+            INSERT INTO automations (
+                id, name, enabled, trigger_type, trigger_config_json,
+                action_type, target_library_id, flow_id, action_config_json,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&rec.id)
+        .bind(&rec.name)
+        .bind(if rec.enabled { 1i64 } else { 0i64 })
+        .bind(&rec.trigger_type)
+        .bind(rec.trigger_config.to_string())
+        .bind(&rec.action_type)
+        .bind(&rec.target_library_id)
+        .bind(&rec.flow_id)
+        .bind(rec.action_config.to_string())
+        .bind(&rec.created_at)
+        .bind(&rec.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(rec)
+    }
+
+    pub async fn update_automation(
+        &self,
+        id: &str,
+        req: UpdateAutomationRequest,
+    ) -> Result<Option<AutomationRecord>> {
+        let Some(mut rec) = self.get_automation(id).await? else {
+            return Ok(None);
+        };
+        if let Some(v) = req.name {
+            rec.name = v;
+        }
+        if let Some(v) = req.enabled {
+            rec.enabled = v;
+        }
+        if let Some(v) = req.trigger_type {
+            rec.trigger_type = v;
+        }
+        if let Some(v) = req.trigger_config {
+            rec.trigger_config = v;
+        }
+        if let Some(v) = req.action_type {
+            rec.action_type = v;
+        }
+        if let Some(v) = req.target_library_id {
+            rec.target_library_id = v;
+        }
+        if let Some(v) = req.flow_id {
+            rec.flow_id = v;
+        }
+        if let Some(v) = req.action_config {
+            rec.action_config = v;
+        }
+        rec.updated_at = Utc::now().to_rfc3339();
+
+        sqlx::query(
+            r#"
+            UPDATE automations SET
+                name = ?, enabled = ?, trigger_type = ?, trigger_config_json = ?,
+                action_type = ?, target_library_id = ?, flow_id = ?, action_config_json = ?,
+                updated_at = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(&rec.name)
+        .bind(if rec.enabled { 1i64 } else { 0i64 })
+        .bind(&rec.trigger_type)
+        .bind(rec.trigger_config.to_string())
+        .bind(&rec.action_type)
+        .bind(&rec.target_library_id)
+        .bind(&rec.flow_id)
+        .bind(rec.action_config.to_string())
+        .bind(&rec.updated_at)
+        .bind(&rec.id)
+        .execute(&self.pool)
+        .await?;
+        Ok(Some(rec))
+    }
+
+    pub async fn record_automation_run(
+        &self,
+        id: &str,
+        status: &str,
+        message: &str,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE automations SET last_run_at = ?, last_status = ?, last_message = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(&now)
+        .bind(status)
+        .bind(message)
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_automation(&self, id: &str) -> Result<bool> {
+        let res = sqlx::query("DELETE FROM automations WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn requeue_error_files_in_library(&self, library_id: &str) -> Result<u64> {
+        let now = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            "UPDATE media_files SET status = 'queued', last_error = NULL, updated_at = ? WHERE library_id = ? AND status = 'error'",
+        )
+        .bind(&now)
+        .bind(library_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn queue_unscanned_health_in_library(
+        &self,
+        library_id: &str,
+        exclude_file_ids: &[String],
+    ) -> Result<u64> {
+        let now = Utc::now().to_rfc3339();
+        let excl_clause = if exclude_file_ids.is_empty() {
+            String::new()
+        } else {
+            let ph = exclude_file_ids
+                .iter()
+                .map(|_| "?")
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(" AND id NOT IN ({ph})")
+        };
+        let sql = format!(
+            "UPDATE media_files SET health_status = 'queued', updated_at = ? WHERE library_id = ? AND health_status = 'unscanned' AND status != 'processing'{excl_clause}"
+        );
+        let mut q = sqlx::query(&sql).bind(&now).bind(library_id);
+        for id in exclude_file_ids {
+            q = q.bind(id);
+        }
+        let res = q.execute(&self.pool).await?;
+        Ok(res.rows_affected())
+    }
+
     // ─── Dashboard & Analytics ───────────────────────────────────────────────
 
     pub async fn dashboard_summary(&self, server_version: &str, uptime_secs: u64) -> Result<DashboardSummary> {
@@ -1370,6 +1669,43 @@ fn row_to_node(r: &sqlx::sqlite::SqliteRow) -> Result<NodeRecord> {
         priority: r.get("priority"),
         last_seen_at: r.get("last_seen_at"),
         metrics,
+    })
+}
+
+fn row_to_flow(r: &sqlx::sqlite::SqliteRow) -> Result<FlowRecord> {
+    let graph: FlowGraph = serde_json::from_str(r.get("graph_json")).unwrap_or_default();
+    Ok(FlowRecord {
+        id: r.get("id"),
+        name: r.get("name"),
+        description: r.get("description"),
+        version: r.get("version"),
+        graph,
+        is_template: r.get::<i64, _>("is_template") != 0,
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+    })
+}
+
+fn row_to_automation(r: &sqlx::sqlite::SqliteRow) -> Result<AutomationRecord> {
+    let trigger_config = serde_json::from_str(r.get("trigger_config_json"))
+        .unwrap_or_else(|_| serde_json::json!({}));
+    let action_config = serde_json::from_str(r.get("action_config_json"))
+        .unwrap_or_else(|_| serde_json::json!({}));
+    Ok(AutomationRecord {
+        id: r.get("id"),
+        name: r.get("name"),
+        enabled: r.get::<i64, _>("enabled") != 0,
+        trigger_type: r.get("trigger_type"),
+        trigger_config,
+        action_type: r.get("action_type"),
+        target_library_id: r.get("target_library_id"),
+        flow_id: r.get("flow_id"),
+        action_config,
+        last_run_at: r.get("last_run_at"),
+        last_status: r.get("last_status"),
+        last_message: r.get("last_message"),
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
     })
 }
 

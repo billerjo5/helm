@@ -225,15 +225,21 @@ pub fn build_ffmpeg_command(
         } else if vcodec == "libsvtav1" {
             args.extend(["-crf".to_string(), q, "-preset".to_string(), "6".to_string()]);
         } else {
+            let lower_preset = profile.preset.trim().to_lowercase();
+            let sw_preset = match lower_preset.as_str() {
+                "" | "p5" => "medium",
+                "p1" | "p2" => "ultrafast",
+                "p3" => "veryfast",
+                "p4" => "fast",
+                "p6" => "slow",
+                "p7" => "slower",
+                other => other,
+            };
             args.extend([
                 "-crf".to_string(),
                 q,
                 "-preset".to_string(),
-                if profile.preset.is_empty() {
-                    "medium".to_string()
-                } else {
-                    profile.preset.clone()
-                },
+                sw_preset.to_string(),
             ]);
         }
     }

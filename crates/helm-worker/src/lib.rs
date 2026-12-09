@@ -7,6 +7,7 @@ use anyhow::{anyhow, Result};
 use chrono::{Datelike, Timelike, Utc};
 use helm_core::*;
 use helm_db::Database;
+use helm_flow::{execute_flow, flow_uses_gpu, send_webhook, FlowExecutionOutcome, PendingWebhook};
 use helm_media::{
     build_transcode_command, compute_destination_path, detect_capabilities, probe_file,
     profile_uses_gpu, replace_file_safely, run_health_check, run_transcode, verify_output_file,
@@ -180,7 +181,7 @@ impl WorkerManager {
         })
     }
 
-    async fn locked_file_ids(&self) -> Vec<String> {
+    pub async fn locked_file_ids(&self) -> Vec<String> {
         let mut ids: HashSet<String> = self
             .active_jobs
             .read()
@@ -372,16 +373,30 @@ impl WorkerManager {
             }
         }
 
-        // 2. Partition transcode libraries strictly by whether their resolved encoder uses GPU.
-        //    This guarantees GPU limits are strictly honored (0 GPU slots = zero GPU encodes)
-        //    and queued CPU work never blocks free GPU slots (or vice versa).
+        // 2. Snapshot Flow graphs ONCE under state_lock and partition libraries strictly by
+        //    whether that exact snapshot (or TranscodeProfile) uses GPU. Passing the snapshot into
+        //    the spawned job guarantees a concurrent `update_flow` cannot switch a reserved CPU
+        //    slot into a GPU encode (or vice versa).
         let mut gpu_libs = Vec::new();
         let mut cpu_libs = Vec::new();
+        let mut flow_snapshots: HashMap<String, FlowRecord> = HashMap::new();
         for lib in active_libs.values() {
-            if !lib.transcode_profile.enabled {
-                continue;
-            }
-            if profile_uses_gpu(&lib.transcode_profile, &caps) {
+            let uses_gpu =
+                if let Some(flow_id) = lib.flow_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                    match self.db.get_flow(flow_id).await? {
+                        Some(flow) => {
+                            let gpu = flow_uses_gpu(&flow.graph, &caps);
+                            flow_snapshots.insert(lib.id.clone(), flow);
+                            gpu
+                        }
+                        None => false,
+                    }
+                } else if lib.transcode_profile.enabled {
+                    profile_uses_gpu(&lib.transcode_profile, &caps)
+                } else {
+                    continue;
+                };
+            if uses_gpu {
                 gpu_libs.push(lib.id.clone());
             } else {
                 cpu_libs.push(lib.id.clone());
@@ -394,7 +409,8 @@ impl WorkerManager {
                 break;
             };
             if let Some(lib) = active_libs.get(&file.library_id).cloned() {
-                self.spawn_transcode_job(file, lib, caps.clone(), true)
+                let flow_snap = flow_snapshots.get(&lib.id).cloned();
+                self.spawn_transcode_job(file, lib, flow_snap, caps.clone(), true)
                     .await?;
                 running_gpu += 1;
             }
@@ -406,7 +422,8 @@ impl WorkerManager {
                 break;
             };
             if let Some(lib) = active_libs.get(&file.library_id).cloned() {
-                self.spawn_transcode_job(file, lib, caps.clone(), false)
+                let flow_snap = flow_snapshots.get(&lib.id).cloned();
+                self.spawn_transcode_job(file, lib, flow_snap, caps.clone(), false)
                     .await?;
                 running_cpu += 1;
             }
@@ -603,6 +620,7 @@ impl WorkerManager {
         &self,
         file: MediaFile,
         lib: Library,
+        flow_snapshot: Option<FlowRecord>,
         caps: NodeCapabilities,
         uses_gpu: bool,
     ) -> Result<()> {
@@ -651,17 +669,19 @@ impl WorkerManager {
 
         let mgr = self.clone();
         tokio::spawn(async move {
-            mgr.execute_transcode_job(job_id, file, lib, caps, report_path, cancel_rx)
+            mgr.execute_transcode_job(job_id, file, lib, flow_snapshot, caps, report_path, cancel_rx)
                 .await;
         });
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_transcode_job(
         &self,
         job_id: String,
         file: MediaFile,
         lib: Library,
+        flow_snapshot: Option<FlowRecord>,
         caps: NodeCapabilities,
         report_path: PathBuf,
         cancel_rx: watch::Receiver<bool>,
@@ -725,7 +745,17 @@ impl WorkerManager {
         });
 
         let outcome = self
-            .run_transcode_pipeline(&job_id, &file, &lib, profile, &caps, ptx, ltx, cancel_rx)
+            .run_transcode_pipeline(
+                &job_id,
+                &file,
+                &lib,
+                flow_snapshot.as_ref(),
+                profile,
+                &caps,
+                ptx,
+                ltx,
+                cancel_rx,
+            )
             .await;
 
         let _ = prog_task.await;
@@ -783,6 +813,7 @@ impl WorkerManager {
         job_id: &str,
         file: &MediaFile,
         lib: &Library,
+        flow_snapshot: Option<&FlowRecord>,
         profile: &TranscodeProfile,
         caps: &NodeCapabilities,
         ptx: mpsc::UnboundedSender<helm_media::RunProgress>,
@@ -793,6 +824,121 @@ impl WorkerManager {
         let (source_size, source_mtime_ms) = snapshot_source_identity(Path::new(&file.abs_path))
             .await
             .map_err(|e| anyhow!("Source file unreadable before encode: {e}"))?;
+
+        // If this library is wired to a Flow Studio graph, execute the EXACT Flow snapshot
+        // that was inspected when choosing this worker's GPU/CPU slot.
+        if let Some(flow_id) = lib.flow_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            let flow = flow_snapshot
+                .ok_or_else(|| anyhow!("Assigned flow '{flow_id}' was not found"))?;
+
+            let _ = ltx.send(format!(
+                "[helm] Executing Flow '{}' (v{}) on {}",
+                flow.name, flow.version, file.file_name
+            ));
+
+            let outcome = execute_flow(
+                job_id,
+                &flow.graph,
+                file,
+                lib,
+                source_size,
+                caps,
+                ptx,
+                ltx.clone(),
+                cancel_rx,
+            )
+            .await?;
+
+            return match outcome {
+                FlowExecutionOutcome::Skip {
+                    reason,
+                    post_webhooks,
+                } => {
+                    let _ = ltx.send(format!("[helm] Flow skipped file: {reason}"));
+                    self.db
+                        .update_file_status(&file.id, FileStatus::Skipped, None)
+                        .await?;
+                    fire_webhooks(&post_webhooks, &ltx, file, "skipped", source_size, None).await;
+                    Ok((JobStatus::Completed, Some(source_size)))
+                }
+                FlowExecutionOutcome::Fail { message } => Err(anyhow!(message)),
+                FlowExecutionOutcome::Stage {
+                    cache_file,
+                    size_bytes,
+                    last_command,
+                    post_webhooks,
+                    ..
+                } => {
+                    if let Some(cmd) = last_command.as_deref() {
+                        let _ = self
+                            .db
+                            .update_job_progress(job_id, 100.0, 0.0, 0.0, Some(0.0), "Staged", Some(cmd))
+                            .await;
+                    }
+                    if self.db.get_file(&file.id).await?.is_none()
+                        || self.db.get_library(&lib.id).await?.is_none()
+                    {
+                        let _ = fs::remove_file(&cache_file).await;
+                        return Err(anyhow!(
+                            "File or library record was removed while flow was running; discarding output"
+                        ));
+                    }
+                    self.db
+                        .set_file_staged(
+                            &file.id,
+                            &cache_file.to_string_lossy(),
+                            size_bytes,
+                            source_size,
+                            source_mtime_ms,
+                        )
+                        .await?;
+                    fire_webhooks(&post_webhooks, &ltx, file, "staged", source_size, Some(size_bytes)).await;
+                    Ok((JobStatus::Staged, Some(size_bytes)))
+                }
+                FlowExecutionOutcome::Replace {
+                    cache_file,
+                    target_container,
+                    size_bytes,
+                    probe,
+                    last_command,
+                    post_webhooks,
+                } => {
+                    if let Some(cmd) = last_command.as_deref() {
+                        let _ = self
+                            .db
+                            .update_job_progress(job_id, 100.0, 0.0, 0.0, Some(0.0), "Committing", Some(cmd))
+                            .await;
+                    }
+                    if self.db.get_file(&file.id).await?.is_none()
+                        || self.db.get_library(&lib.id).await?.is_none()
+                    {
+                        let _ = fs::remove_file(&cache_file).await;
+                        return Err(anyhow!(
+                            "File or library record was removed while flow was running; discarding output"
+                        ));
+                    }
+                    if let Err(err) = self
+                        .commit_cache_file(
+                            file,
+                            lib,
+                            &cache_file,
+                            &target_container,
+                            size_bytes,
+                            &probe,
+                            source_size,
+                            source_mtime_ms,
+                        )
+                        .await
+                    {
+                        let _ = fs::remove_file(&cache_file).await;
+                        return Err(err);
+                    }
+                    let _ = ltx.send("[helm] Flow safely committed output file".to_string());
+                    fire_webhooks(&post_webhooks, &ltx, file, "completed", source_size, Some(size_bytes)).await;
+                    Ok((JobStatus::Completed, Some(size_bytes)))
+                }
+            };
+        }
 
         // Check if already matching target codec & container
         if profile.skip_if_already_target_codec && profile.engine != MediaEngine::Mkvtoolnix {
@@ -899,6 +1045,7 @@ impl WorkerManager {
                 file,
                 lib,
                 &cache_output,
+                &profile.target_container,
                 verified.size_bytes,
                 &verified.probe,
                 source_size,
@@ -955,11 +1102,18 @@ impl WorkerManager {
         let probe = probe_file(&cache_path).await?;
         let expected_size = file.staged_source_size_bytes.unwrap_or(file.size_bytes);
         let expected_mtime = file.staged_source_mtime_ms.unwrap_or(file.mtime_ms);
+        let staged_container = cache_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| lib.transcode_profile.target_container.clone());
 
         self.commit_cache_file(
             &file,
             &lib,
             &cache_path,
+            &staged_container,
             meta.len() as i64,
             &probe,
             expected_size,
@@ -980,6 +1134,7 @@ impl WorkerManager {
         file: &MediaFile,
         lib: &Library,
         cache_output: &Path,
+        target_container: &str,
         new_size: i64,
         probe: &helm_media::MediaProbeSummary,
         expected_source_size: i64,
@@ -1008,7 +1163,7 @@ impl WorkerManager {
         let dest_path = compute_destination_path(
             orig_path,
             &file.relative_path,
-            &lib.transcode_profile.target_container,
+            target_container,
             output_dir_opt,
         );
         let dest_str = dest_path.to_string_lossy().to_string();
@@ -1109,6 +1264,34 @@ impl WorkerManager {
             .await?;
 
         Ok(())
+    }
+}
+
+async fn fire_webhooks(
+    hooks: &[PendingWebhook],
+    ltx: &mpsc::UnboundedSender<String>,
+    file: &MediaFile,
+    outcome: &str,
+    original_size_bytes: i64,
+    output_size_bytes: Option<i64>,
+) {
+    for h in hooks {
+        let payload = serde_json::json!({
+            "fileId": file.id,
+            "fileName": file.file_name,
+            "libraryId": file.library_id,
+            "outcome": outcome,
+            "originalSizeBytes": original_size_bytes,
+            "outputSizeBytes": output_size_bytes,
+        });
+        match send_webhook(&h.url, &h.event_name, payload).await {
+            Ok(()) => {
+                let _ = ltx.send(format!("[helm:webhook] Sent '{}' to {}", h.event_name, h.url));
+            }
+            Err(err) => {
+                let _ = ltx.send(format!("[helm:webhook] Warning: failed to notify {}: {err}", h.url));
+            }
+        }
     }
 }
 

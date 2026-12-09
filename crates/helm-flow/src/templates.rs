@@ -1,0 +1,132 @@
+use helm_core::{CreateFlowRequest, FlowEdge, FlowGraph, FlowNode, FlowPosition};
+use serde_json::{json, Map, Value};
+
+fn node(id: &str, block_type: &str, label: &str, x: f64, y: f64, cfg: Value) -> FlowNode {
+    let config = match cfg {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    };
+    FlowNode {
+        id: id.to_string(),
+        block_type: block_type.to_string(),
+        label: label.to_string(),
+        position: FlowPosition { x, y },
+        config,
+    }
+}
+
+fn edge(id: &str, source: &str, source_handle: &str, target: &str) -> FlowEdge {
+    FlowEdge {
+        id: id.to_string(),
+        source: source.to_string(),
+        source_handle: source_handle.to_string(),
+        target: target.to_string(),
+        target_handle: "in".to_string(),
+    }
+}
+
+/// Curated clean-room starter flow templates seeded into fresh Helm installations.
+pub fn default_flow_templates() -> Vec<CreateFlowRequest> {
+    vec![
+        CreateFlowRequest {
+            name: "HEVC GPU / Auto Transcode (Staged)".into(),
+            description: "Skips files already in HEVC/AV1, transcodes others to HEVC MKV using best available GPU (or CPU fallback), checks size savings, and holds in Staging for approval.".into(),
+            is_template: true,
+            graph: FlowGraph {
+                nodes: vec![
+                    node("n1", "input_file", "Input File", 60.0, 180.0, json!({})),
+                    node("n2", "check_video_codec", "Already HEVC or AV1?", 320.0, 180.0, json!({"codecs": "hevc, av1"})),
+                    node("n3", "stop_skip", "Skip (Already Efficient)", 620.0, 40.0, json!({"reason": "Already HEVC or AV1"})),
+                    node("n4", "ffmpeg_begin", "FFmpeg Begin (MKV / Auto HW)", 620.0, 260.0, json!({"container": "mkv", "hwAccel": "auto"})),
+                    node("n5", "ffmpeg_video", "HEVC CQ 24", 900.0, 260.0, json!({"codec": "hevc", "quality": 24, "preset": "medium", "maxHeight": 0})),
+                    node("n6", "ffmpeg_audio", "Copy Audio", 1180.0, 260.0, json!({"audioMode": "copy"})),
+                    node("n7", "ffmpeg_execute", "Execute FFmpeg", 1460.0, 260.0, json!({"durationTolerancePct": 5})),
+                    node("n8", "compare_output_size", "Smaller Than Original?", 1740.0, 220.0, json!({"maxSizePct": 99, "minSizePct": 5})),
+                    node("n9", "stage_for_approval", "Hold in Staging Queue", 2040.0, 140.0, json!({})),
+                    node("n10", "stop_skip", "Skip (Not Smaller)", 2040.0, 320.0, json!({"reason": "Transcoded output did not save space"})),
+                    node("n11", "fail_flow", "Transcode Failed", 1740.0, 420.0, json!({"message": "FFmpeg transcode or verification failed"})),
+                ],
+                edges: vec![
+                    edge("e1", "n1", "out", "n2"),
+                    edge("e2", "n2", "match", "n3"),
+                    edge("e3", "n2", "other", "n4"),
+                    edge("e4", "n4", "out", "n5"),
+                    edge("e5", "n5", "out", "n6"),
+                    edge("e6", "n6", "out", "n7"),
+                    edge("e7", "n7", "success", "n8"),
+                    edge("e8", "n7", "error", "n11"),
+                    edge("e9", "n8", "pass", "n9"),
+                    edge("e10", "n8", "fail", "n10"),
+                ],
+            },
+        },
+        CreateFlowRequest {
+            name: "AV1 High-Efficiency Pipeline (Auto Replace)".into(),
+            description: "Skips AV1 files, encodes others to AV1 + Opus in MKV, requires at least 10% space savings, and atomically replaces the original.".into(),
+            is_template: true,
+            graph: FlowGraph {
+                nodes: vec![
+                    node("n1", "input_file", "Input File", 60.0, 180.0, json!({})),
+                    node("n2", "check_video_codec", "Already AV1?", 320.0, 180.0, json!({"codecs": "av1"})),
+                    node("n3", "stop_skip", "Skip (Already AV1)", 620.0, 40.0, json!({"reason": "Already encoded in AV1"})),
+                    node("n4", "ffmpeg_begin", "FFmpeg Begin (MKV / Auto)", 620.0, 260.0, json!({"container": "mkv", "hwAccel": "auto"})),
+                    node("n5", "ffmpeg_video", "AV1 CRF 28", 900.0, 260.0, json!({"codec": "av1", "quality": 28, "preset": "6", "maxHeight": 0})),
+                    node("n6", "ffmpeg_audio", "Opus 160k Audio", 1180.0, 260.0, json!({"audioMode": "opus"})),
+                    node("n7", "ffmpeg_execute", "Execute FFmpeg", 1460.0, 260.0, json!({"durationTolerancePct": 5})),
+                    node("n8", "compare_output_size", "Saved >= 10%?", 1740.0, 220.0, json!({"maxSizePct": 90, "minSizePct": 5})),
+                    node("n9", "replace_original", "Replace Original", 2040.0, 140.0, json!({})),
+                    node("n10", "stop_skip", "Skip (< 10% Savings)", 2040.0, 320.0, json!({"reason": "Output saved less than 10%"})),
+                ],
+                edges: vec![
+                    edge("e1", "n1", "out", "n2"),
+                    edge("e2", "n2", "match", "n3"),
+                    edge("e3", "n2", "other", "n4"),
+                    edge("e4", "n4", "out", "n5"),
+                    edge("e5", "n5", "out", "n6"),
+                    edge("e6", "n6", "out", "n7"),
+                    edge("e7", "n7", "success", "n8"),
+                    edge("e8", "n8", "pass", "n9"),
+                    edge("e9", "n8", "fail", "n10"),
+                ],
+            },
+        },
+        CreateFlowRequest {
+            name: "MKV Remux & Cleanup (MKVToolNix)".into(),
+            description: "Fast lossless remux of non-MKV containers into Matroska via mkvmerge without re-encoding video or audio.".into(),
+            is_template: true,
+            graph: FlowGraph {
+                nodes: vec![
+                    node("n1", "input_file", "Input File", 60.0, 160.0, json!({})),
+                    node("n2", "check_container", "Already MKV?", 320.0, 160.0, json!({"containers": "mkv"})),
+                    node("n3", "stop_skip", "Skip (Already MKV)", 620.0, 40.0, json!({"reason": "Already in MKV container"})),
+                    node("n4", "mkvtoolnix_remux", "MKVToolNix Remux", 620.0, 240.0, json!({"keepLanguages": "", "stripSubtitles": false})),
+                    node("n5", "replace_original", "Replace Original", 920.0, 240.0, json!({})),
+                ],
+                edges: vec![
+                    edge("e1", "n1", "out", "n2"),
+                    edge("e2", "n2", "match", "n3"),
+                    edge("e3", "n2", "other", "n4"),
+                    edge("e4", "n4", "success", "n5"),
+                ],
+            },
+        },
+        CreateFlowRequest {
+            name: "Thorough Health Check".into(),
+            description: "Runs a full-frame FFmpeg decode check across the file and fails the job if any stream corruption is detected.".into(),
+            is_template: true,
+            graph: FlowGraph {
+                nodes: vec![
+                    node("n1", "input_file", "Input File", 60.0, 160.0, json!({})),
+                    node("n2", "health_check", "Thorough Decode Check", 340.0, 160.0, json!({"mode": "thorough"})),
+                    node("n3", "stop_skip", "Healthy (No Changes)", 660.0, 60.0, json!({"reason": "Thorough health check passed"})),
+                    node("n4", "fail_flow", "Mark Corrupted", 660.0, 260.0, json!({"message": "File failed thorough decode health check"})),
+                ],
+                edges: vec![
+                    edge("e1", "n1", "out", "n2"),
+                    edge("e2", "n2", "healthy", "n3"),
+                    edge("e3", "n2", "corrupted", "n4"),
+                ],
+            },
+        },
+    ]
+}

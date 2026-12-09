@@ -59,6 +59,7 @@ export interface CreateLibraryRequest {
   schedule?: boolean[];
   healthCheckMode?: HealthCheckMode;
   transcodeProfile?: TranscodeProfile;
+  flowId?: string | null;
 }
 
 export interface MediaFile {
@@ -233,6 +234,109 @@ export interface ScanResult {
   updated: number;
   removed: number;
   errors: number;
+}
+
+export interface FlowPosition {
+  x: number;
+  y: number;
+}
+
+export interface FlowNodeData {
+  id: string;
+  blockType: string;
+  label: string;
+  position: FlowPosition;
+  config: Record<string, unknown>;
+}
+
+export interface FlowEdgeData {
+  id: string;
+  source: string;
+  sourceHandle: string;
+  target: string;
+  targetHandle: string;
+}
+
+export interface FlowGraph {
+  nodes: FlowNodeData[];
+  edges: FlowEdgeData[];
+}
+
+export interface FlowRecord {
+  id: string;
+  name: string;
+  description: string;
+  version: number;
+  graph: FlowGraph;
+  isTemplate: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BlockSelectOption {
+  value: string;
+  label: string;
+}
+
+export interface BlockInputField {
+  key: string;
+  label: string;
+  inputType: 'text' | 'number' | 'select' | 'switch' | 'textarea';
+  defaultValue: unknown;
+  placeholder?: string | null;
+  help?: string | null;
+  options: BlockSelectOption[];
+}
+
+export interface BlockPort {
+  id: string;
+  label: string;
+  tone: 'cyan' | 'emerald' | 'amber' | 'rose' | 'slate';
+}
+
+export interface BlockDefinition {
+  blockType: string;
+  name: string;
+  category: 'entry' | 'condition' | 'ffmpeg' | 'media' | 'output' | 'control';
+  description: string;
+  hasInput: boolean;
+  inputs: BlockInputField[];
+  outputs: BlockPort[];
+}
+
+export interface SimulatedStep {
+  nodeId: string;
+  blockType: string;
+  label: string;
+  branchTaken: string | null;
+  summary: string;
+  commandPreview: string | null;
+}
+
+export interface FlowSimulationResult {
+  fileId: string;
+  fileName: string;
+  visitedSteps: SimulatedStep[];
+  finalOutcome: string;
+  usesGpu: boolean;
+  warnings: string[];
+}
+
+export interface AutomationRecord {
+  id: string;
+  name: string;
+  enabled: boolean;
+  triggerType: 'manual' | 'interval' | 'event';
+  triggerConfig: Record<string, unknown>;
+  actionType: 'scan_library' | 'requeue_errors' | 'queue_health_checks' | 'http_webhook';
+  targetLibraryId: string | null;
+  flowId: string | null;
+  actionConfig: Record<string, unknown>;
+  lastRunAt: string | null;
+  lastStatus: string | null;
+  lastMessage: string | null;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export type LiveEvent =

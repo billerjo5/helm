@@ -1,8 +1,13 @@
 import type {
   AnalyticsSummary,
+  AutomationRecord,
+  BlockDefinition,
   CreateLibraryRequest,
   DashboardSummary,
   DirectoryListing,
+  FlowGraph,
+  FlowRecord,
+  FlowSimulationResult,
   Job,
   Library,
   MediaFile,
@@ -159,4 +164,71 @@ export const helmApi = {
     const qs = path ? `?path=${encodeURIComponent(path)}` : '';
     return apiFetch<DirectoryListing>(`/api/v1/fs/list${qs}`);
   },
+
+  // Flows & Blocks
+  listBlocks: () => apiFetch<BlockDefinition[]>('/api/v1/blocks'),
+  listFlows: () => apiFetch<FlowRecord[]>('/api/v1/flows'),
+  getFlow: (id: string) => apiFetch<FlowRecord>(`/api/v1/flows/${encodeURIComponent(id)}`),
+  createFlow: (body: { name: string; description?: string; graph: FlowGraph; isTemplate?: boolean }) =>
+    apiFetch<FlowRecord>('/api/v1/flows', { method: 'POST', body: JSON.stringify(body) }),
+  updateFlow: (
+    id: string,
+    body: { name?: string; description?: string; graph?: FlowGraph; isTemplate?: boolean },
+  ) =>
+    apiFetch<FlowRecord>(`/api/v1/flows/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  deleteFlow: (id: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/v1/flows/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  simulateFlow: (id: string, fileId: string, graph?: FlowGraph) =>
+    apiFetch<FlowSimulationResult>(`/api/v1/flows/${encodeURIComponent(id)}/simulate`, {
+      method: 'POST',
+      body: JSON.stringify({ fileId, graph }),
+    }),
+
+  // Automations
+  listAutomations: () => apiFetch<AutomationRecord[]>('/api/v1/automations'),
+  createAutomation: (body: {
+    name: string;
+    enabled?: boolean;
+    triggerType: string;
+    triggerConfig?: Record<string, unknown>;
+    actionType: string;
+    targetLibraryId?: string | null;
+    flowId?: string | null;
+    actionConfig?: Record<string, unknown>;
+  }) =>
+    apiFetch<AutomationRecord>('/api/v1/automations', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateAutomation: (
+    id: string,
+    body: Partial<{
+      name: string;
+      enabled: boolean;
+      triggerType: string;
+      triggerConfig: Record<string, unknown>;
+      actionType: string;
+      targetLibraryId: string | null;
+      flowId: string | null;
+      actionConfig: Record<string, unknown>;
+    }>,
+  ) =>
+    apiFetch<AutomationRecord>(`/api/v1/automations/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  deleteAutomation: (id: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/v1/automations/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  runAutomation: (id: string) =>
+    apiFetch<{ ok: boolean; message: string }>(
+      `/api/v1/automations/${encodeURIComponent(id)}/run`,
+      { method: 'POST' },
+    ),
 };
