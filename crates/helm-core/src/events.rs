@@ -43,6 +43,10 @@ pub enum LiveEvent {
         node_id: String,
         metrics: NodeMetrics,
     },
+    NodeStatusChanged {
+        node_id: String,
+        status: String,
+    },
     ServerNotice {
         level: String,
         message: String,

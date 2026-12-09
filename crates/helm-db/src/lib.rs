@@ -2,11 +2,26 @@ use std::path::Path;
 use std::str::FromStr;
 
 use anyhow::{Context, Result};
-use chrono::Utc;
+use chrono::{Duration as ChronoDuration, Utc};
 use helm_core::*;
+use sha2::{Digest, Sha256};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
+
+pub fn hash_secret_token(token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(token.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+pub fn generate_secret_token(prefix: &str) -> String {
+    format!(
+        "{prefix}_{}{}",
+        Uuid::new_v4().simple(),
+        Uuid::new_v4().simple()
+    )
+}
 
 #[derive(Clone)]
 pub struct Database {
@@ -983,8 +998,8 @@ impl Database {
             INSERT INTO nodes (
                 id, name, is_embedded, status, os, arch, version, storage_mode,
                 capabilities_json, worker_limits_json, path_mappings_json,
-                paused, priority, last_seen_at, metrics_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                allowed_library_ids_json, paused, priority, last_seen_at, metrics_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 status = excluded.status,
                 os = excluded.os,
@@ -1006,6 +1021,7 @@ impl Database {
         .bind(serde_json::to_string(&node.capabilities)?)
         .bind(serde_json::to_string(&node.worker_limits)?)
         .bind(serde_json::to_string(&node.path_mappings)?)
+        .bind(serde_json::to_string(&node.allowed_library_ids)?)
         .bind(if node.paused { 1i64 } else { 0i64 })
         .bind(node.priority)
         .bind(&node.last_seen_at)
@@ -1037,6 +1053,7 @@ impl Database {
         if let Some(v) = req.name { node.name = v; }
         if let Some(v) = req.worker_limits { node.worker_limits = v; }
         if let Some(v) = req.path_mappings { node.path_mappings = v; }
+        if let Some(v) = req.allowed_library_ids { node.allowed_library_ids = v; }
         if let Some(v) = req.storage_mode { node.storage_mode = v; }
         if let Some(v) = req.paused { node.paused = v; }
         if let Some(v) = req.priority { node.priority = v; }
@@ -1045,13 +1062,14 @@ impl Database {
             r#"
             UPDATE nodes SET
                 name = ?, worker_limits_json = ?, path_mappings_json = ?,
-                storage_mode = ?, paused = ?, priority = ?
+                allowed_library_ids_json = ?, storage_mode = ?, paused = ?, priority = ?
             WHERE id = ?
             "#,
         )
         .bind(&node.name)
         .bind(serde_json::to_string(&node.worker_limits)?)
         .bind(serde_json::to_string(&node.path_mappings)?)
+        .bind(serde_json::to_string(&node.allowed_library_ids)?)
         .bind(node.storage_mode.as_str())
         .bind(if node.paused { 1i64 } else { 0i64 })
         .bind(node.priority)
@@ -1070,6 +1088,178 @@ impl Database {
             .bind(id)
             .execute(&self.pool)
             .await?;
+        Ok(())
+    }
+
+    pub async fn update_node_capabilities(&self, id: &str, caps: &NodeCapabilities) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query("UPDATE nodes SET capabilities_json = ?, last_seen_at = ? WHERE id = ?")
+            .bind(serde_json::to_string(caps)?)
+            .bind(&now)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_node_status(&self, id: &str, status: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query("UPDATE nodes SET status = ?, last_seen_at = ? WHERE id = ?")
+            .bind(status)
+            .bind(&now)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn mark_all_remote_nodes_offline(&self) -> Result<()> {
+        sqlx::query("UPDATE nodes SET status = 'offline' WHERE is_embedded = 0")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_node_auth_token_hash(&self, id: &str, token_hash: &str) -> Result<()> {
+        sqlx::query("UPDATE nodes SET auth_token_hash = ? WHERE id = ?")
+            .bind(token_hash)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn find_node_by_token_hash(&self, token_hash: &str) -> Result<Option<NodeRecord>> {
+        let row = sqlx::query("SELECT * FROM nodes WHERE auth_token_hash = ? AND is_embedded = 0")
+            .bind(token_hash)
+            .fetch_optional(&self.pool)
+            .await?;
+        row.as_ref().map(row_to_node).transpose()
+    }
+
+    pub async fn delete_node(&self, id: &str) -> Result<bool> {
+        let res = sqlx::query("DELETE FROM nodes WHERE id = ? AND is_embedded = 0")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    // ─── Enrollment Tokens ───────────────────────────────────────────────────
+
+    pub async fn create_enrollment_token(
+        &self,
+        req: CreateEnrollmentTokenRequest,
+    ) -> Result<CreateEnrollmentTokenResponse> {
+        let id = Uuid::new_v4().to_string();
+        let raw_token = generate_secret_token("hlm_join");
+        let token_hash = hash_secret_token(&raw_token);
+        let now = Utc::now();
+        let created_at = now.to_rfc3339();
+        let expires_at = req
+            .expires_in_hours
+            .filter(|h| *h > 0)
+            .map(|h| (now + ChronoDuration::hours(h)).to_rfc3339());
+        let label = if req.label.trim().is_empty() {
+            "Remote Worker".to_string()
+        } else {
+            req.label.trim().to_string()
+        };
+        let max_uses = req.max_uses.filter(|m| *m > 0);
+
+        sqlx::query(
+            r#"
+            INSERT INTO node_enrollment_tokens (id, label, token_hash, max_uses, used_count, expires_at, revoked, created_at)
+            VALUES (?, ?, ?, ?, 0, ?, 0, ?)
+            "#,
+        )
+        .bind(&id)
+        .bind(&label)
+        .bind(&token_hash)
+        .bind(max_uses)
+        .bind(&expires_at)
+        .bind(&created_at)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(CreateEnrollmentTokenResponse {
+            token: raw_token,
+            record: EnrollmentTokenRecord {
+                id,
+                label,
+                max_uses,
+                used_count: 0,
+                expires_at,
+                revoked: false,
+                created_at,
+            },
+        })
+    }
+
+    pub async fn list_enrollment_tokens(&self) -> Result<Vec<EnrollmentTokenRecord>> {
+        let rows = sqlx::query(
+            "SELECT * FROM node_enrollment_tokens ORDER BY created_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(row_to_enrollment_token).collect())
+    }
+
+    pub async fn revoke_enrollment_token(&self, id: &str) -> Result<bool> {
+        let res = sqlx::query("UPDATE node_enrollment_tokens SET revoked = 1 WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn delete_enrollment_token(&self, id: &str) -> Result<bool> {
+        let res = sqlx::query("DELETE FROM node_enrollment_tokens WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Atomically validate and consume an enrollment token (checks revoked, expiry, and max_uses).
+    pub async fn consume_enrollment_token(
+        &self,
+        raw_token: &str,
+    ) -> Result<Option<EnrollmentTokenRecord>> {
+        let token_hash = hash_secret_token(raw_token);
+        let now = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            r#"
+            UPDATE node_enrollment_tokens
+            SET used_count = used_count + 1
+            WHERE token_hash = ?
+              AND revoked = 0
+              AND (expires_at IS NULL OR expires_at > ?)
+              AND (max_uses IS NULL OR used_count < max_uses)
+            "#,
+        )
+        .bind(&token_hash)
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+        if res.rows_affected() != 1 {
+            return Ok(None);
+        }
+        let row = sqlx::query("SELECT * FROM node_enrollment_tokens WHERE token_hash = ?")
+            .bind(&token_hash)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.as_ref().map(row_to_enrollment_token))
+    }
+
+    pub async fn renew_job_leases(&self, job_ids: &[String], lease_expires_at: &str) -> Result<()> {
+        for jid in job_ids {
+            sqlx::query("UPDATE jobs SET lease_expires_at = ? WHERE id = ? AND status = 'running'")
+                .bind(lease_expires_at)
+                .bind(jid)
+                .execute(&self.pool)
+                .await?;
+        }
         Ok(())
     }
 
@@ -1651,6 +1841,11 @@ fn row_to_node(r: &sqlx::sqlite::SqliteRow) -> Result<NodeRecord> {
         serde_json::from_str(r.get("worker_limits_json")).unwrap_or_default();
     let path_mappings: Vec<PathMapping> =
         serde_json::from_str(r.get("path_mappings_json")).unwrap_or_default();
+    let allowed_library_ids: Vec<String> = r
+        .try_get::<String, _>("allowed_library_ids_json")
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
     let metrics: NodeMetrics = serde_json::from_str(r.get("metrics_json")).unwrap_or_default();
 
     Ok(NodeRecord {
@@ -1665,11 +1860,24 @@ fn row_to_node(r: &sqlx::sqlite::SqliteRow) -> Result<NodeRecord> {
         capabilities,
         worker_limits,
         path_mappings,
+        allowed_library_ids,
         paused: r.get::<i64, _>("paused") != 0,
         priority: r.get("priority"),
         last_seen_at: r.get("last_seen_at"),
         metrics,
     })
+}
+
+fn row_to_enrollment_token(r: &sqlx::sqlite::SqliteRow) -> EnrollmentTokenRecord {
+    EnrollmentTokenRecord {
+        id: r.get("id"),
+        label: r.get("label"),
+        max_uses: r.get("max_uses"),
+        used_count: r.get("used_count"),
+        expires_at: r.get("expires_at"),
+        revoked: r.get::<i64, _>("revoked") != 0,
+        created_at: r.get("created_at"),
+    }
 }
 
 fn row_to_flow(r: &sqlx::sqlite::SqliteRow) -> Result<FlowRecord> {
@@ -1936,5 +2144,63 @@ mod tests {
         assert_eq!(count, 1);
         let after = db.get_file(&claimed.id).await.unwrap().unwrap();
         assert_eq!(after.health_status, HealthStatus::Queued);
+    }
+
+    #[tokio::test]
+    async fn enrollment_token_lifecycle_enforces_max_uses_and_revocation() {
+        let dir = TempDir::new().unwrap();
+        let db = Database::connect(&dir.path().join("test.db")).await.unwrap();
+
+        // One-time token succeeds once, fails second time
+        let created = db
+            .create_enrollment_token(CreateEnrollmentTokenRequest {
+                label: "Win-RTX".into(),
+                max_uses: Some(1),
+                expires_in_hours: Some(24),
+            })
+            .await
+            .unwrap();
+        assert!(created.token.starts_with("hlm_join_"));
+        assert!(db.consume_enrollment_token(&created.token).await.unwrap().is_some());
+        assert!(db.consume_enrollment_token(&created.token).await.unwrap().is_none());
+
+        // Revoked reusable token fails immediately
+        let reusable = db
+            .create_enrollment_token(CreateEnrollmentTokenRequest {
+                label: "Lab".into(),
+                max_uses: None,
+                expires_in_hours: None,
+            })
+            .await
+            .unwrap();
+        assert!(db.revoke_enrollment_token(&reusable.record.id).await.unwrap());
+        assert!(db.consume_enrollment_token(&reusable.token).await.unwrap().is_none());
+
+        // Persistent node auth token lookup
+        let node = NodeRecord {
+            id: "node-abc".into(),
+            name: "Remote-1".into(),
+            is_embedded: false,
+            status: "online".into(),
+            os: "windows".into(),
+            arch: "x86_64".into(),
+            version: "0.1.0".into(),
+            storage_mode: StorageMode::Relay,
+            capabilities: NodeCapabilities::default(),
+            worker_limits: WorkerLimits::default(),
+            path_mappings: vec![],
+            allowed_library_ids: vec!["lib-1".into()],
+            paused: false,
+            priority: 20,
+            last_seen_at: Utc::now().to_rfc3339(),
+            metrics: NodeMetrics::default(),
+        };
+        db.upsert_node(&node).await.unwrap();
+        let raw_node_tok = generate_secret_token("hlm_node");
+        let h = hash_secret_token(&raw_node_tok);
+        db.set_node_auth_token_hash(&node.id, &h).await.unwrap();
+        let found = db.find_node_by_token_hash(&h).await.unwrap().unwrap();
+        assert_eq!(found.id, "node-abc");
+        assert_eq!(found.allowed_library_ids, vec!["lib-1".to_string()]);
     }
 }

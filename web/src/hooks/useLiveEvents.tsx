@@ -149,6 +149,10 @@ export function LiveEventsProvider({ children }: { children: React.ReactNode }) 
                 [ev.node_id]: ev.metrics,
               }));
               break;
+            case 'node_status_changed':
+              qc.invalidateQueries({ queryKey: ['nodes'] });
+              qc.invalidateQueries({ queryKey: ['dashboard'] });
+              break;
             default:
               break;
           }

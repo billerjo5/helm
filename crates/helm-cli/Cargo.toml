@@ -13,6 +13,7 @@ clap.workspace = true
 helm-core.workspace = true
 helm-media.workspace = true
 helm-server.workspace = true
+helm-worker.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true

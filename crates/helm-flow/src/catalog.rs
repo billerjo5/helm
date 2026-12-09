@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use helm_core::{
-    BlockDefinition, BlockInputField, BlockPort, BlockSelectOption, FlowGraph, HwAccelPreference,
-    MediaEngine, NodeCapabilities, TranscodeProfile,
+    BlockDefinition, BlockInputField, BlockPort, BlockSelectOption, FlowGraph, FlowNode,
+    HwAccelPreference, MediaEngine, NodeCapabilities, TranscodeProfile,
 };
 use helm_media::profile_uses_gpu;
 use regex::RegexBuilder;
@@ -833,5 +833,176 @@ pub fn parse_hw_pref(s: &str) -> HwAccelPreference {
         "videotoolbox" => HwAccelPreference::Videotoolbox,
         "cpu" => HwAccelPreference::Cpu,
         _ => HwAccelPreference::Auto,
+    }
+}
+
+/// Returns `true` when `caps` has every external binary required by reachable media blocks
+/// in `graph` (`ffmpeg`, `ffprobe`, `HandBrakeCLI`, `mkvmerge`).
+pub fn flow_node_has_required_tools(graph: &FlowGraph, caps: &NodeCapabilities) -> bool {
+    let node_map: HashMap<&str, &FlowNode> =
+        graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let Some(entry) = graph.nodes.iter().find(|n| n.block_type == "input_file") else {
+        return false;
+    };
+
+    let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
+    for edge in &graph.edges {
+        if node_map.contains_key(edge.source.as_str())
+            && node_map.contains_key(edge.target.as_str())
+        {
+            adj.entry(edge.source.as_str())
+                .or_default()
+                .push(edge.target.as_str());
+        }
+    }
+
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut stack: Vec<&str> = vec![entry.id.as_str()];
+
+    while let Some(nid) = stack.pop() {
+        if !visited.insert(nid) {
+            continue;
+        }
+        let Some(node) = node_map.get(nid) else {
+            continue;
+        };
+
+        match node.block_type.as_str() {
+            "ffmpeg_execute" | "health_check" => {
+                if caps.ffmpeg_version.is_none() || caps.ffprobe_version.is_none() {
+                    return false;
+                }
+            }
+            "handbrake_encode" => {
+                if caps.handbrake_version.is_none() || caps.ffprobe_version.is_none() {
+                    return false;
+                }
+            }
+            "mkvtoolnix_remux" => {
+                if caps.mkvmerge_version.is_none() || caps.ffprobe_version.is_none() {
+                    return false;
+                }
+            }
+            "stop_skip" | "fail_flow" => continue,
+            _ => {}
+        }
+
+        if let Some(nexts) = adj.get(nid) {
+            for &nxt in nexts {
+                stack.push(nxt);
+            }
+        }
+    }
+
+    true
+}
+
+#[derive(Debug, Clone)]
+pub struct FlowOutputVerificationSpec {
+    pub allowed_containers: HashSet<String>,
+    pub duration_tolerance_pct: f64,
+    pub allows_replace: bool,
+    pub allows_stage: bool,
+}
+
+/// Extract all output containers, permitted terminal actions, and the maximum duration tolerance
+/// configured across reachable blocks in `graph` so server-side remote verification validates
+/// against the Flow's actual output expectations rather than the library's unused quick profile.
+pub fn flow_output_verification_spec(graph: &FlowGraph) -> FlowOutputVerificationSpec {
+    let mut allowed_containers = HashSet::new();
+    let mut max_tol = 5.0_f64;
+    let mut allows_replace = false;
+    let mut allows_stage = false;
+
+    let node_map: HashMap<&str, &FlowNode> =
+        graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let Some(entry) = graph.nodes.iter().find(|n| n.block_type == "input_file") else {
+        return FlowOutputVerificationSpec {
+            allowed_containers,
+            duration_tolerance_pct: max_tol,
+            allows_replace,
+            allows_stage,
+        };
+    };
+
+    let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
+    for edge in &graph.edges {
+        if node_map.contains_key(edge.source.as_str())
+            && node_map.contains_key(edge.target.as_str())
+        {
+            adj.entry(edge.source.as_str())
+                .or_default()
+                .push(edge.target.as_str());
+        }
+    }
+
+    let mut visited: HashSet<(&str, String)> = HashSet::new();
+    let mut stack: Vec<(&str, String)> = vec![(entry.id.as_str(), "mkv".to_string())];
+
+    while let Some((nid, mut ff_container)) = stack.pop() {
+        if !visited.insert((nid, ff_container.clone())) {
+            continue;
+        }
+        let Some(node) = node_map.get(nid) else {
+            continue;
+        };
+
+        match node.block_type.as_str() {
+            "ffmpeg_begin" => {
+                ff_container = node
+                    .config
+                    .get("container")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().trim_start_matches('.').to_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "mkv".to_string());
+            }
+            "ffmpeg_execute" => {
+                allowed_containers.insert(ff_container.clone());
+                if let Some(tol) = node
+                    .config
+                    .get("durationTolerancePct")
+                    .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                {
+                    if tol.is_finite() && tol > 0.0 {
+                        max_tol = max_tol.max(tol);
+                    }
+                }
+            }
+            "handbrake_encode" => {
+                let c = node
+                    .config
+                    .get("container")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().trim_start_matches('.').to_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "mkv".to_string());
+                allowed_containers.insert(c);
+            }
+            "mkvtoolnix_remux" => {
+                allowed_containers.insert("mkv".to_string());
+            }
+            "replace_original" => {
+                allows_replace = true;
+            }
+            "stage_for_approval" => {
+                allows_stage = true;
+            }
+            "stop_skip" | "fail_flow" => continue,
+            _ => {}
+        }
+
+        if let Some(nexts) = adj.get(nid) {
+            for &nxt in nexts {
+                stack.push((nxt, ff_container.clone()));
+            }
+        }
+    }
+
+    FlowOutputVerificationSpec {
+        allowed_containers,
+        duration_tolerance_pct: max_tol,
+        allows_replace,
+        allows_stage,
     }
 }

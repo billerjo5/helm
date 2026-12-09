@@ -163,10 +163,41 @@ export interface NodeRecord {
   capabilities: NodeCapabilities;
   workerLimits: WorkerLimits;
   pathMappings: PathMapping[];
+  allowedLibraryIds: string[];
   paused: boolean;
   priority: number;
   lastSeenAt: string;
   metrics: NodeMetrics;
+}
+
+export interface EnrollmentTokenRecord {
+  id: string;
+  label: string;
+  maxUses: number | null;
+  usedCount: number;
+  expiresAt: string | null;
+  revoked: boolean;
+  createdAt: string;
+}
+
+export interface CreateEnrollmentTokenResponse {
+  token: string;
+  record: EnrollmentTokenRecord;
+}
+
+export interface PathMappingCheckItem {
+  serverPath: string;
+  mappedPath: string | null;
+  exists: boolean;
+  readable: boolean;
+  writable: boolean;
+  error: string | null;
+}
+
+export interface TestPathMappingsResponse {
+  nodeId: string;
+  storageMode: StorageMode;
+  checks: PathMappingCheckItem[];
 }
 
 export interface DashboardSummary {
@@ -370,4 +401,5 @@ export type LiveEvent =
       message: string;
     }
   | { type: 'node_metrics'; node_id: string; metrics: NodeMetrics }
+  | { type: 'node_status_changed'; node_id: string; status: string }
   | { type: 'server_notice'; level: string; message: string };
