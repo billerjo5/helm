@@ -106,6 +106,13 @@ export function IntegrationsPage() {
   const qc = useQueryClient();
   const { notify } = useToast();
 
+  const { data: authStatus } = useQuery({
+    queryKey: ['auth-status'],
+    queryFn: helmApi.authStatus,
+  });
+  const isAdmin =
+    !authStatus?.authEnabled || authStatus?.user?.role === 'admin' || !authStatus?.user;
+
   const { data: integrations = [] } = useQuery({
     queryKey: ['integrations'],
     queryFn: helmApi.listIntegrations,
@@ -243,20 +250,30 @@ export function IntegrationsPage() {
           subtitle="Automatically refresh Sonarr, Radarr, Plex, and Jellyfin or alert Discord, Slack, and HMAC-signed webhooks"
           icon={<Plug className="h-4 w-4 text-cyan-400" />}
           action={
-            <Button variant="primary" size="xs" onClick={() => openCreate('plex')}>
-              <Plus className="h-3.5 w-3.5" /> Add Integration
-            </Button>
+            isAdmin ? (
+              <Button variant="primary" size="xs" onClick={() => openCreate('plex')}>
+                <Plus className="h-3.5 w-3.5" /> Add Integration
+              </Button>
+            ) : (
+              <Badge variant="neutral">Read-only (admin required)</Badge>
+            )
           }
         />
-        <div className="p-4 flex flex-wrap gap-2">
-          {(['plex', 'jellyfin', 'sonarr', 'radarr', 'discord', 'slack', 'webhook'] as IntegrationKind[]).map(
-            (k) => (
-              <Button key={k} variant="secondary" size="xs" onClick={() => openCreate(k)}>
-                <Plus className="h-3 w-3 text-cyan-300" /> {KIND_META[k].label}
-              </Button>
-            ),
-          )}
-        </div>
+        {isAdmin ? (
+          <div className="p-4 flex flex-wrap gap-2">
+            {(['plex', 'jellyfin', 'sonarr', 'radarr', 'discord', 'slack', 'webhook'] as IntegrationKind[]).map(
+              (k) => (
+                <Button key={k} variant="secondary" size="xs" onClick={() => openCreate(k)}>
+                  <Plus className="h-3 w-3 text-cyan-300" /> {KIND_META[k].label}
+                </Button>
+              ),
+            )}
+          </div>
+        ) : (
+          <div className="p-4 text-xs text-slate-400">
+            Admin permissions are required to add, modify, or test integrations.
+          </div>
+        )}
       </Panel>
 
       <Panel>
@@ -271,9 +288,11 @@ export function IntegrationsPage() {
               title="No integrations configured"
               description="Connect Plex, Jellyfin, Sonarr, Radarr, Discord, Slack, or custom webhooks to trigger refreshes and notifications automatically."
               action={
-                <Button variant="primary" size="sm" onClick={() => openCreate('plex')}>
-                  <Plus className="h-3.5 w-3.5" /> Add First Integration
-                </Button>
+                isAdmin ? (
+                  <Button variant="primary" size="sm" onClick={() => openCreate('plex')}>
+                    <Plus className="h-3.5 w-3.5" /> Add First Integration
+                  </Button>
+                ) : undefined
               }
             />
           ) : (
@@ -303,7 +322,13 @@ export function IntegrationsPage() {
                             {item.url}
                           </div>
                         </div>
-                        <Switch checked={item.enabled} onChange={() => handleToggle(item)} />
+                        {isAdmin ? (
+                          <Switch checked={item.enabled} onChange={() => handleToggle(item)} />
+                        ) : (
+                          <Badge variant={item.enabled ? 'emerald' : 'neutral'}>
+                            {item.enabled ? 'Enabled' : 'Disabled'}
+                          </Badge>
+                        )}
                       </div>
 
                       <div className="flex flex-wrap gap-1">
@@ -340,23 +365,25 @@ export function IntegrationsPage() {
                       )}
                     </div>
 
-                    <div className="flex items-center justify-end gap-1.5 border-t border-slate-800/80 pt-2.5">
-                      <Button
-                        variant="emerald"
-                        size="xs"
-                        disabled={testingId === item.id}
-                        onClick={() => handleTest(item)}
-                      >
-                        <Send className="h-3.5 w-3.5" />
-                        {testingId === item.id ? 'Testing…' : 'Test'}
-                      </Button>
-                      <Button variant="secondary" size="xs" onClick={() => openEdit(item)}>
-                        <Pencil className="h-3.5 w-3.5" /> Edit
-                      </Button>
-                      <Button variant="danger" size="xs" onClick={() => handleDelete(item)}>
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </Button>
-                    </div>
+                    {isAdmin && (
+                      <div className="flex items-center justify-end gap-1.5 border-t border-slate-800/80 pt-2.5">
+                        <Button
+                          variant="emerald"
+                          size="xs"
+                          disabled={testingId === item.id}
+                          onClick={() => handleTest(item)}
+                        >
+                          <Send className="h-3.5 w-3.5" />
+                          {testingId === item.id ? 'Testing…' : 'Test'}
+                        </Button>
+                        <Button variant="secondary" size="xs" onClick={() => openEdit(item)}>
+                          <Pencil className="h-3.5 w-3.5" /> Edit
+                        </Button>
+                        <Button variant="danger" size="xs" onClick={() => handleDelete(item)}>
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </Button>
+                      </div>
+                    )}
                   </div>
                 );
               })}

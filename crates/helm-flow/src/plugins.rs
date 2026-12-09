@@ -228,10 +228,25 @@ async fn kill_process_tree(child: &mut tokio::process::Child, pid: Option<u32>) 
     let _ = child.kill().await;
 }
 
+async fn absolutize_path(raw: &str, create_dir: bool) -> Result<PathBuf> {
+    let p = PathBuf::from(raw);
+    if create_dir {
+        fs::create_dir_all(&p).await?;
+    }
+    if let Ok(canon) = std::fs::canonicalize(&p) {
+        return Ok(canon);
+    }
+    if p.is_absolute() {
+        Ok(p)
+    } else {
+        Ok(std::env::current_dir()?.join(p))
+    }
+}
+
 /// Execute an external plugin using Helm's versioned JSON-over-stdin/stdout protocol.
-/// Enforces process-group isolation, concurrent stdin/stdout/stderr handling under a single
-/// deadline + cancellation scope, descendant cleanup, and strict `cache_dir` containment for any
-/// returned `newWorkingPath`.
+/// Enforces process-group isolation, absolute path normalization, concurrent stdin/stdout/stderr
+/// handling under a single deadline + cancellation scope, unconditional descendant cleanup, and
+/// strict `cache_dir` containment for any returned `newWorkingPath`.
 pub async fn run_external_plugin(
     plugin: &PluginRecord,
     plugins_root: &Path,
@@ -247,7 +262,19 @@ pub async fn run_external_plugin(
     let timeout_secs = timeout_override_secs
         .unwrap_or(plugin.timeout_secs)
         .clamp(1, 600);
-    let payload_bytes = serde_json::to_vec(input)?;
+
+    // Because the plugin executes with `current_dir(&work_dir)` (its install directory), normalize
+    // `cache_dir`, `working_path`, and `file.abs_path` to absolute paths before passing them to
+    // the child process or setting `HELM_CACHE_DIR`.
+    let abs_cache_dir = absolutize_path(&input.cache_dir, true).await?;
+    let abs_working_path = absolutize_path(&input.working_path, false).await?;
+    let abs_file_path = absolutize_path(&input.file.abs_path, false).await?;
+    let mut normalized_input = input.clone();
+    normalized_input.cache_dir = abs_cache_dir.to_string_lossy().to_string();
+    normalized_input.working_path = abs_working_path.to_string_lossy().to_string();
+    normalized_input.file.abs_path = abs_file_path.to_string_lossy().to_string();
+
+    let payload_bytes = serde_json::to_vec(&normalized_input)?;
 
     let started = Instant::now();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
@@ -261,7 +288,7 @@ pub async fn run_external_plugin(
         .kill_on_drop(true)
         .env("HELM_PLUGIN_PROTOCOL", "1")
         .env("HELM_PLUGIN_SLUG", &plugin.slug)
-        .env("HELM_CACHE_DIR", &input.cache_dir);
+        .env("HELM_CACHE_DIR", &normalized_input.cache_dir);
 
     #[cfg(unix)]
     cmd.process_group(0);
@@ -281,16 +308,21 @@ pub async fn run_external_plugin(
         .take()
         .ok_or_else(|| anyhow!("Failed to capture plugin stderr"))?;
 
-    // Write stdin and drain stdout/stderr concurrently so large inputs or non-reading plugins can
-    // never deadlock outside the deadline/cancellation scope.
+    // Write stdin and drain BOTH stdout and stderr in one joined task so:
+    // 1. Large inputs or non-reading plugins never deadlock outside the deadline/cancel scope.
+    // 2. If only one stream closes before timeout, we never double-poll a completed JoinHandle.
     let stdin_task = tokio::spawn(async move {
         if let Some(mut stdin) = stdin_pipe {
             let _ = stdin.write_all(&payload_bytes).await;
             let _ = stdin.shutdown().await;
         }
     });
-    let mut stdout_task = tokio::spawn(read_bounded(stdout_pipe, MAX_PLUGIN_STREAM_BYTES));
-    let mut stderr_task = tokio::spawn(read_bounded(stderr_pipe, MAX_PLUGIN_STREAM_BYTES));
+    let mut io_task = tokio::spawn(async move {
+        tokio::join!(
+            read_bounded(stdout_pipe, MAX_PLUGIN_STREAM_BYTES),
+            read_bounded(stderr_pipe, MAX_PLUGIN_STREAM_BYTES),
+        )
+    });
 
     let mut cancel = cancel_rx.clone();
     let wait_status = tokio::select! {
@@ -320,42 +352,35 @@ pub async fn run_external_plugin(
         Ok(s) => s,
         Err(e) => {
             stdin_task.abort();
-            stdout_task.abort();
-            stderr_task.abort();
+            io_task.abort();
             return Err(e);
         }
     };
 
-    // Main plugin process exited; give stdout/stderr pipes a brief window to flush, then terminate
-    // any lingering detached descendants holding pipes open so joins can never hang indefinitely.
+    // Main plugin process exited; give stdout/stderr a brief window to flush, and ALWAYS clean up
+    // the dedicated process group so detached background children (even those that redirected
+    // stdout/stderr to /dev/null) cannot linger after the plugin completes.
     stdin_task.abort();
     let pipe_grace = Duration::from_millis(500).min(
         deadline.saturating_duration_since(tokio::time::Instant::now()),
     );
-    let drain_res = tokio::time::timeout(pipe_grace, async {
-        let out = (&mut stdout_task).await.unwrap_or_default();
-        let err = (&mut stderr_task).await.unwrap_or_default();
-        (out, err)
-    })
-    .await;
-
-    let (stdout_raw, stderr_raw) = match drain_res {
-        Ok(pair) => pair,
-        Err(_) => {
-            // A detached descendant is still holding stdout/stderr open — terminate the whole
-            // process group and finish draining bounded by a short cap.
+    let (stdout_raw, stderr_raw) = match tokio::time::timeout(pipe_grace, &mut io_task).await {
+        Ok(Ok(pair)) => {
             kill_process_tree(&mut child, child_pid).await;
-            let after_kill = tokio::time::timeout(Duration::from_millis(500), async {
-                let out = (&mut stdout_task).await.unwrap_or_default();
-                let err = (&mut stderr_task).await.unwrap_or_default();
-                (out, err)
-            })
-            .await;
-            match after_kill {
-                Ok(pair) => pair,
-                Err(_) => {
-                    stdout_task.abort();
-                    stderr_task.abort();
+            pair
+        }
+        Ok(Err(_)) => {
+            kill_process_tree(&mut child, child_pid).await;
+            (Vec::new(), Vec::new())
+        }
+        Err(_) => {
+            // `io_task` has not completed yet (at least one pipe is held open by a descendant).
+            // Kill the process group so pipes hit EOF, then await `io_task` once more.
+            kill_process_tree(&mut child, child_pid).await;
+            match tokio::time::timeout(Duration::from_millis(500), &mut io_task).await {
+                Ok(Ok(pair)) => pair,
+                _ => {
+                    io_task.abort();
                     (Vec::new(), Vec::new())
                 }
             }
@@ -441,9 +466,8 @@ pub async fn run_external_plugin(
     // Enforce strict cache_dir containment if the plugin produced a new working file
     let validated_new_path = if let Some(candidate) = raw_new_path {
         let cand_path = PathBuf::from(&candidate);
-        let cache_root = PathBuf::from(&input.cache_dir);
-        let canon_cache = std::fs::canonicalize(&cache_root).with_context(|| {
-            format!("cache directory {} is unavailable", cache_root.display())
+        let canon_cache = std::fs::canonicalize(&abs_cache_dir).with_context(|| {
+            format!("cache directory {} is unavailable", abs_cache_dir.display())
         })?;
         let canon_cand = std::fs::canonicalize(&cand_path).with_context(|| {
             format!(
@@ -717,5 +741,53 @@ fi
         assert!(started.elapsed() < Duration::from_secs(4));
         assert!(res.ok);
         assert_eq!(res.branch, "pass");
+    }
+
+    #[tokio::test]
+    async fn plugin_partial_pipe_descendant_does_not_panic_and_reaps_stderr_holder() {
+        let dir = TempDir::new().unwrap();
+        let plugins_root = dir.path().join("plugins");
+        let cache_dir = dir.path().join("cache");
+        fs::create_dir_all(&cache_dir).await.unwrap();
+
+        // Child closes stdout (so stdout hits EOF immediately) while holding stderr open.
+        // Previously this triggered a JoinHandle double-poll panic on stdout_task.
+        let plugin = PluginRecord {
+            id: "p5".into(),
+            slug: "stderr-only-orphan".into(),
+            name: "Stderr Only Orphan".into(),
+            description: String::new(),
+            runtime: PluginRuntime::Bash,
+            script_content: "#!/usr/bin/env bash\nsleep 60 >/dev/null &\necho '{\"branch\":\"pass\",\"message\":\"stdout closed early\"}'\n".into(),
+            entrypoint: None,
+            timeout_secs: 10,
+            enabled: true,
+            last_run_at: None,
+            last_status: None,
+            last_message: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        let input = PluginExecutionInput {
+            protocol_version: 1,
+            plugin_id: plugin.id.clone(),
+            plugin_slug: plugin.slug.clone(),
+            config: serde_json::json!({}),
+            file: PluginFileContext::from(&sample_media_file(1000)),
+            working_path: "/media/Movie.mkv".into(),
+            cache_dir: cache_dir.to_string_lossy().to_string(),
+            variables: serde_json::Map::new(),
+        };
+
+        let (_tx, rx) = watch::channel(false);
+        let started = Instant::now();
+        let res = run_external_plugin(&plugin, &plugins_root, &input, None, &rx)
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert!(res.ok);
+        assert_eq!(res.branch, "pass");
+        assert_eq!(res.message, "stdout closed early");
     }
 }

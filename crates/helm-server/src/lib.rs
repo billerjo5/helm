@@ -37,7 +37,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::automations::{execute_automation, spawn_automation_loops, validate_automation_request};
-use crate::scanner::{scan_library, FolderWatchManager};
+use crate::scanner::FolderWatchManager;
 
 pub struct ServerConfig {
     pub host: String,
@@ -130,8 +130,7 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
                     if due {
                         last_scans.insert(lib.id.clone(), Instant::now());
                         if let Ok(res) =
-                            scan_library(&periodic_state.db, &periodic_state.events, &lib, false)
-                                .await
+                            periodic_state.watchers.scan_library(&lib.id, false).await
                         {
                             if res.added > 0 || res.updated > 0 {
                                 periodic_state.workers.notify_work();
@@ -530,7 +529,7 @@ async fn trigger_library_scan(
         .await?
         .ok_or_else(|| ApiError::not_found("Library not found"))?;
     let fresh = body.map(|b| b.fresh).unwrap_or(false);
-    let res = scan_library(&state.db, &state.events, &lib, fresh).await?;
+    let res = state.watchers.scan_library(&lib.id, fresh).await?;
     state.workers.notify_work();
     Ok(Json(res))
 }
@@ -1369,6 +1368,7 @@ async fn serve_web_asset(State(state): State<AppState>, uri: Uri) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scanner::scan_library;
     use tempfile::TempDir;
 
     #[test]

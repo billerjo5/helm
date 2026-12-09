@@ -128,7 +128,11 @@ pub async fn test_plugin(
     };
 
     let plugins_root = state.data_dir.join("plugins");
-    let test_cache = state.data_dir.join("plugin-test-cache");
+    let test_run_id = Uuid::new_v4().simple().to_string();
+    let test_cache = state
+        .data_dir
+        .join("plugin-test-cache")
+        .join(&test_run_id);
     fs::create_dir_all(&test_cache).await?;
 
     let input = PluginExecutionInput {
@@ -147,7 +151,12 @@ pub async fn test_plugin(
     };
 
     let (_tx, cancel_rx) = watch::channel(false);
-    match run_external_plugin(&plugin, &plugins_root, &input, None, &cancel_rx).await {
+    let run_res = run_external_plugin(&plugin, &plugins_root, &input, None, &cancel_rx).await;
+    // Always remove the per-test temporary cache directory so test runs never accumulate media
+    // outputs on disk.
+    let _ = fs::remove_dir_all(&test_cache).await;
+
+    match run_res {
         Ok(res) => {
             let status_str = if res.ok { "ok" } else { "error" };
             let _ = state
@@ -533,19 +542,28 @@ pub async fn restore_backup(
     };
     let include_auth = req.include_auth;
 
-    // Hold the exclusive worker/scheduler state lock across activity check, pre-restore safety
-    // snapshot, transactional SQLite restore, stale-job recovery, and watcher reconciliation so
-    // no worker can claim or mutate files mid-restore.
+    // Hold BOTH the exclusive worker/scheduler state lock AND the exclusive scan barrier (after
+    // stopping all folder watchers and draining any in-flight scans) across activity checks,
+    // pre-restore safety snapshot, transactional SQLite restore, and recovery so neither workers
+    // nor scans/watchers can mutate the DB during or right after restore.
     let _state_guard = state.workers.lock_state().await;
+    let _scan_guard = state.watchers.drain_and_lock_scans().await;
 
     let active = state.workers.active_job_count().await;
     let locked = state.workers.locked_file_ids().await.len();
     if active > 0 || locked > 0 {
+        let _ = state.watchers.sync_watchers().await;
         return Err(ApiError::conflict(format!(
             "Cannot restore database while {active} job(s) / {locked} file operation(s) are active; pause nodes or wait for completion first"
         )));
     }
-    let backup_path = resolve_backup_path(&state.data_dir, &name)?;
+    let backup_path = match resolve_backup_path(&state.data_dir, &name) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = state.watchers.sync_watchers().await;
+            return Err(e);
+        }
+    };
 
     // Always capture an automatic collision-resistant safety snapshot before restoring and abort
     // cleanly if creation fails.
@@ -553,17 +571,21 @@ pub async fn restore_backup(
     let suffix = &Uuid::new_v4().simple().to_string()[..8];
     let safety_name = format!("pre-restore-{stamp}-{suffix}.db");
     let pre_snap = state.data_dir.join("backups").join(&safety_name);
-    state
-        .db
-        .backup_to(&pre_snap)
-        .await
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("Pre-restore safety backup failed: {e}")))?;
+    if let Err(e) = state.db.backup_to(&pre_snap).await {
+        let _ = state.watchers.sync_watchers().await;
+        return Err(ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Pre-restore safety backup failed: {e}"),
+        ));
+    }
 
-    let restored_tables = state
-        .db
-        .restore_from(&backup_path, include_auth)
-        .await
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let restored_tables = match state.db.restore_from(&backup_path, include_auth).await {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = state.watchers.sync_watchers().await;
+            return Err(ApiError::bad_request(e.to_string()));
+        }
+    };
 
     // Reconcile any in-flight jobs/files/remote nodes captured in a hot snapshot so restored
     // records are never stranded in `processing` / `running` state.
@@ -571,6 +593,7 @@ pub async fn restore_backup(
     let _ = state.db.mark_all_remote_nodes_offline().await;
     let _ = state.watchers.sync_watchers().await;
 
+    drop(_scan_guard);
     drop(_state_guard);
     state.workers.notify_work();
 

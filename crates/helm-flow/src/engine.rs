@@ -1513,7 +1513,7 @@ pub async fn execute_flow_with_context(
                             if !res.stderr.is_empty() {
                                 let _ = ltx.send(format!("[helm:plugin:stderr] {}", res.stderr));
                             }
-                            let port: &'static str = if !res.ok {
+                            let mut port: &'static str = if !res.ok {
                                 "fail"
                             } else {
                                 match res.branch.as_str() {
@@ -1522,10 +1522,8 @@ pub async fn execute_flow_with_context(
                                     _ => "fail",
                                 }
                             };
+                            let mut failure_reason = res.message.clone();
                             if res.ok && port != "fail" {
-                                for (k, v) in res.variables {
-                                    flow_variables.insert(k, v);
-                                }
                                 if let Some(new_path) = res.new_working_path {
                                     let pb = PathBuf::from(&new_path);
                                     created_cache_files.push(pb.clone());
@@ -1537,24 +1535,47 @@ pub async fn execute_flow_with_context(
                                     let mut verify_prof = lib.transcode_profile.clone();
                                     verify_prof.target_container = ext.clone();
                                     verify_prof.reject_if_larger = false;
-                                    let verified = verify_output_file(
+                                    match verify_output_file(
                                         &pb,
                                         st.size_bytes,
                                         st.duration_secs,
                                         &verify_prof,
                                     )
                                     .await
-                                    .map_err(|e| {
-                                        anyhow!(
-                                            "Plugin '{}' output failed media safety verification: {e}",
-                                            plugin.slug
-                                        )
-                                    })?;
-                                    st.apply_verified(pb, &ext, verified.size_bytes, verified.probe);
+                                    {
+                                        Ok(verified) => {
+                                            st.apply_verified(
+                                                pb,
+                                                &ext,
+                                                verified.size_bytes,
+                                                verified.probe,
+                                            );
+                                            for (k, v) in res.variables {
+                                                flow_variables.insert(k, v);
+                                            }
+                                        }
+                                        Err(err) => {
+                                            failure_reason = format!(
+                                                "output failed media safety verification: {err}"
+                                            );
+                                            let _ = ltx.send(format!(
+                                                "[helm:plugin] '{}' {failure_reason}",
+                                                plugin.slug
+                                            ));
+                                            port = "fail";
+                                        }
+                                    }
+                                } else {
+                                    for (k, v) in res.variables {
+                                        flow_variables.insert(k, v);
+                                    }
                                 }
                             }
                             if port == "fail" && next_node_id(&edges_by_src, nid, "fail").is_none() {
-                                return Err(anyhow!("Plugin '{}' failed: {}", plugin.slug, res.message));
+                                return Err(anyhow!(
+                                    "Plugin '{}' failed: {failure_reason}",
+                                    plugin.slug
+                                ));
                             }
                             current_id = next_node_id(&edges_by_src, nid, port);
                         }

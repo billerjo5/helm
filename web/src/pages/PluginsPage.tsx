@@ -109,6 +109,13 @@ export function PluginsPage() {
   const qc = useQueryClient();
   const { notify } = useToast();
 
+  const { data: authStatus } = useQuery({
+    queryKey: ['auth-status'],
+    queryFn: helmApi.authStatus,
+  });
+  const isAdmin =
+    !authStatus?.authEnabled || authStatus?.user?.role === 'admin' || !authStatus?.user;
+
   const { data: plugins = [] } = useQuery({
     queryKey: ['plugins'],
     queryFn: helmApi.listPlugins,
@@ -261,27 +268,37 @@ export function PluginsPage() {
           subtitle="Process-isolated JSON-over-stdin/stdout plugins callable from any Flow Studio DAG via the 'Run External Plugin' block"
           icon={<Puzzle className="h-4 w-4 text-fuchsia-400" />}
           action={
-            <Button variant="primary" size="xs" onClick={() => openCreate(0)}>
-              <Plus className="h-3.5 w-3.5" /> New Plugin
-            </Button>
+            isAdmin ? (
+              <Button variant="primary" size="xs" onClick={() => openCreate(0)}>
+                <Plus className="h-3.5 w-3.5" /> New Plugin
+              </Button>
+            ) : (
+              <Badge variant="neutral">Read-only (admin required)</Badge>
+            )
           }
         />
         <div className="p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
-          <div className="text-slate-400">
-            Quick-start templates:
-            <span className="ml-2 inline-flex flex-wrap gap-1.5">
-              {PLUGIN_TEMPLATES.map((tpl, idx) => (
-                <Button
-                  key={tpl.id}
-                  variant="secondary"
-                  size="xs"
-                  onClick={() => openCreate(idx)}
-                >
-                  <Code2 className="h-3 w-3 text-fuchsia-300" /> {tpl.label}
-                </Button>
-              ))}
-            </span>
-          </div>
+          {isAdmin ? (
+            <div className="text-slate-400">
+              Quick-start templates:
+              <span className="ml-2 inline-flex flex-wrap gap-1.5">
+                {PLUGIN_TEMPLATES.map((tpl, idx) => (
+                  <Button
+                    key={tpl.id}
+                    variant="secondary"
+                    size="xs"
+                    onClick={() => openCreate(idx)}
+                  >
+                    <Code2 className="h-3 w-3 text-fuchsia-300" /> {tpl.label}
+                  </Button>
+                ))}
+              </span>
+            </div>
+          ) : (
+            <div className="text-slate-400">
+              Admin permissions are required to install, edit, or test external plugins.
+            </div>
+          )}
           <div className="font-mono text-[11px] text-slate-400">
             Protocol v1 · stdin JSON → stdout{' '}
             <span className="text-cyan-300">
@@ -304,9 +321,11 @@ export function PluginsPage() {
               title="No external plugins installed"
               description="Create a Python, Bash, Node.js, or custom executable plugin to add custom decision logic or media transforms to Flow Studio."
               action={
-                <Button variant="primary" size="sm" onClick={() => openCreate(0)}>
-                  <Plus className="h-3.5 w-3.5" /> Install Starter Plugin
-                </Button>
+                isAdmin ? (
+                  <Button variant="primary" size="sm" onClick={() => openCreate(0)}>
+                    <Plus className="h-3.5 w-3.5" /> Install Starter Plugin
+                  </Button>
+                ) : undefined
               }
             />
           ) : (
@@ -332,7 +351,13 @@ export function PluginsPage() {
                           <p className="text-xs text-slate-400 mt-1">{p.description}</p>
                         )}
                       </div>
-                      <Switch checked={p.enabled} onChange={() => handleToggle(p)} />
+                      {isAdmin ? (
+                        <Switch checked={p.enabled} onChange={() => handleToggle(p)} />
+                      ) : (
+                        <Badge variant={p.enabled ? 'emerald' : 'neutral'}>
+                          {p.enabled ? 'Enabled' : 'Disabled'}
+                        </Badge>
+                      )}
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] text-slate-400 font-mono">
@@ -356,24 +381,26 @@ export function PluginsPage() {
                     )}
                   </div>
 
-                  <div className="flex items-center justify-end gap-1.5 border-t border-slate-800/80 pt-2.5">
-                    <Button
-                      variant="emerald"
-                      size="xs"
-                      onClick={() => {
-                        setTestingPlugin(p);
-                        setTestResult(null);
-                      }}
-                    >
-                      <FlaskConical className="h-3.5 w-3.5" /> Test
-                    </Button>
-                    <Button variant="secondary" size="xs" onClick={() => openEdit(p)}>
-                      <Pencil className="h-3.5 w-3.5" /> Edit
-                    </Button>
-                    <Button variant="danger" size="xs" onClick={() => handleDelete(p)}>
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </Button>
-                  </div>
+                  {isAdmin && (
+                    <div className="flex items-center justify-end gap-1.5 border-t border-slate-800/80 pt-2.5">
+                      <Button
+                        variant="emerald"
+                        size="xs"
+                        onClick={() => {
+                          setTestingPlugin(p);
+                          setTestResult(null);
+                        }}
+                      >
+                        <FlaskConical className="h-3.5 w-3.5" /> Test
+                      </Button>
+                      <Button variant="secondary" size="xs" onClick={() => openEdit(p)}>
+                        <Pencil className="h-3.5 w-3.5" /> Edit
+                      </Button>
+                      <Button variant="danger" size="xs" onClick={() => handleDelete(p)}>
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </Button>
+                    </div>
+                  )}
                 </div>
               ))}
             </div>

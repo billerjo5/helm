@@ -7,7 +7,6 @@ use helm_flow::{dispatch_integration, sanitize_integration_error, send_webhook};
 use serde_json::json;
 use tracing::{info, warn};
 
-use crate::scanner::scan_library;
 use crate::AppState;
 
 pub fn validate_automation_request(
@@ -97,7 +96,7 @@ async fn execute_automation_inner(state: &AppState, auto: &AutomationRecord) -> 
                 .get("fresh")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let res = scan_library(&state.db, &state.events, &lib, fresh).await?;
+            let res = state.watchers.scan_library(&lib.id, fresh).await?;
             if res.added > 0 || res.updated > 0 {
                 state.workers.notify_work();
             }

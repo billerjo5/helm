@@ -40,41 +40,40 @@ pub struct AuthIdentity {
     pub session_token_hash: Option<String>,
 }
 
-/// Bounded in-memory sliding-window login attempt limiter with atomic reservation to resist
-/// concurrent brute-force bursts and memory exhaustion from random usernames.
+/// Bounded in-memory sliding-window login attempt limiter with atomic reservation.
+/// - Per-user buckets are only created for real existing user accounts and NEVER evict unexpired
+///   entries, preventing an attacker from resetting a target's rate limit by flooding invented
+///   usernames.
+/// - Unknown usernames share a dedicated fixed bucket so memory stays strictly bounded.
 #[derive(Clone, Default)]
 pub struct LoginRateLimiter {
     attempts: Arc<Mutex<HashMap<String, Vec<Instant>>>>,
+    unknown_attempts: Arc<Mutex<Vec<Instant>>>,
 }
 
 impl LoginRateLimiter {
     const WINDOW: Duration = Duration::from_secs(300);
     const MAX_ATTEMPTS: usize = 10;
+    const MAX_UNKNOWN_ATTEMPTS: usize = 30;
     const MAX_TRACKED_KEYS: usize = 2048;
 
-    /// Atomically reserve an attempt slot for `key`. Returns `false` if the key is currently
-    /// rate-limited. Call `clear(key)` on successful login to release the counter.
+    /// Atomically reserve an attempt slot for an existing account `key`. Returns `false` if
+    /// rate-limited or if capacity is exhausted by unexpired entries (never evicting unexpired
+    /// buckets). Call `clear(key)` on successful login.
     pub fn try_reserve(&self, key: &str) -> bool {
         let Ok(mut map) = self.attempts.lock() else {
             return true;
         };
         let now = Instant::now();
 
-        // Periodically prune stale entries so memory stays strictly bounded
-        if map.len() >= Self::MAX_TRACKED_KEYS {
+        if map.len() >= Self::MAX_TRACKED_KEYS && !map.contains_key(key) {
+            // Only prune genuinely expired buckets; never evict active limits
             map.retain(|_, times| {
                 times.retain(|t| now.duration_since(*t) < Self::WINDOW);
                 !times.is_empty()
             });
-            // If still at capacity under an attack with many unique keys, evict oldest bucket
-            if map.len() >= Self::MAX_TRACKED_KEYS && !map.contains_key(key) {
-                if let Some(oldest_key) = map
-                    .iter()
-                    .min_by_key(|(_, times)| times.last().copied().unwrap_or(now))
-                    .map(|(k, _)| k.clone())
-                {
-                    map.remove(&oldest_key);
-                }
+            if map.len() >= Self::MAX_TRACKED_KEYS {
+                return false;
             }
         }
 
@@ -84,6 +83,21 @@ impl LoginRateLimiter {
             return false;
         }
         entry.push(now);
+        true
+    }
+
+    /// Track failed login attempts for non-existent usernames in a single fixed bucket without
+    /// allocating per-username entries.
+    pub fn try_reserve_unknown(&self) -> bool {
+        let Ok(mut times) = self.unknown_attempts.lock() else {
+            return true;
+        };
+        let now = Instant::now();
+        times.retain(|t| now.duration_since(*t) < Self::WINDOW);
+        if times.len() >= Self::MAX_UNKNOWN_ATTEMPTS {
+            return false;
+        }
+        times.push(now);
         true
     }
 
@@ -465,22 +479,28 @@ pub async fn login(
             "Invalid username or password".into(),
         ));
     }
-    let rl_key = username.to_ascii_lowercase();
+    let Some(uwp) = state.db.get_user_by_username_with_password(username).await? else {
+        if !state.login_limiter.try_reserve_unknown() {
+            return Err(ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many failed login attempts; please wait a few minutes".into(),
+            ));
+        }
+        return Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "Invalid username or password".into(),
+        ));
+    };
+
+    let rl_key = uwp.user.id.clone();
     // Atomically reserve attempt slot BEFORE Argon2 verification so concurrent bursts cannot
-    // bypass the rate limit.
+    // bypass the rate limit, keyed by real user ID so invented usernames can never evict it.
     if !state.login_limiter.try_reserve(&rl_key) {
         return Err(ApiError(
             StatusCode::TOO_MANY_REQUESTS,
             "Too many failed login attempts; please wait a few minutes".into(),
         ));
     }
-
-    let Some(uwp) = state.db.get_user_by_username_with_password(username).await? else {
-        return Err(ApiError(
-            StatusCode::UNAUTHORIZED,
-            "Invalid username or password".into(),
-        ));
-    };
 
     let verified_hash = uwp.password_hash.clone();
     let valid = verify_password(body.password, uwp.password_hash)
