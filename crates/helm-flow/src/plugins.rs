@@ -534,6 +534,7 @@ mod tests {
             staged_size_bytes: None,
             staged_source_size_bytes: None,
             staged_source_mtime_ms: None,
+            staged_quality_metrics: None,
             output_path: None,
             last_error: None,
             created_at: String::new(),

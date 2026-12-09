@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::{
     FlowRecord, JobType, Library, MediaFile, NodeCapabilities, NodeMetrics, PathMapping,
-    StorageMode, WorkerLimits,
+    QualityMetricsSummary, StorageMode, WorkerLimits,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,6 +95,8 @@ pub enum RemoteJobResult {
         reason: String,
         #[serde(default)]
         post_webhooks: Vec<RemoteWebhook>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quality_metrics: Option<QualityMetricsSummary>,
     },
     TranscodeOutput {
         target_container: String,
@@ -107,11 +109,15 @@ pub enum RemoteJobResult {
         last_command: Option<String>,
         #[serde(default)]
         post_webhooks: Vec<RemoteWebhook>,
+        #[serde(default)]
+        quality_metrics: Option<QualityMetricsSummary>,
     },
     Failed {
         error: String,
         #[serde(default)]
         cancelled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quality_metrics: Option<QualityMetricsSummary>,
     },
 }
 

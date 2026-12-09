@@ -120,6 +120,7 @@ pub async fn test_plugin(
             staged_size_bytes: None,
             staged_source_size_bytes: None,
             staged_source_mtime_ms: None,
+            staged_quality_metrics: None,
             output_path: None,
             last_error: None,
             created_at: Utc::now().to_rfc3339(),

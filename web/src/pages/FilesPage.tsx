@@ -16,6 +16,7 @@ import {
 import { helmApi } from '../api/helm';
 import type { Job, MediaFile } from '../types/helm';
 import { Badge, Button, EmptyState, Input, Panel, Select } from '../components/ui';
+import { QualityMetricBadges, QualityMetricsCard } from '../components/QualityMetricsCard';
 import { useToast } from '../components/Toast';
 import { formatBytes, formatUptime } from '../lib/format';
 
@@ -301,6 +302,9 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                           {f.relativePath}
                         </div>
                       </button>
+                      {f.status === 'staged' && f.stagedQualityMetrics && (
+                        <QualityMetricBadges metrics={f.stagedQualityMetrics} />
+                      )}
                     </td>
                     <td className="px-3 py-2 font-mono text-[11px] text-slate-300 whitespace-nowrap">
                       {f.videoCodec ?? '—'}{' '}
@@ -477,6 +481,13 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                     </Button>
                   </div>
                 </div>
+              )}
+
+              {inspectFile.stagedQualityMetrics && (
+                <QualityMetricsCard
+                  metrics={inspectFile.stagedQualityMetrics}
+                  title="Staged Output Quality Metrics"
+                />
               )}
 
               {inspectFile.lastError && (

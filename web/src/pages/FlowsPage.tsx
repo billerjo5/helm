@@ -75,6 +75,9 @@ function summarizeFlowHighlights(
   if (types.has('health_check')) {
     tags.push({ label: 'Health Check', variant: 'emerald' });
   }
+  if (types.has('measure_quality') || types.has('check_quality_metric')) {
+    tags.push({ label: 'Quality Metrics', variant: 'cyan' });
+  }
   if (types.has('external_plugin')) {
     tags.push({ label: 'Plugin', variant: 'violet' });
   }

@@ -655,6 +655,18 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
                 {caps?.mkvmergeVersion ?? 'Not installed (optional)'}
               </div>
             </div>
+            <div className="rounded-lg border border-slate-800 bg-[#090d14] p-3">
+              <div className="text-slate-400 font-sans text-[11px]">VMAF CLI (VMAF NEG / CAMBI)</div>
+              <div className="text-slate-200 mt-0.5 truncate">
+                {caps?.vmafVersion ?? 'Not installed (optional)'}
+              </div>
+            </div>
+            <div className="rounded-lg border border-slate-800 bg-[#090d14] p-3">
+              <div className="text-slate-400 font-sans text-[11px]">SSIMULACRA2 &amp; SSIM</div>
+              <div className="text-emerald-300 mt-0.5 truncate">
+                Built-in (pure Rust SSIMULACRA2 + FFmpeg/VMAF SSIM)
+              </div>
+            </div>
           </div>
 
           <div className="rounded-lg border border-slate-800 bg-[#090d14] p-3">
