@@ -164,7 +164,7 @@ export function NodesPage() {
     setMappingDrafts((prev) => ({ ...prev, [nodeId]: next }));
   };
 
-  const handleSaveMappings = async (node: NodeRecord) => {
+  const handleSaveMappings = async (node: NodeRecord): Promise<boolean> => {
     const clean = getDraftMappings(node)
       .map((m) => ({ serverPrefix: m.serverPrefix.trim(), nodePrefix: m.nodePrefix.trim() }))
       .filter((m) => m.serverPrefix && m.nodePrefix);
@@ -177,17 +177,20 @@ export function NodesPage() {
       });
       qc.invalidateQueries({ queryKey: ['nodes'] });
       notify('success', 'Path mappings saved');
+      return true;
     } catch (e) {
       notify('error', 'Failed to save mappings', e instanceof Error ? e.message : undefined);
+      return false;
     }
   };
 
   const handleTestMappings = async (node: NodeRecord) => {
     setTestingNodeId(node.id);
     try {
-      // Save any unsaved mapping edits first so the node tests the latest rows
+      // Save any unsaved mapping edits first; abort test if saving fails so we never test stale rows
       if (mappingDrafts[node.id]) {
-        await handleSaveMappings(node);
+        const saved = await handleSaveMappings(node);
+        if (!saved) return;
       }
       const res = await helmApi.testNodeMappings(node.id);
       setMappingResults((prev) => ({ ...prev, [node.id]: res }));

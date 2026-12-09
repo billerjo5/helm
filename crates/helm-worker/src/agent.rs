@@ -1,11 +1,13 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use helm_core::*;
+use helm_db::hash_secret_token;
 use helm_flow::{execute_flow, FlowExecutionOutcome};
 use helm_media::{
     build_transcode_command, detect_capabilities, run_health_check, run_transcode,
@@ -20,9 +22,12 @@ use tokio::sync::{mpsc, watch, RwLock};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_util::io::ReaderStream;
 use tracing::{error, info, warn};
+use uuid::Uuid;
 
 use crate::telemetry::query_gpu_metrics;
 use crate::{evaluate_local_path_checks, normalize_codec};
+
+const TRANSFER_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 pub struct RemoteNodeConfig {
@@ -40,6 +45,11 @@ struct PersistedCredentials {
     server_url: String,
     node_id: String,
     node_token: String,
+    /// SHA-256 hash of the enrollment token originally used to join, so restarting the same
+    /// join command reuses saved node credentials while a *different* replacement join token
+    /// takes effect cleanly.
+    #[serde(default)]
+    join_token_hash: Option<String>,
 }
 
 fn normalize_server_http_url(raw: &str) -> String {
@@ -73,16 +83,88 @@ async fn save_credentials(path: &Path, creds: &PersistedCredentials) -> Result<(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).await?;
     }
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!("json.tmp-{}", Uuid::new_v4().simple()));
     let body = serde_json::to_string_pretty(creds)?;
-    fs::write(&tmp, body).await?;
+
+    // Create temp file atomically with 0600 mode on Unix BEFORE writing any secret bytes
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&tmp)
+        .await
+        .with_context(|| format!("creating temp credential file {}", tmp.display()))?;
+    if let Err(e) = f.write_all(body.as_bytes()).await {
+        drop(f);
+        let _ = fs::remove_file(&tmp).await;
+        return Err(e.into());
+    }
+    if let Err(e) = f.sync_all().await {
+        drop(f);
+        let _ = fs::remove_file(&tmp).await;
+        return Err(e.into());
+    }
+    drop(f);
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        if let Err(e) = fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).await {
+            let _ = fs::remove_file(&tmp).await;
+            return Err(anyhow!(
+                "Failed to enforce 0600 permissions on credential file: {e}"
+            ));
+        }
     }
-    fs::rename(&tmp, path).await?;
+
+    if let Err(e) = fs::rename(&tmp, path).await {
+        let _ = fs::remove_file(&tmp).await;
+        return Err(e.into());
+    }
     Ok(())
+}
+
+/// Decide whether to reuse persisted node credentials or authenticate with a fresh CLI token.
+/// - Reuses persisted credentials when `--token` is omitted, matches the saved node token, or
+///   matches the original enrollment token that created the persisted credentials.
+/// - Switches to the CLI token when the operator supplies a brand-new replacement join token.
+fn resolve_auth_credentials(
+    persisted: Option<&PersistedCredentials>,
+    cli_token: Option<&str>,
+    http_base: &str,
+    creds_path: &Path,
+) -> Result<(Option<String>, String, Option<String>)> {
+    let trimmed_cli = cli_token.map(str::trim).filter(|s| !s.is_empty());
+
+    if let Some(c) = persisted.filter(|c| c.server_url == http_base) {
+        let should_reuse = match trimmed_cli {
+            None => true,
+            Some(tok) if tok == c.node_token => true,
+            Some(tok) => {
+                let cli_hash = hash_secret_token(tok);
+                c.join_token_hash.as_deref() == Some(cli_hash.as_str())
+            }
+        };
+        if should_reuse {
+            return Ok((
+                Some(c.node_id.clone()),
+                c.node_token.clone(),
+                c.join_token_hash.clone(),
+            ));
+        }
+    }
+
+    if let Some(tok) = trimmed_cli {
+        return Ok((None, tok.to_string(), Some(hash_secret_token(tok))));
+    }
+
+    Err(anyhow!(
+        "No --token / HELM_NODE_TOKEN provided and no saved credentials found at {}",
+        creds_path.display()
+    ))
 }
 
 /// Run the standalone remote Helm worker node agent with automatic reconnect.
@@ -123,20 +205,12 @@ pub async fn run_remote_node(cfg: RemoteNodeConfig) -> Result<()> {
 
     loop {
         let persisted = load_credentials(&creds_path).await;
-        // Prefer persisted node credential for the same server unless the user explicitly passed
-        // a brand-new non-matching token on the CLI.
-        let (node_id_opt, auth_token) = match (&persisted, &cfg.token) {
-            (Some(c), _) if c.server_url == http_base => {
-                (Some(c.node_id.clone()), c.node_token.clone())
-            }
-            (_, Some(tok)) if !tok.trim().is_empty() => (None, tok.trim().to_string()),
-            _ => {
-                return Err(anyhow!(
-                    "No --token / HELM_NODE_TOKEN provided and no saved credentials found at {}",
-                    creds_path.display()
-                ));
-            }
-        };
+        let (node_id_opt, auth_token, join_token_hash) = resolve_auth_credentials(
+            persisted.as_ref(),
+            cfg.token.as_deref(),
+            &http_base,
+            &creds_path,
+        )?;
 
         match run_single_ws_session(
             &ws_url,
@@ -145,6 +219,7 @@ pub async fn run_remote_node(cfg: RemoteNodeConfig) -> Result<()> {
             &hostname,
             node_id_opt,
             auth_token,
+            join_token_hash,
             cfg.storage_mode,
             &cfg.cache_dir,
             &cfg.version,
@@ -192,6 +267,7 @@ async fn run_single_ws_session(
     node_name: &str,
     node_id_opt: Option<String>,
     auth_token: String,
+    join_token_hash: Option<String>,
     storage_mode: StorageMode,
     cache_dir: &Path,
     version: &str,
@@ -244,6 +320,7 @@ async fn run_single_ws_session(
                             server_url: http_base.to_string(),
                             node_id: node_id.clone(),
                             node_token: tok,
+                            join_token_hash: join_token_hash.clone(),
                         };
                         if let Err(e) = save_credentials(creds_path, &creds).await {
                             warn!(error = %e, "Failed to persist node credentials");
@@ -543,85 +620,97 @@ async fn run_remote_job_inner(
     let file = &assignment.file;
     let lib = &assignment.library;
 
-    // Prepare local source & working cache paths based on storage mode
-    let mut relay_work_dir: Option<PathBuf> = None;
-    let (local_src, local_cache): (PathBuf, PathBuf) = match assignment.storage_mode {
-        StorageMode::Direct => {
-            let src = translate_path(&file.abs_path, &assignment.path_mappings).ok_or_else(|| {
-                anyhow!(
-                    "No path mapping matched source file '{}'",
-                    file.abs_path
-                )
-            })?;
-            let cache = translate_path(&lib.cache_dir, &assignment.path_mappings).ok_or_else(|| {
-                anyhow!(
-                    "No path mapping matched library cache directory '{}'",
-                    lib.cache_dir
-                )
-            })?;
-            let cache_pb = PathBuf::from(cache);
-            fs::create_dir_all(&cache_pb).await?;
-            (PathBuf::from(src), cache_pb)
-        }
-        StorageMode::Relay => {
-            let relay_tok = assignment
-                .relay_token
-                .as_deref()
-                .ok_or_else(|| anyhow!("Missing relay token for Relay storage mode"))?;
-            let work_dir = node_cache_dir.join(format!("job-{job_id}"));
-            fs::create_dir_all(&work_dir).await?;
-            relay_work_dir = Some(work_dir.clone());
-
-            let in_ext = if file.extension.trim().is_empty() {
-                "bin"
-            } else {
-                file.extension.trim().trim_start_matches('.')
-            };
-            let local_input = work_dir.join(format!("source.{in_ext}"));
-            let _ = ltx.send(format!(
-                "[helm:relay] Pulling source {} ({} bytes)...",
-                file.file_name, assignment.source_size_bytes
-            ));
-            let _ = ws_tx.send(NodeToServerMsg::JobProgress {
-                job_id: job_id.clone(),
-                file_id: file.id.clone(),
-                progress_pct: 0.0,
-                fps: 0.0,
-                speed: 0.0,
-                eta_secs: None,
-                current_step: "Downloading source via HTTP Relay".to_string(),
-                command_preview: None,
-            });
-            pull_relay_source(
-                http_client,
-                http_base,
-                job_id,
-                relay_tok,
-                assignment.source_size_bytes,
-                &local_input,
-                &cancel_rx,
-            )
-            .await?;
-            let _ = ltx.send("[helm:relay] Source download complete".to_string());
-            (local_input, work_dir)
-        }
+    // Prepare local source & working cache paths based on storage mode.
+    // For Relay mode, create `relay_work_dir` BEFORE pulling so ANY error or cancellation during
+    // `pull_relay_source` is guaranteed to clean up the directory and partial files.
+    let relay_work_dir: Option<PathBuf> = if assignment.storage_mode == StorageMode::Relay {
+        let work_dir = node_cache_dir.join(format!("job-{job_id}"));
+        fs::create_dir_all(&work_dir).await?;
+        Some(work_dir)
+    } else {
+        None
     };
 
-    let run_result = execute_local_media_work(
-        assignment,
-        &local_src,
-        &local_cache,
-        http_base,
-        caps,
-        http_client,
-        ws_tx,
-        ptx,
-        ltx,
-        cancel_rx,
-    )
-    .await;
+    let work_fut = async {
+        let (local_src, local_cache): (PathBuf, PathBuf) = match assignment.storage_mode {
+            StorageMode::Direct => {
+                let src = translate_path(&file.abs_path, &assignment.path_mappings).ok_or_else(
+                    || anyhow!("No path mapping matched source file '{}'", file.abs_path),
+                )?;
+                let cache =
+                    translate_path(&lib.cache_dir, &assignment.path_mappings).ok_or_else(|| {
+                        anyhow!(
+                            "No path mapping matched library cache directory '{}'",
+                            lib.cache_dir
+                        )
+                    })?;
+                let cache_pb = PathBuf::from(cache);
+                fs::create_dir_all(&cache_pb).await?;
+                (PathBuf::from(src), cache_pb)
+            }
+            StorageMode::Relay => {
+                let work_dir = relay_work_dir
+                    .as_ref()
+                    .expect("relay_work_dir initialized for Relay mode")
+                    .clone();
+                let relay_tok = assignment
+                    .relay_token
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("Missing relay token for Relay storage mode"))?;
 
-    // Always clean up the remote node's temporary relay directory
+                let in_ext = if file.extension.trim().is_empty() {
+                    "bin"
+                } else {
+                    file.extension.trim().trim_start_matches('.')
+                };
+                let local_input = work_dir.join(format!("source.{in_ext}"));
+                let _ = ltx.send(format!(
+                    "[helm:relay] Pulling source {} ({} bytes)...",
+                    file.file_name, assignment.source_size_bytes
+                ));
+                let _ = ws_tx.send(NodeToServerMsg::JobProgress {
+                    job_id: job_id.clone(),
+                    file_id: file.id.clone(),
+                    progress_pct: 0.0,
+                    fps: 0.0,
+                    speed: 0.0,
+                    eta_secs: None,
+                    current_step: "Downloading source via HTTP Relay".to_string(),
+                    command_preview: None,
+                });
+                pull_relay_source(
+                    http_client,
+                    http_base,
+                    job_id,
+                    relay_tok,
+                    assignment.source_size_bytes,
+                    &local_input,
+                    &cancel_rx,
+                )
+                .await?;
+                let _ = ltx.send("[helm:relay] Source download complete".to_string());
+                (local_input, work_dir)
+            }
+        };
+
+        execute_local_media_work(
+            assignment,
+            &local_src,
+            &local_cache,
+            http_base,
+            caps,
+            http_client,
+            ws_tx,
+            ptx,
+            ltx,
+            cancel_rx,
+        )
+        .await
+    };
+
+    let run_result = work_fut.await;
+
+    // Always clean up the remote node's temporary relay directory (including failed downloads)
     if let Some(work_dir) = relay_work_dir {
         let _ = fs::remove_dir_all(&work_dir).await;
     }
@@ -926,7 +1015,27 @@ async fn deliver_transcode_output(
     }
 }
 
-/// Resumable HTTP Range download of the source media file into `dest`.
+async fn wait_for_cancel(cancel_rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *cancel_rx.borrow() {
+            return;
+        }
+        if cancel_rx.changed().await.is_err() {
+            // Sender dropped — keep pending so we don't spuriously cancel
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+async fn sleep_or_cancel(dur: Duration, cancel_rx: &mut watch::Receiver<bool>) -> Result<()> {
+    tokio::select! {
+        _ = wait_for_cancel(cancel_rx) => Err(anyhow!("Job cancelled by user")),
+        _ = tokio::time::sleep(dur) => Ok(()),
+    }
+}
+
+/// Resumable HTTP Range download of the source media file into `dest`, actively watching
+/// `cancel_rx` and aborting stalled reads.
 async fn pull_relay_source(
     client: &reqwest::Client,
     http_base: &str,
@@ -938,9 +1047,10 @@ async fn pull_relay_source(
 ) -> Result<()> {
     let url = format!("{http_base}/api/v1/relay/jobs/{job_id}/source");
     let mut downloaded: u64 = 0;
+    let mut cancel = cancel_rx.clone();
 
     for attempt in 1..=5u32 {
-        if *cancel_rx.borrow() {
+        if *cancel.borrow() {
             return Err(anyhow!("Job cancelled by user"));
         }
 
@@ -951,11 +1061,17 @@ async fn pull_relay_source(
             req = req.header(RANGE, format!("bytes={downloaded}-"));
         }
 
-        let resp = match req.send().await {
+        let send_outcome = tokio::select! {
+            _ = wait_for_cancel(&mut cancel) => return Err(anyhow!("Job cancelled by user")),
+            _ = tokio::time::sleep(TRANSFER_STALL_TIMEOUT) => Err(anyhow!("Relay download request timed out")),
+            res = req.send() => res.map_err(|e| anyhow!("{e}")),
+        };
+
+        let resp = match send_outcome {
             Ok(r) => r,
             Err(e) if attempt < 5 => {
                 warn!(attempt, error = %e, "Relay download request error; retrying");
-                tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
+                sleep_or_cancel(Duration::from_secs(attempt as u64), &mut cancel).await?;
                 continue;
             }
             Err(e) => return Err(anyhow!("Relay source download failed: {e}")),
@@ -980,18 +1096,26 @@ async fn pull_relay_source(
         };
 
         let mut stream = resp.bytes_stream();
-        let mut stream_err = None;
-        while let Some(chunk) = stream.next().await {
-            if *cancel_rx.borrow() {
-                return Err(anyhow!("Job cancelled by user"));
-            }
+        let mut stream_err: Option<String> = None;
+        loop {
+            let next_item = tokio::select! {
+                _ = wait_for_cancel(&mut cancel) => return Err(anyhow!("Job cancelled by user")),
+                _ = tokio::time::sleep(TRANSFER_STALL_TIMEOUT) => {
+                    stream_err = Some("Relay source stream stalled".to_string());
+                    break;
+                }
+                item = stream.next() => item,
+            };
+            let Some(chunk) = next_item else {
+                break;
+            };
             match chunk {
                 Ok(bytes) => {
                     file.write_all(&bytes).await?;
                     downloaded += bytes.len() as u64;
                 }
                 Err(e) => {
-                    stream_err = Some(e);
+                    stream_err = Some(e.to_string());
                     break;
                 }
             }
@@ -1001,7 +1125,7 @@ async fn pull_relay_source(
         if let Some(e) = stream_err {
             if attempt < 5 {
                 warn!(attempt, downloaded, error = %e, "Relay stream interrupted; resuming via Range");
-                tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
+                sleep_or_cancel(Duration::from_secs(attempt as u64), &mut cancel).await?;
                 continue;
             }
             return Err(anyhow!("Relay source stream failed after retries: {e}"));
@@ -1009,7 +1133,7 @@ async fn pull_relay_source(
 
         if expected_size > 0 && (downloaded as i64) < expected_size && attempt < 5 {
             warn!(attempt, downloaded, expected_size, "Short relay read; resuming via Range");
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            sleep_or_cancel(Duration::from_secs(1), &mut cancel).await?;
             continue;
         }
         return Ok(());
@@ -1019,7 +1143,8 @@ async fn pull_relay_source(
     Err(anyhow!("Relay source download incomplete after retries"))
 }
 
-/// Stream encoded output file to the server via HTTP PUT without buffering in RAM.
+/// Stream encoded output file to the server via HTTP PUT without buffering in RAM, actively
+/// watching `cancel_rx` and aborting stalled uploads.
 async fn push_relay_output(
     client: &reqwest::Client,
     http_base: &str,
@@ -1031,41 +1156,172 @@ async fn push_relay_output(
 ) -> Result<()> {
     let url = format!("{http_base}/api/v1/relay/jobs/{job_id}/output?ext={ext}");
     let total_len = fs::metadata(src).await?.len();
+    let mut cancel = cancel_rx.clone();
 
     for attempt in 1..=3u32 {
-        if *cancel_rx.borrow() {
+        if *cancel.borrow() {
             return Err(anyhow!("Job cancelled by user"));
         }
         let file = fs::File::open(src).await?;
-        let body = reqwest::Body::wrap_stream(ReaderStream::new(file));
+        let started = Instant::now();
+        let last_activity_ms = Arc::new(AtomicU64::new(0));
+        let activity_ref = last_activity_ms.clone();
 
-        let resp = client
+        let tracked_stream = ReaderStream::new(file).map(move |chunk| {
+            activity_ref.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+            chunk
+        });
+        let body = reqwest::Body::wrap_stream(tracked_stream);
+
+        let stall_watch = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let last_ms = last_activity_ms.load(Ordering::Relaxed);
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                if elapsed_ms.saturating_sub(last_ms) >= TRANSFER_STALL_TIMEOUT.as_millis() as u64 {
+                    return;
+                }
+            }
+        };
+
+        let send_fut = client
             .put(&url)
             .header(AUTHORIZATION, format!("Bearer {relay_token}"))
             .header(CONTENT_LENGTH, total_len)
             .body(body)
-            .send()
-            .await;
+            .send();
 
-        match resp {
+        let send_res = tokio::select! {
+            _ = wait_for_cancel(&mut cancel) => return Err(anyhow!("Job cancelled by user")),
+            _ = stall_watch => Err(anyhow!("Relay output upload stalled")),
+            res = send_fut => res.map_err(|e| anyhow!("{e}")),
+        };
+
+        match send_res {
             Ok(r) if r.status().is_success() => return Ok(()),
             Ok(r) => {
                 let st = r.status();
                 let txt = r.text().await.unwrap_or_default();
                 if st.is_server_error() && attempt < 3 {
                     warn!(attempt, status = %st, "Relay upload transient error; retrying");
-                    tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
+                    sleep_or_cancel(Duration::from_secs(attempt as u64), &mut cancel).await?;
                     continue;
                 }
                 return Err(anyhow!("Relay output upload failed ({st}): {txt}"));
             }
             Err(e) if attempt < 3 => {
-                warn!(attempt, error = %e, "Relay upload network error; retrying");
-                tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
+                warn!(attempt, error = %e, "Relay upload error; retrying");
+                sleep_or_cancel(Duration::from_secs(attempt as u64), &mut cancel).await?;
             }
             Err(e) => return Err(anyhow!("Relay output upload failed: {e}")),
         }
     }
 
     Err(anyhow!("Relay output upload failed after retries"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn resolve_auth_credentials_reuses_same_join_token_and_honors_replacement_token() {
+        let creds_path = Path::new("/tmp/creds.json");
+        let orig_join = "hlm_join_original_token";
+        let persisted = PersistedCredentials {
+            server_url: "http://127.0.0.1:8484".into(),
+            node_id: "node-123".into(),
+            node_token: "hlm_node_saved".into(),
+            join_token_hash: Some(hash_secret_token(orig_join)),
+        };
+
+        // 1. No CLI token -> reuses saved node credentials
+        let (nid, tok, _) =
+            resolve_auth_credentials(Some(&persisted), None, "http://127.0.0.1:8484", creds_path)
+                .unwrap();
+        assert_eq!(nid.as_deref(), Some("node-123"));
+        assert_eq!(tok, "hlm_node_saved");
+
+        // 2. Same original join token (e.g. systemd restart) -> reuses saved node credentials
+        let (nid, tok, _) = resolve_auth_credentials(
+            Some(&persisted),
+            Some(orig_join),
+            "http://127.0.0.1:8484",
+            creds_path,
+        )
+        .unwrap();
+        assert_eq!(nid.as_deref(), Some("node-123"));
+        assert_eq!(tok, "hlm_node_saved");
+
+        // 3. Brand-new replacement join token -> enrolls fresh with new token!
+        let new_join = "hlm_join_replacement_token";
+        let (nid, tok, jhash) = resolve_auth_credentials(
+            Some(&persisted),
+            Some(new_join),
+            "http://127.0.0.1:8484",
+            creds_path,
+        )
+        .unwrap();
+        assert_eq!(nid, None);
+        assert_eq!(tok, new_join);
+        assert_eq!(jhash, Some(hash_secret_token(new_join)));
+    }
+
+    #[tokio::test]
+    async fn save_credentials_writes_atomic_0600_file() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("node-credentials.json");
+        let creds = PersistedCredentials {
+            server_url: "http://127.0.0.1:8484".into(),
+            node_id: "node-1".into(),
+            node_token: "hlm_node_secret".into(),
+            join_token_hash: Some("abc".into()),
+        };
+        save_credentials(&path, &creds).await.unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let loaded = load_credentials(&path).await.unwrap();
+        assert_eq!(loaded.node_token, "hlm_node_secret");
+    }
+
+    #[tokio::test]
+    async fn stalled_relay_download_aborts_immediately_on_cancel() {
+        // Bind a TCP listener that accepts and holds the socket open without replying
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _hold = tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let dir = TempDir::new().unwrap();
+        let dest = dir.path().join("in.mkv");
+        let client = reqwest::Client::new();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = cancel_tx.send(true);
+        });
+
+        let start = Instant::now();
+        let res = pull_relay_source(
+            &client,
+            &format!("http://{addr}"),
+            "job-stall",
+            "tok",
+            1024,
+            &dest,
+            &cancel_rx,
+        )
+        .await;
+        assert!(res.is_err());
+        assert!(res.unwrap_err().to_string().contains("cancelled"));
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
 }

@@ -11,7 +11,10 @@ use anyhow::{anyhow, Result};
 use chrono::{Datelike, Duration as ChronoDuration, Timelike, Utc};
 use helm_core::*;
 use helm_db::{generate_secret_token, hash_secret_token, Database};
-use helm_flow::{execute_flow, flow_uses_gpu, send_webhook, FlowExecutionOutcome, PendingWebhook};
+use helm_flow::{
+    execute_flow, flow_node_has_required_tools, flow_output_verification_spec, flow_uses_gpu,
+    send_webhook, FlowExecutionOutcome, FlowOutputVerificationSpec, PendingWebhook,
+};
 use helm_media::{
     build_transcode_command, compute_destination_path, detect_capabilities, probe_file,
     profile_uses_gpu, replace_file_safely, run_health_check, run_transcode, verify_output_file,
@@ -38,6 +41,8 @@ enum JobControl {
         storage_mode: StorageMode,
         relay_token_hash: Option<String>,
         relay_upload_path: Option<PathBuf>,
+        in_flight_relay_parts: HashMap<String, PathBuf>,
+        flow_verify_spec: Option<FlowOutputVerificationSpec>,
         source_size_bytes: i64,
         source_mtime_ms: i64,
         lease_expires_at: Instant,
@@ -60,6 +65,7 @@ struct ActiveJob {
 struct RemoteNodeSession {
     session_id: u64,
     tx: mpsc::UnboundedSender<ServerToNodeMsg>,
+    shutdown_tx: watch::Sender<bool>,
     last_heartbeat: Instant,
     pending_mapping_tests: HashMap<String, oneshot::Sender<Vec<PathMappingCheckItem>>>,
     pending_redetect: Vec<oneshot::Sender<NodeCapabilities>>,
@@ -571,7 +577,9 @@ impl WorkerManager {
             return;
         };
         let JobControl::Remote {
-            relay_upload_path, ..
+            relay_upload_path,
+            in_flight_relay_parts,
+            ..
         } = job.control
         else {
             return;
@@ -580,6 +588,9 @@ impl WorkerManager {
         warn!(job_id = %job_id, node_id = %job.node_id, file_id = %job.file_id, "{reason}");
         if let Some(p) = relay_upload_path {
             let _ = fs::remove_file(&p).await;
+        }
+        for (_, part) in in_flight_relay_parts {
+            let _ = fs::remove_file(&part).await;
         }
 
         let _ = self
@@ -729,12 +740,18 @@ impl WorkerManager {
                 (c, g, h)
             };
 
-            // 1. Health checks for this node
-            let health_libs: Vec<String> = node_libs
-                .values()
-                .filter(|l| l.health_check_mode != HealthCheckMode::Off)
-                .map(|l| l.id.clone())
-                .collect();
+            // 1. Health checks for this node (only when FFmpeg & ffprobe are installed)
+            let can_health =
+                node_caps.ffmpeg_version.is_some() && node_caps.ffprobe_version.is_some();
+            let health_libs: Vec<String> = if can_health {
+                node_libs
+                    .values()
+                    .filter(|l| l.health_check_mode != HealthCheckMode::Off)
+                    .map(|l| l.id.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
             while running_health < node.worker_limits.health_check && !health_libs.is_empty() {
                 let exclude = self.locked_file_ids().await;
@@ -753,20 +770,29 @@ impl WorkerManager {
                 }
             }
 
-            // 2. Partition this node's eligible libraries by GPU vs CPU using THIS node's capabilities
+            // 2. Partition this node's eligible libraries by GPU vs CPU using THIS node's
+            //    capabilities, skipping any library whose required media tools are missing.
             let mut gpu_libs = Vec::new();
             let mut cpu_libs = Vec::new();
             for lib in node_libs.values() {
                 let uses_gpu =
                     if let Some(flow_id) = lib.flow_id.as_deref().filter(|s| !s.trim().is_empty()) {
                         match flow_snapshots.get(&lib.id) {
-                            Some(flow) => flow_uses_gpu(&flow.graph, &node_caps),
+                            Some(flow) => {
+                                if !flow_node_has_required_tools(&flow.graph, &node_caps) {
+                                    continue;
+                                }
+                                flow_uses_gpu(&flow.graph, &node_caps)
+                            }
                             None => {
                                 warn!(library_id = %lib.id, flow_id = %flow_id, "Assigned flow missing");
-                                false
+                                continue;
                             }
                         }
                     } else if lib.transcode_profile.enabled {
+                        if !profile_node_has_required_tools(&lib.transcode_profile, &node_caps) {
+                            continue;
+                        }
                         profile_uses_gpu(&lib.transcode_profile, &node_caps)
                     } else {
                         continue;
@@ -1763,6 +1789,8 @@ impl WorkerManager {
                     storage_mode: node.storage_mode,
                     relay_token_hash,
                     relay_upload_path: None,
+                    in_flight_relay_parts: HashMap::new(),
+                    flow_verify_spec: None,
                     source_size_bytes: source_size,
                     source_mtime_ms,
                     lease_expires_at: Instant::now() + Duration::from_secs(REMOTE_JOB_LEASE_SECS),
@@ -1860,6 +1888,10 @@ impl WorkerManager {
         let lease_db = (Utc::now() + ChronoDuration::seconds(REMOTE_JOB_LEASE_SECS as i64)).to_rfc3339();
         let _ = self.db.renew_job_leases(std::slice::from_ref(&job_id), &lease_db).await;
 
+        let flow_verify_spec = flow_snapshot
+            .as_ref()
+            .map(|f| flow_output_verification_spec(&f.graph));
+
         let assignment = RemoteJobAssignment {
             job_id: job_id.clone(),
             job_type: JobType::Transcode,
@@ -1888,6 +1920,8 @@ impl WorkerManager {
                     storage_mode: node.storage_mode,
                     relay_token_hash,
                     relay_upload_path: None,
+                    in_flight_relay_parts: HashMap::new(),
+                    flow_verify_spec,
                     source_size_bytes: source_size,
                     source_mtime_ms,
                     lease_expires_at: Instant::now() + Duration::from_secs(REMOTE_JOB_LEASE_SECS),
@@ -1928,6 +1962,7 @@ impl WorkerManager {
         NodeRecord,
         Option<String>,
         mpsc::UnboundedReceiver<ServerToNodeMsg>,
+        watch::Receiver<bool>,
         u64,
     )> {
         let trimmed_tok = token.trim();
@@ -2004,27 +2039,32 @@ impl WorkerManager {
 
         let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel::<ServerToNodeMsg>();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-        let replaced_old_session = {
+        let replaced_old = {
             let mut sessions = self.remote_nodes.write().await;
-            sessions
-                .insert(
-                    node.id.clone(),
-                    RemoteNodeSession {
-                        session_id,
-                        tx,
-                        last_heartbeat: Instant::now(),
-                        pending_mapping_tests: HashMap::new(),
-                        pending_redetect: Vec::new(),
-                    },
-                )
-                .map(|old| old.session_id)
+            sessions.insert(
+                node.id.clone(),
+                RemoteNodeSession {
+                    session_id,
+                    tx,
+                    shutdown_tx,
+                    last_heartbeat: Instant::now(),
+                    pending_mapping_tests: HashMap::new(),
+                    pending_redetect: Vec::new(),
+                },
+            )
         };
 
-        // Reap any orphaned jobs from a superseded socket of the same node
-        if let Some(old_sid) = replaced_old_session {
-            self.reap_jobs_for_session(&node.id, old_sid, "Remote node reconnected on a new session")
-                .await;
+        // Actively terminate the superseded WebSocket and reap any orphaned jobs from it
+        if let Some(old_sess) = replaced_old {
+            let _ = old_sess.shutdown_tx.send(true);
+            self.reap_jobs_for_session(
+                &node.id,
+                old_sess.session_id,
+                "Remote node reconnected on a new session",
+            )
+            .await;
         }
 
         let _ = self.events.send(LiveEvent::NodeStatusChanged {
@@ -2041,22 +2081,27 @@ impl WorkerManager {
         );
         self.notify_work();
 
-        Ok((node, issued_node_token, rx, session_id))
+        Ok((node, issued_node_token, rx, shutdown_rx, session_id))
     }
 
     pub async fn unregister_remote_node(&self, node_id: &str, session_id: u64) {
-        let removed_active = {
+        let removed_session = {
             let mut sessions = self.remote_nodes.write().await;
             if sessions
                 .get(node_id)
                 .is_some_and(|s| s.session_id == session_id)
             {
-                sessions.remove(node_id);
-                true
+                sessions.remove(node_id)
             } else {
-                false
+                None
             }
         };
+
+        if let Some(sess) = &removed_session {
+            // Signal the WebSocket reader/writer to close cleanly so the remote agent
+            // never stays stuck on a half-dead TCP connection after lease/heartbeat expiry.
+            let _ = sess.shutdown_tx.send(true);
+        }
 
         self.reap_jobs_for_session(
             node_id,
@@ -2065,7 +2110,7 @@ impl WorkerManager {
         )
         .await;
 
-        if removed_active {
+        if removed_session.is_some() {
             let _ = self.db.set_node_status(node_id, "offline").await;
             let _ = self.events.send(LiveEvent::NodeStatusChanged {
                 node_id: node_id.to_string(),
@@ -2303,70 +2348,122 @@ impl WorkerManager {
         }
     }
 
-    pub async fn authorize_relay_output_target(
+    pub async fn begin_relay_upload(
         &self,
         job_id: &str,
         bearer_token: &str,
         ext_hint: Option<&str>,
-    ) -> Result<(PathBuf, PathBuf)> {
+    ) -> Result<(String, PathBuf, PathBuf)> {
         let token_hash = hash_secret_token(bearer_token.trim());
-        let cache_dir = {
-            let guard = self.active_jobs.read().await;
+        let safe_ext = ext_hint
+            .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+            .filter(|e| !e.is_empty() && e.len() <= 10 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+            .unwrap_or_else(|| "mkv".to_string());
+        let upload_id = Uuid::new_v4().simple().to_string();
+
+        let (cache_dir, part_path, final_path) = {
+            let mut guard = self.active_jobs.write().await;
             let job = guard
-                .get(job_id)
+                .get_mut(job_id)
                 .ok_or_else(|| anyhow!("Active job not found"))?;
             if job.finalizing {
                 return Err(anyhow!("Job is already finalizing"));
             }
-            match &job.control {
+            match &mut job.control {
                 JobControl::Remote {
                     storage_mode: StorageMode::Relay,
                     relay_token_hash: Some(expected),
+                    in_flight_relay_parts,
                     lib,
                     ..
                 } if constant_time_eq(expected.as_bytes(), token_hash.as_bytes()) => {
-                    PathBuf::from(&lib.cache_dir)
+                    let cdir = PathBuf::from(&lib.cache_dir);
+                    let final_path = cdir.join(format!("helm-relay-{job_id}-{upload_id}.{safe_ext}"));
+                    let part_path =
+                        cdir.join(format!("helm-relay-{job_id}-{upload_id}.{safe_ext}.part"));
+                    in_flight_relay_parts.insert(upload_id.clone(), part_path.clone());
+                    (cdir, part_path, final_path)
                 }
                 _ => return Err(anyhow!("Unauthorized relay token for job")),
             }
         };
 
-        let safe_ext = ext_hint
-            .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
-            .filter(|e| !e.is_empty() && e.len() <= 10 && e.chars().all(|c| c.is_ascii_alphanumeric()))
-            .unwrap_or_else(|| "mkv".to_string());
-
         fs::create_dir_all(&cache_dir).await?;
-        let final_path = cache_dir.join(format!("helm-relay-{job_id}.{safe_ext}"));
-        let part_path = cache_dir.join(format!("helm-relay-{job_id}.{safe_ext}.part"));
-        Ok((part_path, final_path))
+        Ok((upload_id, part_path, final_path))
     }
 
-    pub async fn record_relay_output_uploaded(
+    pub async fn abort_relay_upload(&self, job_id: &str, upload_id: &str, part_path: &Path) {
+        if let Some(job) = self.active_jobs.write().await.get_mut(job_id) {
+            if let JobControl::Remote {
+                in_flight_relay_parts,
+                ..
+            } = &mut job.control
+            {
+                in_flight_relay_parts.remove(upload_id);
+            }
+        }
+        let _ = fs::remove_file(part_path).await;
+    }
+
+    /// Atomically commit a unique uploaded file to the active job ONLY if the job has NOT
+    /// entered `finalizing` yet. Because every upload uses a unique `upload_id` filename, a
+    /// concurrent or late PUT can NEVER overwrite a file that is already being verified.
+    pub async fn complete_relay_upload(
         &self,
         job_id: &str,
         bearer_token: &str,
+        upload_id: &str,
+        part_path: &Path,
         final_path: PathBuf,
     ) -> Result<()> {
         let token_hash = hash_secret_token(bearer_token.trim());
-        let mut guard = self.active_jobs.write().await;
-        let job = guard
-            .get_mut(job_id)
-            .ok_or_else(|| anyhow!("Active job not found"))?;
-        match &mut job.control {
-            JobControl::Remote {
-                storage_mode: StorageMode::Relay,
-                relay_token_hash: Some(expected),
-                relay_upload_path,
-                lease_expires_at,
-                ..
-            } if constant_time_eq(expected.as_bytes(), token_hash.as_bytes()) => {
-                *relay_upload_path = Some(final_path);
-                *lease_expires_at = Instant::now() + Duration::from_secs(REMOTE_JOB_LEASE_SECS);
-                Ok(())
+        fs::rename(part_path, &final_path).await?;
+
+        let mut superseded: Option<PathBuf> = None;
+        let commit_res: Result<()> = {
+            let mut guard = self.active_jobs.write().await;
+            if let Some(job) = guard.get_mut(job_id) {
+                if let JobControl::Remote {
+                    in_flight_relay_parts,
+                    ..
+                } = &mut job.control
+                {
+                    in_flight_relay_parts.remove(upload_id);
+                }
+                if job.finalizing {
+                    Err(anyhow!("Job is already finalizing; late upload rejected"))
+                } else {
+                    match &mut job.control {
+                        JobControl::Remote {
+                            storage_mode: StorageMode::Relay,
+                            relay_token_hash: Some(expected),
+                            relay_upload_path,
+                            lease_expires_at,
+                            ..
+                        } if constant_time_eq(expected.as_bytes(), token_hash.as_bytes()) => {
+                            superseded = relay_upload_path.replace(final_path.clone());
+                            *lease_expires_at =
+                                Instant::now() + Duration::from_secs(REMOTE_JOB_LEASE_SECS);
+                            Ok(())
+                        }
+                        _ => Err(anyhow!("Unauthorized relay token for job")),
+                    }
+                }
+            } else {
+                Err(anyhow!("Active job no longer exists"))
             }
-            _ => Err(anyhow!("Unauthorized relay token for job")),
+        };
+
+        if let Err(err) = commit_res {
+            let _ = fs::remove_file(&final_path).await;
+            return Err(err);
         }
+        if let Some(prev) = superseded {
+            if prev != final_path {
+                let _ = fs::remove_file(&prev).await;
+            }
+        }
+        Ok(())
     }
 
     pub async fn handle_remote_job_finished(
@@ -2390,6 +2487,7 @@ impl WorkerManager {
                 JobControl::Remote {
                     storage_mode,
                     relay_upload_path,
+                    flow_verify_spec,
                     source_size_bytes,
                     source_mtime_ms,
                     file,
@@ -2399,6 +2497,7 @@ impl WorkerManager {
                     job.job_type,
                     *storage_mode,
                     relay_upload_path.clone(),
+                    flow_verify_spec.clone(),
                     *source_size_bytes,
                     *source_mtime_ms,
                     file.clone(),
@@ -2408,8 +2507,16 @@ impl WorkerManager {
             }
         };
 
-        let (job_type, storage_mode, relay_upload_path, source_size, source_mtime_ms, file, lib) =
-            snapshot;
+        let (
+            job_type,
+            storage_mode,
+            relay_upload_path,
+            flow_verify_spec,
+            source_size,
+            source_mtime_ms,
+            file,
+            lib,
+        ) = snapshot;
         let report_path = self.report_path(&job_id);
         let (ltx, mut lrx) = mpsc::unbounded_channel::<String>();
         let ev_l = self.events.clone();
@@ -2502,6 +2609,7 @@ impl WorkerManager {
                     &job_id,
                     storage_mode,
                     relay_upload_path.as_deref(),
+                    flow_verify_spec.as_ref(),
                     cache_file_name.as_deref(),
                     uploaded_to_relay,
                     &target_container,
@@ -2599,6 +2707,7 @@ impl WorkerManager {
         job_id: &str,
         storage_mode: StorageMode,
         relay_upload_path: Option<&Path>,
+        flow_verify_spec: Option<&FlowOutputVerificationSpec>,
         cache_file_name: Option<&str>,
         uploaded_to_relay: bool,
         target_container: &str,
@@ -2652,11 +2761,35 @@ impl WorkerManager {
         ));
 
         // Always verify output integrity server-side before staging or replacing the original!
-        let mut verify_profile = lib.transcode_profile.clone();
-        if lib.flow_id.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-            // Flow graphs enforce their own compare_output_size rules
-            verify_profile.reject_if_larger = false;
-        }
+        // For Flow jobs, validate against the Flow's actual allowed containers & tolerance rather
+        // than the library's unused quick profile.
+        let verify_profile = if let Some(spec) = flow_verify_spec {
+            let norm_target = target_container
+                .trim()
+                .trim_start_matches('.')
+                .to_lowercase();
+            let norm_target = if norm_target.is_empty() {
+                "mkv".to_string()
+            } else {
+                norm_target
+            };
+            if !spec.allowed_containers.is_empty() && !spec.allowed_containers.contains(&norm_target)
+            {
+                let _ = fs::remove_file(&cache_output).await;
+                return Err(anyhow!(
+                    "Remote Flow produced unexpected container '{norm_target}' (expected one of {:?})",
+                    spec.allowed_containers
+                ));
+            }
+            TranscodeProfile {
+                target_container: norm_target,
+                duration_tolerance_pct: spec.duration_tolerance_pct,
+                reject_if_larger: false,
+                ..Default::default()
+            }
+        } else {
+            lib.transcode_profile.clone()
+        };
         let verified = match verify_output_file(
             &cache_output,
             source_size,
@@ -2735,6 +2868,17 @@ impl WorkerManager {
         )
         .await;
         Ok((JobStatus::Completed, Some(verified.size_bytes)))
+    }
+}
+
+fn profile_node_has_required_tools(profile: &TranscodeProfile, caps: &NodeCapabilities) -> bool {
+    if caps.ffprobe_version.is_none() {
+        return false;
+    }
+    match profile.engine {
+        MediaEngine::Ffmpeg => caps.ffmpeg_version.is_some(),
+        MediaEngine::Handbrake => caps.handbrake_version.is_some(),
+        MediaEngine::Mkvtoolnix => caps.mkvmerge_version.is_some(),
     }
 }
 

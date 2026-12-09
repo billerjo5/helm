@@ -78,7 +78,7 @@ async fn handle_node_socket(socket: WebSocket, state: AppState) {
         }
     };
 
-    let (node, issued_token, mut outbound_rx, session_id) = match state
+    let (node, issued_token, mut outbound_rx, mut shutdown_rx, session_id) = match state
         .workers
         .authenticate_and_register_remote_node(
             node_id_req,
@@ -127,19 +127,52 @@ async fn handle_node_socket(socket: WebSocket, state: AppState) {
         return;
     }
 
-    // Spawn outbound writer forwarding server commands to this remote node
+    // Spawn outbound writer forwarding server commands and sending a clean Close frame
+    // when the session is expired, superseded, or disconnected.
+    let mut writer_shutdown = shutdown_rx.clone();
     let writer = tokio::spawn(async move {
-        while let Some(msg) = outbound_rx.recv().await {
-            if let Ok(text) = serde_json::to_string(&msg) {
-                if ws_tx.send(Message::Text(text.into())).await.is_err() {
-                    break;
+        loop {
+            tokio::select! {
+                _ = writer_shutdown.changed() => {
+                    if *writer_shutdown.borrow() {
+                        let _ = ws_tx.send(Message::Close(None)).await;
+                        break;
+                    }
+                }
+                maybe_msg = outbound_rx.recv() => {
+                    match maybe_msg {
+                        Some(msg) => {
+                            if let Ok(text) = serde_json::to_string(&msg) {
+                                if ws_tx.send(Message::Text(text.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        None => {
+                            let _ = ws_tx.send(Message::Close(None)).await;
+                            break;
+                        }
+                    }
                 }
             }
         }
     });
 
-    // Inbound message loop
-    while let Some(frame) = ws_rx.next().await {
+    // Inbound message loop — also watches `shutdown_rx` so expired/superseded sessions
+    // immediately close both WebSocket halves and force the remote worker to reconnect.
+    loop {
+        let frame = tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            next = ws_rx.next() => match next {
+                Some(f) => f,
+                None => break,
+            }
+        };
         match frame {
             Ok(Message::Text(txt)) => {
                 let parsed: NodeToServerMsg = match serde_json::from_str(&txt) {
@@ -343,13 +376,30 @@ pub(crate) async fn relay_upload_output(
         ));
     };
 
-    let (part_path, final_path) = state
+    let (upload_id, part_path, final_path) = state
         .workers
-        .authorize_relay_output_target(&job_id, token, q.ext.as_deref())
+        .begin_relay_upload(&job_id, token, q.ext.as_deref())
         .await
-        .map_err(|e| ApiError(StatusCode::UNAUTHORIZED, e.to_string()))?;
+        .map_err(|e| {
+            let msg = e.to_string();
+            let status = if msg.contains("finalizing") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            ApiError(status, msg)
+        })?;
 
-    let mut out = File::create(&part_path).await?;
+    let mut out = match File::create(&part_path).await {
+        Ok(f) => f,
+        Err(e) => {
+            state
+                .workers
+                .abort_relay_upload(&job_id, &upload_id, &part_path)
+                .await;
+            return Err(ApiError::from(e));
+        }
+    };
     let mut stream = body.into_data_stream();
     let mut written: u64 = 0;
 
@@ -358,14 +408,20 @@ pub(crate) async fn relay_upload_output(
             Ok(bytes) => {
                 if let Err(e) = out.write_all(&bytes).await {
                     drop(out);
-                    let _ = fs::remove_file(&part_path).await;
+                    state
+                        .workers
+                        .abort_relay_upload(&job_id, &upload_id, &part_path)
+                        .await;
                     return Err(ApiError::from(e));
                 }
                 written += bytes.len() as u64;
             }
             Err(e) => {
                 drop(out);
-                let _ = fs::remove_file(&part_path).await;
+                state
+                    .workers
+                    .abort_relay_upload(&job_id, &upload_id, &part_path)
+                    .await;
                 return Err(ApiError::bad_request(format!(
                     "Interrupted relay upload stream: {e}"
                 )));
@@ -375,13 +431,19 @@ pub(crate) async fn relay_upload_output(
 
     if let Err(e) = out.flush().await {
         drop(out);
-        let _ = fs::remove_file(&part_path).await;
+        state
+            .workers
+            .abort_relay_upload(&job_id, &upload_id, &part_path)
+            .await;
         return Err(ApiError::from(e));
     }
     drop(out);
 
     if written == 0 {
-        let _ = fs::remove_file(&part_path).await;
+        state
+            .workers
+            .abort_relay_upload(&job_id, &upload_id, &part_path)
+            .await;
         return Err(ApiError::bad_request("Relay upload body was empty"));
     }
 
@@ -391,19 +453,29 @@ pub(crate) async fn relay_upload_output(
         .and_then(|s| s.parse::<u64>().ok())
     {
         if written != expected_len {
-            let _ = fs::remove_file(&part_path).await;
+            state
+                .workers
+                .abort_relay_upload(&job_id, &upload_id, &part_path)
+                .await;
             return Err(ApiError::bad_request(format!(
                 "Incomplete relay upload: received {written} bytes, expected {expected_len}"
             )));
         }
     }
 
-    fs::rename(&part_path, &final_path).await?;
     state
         .workers
-        .record_relay_output_uploaded(&job_id, token, final_path.clone())
+        .complete_relay_upload(&job_id, token, &upload_id, &part_path, final_path)
         .await
-        .map_err(|e| ApiError(StatusCode::UNAUTHORIZED, e.to_string()))?;
+        .map_err(|e| {
+            let msg = e.to_string();
+            let status = if msg.contains("finalizing") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            ApiError(status, msg)
+        })?;
 
     Ok(Json(json!({
         "ok": true,

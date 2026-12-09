@@ -250,7 +250,10 @@ pub fn translate_path(server_path: &str, mappings: &[PathMapping]) -> Option<Str
                 Some("")
             } else if low_in.starts_with(&low_srv) {
                 let rest = &norm_input[srv.len()..];
-                if rest.starts_with('/') {
+                if srv.ends_with('/') {
+                    // Drive roots like "C:/" already end with a separator boundary
+                    Some(rest)
+                } else if rest.starts_with('/') {
                     Some(&rest[1..])
                 } else {
                     None
@@ -261,7 +264,9 @@ pub fn translate_path(server_path: &str, mappings: &[PathMapping]) -> Option<Str
         } else if norm_input == srv {
             Some("")
         } else if let Some(rest) = norm_input.strip_prefix(srv) {
-            if rest.starts_with('/') {
+            if srv.ends_with('/') {
+                Some(rest)
+            } else if rest.starts_with('/') {
                 Some(&rest[1..])
             } else {
                 None
@@ -371,5 +376,26 @@ mod tests {
             translate_path("/srv/media/clip.mp4", &mappings).as_deref(),
             Some(r"M:\clip.mp4")
         );
+    }
+
+    #[test]
+    fn translate_path_windows_source_drive_root() {
+        let mappings = vec![PathMapping {
+            server_prefix: r"C:\".into(),
+            node_prefix: "/mnt/c".into(),
+        }];
+        assert_eq!(
+            translate_path(r"C:\Movies\file.mkv", &mappings).as_deref(),
+            Some("/mnt/c/Movies/file.mkv")
+        );
+        assert_eq!(
+            translate_path(r"c:\Movies\Sub\clip.mp4", &mappings).as_deref(),
+            Some("/mnt/c/Movies/Sub/clip.mp4")
+        );
+        assert_eq!(
+            translate_path(r"C:\", &mappings).as_deref(),
+            Some("/mnt/c")
+        );
+        assert_eq!(translate_path(r"D:\Movies\file.mkv", &mappings), None);
     }
 }

@@ -1620,7 +1620,7 @@ mod tests {
             .await
             .unwrap();
 
-        let (node, _, mut rx, session_id) = workers
+        let (node, _, mut rx, shutdown_rx, session_id) = workers
             .authenticate_and_register_remote_node(
                 None,
                 "Dropping-Worker".into(),
@@ -1629,7 +1629,11 @@ mod tests {
                 "x86_64".into(),
                 "0.1.0".into(),
                 StorageMode::Relay,
-                NodeCapabilities::default(),
+                NodeCapabilities {
+                    ffmpeg_version: Some("ffmpeg 6.1".into()),
+                    ffprobe_version: Some("ffprobe 6.1".into()),
+                    ..Default::default()
+                },
             )
             .await
             .unwrap();
@@ -1646,8 +1650,10 @@ mod tests {
         let mid = db.get_file(&file.id).await.unwrap().unwrap();
         assert_eq!(mid.status, FileStatus::Processing);
 
-        // Simulate abrupt node disconnect -> job should be reaped and file requeued
+        // Simulate abrupt node disconnect / heartbeat expiry -> shutdown_rx must fire so WS closes,
+        // job is reaped, and file is cleanly requeued.
         workers.unregister_remote_node(&node.id, session_id).await;
+        assert!(*shutdown_rx.borrow(), "shutdown_rx should signal WebSocket close");
 
         let after_file = db.get_file(&file.id).await.unwrap().unwrap();
         assert_eq!(after_file.status, FileStatus::Queued);
@@ -1655,5 +1661,389 @@ mod tests {
         assert_eq!(after_node.status, "offline");
         let jobs = db.list_jobs(10, None, Some(&file.id)).await.unwrap();
         assert_eq!(jobs[0].status, JobStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn scheduler_skips_worker_missing_required_tool_and_dispatches_to_capable_node() {
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let media_dir = tmp.path().join("media");
+        let cache_dir = tmp.path().join("cache");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let src = media_dir.join("hb_clip.mp4");
+        std::fs::write(&src, b"dummy handbrake clip").unwrap();
+
+        let db = Database::connect(&data_dir.join("helm.db")).await.unwrap();
+        let (events_tx, _) = broadcast::channel::<LiveEvent>(64);
+        let workers = WorkerManager::new(
+            db.clone(),
+            events_tx.clone(),
+            data_dir,
+            "0.1.0-test".into(),
+        )
+        .await
+        .unwrap();
+
+        db.update_node(
+            helm_worker::EMBEDDED_NODE_ID,
+            UpdateNodeRequest {
+                paused: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut hb_profile = TranscodeProfile::default();
+        hb_profile.engine = MediaEngine::Handbrake;
+
+        let lib = db
+            .create_library(CreateLibraryRequest {
+                name: "HandBrake Lib".into(),
+                source_paths: vec![media_dir.to_string_lossy().to_string()],
+                cache_dir: cache_dir.to_string_lossy().to_string(),
+                output_dir: None,
+                container_filter: default_container_filter(),
+                exclude_patterns: vec![],
+                folder_watch: false,
+                scan_interval_secs: 0,
+                paused: false,
+                staging_mode: true,
+                schedule: default_schedule(),
+                health_check_mode: HealthCheckMode::Off,
+                transcode_profile: hb_profile,
+                flow_id: None,
+            })
+            .await
+            .unwrap();
+
+        db.upsert_scanned_file(helm_db::UpsertScannedFile {
+            library_id: lib.id.clone(),
+            abs_path: src.to_string_lossy().to_string(),
+            relative_path: "hb_clip.mp4".into(),
+            file_name: "hb_clip.mp4".into(),
+            extension: "mp4".into(),
+            size_bytes: 20,
+            mtime_ms: 1000,
+            initial_status: FileStatus::Queued,
+            initial_health_status: HealthStatus::Unscanned,
+            container: Some("mp4".into()),
+            video_codec: Some("h264".into()),
+            video_width: Some(1280),
+            video_height: Some(720),
+            video_bit_depth: Some(8),
+            hdr_format: None,
+            audio_codecs: vec!["aac".into()],
+            subtitle_codecs: vec![],
+            duration_secs: Some(10.0),
+            bitrate_bps: Some(1000),
+            probe_json: None,
+        })
+        .await
+        .unwrap();
+
+        let tok = db
+            .create_enrollment_token(CreateEnrollmentTokenRequest {
+                label: "ToolsTest".into(),
+                max_uses: Some(2),
+                expires_in_hours: Some(1),
+            })
+            .await
+            .unwrap();
+
+        // High-priority node WITHOUT HandBrakeCLI
+        let (no_hb_node, _, mut no_hb_rx, _, _) = workers
+            .authenticate_and_register_remote_node(
+                None,
+                "No-HandBrake".into(),
+                tok.token.clone(),
+                "linux".into(),
+                "x86_64".into(),
+                "0.1.0".into(),
+                StorageMode::Relay,
+                NodeCapabilities {
+                    ffmpeg_version: Some("ffmpeg 6.1".into()),
+                    ffprobe_version: Some("ffprobe 6.1".into()),
+                    handbrake_version: None,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        db.update_node(
+            &no_hb_node.id,
+            UpdateNodeRequest {
+                priority: Some(50),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // Lower-priority node WITH HandBrakeCLI
+        let (hb_node, _, mut hb_rx, _, _) = workers
+            .authenticate_and_register_remote_node(
+                None,
+                "Has-HandBrake".into(),
+                tok.token,
+                "linux".into(),
+                "x86_64".into(),
+                "0.1.0".into(),
+                StorageMode::Relay,
+                NodeCapabilities {
+                    ffmpeg_version: Some("ffmpeg 6.1".into()),
+                    ffprobe_version: Some("ffprobe 6.1".into()),
+                    handbrake_version: Some("HandBrake 1.7.2".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        db.update_node(
+            &hb_node.id,
+            UpdateNodeRequest {
+                priority: Some(10),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        workers.start_background_loops();
+
+        let assigned = tokio::time::timeout(Duration::from_secs(5), hb_rx.recv())
+            .await
+            .expect("capable HandBrake node should receive job")
+            .expect("channel closed");
+        assert!(matches!(assigned, ServerToNodeMsg::AssignJob { .. }));
+        assert!(
+            no_hb_rx.try_recv().is_err(),
+            "worker missing HandBrakeCLI must not claim a HandBrake job"
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_flow_mp4_output_verifies_despite_mkv_profile_and_rejects_late_relay_upload() {
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let media_dir = tmp.path().join("media");
+        let cache_dir = tmp.path().join("cache");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        // Create a real synthetic MP4 clip as both source and simulated encoded MP4 output
+        let src_mp4 = media_dir.join("input.mkv");
+        let encoded_mp4 = tmp.path().join("encoded.mp4");
+        let gen = tokio::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=duration=2:size=320x240:rate=24",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+            ])
+            .arg(&encoded_mp4)
+            .output()
+            .await
+            .unwrap();
+        assert!(gen.status.success());
+        std::fs::copy(&encoded_mp4, &src_mp4).unwrap();
+
+        let db = Database::connect(&data_dir.join("helm.db")).await.unwrap();
+        let (events_tx, _) = broadcast::channel::<LiveEvent>(64);
+        let workers = WorkerManager::new(
+            db.clone(),
+            events_tx.clone(),
+            data_dir,
+            "0.1.0-test".into(),
+        )
+        .await
+        .unwrap();
+
+        db.update_node(
+            helm_worker::EMBEDDED_NODE_ID,
+            UpdateNodeRequest {
+                paused: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // Flow outputs MP4 while the library's unused quick profile specifies MKV!
+        let mp4_flow = db
+            .create_flow(CreateFlowRequest {
+                name: "MP4 Flow".into(),
+                description: "Outputs mp4".into(),
+                is_template: false,
+                graph: FlowGraph {
+                    nodes: vec![
+                        FlowNode {
+                            id: "n1".into(),
+                            block_type: "input_file".into(),
+                            label: "In".into(),
+                            position: FlowPosition { x: 0.0, y: 0.0 },
+                            config: serde_json::Map::new(),
+                        },
+                        FlowNode {
+                            id: "n2".into(),
+                            block_type: "ffmpeg_begin".into(),
+                            label: "Begin MP4".into(),
+                            position: FlowPosition { x: 100.0, y: 0.0 },
+                            config: serde_json::from_value(json!({"container": "mp4", "hwAccel": "cpu"})).unwrap(),
+                        },
+                        FlowNode {
+                            id: "n3".into(),
+                            block_type: "ffmpeg_execute".into(),
+                            label: "Exec".into(),
+                            position: FlowPosition { x: 200.0, y: 0.0 },
+                            config: serde_json::Map::new(),
+                        },
+                        FlowNode {
+                            id: "n4".into(),
+                            block_type: "stage_for_approval".into(),
+                            label: "Stage".into(),
+                            position: FlowPosition { x: 300.0, y: 0.0 },
+                            config: serde_json::Map::new(),
+                        },
+                    ],
+                    edges: vec![
+                        FlowEdge { id: "e1".into(), source: "n1".into(), source_handle: "out".into(), target: "n2".into(), target_handle: "in".into() },
+                        FlowEdge { id: "e2".into(), source: "n2".into(), source_handle: "out".into(), target: "n3".into(), target_handle: "in".into() },
+                        FlowEdge { id: "e3".into(), source: "n3".into(), source_handle: "success".into(), target: "n4".into(), target_handle: "in".into() },
+                    ],
+                },
+            })
+            .await
+            .unwrap();
+
+        let mut quick_mkv = TranscodeProfile::default();
+        quick_mkv.target_container = "mkv".into();
+
+        let lib = db
+            .create_library(CreateLibraryRequest {
+                name: "Flow MP4 Lib".into(),
+                source_paths: vec![media_dir.to_string_lossy().to_string()],
+                cache_dir: cache_dir.to_string_lossy().to_string(),
+                output_dir: None,
+                container_filter: default_container_filter(),
+                exclude_patterns: vec![],
+                folder_watch: false,
+                scan_interval_secs: 0,
+                paused: false,
+                staging_mode: true,
+                schedule: default_schedule(),
+                health_check_mode: HealthCheckMode::Off,
+                transcode_profile: quick_mkv,
+                flow_id: Some(mp4_flow.id.clone()),
+            })
+            .await
+            .unwrap();
+
+        let scan = scan_library(&db, &events_tx, &lib, false).await.unwrap();
+        assert_eq!(scan.added, 1);
+
+        let tok = db
+            .create_enrollment_token(CreateEnrollmentTokenRequest {
+                label: "FlowNode".into(),
+                max_uses: Some(1),
+                expires_in_hours: Some(1),
+            })
+            .await
+            .unwrap();
+
+        let (node, _, mut rx, _, _) = workers
+            .authenticate_and_register_remote_node(
+                None,
+                "Flow-Worker".into(),
+                tok.token,
+                "linux".into(),
+                "x86_64".into(),
+                "0.1.0".into(),
+                StorageMode::Relay,
+                NodeCapabilities {
+                    ffmpeg_version: Some("ffmpeg 6.1".into()),
+                    ffprobe_version: Some("ffprobe 6.1".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        workers.start_background_loops();
+
+        let assigned = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for AssignJob")
+            .expect("channel closed");
+        let ServerToNodeMsg::AssignJob { assignment } = assigned else {
+            panic!("expected AssignJob");
+        };
+        let relay_tok = assignment.relay_token.clone().unwrap();
+
+        // 1. Reserve TWO distinct uploads before finalizing (simulating concurrent/rogue second PUT)
+        let (up1_id, up1_part, up1_final) = workers
+            .begin_relay_upload(&assignment.job_id, &relay_tok, Some("mp4"))
+            .await
+            .unwrap();
+        let (up2_id, up2_part, up2_final) = workers
+            .begin_relay_upload(&assignment.job_id, &relay_tok, Some("mp4"))
+            .await
+            .unwrap();
+        assert_ne!(up1_part, up2_part);
+        assert_ne!(up1_final, up2_final);
+
+        // Complete upload #1 with valid MP4 bytes
+        std::fs::copy(&encoded_mp4, &up1_part).unwrap();
+        workers
+            .complete_relay_upload(&assignment.job_id, &relay_tok, &up1_id, &up1_part, up1_final.clone())
+            .await
+            .unwrap();
+
+        // Write malicious/corrupt bytes into upload #2's part file, but finish job BEFORE upload #2 commits
+        std::fs::write(&up2_part, b"corrupt attacker bytes").unwrap();
+
+        let mp4_size = std::fs::metadata(&encoded_mp4).unwrap().len() as i64;
+        workers
+            .handle_remote_job_finished(
+                &node.id,
+                assignment.job_id.clone(),
+                RemoteJobResult::TranscodeOutput {
+                    target_container: "mp4".into(),
+                    size_bytes: mp4_size,
+                    cache_file_name: None,
+                    uploaded_to_relay: true,
+                    want_stage: true,
+                    last_command: Some("ffmpeg ...".into()),
+                    post_webhooks: vec![],
+                },
+            )
+            .await;
+
+        // Upload #2 attempting to complete after finalization must be rejected and cleaned up,
+        // and upload #1's verified MP4 output must remain intact and Staged!
+        let late_res = workers
+            .complete_relay_upload(&assignment.job_id, &relay_tok, &up2_id, &up2_part, up2_final.clone())
+            .await;
+        assert!(late_res.is_err());
+        assert!(!up2_final.exists());
+
+        let after = db.get_file(&assignment.file.id).await.unwrap().unwrap();
+        assert_eq!(after.status, FileStatus::Staged);
+        assert_eq!(
+            after.staged_cache_path.as_deref(),
+            Some(up1_final.to_string_lossy().as_ref())
+        );
+        assert!(up1_final.exists());
     }
 }
