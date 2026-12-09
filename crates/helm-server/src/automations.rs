@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use helm_core::{AutomationRecord, JobStatus, LiveEvent};
-use helm_flow::{dispatch_integration, send_webhook};
+use helm_flow::{dispatch_integration, sanitize_integration_error, send_webhook};
 use serde_json::json;
 use tracing::{info, warn};
 
@@ -178,6 +178,12 @@ async fn execute_automation_inner(state: &AppState, auto: &AutomationRecord) -> 
                     .await?
                     .ok_or_else(|| anyhow!("Integration '{target}' not found"))?,
             };
+            if !integ.record.enabled {
+                return Ok(format!(
+                    "Skipped disabled integration '{}'",
+                    integ.record.name
+                ));
+            }
             let event_name = auto
                 .action_config
                 .get("eventName")
@@ -203,11 +209,16 @@ async fn execute_automation_inner(state: &AppState, auto: &AutomationRecord) -> 
                     Ok(m)
                 }
                 Err(err) => {
+                    let safe_err = sanitize_integration_error(
+                        &err.to_string(),
+                        &integ.record.url,
+                        &integ.api_key,
+                    );
                     let _ = state
                         .db
-                        .record_integration_result(&integ.record.id, "error", &err.to_string())
+                        .record_integration_result(&integ.record.id, "error", &safe_err)
                         .await;
-                    Err(err)
+                    Err(anyhow!(safe_err))
                 }
             }
         }

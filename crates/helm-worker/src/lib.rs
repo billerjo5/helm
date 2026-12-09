@@ -13,9 +13,9 @@ use helm_core::*;
 use helm_db::{generate_secret_token, hash_secret_token, Database};
 use helm_flow::{
     dispatch_integration, execute_flow_with_context, flow_node_has_required_tools,
-    flow_output_verification_spec, flow_requires_embedded_node, flow_uses_gpu, send_webhook,
-    FlowExecutionOutcome, FlowOutputVerificationSpec, FlowRuntimeContext, PendingIntegration,
-    PendingWebhook,
+    flow_output_verification_spec, flow_requires_embedded_node, flow_uses_gpu,
+    sanitize_integration_error, send_webhook, FlowExecutionOutcome, FlowOutputVerificationSpec,
+    FlowRuntimeContext, PendingIntegration, PendingWebhook,
 };
 use helm_media::{
     build_transcode_command, compute_destination_path, detect_capabilities, probe_file,
@@ -289,7 +289,11 @@ impl WorkerManager {
                     let _ = ltx.send(format!("[helm:integration] {}: {msg}", integ.record.name));
                 }
                 Err(err) => {
-                    let msg = err.to_string();
+                    let msg = sanitize_integration_error(
+                        &err.to_string(),
+                        &integ.record.url,
+                        &integ.api_key,
+                    );
                     let _ = self
                         .db
                         .record_integration_result(&integ.record.id, "error", &msg)

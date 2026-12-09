@@ -203,9 +203,35 @@ async fn prepare_plugin_command(
     }
 }
 
+async fn kill_process_tree(child: &mut tokio::process::Child, pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(p) = pid {
+        if let Ok(pgid) = i32::try_from(p) {
+            if pgid > 0 {
+                // SAFETY: sending SIGKILL to the dedicated process group we created with
+                // `process_group(0)` cleanly terminates both the plugin and any descendants.
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    if let Some(p) = pid {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &p.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+    let _ = child.kill().await;
+}
+
 /// Execute an external plugin using Helm's versioned JSON-over-stdin/stdout protocol.
-/// Enforces process isolation, bounded stdout/stderr capture, timeout, cancellation, and strict
-/// `cache_dir` containment for any returned `newWorkingPath`.
+/// Enforces process-group isolation, concurrent stdin/stdout/stderr handling under a single
+/// deadline + cancellation scope, descendant cleanup, and strict `cache_dir` containment for any
+/// returned `newWorkingPath`.
 pub async fn run_external_plugin(
     plugin: &PluginRecord,
     plugins_root: &Path,
@@ -224,6 +250,8 @@ pub async fn run_external_plugin(
     let payload_bytes = serde_json::to_vec(input)?;
 
     let started = Instant::now();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+
     let mut cmd = Command::new(&program);
     cmd.args(&args)
         .current_dir(&work_dir)
@@ -235,15 +263,15 @@ pub async fn run_external_plugin(
         .env("HELM_PLUGIN_SLUG", &plugin.slug)
         .env("HELM_CACHE_DIR", &input.cache_dir);
 
+    #[cfg(unix)]
+    cmd.process_group(0);
+
     let mut child = cmd
         .spawn()
         .with_context(|| format!("spawning plugin '{}' via '{}'", plugin.slug, program))?;
+    let child_pid = child.id();
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&payload_bytes).await;
-        let _ = stdin.shutdown().await;
-    }
-
+    let stdin_pipe = child.stdin.take();
     let stdout_pipe = child
         .stdout
         .take()
@@ -253,14 +281,22 @@ pub async fn run_external_plugin(
         .take()
         .ok_or_else(|| anyhow!("Failed to capture plugin stderr"))?;
 
-    let stdout_task = tokio::spawn(read_bounded(stdout_pipe, MAX_PLUGIN_STREAM_BYTES));
-    let stderr_task = tokio::spawn(read_bounded(stderr_pipe, MAX_PLUGIN_STREAM_BYTES));
+    // Write stdin and drain stdout/stderr concurrently so large inputs or non-reading plugins can
+    // never deadlock outside the deadline/cancellation scope.
+    let stdin_task = tokio::spawn(async move {
+        if let Some(mut stdin) = stdin_pipe {
+            let _ = stdin.write_all(&payload_bytes).await;
+            let _ = stdin.shutdown().await;
+        }
+    });
+    let mut stdout_task = tokio::spawn(read_bounded(stdout_pipe, MAX_PLUGIN_STREAM_BYTES));
+    let mut stderr_task = tokio::spawn(read_bounded(stderr_pipe, MAX_PLUGIN_STREAM_BYTES));
 
     let mut cancel = cancel_rx.clone();
     let wait_status = tokio::select! {
         res = child.wait() => Ok(res?),
-        _ = tokio::time::sleep(Duration::from_secs(timeout_secs)) => {
-            let _ = child.kill().await;
+        _ = tokio::time::sleep_until(deadline) => {
+            kill_process_tree(&mut child, child_pid).await;
             let _ = child.wait().await;
             Err(anyhow!("Plugin '{}' timed out after {timeout_secs}s", plugin.slug))
         }
@@ -274,7 +310,7 @@ pub async fn run_external_plugin(
                 }
             }
         } => {
-            let _ = child.kill().await;
+            kill_process_tree(&mut child, child_pid).await;
             let _ = child.wait().await;
             Err(anyhow!("Job cancelled by user"))
         }
@@ -283,14 +319,49 @@ pub async fn run_external_plugin(
     let status = match wait_status {
         Ok(s) => s,
         Err(e) => {
+            stdin_task.abort();
             stdout_task.abort();
             stderr_task.abort();
             return Err(e);
         }
     };
 
-    let stdout_raw = stdout_task.await.unwrap_or_default();
-    let stderr_raw = stderr_task.await.unwrap_or_default();
+    // Main plugin process exited; give stdout/stderr pipes a brief window to flush, then terminate
+    // any lingering detached descendants holding pipes open so joins can never hang indefinitely.
+    stdin_task.abort();
+    let pipe_grace = Duration::from_millis(500).min(
+        deadline.saturating_duration_since(tokio::time::Instant::now()),
+    );
+    let drain_res = tokio::time::timeout(pipe_grace, async {
+        let out = (&mut stdout_task).await.unwrap_or_default();
+        let err = (&mut stderr_task).await.unwrap_or_default();
+        (out, err)
+    })
+    .await;
+
+    let (stdout_raw, stderr_raw) = match drain_res {
+        Ok(pair) => pair,
+        Err(_) => {
+            // A detached descendant is still holding stdout/stderr open — terminate the whole
+            // process group and finish draining bounded by a short cap.
+            kill_process_tree(&mut child, child_pid).await;
+            let after_kill = tokio::time::timeout(Duration::from_millis(500), async {
+                let out = (&mut stdout_task).await.unwrap_or_default();
+                let err = (&mut stderr_task).await.unwrap_or_default();
+                (out, err)
+            })
+            .await;
+            match after_kill {
+                Ok(pair) => pair,
+                Err(_) => {
+                    stdout_task.abort();
+                    stderr_task.abort();
+                    (Vec::new(), Vec::new())
+                }
+            }
+        }
+    };
+
     let stdout = String::from_utf8_lossy(&stdout_raw).trim().to_string();
     let stderr = String::from_utf8_lossy(&stderr_raw).trim().to_string();
     let exit_code = status.code();
@@ -308,11 +379,31 @@ pub async fn run_external_plugin(
                 .find_map(|line| serde_json::from_str::<RawPluginOutput>(line).ok())
         });
 
-    let (branch, message, raw_new_path, variables) = if let Some(out) = parsed {
+    // A non-zero exit status ALWAYS forces `fail` and discards any claimed `newWorkingPath` or
+    // `variables` so a failing plugin can never follow the success branch or mutate working state.
+    let (branch, message, raw_new_path, variables) = if !status.success() {
+        let msg = parsed
+            .and_then(|o| o.message)
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| {
+                if !stderr.is_empty() {
+                    stderr
+                        .lines()
+                        .last()
+                        .unwrap_or("Plugin error")
+                        .chars()
+                        .take(240)
+                        .collect()
+                } else {
+                    format!("Plugin '{}' failed with exit code {:?}", plugin.slug, exit_code)
+                }
+            });
+        ("fail".to_string(), msg, None, serde_json::Map::new())
+    } else if let Some(out) = parsed {
         let b = match out
             .branch
             .as_deref()
-            .unwrap_or(if status.success() { "pass" } else { "fail" })
+            .unwrap_or("pass")
             .trim()
             .to_ascii_lowercase()
             .as_str()
@@ -321,23 +412,20 @@ pub async fn run_external_plugin(
             "alt" | "false" | "no" | "skip" => "alt",
             _ => "fail",
         };
-        let msg = out.message.unwrap_or_else(|| {
-            if status.success() {
-                format!("Plugin '{}' finished ({b})", plugin.slug)
-            } else {
-                format!(
-                    "Plugin '{}' exited with status {:?}",
-                    plugin.slug, exit_code
-                )
-            }
-        });
-        (
-            b.to_string(),
-            msg,
-            out.new_working_path.filter(|s| !s.trim().is_empty()),
-            out.variables.unwrap_or_default(),
-        )
-    } else if status.success() {
+        let msg = out
+            .message
+            .unwrap_or_else(|| format!("Plugin '{}' finished ({b})", plugin.slug));
+        if b == "fail" {
+            (b.to_string(), msg, None, serde_json::Map::new())
+        } else {
+            (
+                b.to_string(),
+                msg,
+                out.new_working_path.filter(|s| !s.trim().is_empty()),
+                out.variables.unwrap_or_default(),
+            )
+        }
+    } else {
         (
             "pass".to_string(),
             if stdout.is_empty() {
@@ -345,18 +433,6 @@ pub async fn run_external_plugin(
             } else {
                 stdout.lines().last().unwrap_or("ok").chars().take(240).collect()
             },
-            None,
-            serde_json::Map::new(),
-        )
-    } else {
-        let err_hint = if !stderr.is_empty() {
-            stderr.lines().last().unwrap_or("Plugin error").chars().take(240).collect()
-        } else {
-            format!("Plugin '{}' failed with exit code {:?}", plugin.slug, exit_code)
-        };
-        (
-            "fail".to_string(),
-            err_hint,
             None,
             serde_json::Map::new(),
         )
@@ -543,5 +619,103 @@ fi
             .await
             .unwrap_err();
         assert!(err.to_string().contains("outside cache directory"));
+    }
+
+    #[tokio::test]
+    async fn plugin_nonzero_exit_forces_fail_even_if_stdout_claims_pass() {
+        let dir = TempDir::new().unwrap();
+        let plugins_root = dir.path().join("plugins");
+        let cache_dir = dir.path().join("cache");
+        fs::create_dir_all(&cache_dir).await.unwrap();
+        let fake_out = cache_dir.join("out.mkv");
+        fs::write(&fake_out, b"partial").await.unwrap();
+
+        let plugin = PluginRecord {
+            id: "p3".into(),
+            slug: "nonzero-pass".into(),
+            name: "Nonzero Pass".into(),
+            description: String::new(),
+            runtime: PluginRuntime::Bash,
+            script_content: format!(
+                "#!/usr/bin/env bash\necho '{{\"branch\":\"pass\",\"newWorkingPath\":\"{}\",\"variables\":{{\"x\":1}}}}'\nexit 1\n",
+                fake_out.display()
+            ),
+            entrypoint: None,
+            timeout_secs: 10,
+            enabled: true,
+            last_run_at: None,
+            last_status: None,
+            last_message: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        let input = PluginExecutionInput {
+            protocol_version: 1,
+            plugin_id: plugin.id.clone(),
+            plugin_slug: plugin.slug.clone(),
+            config: serde_json::json!({}),
+            file: PluginFileContext::from(&sample_media_file(1000)),
+            working_path: "/media/Movie.mkv".into(),
+            cache_dir: cache_dir.to_string_lossy().to_string(),
+            variables: serde_json::Map::new(),
+        };
+
+        let (_tx, rx) = watch::channel(false);
+        let res = run_external_plugin(&plugin, &plugins_root, &input, None, &rx)
+            .await
+            .unwrap();
+        assert!(!res.ok);
+        assert_eq!(res.branch, "fail");
+        assert!(res.new_working_path.is_none());
+        assert!(res.variables.is_empty());
+    }
+
+    #[tokio::test]
+    async fn plugin_with_detached_descendant_and_large_stdin_does_not_hang() {
+        let dir = TempDir::new().unwrap();
+        let plugins_root = dir.path().join("plugins");
+        let cache_dir = dir.path().join("cache");
+        fs::create_dir_all(&cache_dir).await.unwrap();
+
+        // Plugin ignores stdin completely AND spawns a detached child holding stdout/stderr open
+        let plugin = PluginRecord {
+            id: "p4".into(),
+            slug: "orphan-holder".into(),
+            name: "Orphan Holder".into(),
+            description: String::new(),
+            runtime: PluginRuntime::Bash,
+            script_content: "#!/usr/bin/env bash\nsleep 60 &\necho '{\"branch\":\"pass\",\"message\":\"fast exit\"}'\n".into(),
+            entrypoint: None,
+            timeout_secs: 10,
+            enabled: true,
+            last_run_at: None,
+            last_status: None,
+            last_message: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        // Pass >128 KiB config (larger than default Linux pipe buffer of 64 KiB)
+        let big = "x".repeat(140 * 1024);
+        let input = PluginExecutionInput {
+            protocol_version: 1,
+            plugin_id: plugin.id.clone(),
+            plugin_slug: plugin.slug.clone(),
+            config: serde_json::json!({ "blob": big }),
+            file: PluginFileContext::from(&sample_media_file(1000)),
+            working_path: "/media/Movie.mkv".into(),
+            cache_dir: cache_dir.to_string_lossy().to_string(),
+            variables: serde_json::Map::new(),
+        };
+
+        let (_tx, rx) = watch::channel(false);
+        let started = Instant::now();
+        let res = run_external_plugin(&plugin, &plugins_root, &input, None, &rx)
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert!(res.ok);
+        assert_eq!(res.branch, "pass");
     }
 }

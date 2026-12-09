@@ -798,6 +798,7 @@ dependencies = [
  "helm-media",
  "hex",
  "hmac",
+ "libc",
  "regex",
  "reqwest",
  "serde",

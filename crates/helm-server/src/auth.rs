@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
@@ -19,11 +19,18 @@ use helm_core::{
 use helm_db::hash_secret_token;
 use serde::Deserialize;
 use serde_json::json;
+use tokio::sync::Semaphore;
 
 use crate::{ApiError, ApiResult, AppState};
 
 pub const SESSION_COOKIE_NAME: &str = "helm_session";
 const SESSION_TTL_DAYS: i64 = 7;
+const MAX_CONCURRENT_ARGON2: usize = 4;
+
+fn argon2_semaphore() -> &'static Semaphore {
+    static SEM: OnceLock<Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| Semaphore::new(MAX_CONCURRENT_ARGON2))
+}
 
 #[derive(Debug, Clone)]
 pub struct AuthIdentity {
@@ -33,7 +40,8 @@ pub struct AuthIdentity {
     pub session_token_hash: Option<String>,
 }
 
-/// Simple in-memory sliding-window login failure tracker to resist password brute-forcing.
+/// Bounded in-memory sliding-window login attempt limiter with atomic reservation to resist
+/// concurrent brute-force bursts and memory exhaustion from random usernames.
 #[derive(Clone, Default)]
 pub struct LoginRateLimiter {
     attempts: Arc<Mutex<HashMap<String, Vec<Instant>>>>,
@@ -41,26 +49,42 @@ pub struct LoginRateLimiter {
 
 impl LoginRateLimiter {
     const WINDOW: Duration = Duration::from_secs(300);
-    const MAX_FAILURES: usize = 10;
+    const MAX_ATTEMPTS: usize = 10;
+    const MAX_TRACKED_KEYS: usize = 2048;
 
-    pub fn is_limited(&self, key: &str) -> bool {
+    /// Atomically reserve an attempt slot for `key`. Returns `false` if the key is currently
+    /// rate-limited. Call `clear(key)` on successful login to release the counter.
+    pub fn try_reserve(&self, key: &str) -> bool {
         let Ok(mut map) = self.attempts.lock() else {
+            return true;
+        };
+        let now = Instant::now();
+
+        // Periodically prune stale entries so memory stays strictly bounded
+        if map.len() >= Self::MAX_TRACKED_KEYS {
+            map.retain(|_, times| {
+                times.retain(|t| now.duration_since(*t) < Self::WINDOW);
+                !times.is_empty()
+            });
+            // If still at capacity under an attack with many unique keys, evict oldest bucket
+            if map.len() >= Self::MAX_TRACKED_KEYS && !map.contains_key(key) {
+                if let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, times)| times.last().copied().unwrap_or(now))
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest_key);
+                }
+            }
+        }
+
+        let entry = map.entry(key.to_string()).or_default();
+        entry.retain(|t| now.duration_since(*t) < Self::WINDOW);
+        if entry.len() >= Self::MAX_ATTEMPTS {
             return false;
-        };
-        let now = Instant::now();
-        let entry = map.entry(key.to_string()).or_default();
-        entry.retain(|t| now.duration_since(*t) < Self::WINDOW);
-        entry.len() >= Self::MAX_FAILURES
-    }
-
-    pub fn record_failure(&self, key: &str) {
-        let Ok(mut map) = self.attempts.lock() else {
-            return;
-        };
-        let now = Instant::now();
-        let entry = map.entry(key.to_string()).or_default();
-        entry.retain(|t| now.duration_since(*t) < Self::WINDOW);
+        }
         entry.push(now);
+        true
     }
 
     pub fn clear(&self, key: &str) {
@@ -95,6 +119,10 @@ pub fn validate_password(raw: &str) -> Result<(), String> {
 }
 
 pub async fn hash_password(password: String) -> Result<String> {
+    let _permit = argon2_semaphore()
+        .acquire()
+        .await
+        .map_err(|_| anyhow!("Password hashing queue closed"))?;
     tokio::task::spawn_blocking(move || {
         let salt = SaltString::generate(&mut OsRng);
         Argon2::default()
@@ -106,6 +134,10 @@ pub async fn hash_password(password: String) -> Result<String> {
 }
 
 pub async fn verify_password(password: String, hash: String) -> Result<bool> {
+    let _permit = argon2_semaphore()
+        .acquire()
+        .await
+        .map_err(|_| anyhow!("Password verification queue closed"))?;
     tokio::task::spawn_blocking(move || {
         let parsed = PasswordHash::new(&hash)
             .map_err(|e| anyhow!("Invalid stored password hash: {e}"))?;
@@ -201,16 +233,20 @@ fn is_admin_only_path(path: &str, method: &Method) -> bool {
     {
         return true;
     }
-    if p.starts_with("/system/backups/") && p.ends_with("/restore") {
-        return true;
-    }
-    if p.starts_with("/system/backups/") && *method == Method::DELETE {
+    // Every database backup endpoint (create, list, download, delete, restore) is strictly admin-only
+    // because backups contain password hashes, API key hashes, and integration credentials.
+    if p == "/system/backup" || p == "/system/backups" || p.starts_with("/system/backups/") {
         return true;
     }
     if p == "/system/settings" && *method != Method::GET {
         return true;
     }
     if p.starts_with("/plugins") && *method != Method::GET {
+        return true;
+    }
+    // Credential-bearing integration edits/tests are admin-only so write/operator roles cannot
+    // retarget an existing integration URL to harvest masked secrets.
+    if p.starts_with("/integrations") && *method != Method::GET {
         return true;
     }
     false
@@ -385,6 +421,13 @@ pub async fn setup_initial_admin(
     headers: HeaderMap,
     Json(body): Json<AuthCredentialsPayload>,
 ) -> std::result::Result<Response, ApiError> {
+    // Reject immediately before incurring Argon2 CPU cost if setup is already complete
+    // (atomic DB transaction check below still prevents concurrent setup races).
+    if state.db.count_users().await? > 0 {
+        return Err(ApiError::conflict(
+            "Initial admin account already exists; please sign in instead",
+        ));
+    }
     let username = validate_username(&body.username).map_err(ApiError::bad_request)?;
     validate_password(&body.password).map_err(ApiError::bad_request)?;
     let hash = hash_password(body.password).await?;
@@ -415,42 +458,54 @@ pub async fn login(
     headers: HeaderMap,
     Json(body): Json<AuthCredentialsPayload>,
 ) -> std::result::Result<Response, ApiError> {
-    let username = body.username.trim().to_string();
+    let username = body.username.trim();
+    if username.is_empty() || username.len() > 64 || body.password.is_empty() || body.password.len() > 128 {
+        return Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "Invalid username or password".into(),
+        ));
+    }
     let rl_key = username.to_ascii_lowercase();
-    if state.login_limiter.is_limited(&rl_key) {
+    // Atomically reserve attempt slot BEFORE Argon2 verification so concurrent bursts cannot
+    // bypass the rate limit.
+    if !state.login_limiter.try_reserve(&rl_key) {
         return Err(ApiError(
             StatusCode::TOO_MANY_REQUESTS,
             "Too many failed login attempts; please wait a few minutes".into(),
         ));
     }
 
-    let Some(uwp) = state.db.get_user_by_username_with_password(&username).await? else {
-        state.login_limiter.record_failure(&rl_key);
+    let Some(uwp) = state.db.get_user_by_username_with_password(username).await? else {
         return Err(ApiError(
             StatusCode::UNAUTHORIZED,
             "Invalid username or password".into(),
         ));
     };
 
+    let verified_hash = uwp.password_hash.clone();
     let valid = verify_password(body.password, uwp.password_hash)
         .await
         .unwrap_or(false);
     if !valid {
-        state.login_limiter.record_failure(&rl_key);
         return Err(ApiError(
             StatusCode::UNAUTHORIZED,
             "Invalid username or password".into(),
         ));
     }
 
-    state.login_limiter.clear(&rl_key);
-    let _ = state.db.touch_user_login(&uwp.user.id).await;
-    // Re-enabling auth if a user logs in after previously disabling it? Keep setting untouched;
-    // simply issue a fresh session cookie.
-    let session_token = state
+    // Atomically issue session only if password_hash has not changed concurrently
+    let Some(session_token) = state
         .db
-        .create_session(&uwp.user.id, SESSION_TTL_DAYS)
-        .await?;
+        .create_session_if_password_matches(&uwp.user.id, &verified_hash, SESSION_TTL_DAYS)
+        .await?
+    else {
+        return Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "Credentials changed during sign-in; please try again".into(),
+        ));
+    };
+
+    state.login_limiter.clear(&rl_key);
     let cookie = build_session_cookie(
         &session_token,
         SESSION_TTL_DAYS * 86400,

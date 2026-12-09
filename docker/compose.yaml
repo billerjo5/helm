@@ -59,6 +59,11 @@ services:
     volumes:
       - ./node-data:/node-data
       - ./node-cache:/cache
+    healthcheck:
+      test: ["CMD-SHELL", "tr '\\0' ' ' < /proc/1/cmdline | grep -q ' node'"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
     depends_on:
       helm:
         condition: service_healthy

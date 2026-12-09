@@ -226,11 +226,18 @@ export const helmApi = {
     apiFetch<{ deleted: boolean }>(`/api/v1/system/backups/${encodeURIComponent(name)}`, {
       method: 'DELETE',
     }),
-  restoreBackup: (name: string) =>
-    apiFetch<{ ok: boolean; restoredFrom: string; restoredTables: number; safetyBackup: string }>(
-      `/api/v1/system/backups/${encodeURIComponent(name)}/restore`,
-      { method: 'POST' },
-    ),
+  restoreBackup: (name: string, includeAuth = false) =>
+    apiFetch<{
+      ok: boolean;
+      restoredFrom: string;
+      restoredTables: number;
+      recoveredJobs: number;
+      authPreserved: boolean;
+      safetyBackup: string;
+    }>(`/api/v1/system/backups/${encodeURIComponent(name)}/restore`, {
+      method: 'POST',
+      body: JSON.stringify({ includeAuth }),
+    }),
   backupDownloadUrl: (name: string) =>
     `/api/v1/system/backups/${encodeURIComponent(name)}/download`,
 

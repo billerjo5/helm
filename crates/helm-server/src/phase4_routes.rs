@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Extension, Path as AxumPath, State};
 use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
 use axum::http::StatusCode;
 use axum::response::Response;
@@ -11,15 +11,18 @@ use axum::Json;
 use chrono::{DateTime, Utc};
 use helm_core::*;
 use helm_flow::{
-    dispatch_integration, run_external_plugin, test_integration, PluginExecutionInput,
-    PluginFileContext,
+    dispatch_integration, redact_integration_url, run_external_plugin, sanitize_integration_error,
+    test_integration, PluginExecutionInput, PluginFileContext,
 };
+use serde::Deserialize;
 use serde_json::json;
 use tokio::fs;
 use tokio::sync::watch;
 use tokio_util::io::ReaderStream;
 use tracing::{info, warn};
+use uuid::Uuid;
 
+use crate::auth::AuthIdentity;
 use crate::{ApiError, ApiResult, AppState};
 
 // ─── Plugins API ─────────────────────────────────────────────────────────────
@@ -163,8 +166,22 @@ pub async fn test_plugin(
 
 // ─── Integrations API & Event Loop ───────────────────────────────────────────
 
-pub async fn list_integrations(State(state): State<AppState>) -> ApiResult<Vec<IntegrationRecord>> {
-    Ok(Json(state.db.list_integrations().await?))
+pub async fn list_integrations(
+    State(state): State<AppState>,
+    identity: Option<Extension<AuthIdentity>>,
+) -> ApiResult<Vec<IntegrationRecord>> {
+    let auth_enabled = state.db.is_auth_enabled().await?;
+    let is_admin = !auth_enabled
+        || identity
+            .as_ref()
+            .is_some_and(|Extension(id)| id.scope == ApiKeyScope::Admin);
+    let mut items = state.db.list_integrations().await?;
+    if !is_admin {
+        for item in &mut items {
+            item.url = redact_integration_url(&item.url, item.kind);
+        }
+    }
+    Ok(Json(items))
 }
 
 pub async fn create_integration(
@@ -214,7 +231,8 @@ pub async fn test_integration_handler(
         .await?
         .ok_or_else(|| ApiError::not_found("Integration not found"))?;
     match test_integration(&integ).await {
-        Ok(res) => {
+        Ok(mut res) => {
+            res.message = sanitize_integration_error(&res.message, &integ.record.url, &integ.api_key);
             let status_str = if res.ok { "ok" } else { "error" };
             let _ = state
                 .db
@@ -223,7 +241,7 @@ pub async fn test_integration_handler(
             Ok(Json(res))
         }
         Err(err) => {
-            let msg = err.to_string();
+            let msg = sanitize_integration_error(&err.to_string(), &integ.record.url, &integ.api_key);
             let _ = state
                 .db
                 .record_integration_result(&integ.record.id, "error", &msg)
@@ -239,11 +257,13 @@ pub async fn test_integration_handler(
 }
 
 /// Subscribe to Helm's live event bus and dispatch notifications to all enabled integrations
-/// subscribed to matching events (with a per-integration cooldown to prevent notification storms).
+/// subscribed to matching events. Deduplicates per `(integration_id, event_name, target_id)` so
+/// distinct files completing back-to-back are never dropped while duplicate bursts on the same
+/// file/library are suppressed.
 pub fn spawn_integration_event_loop(state: AppState) {
     tokio::spawn(async move {
         let mut rx = state.events.subscribe();
-        let mut last_fired: HashMap<(String, String), Instant> = HashMap::new();
+        let mut last_fired: HashMap<(String, String, String), Instant> = HashMap::new();
 
         loop {
             let Ok(ev) = rx.recv().await else {
@@ -252,7 +272,7 @@ pub fn spawn_integration_event_loop(state: AppState) {
                 continue;
             };
 
-            let matched: Option<(&'static str, String, serde_json::Value)> = match &ev {
+            let matched: Option<(&'static str, String, String, serde_json::Value)> = match &ev {
                 LiveEvent::JobFinished {
                     job_id,
                     file_id,
@@ -277,6 +297,7 @@ pub fn spawn_integration_event_loop(state: AppState) {
                     let summary = format!("Job for {file_name} {label}");
                     Some((
                         ev_name,
+                        job_id.clone(),
                         summary,
                         json!({
                             "jobId": job_id,
@@ -295,6 +316,7 @@ pub fn spawn_integration_event_loop(state: AppState) {
                     ..
                 } if !*running && *added > 0 => Some((
                     "on_scan_added",
+                    library_id.clone(),
                     format!("Library scan discovered {added} new file(s) ({scanned} scanned)"),
                     json!({
                         "libraryId": library_id,
@@ -311,6 +333,7 @@ pub fn spawn_integration_event_loop(state: AppState) {
                         if f.health_status == HealthStatus::Corrupted {
                             Some((
                                 "on_health_corrupted",
+                                file_id.clone(),
                                 format!("Health check flagged corrupted media: {}", f.file_name),
                                 json!({
                                     "fileId": file_id,
@@ -330,9 +353,14 @@ pub fn spawn_integration_event_loop(state: AppState) {
                 _ => None,
             };
 
-            let Some((ev_name, summary, payload)) = matched else {
+            let Some((ev_name, dedupe_id, summary, payload)) = matched else {
                 continue;
             };
+
+            // Keep deduplication cache strictly bounded
+            if last_fired.len() > 512 {
+                last_fired.retain(|_, t| t.elapsed() < Duration::from_secs(60));
+            }
 
             let Ok(list) = state.db.list_integrations_with_secrets().await else {
                 continue;
@@ -345,7 +373,11 @@ pub fn spawn_integration_event_loop(state: AppState) {
                 if !integ.record.events.iter().any(|e| e == ev_name) {
                     continue;
                 }
-                let key = (integ.record.id.clone(), ev_name.to_string());
+                let key = (
+                    integ.record.id.clone(),
+                    ev_name.to_string(),
+                    dedupe_id.clone(),
+                );
                 if last_fired
                     .get(&key)
                     .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
@@ -369,7 +401,11 @@ pub fn spawn_integration_event_loop(state: AppState) {
                             info!(integration = %integ.record.name, event = %ev_owned, "{msg}");
                         }
                         Err(err) => {
-                            let msg = err.to_string();
+                            let msg = sanitize_integration_error(
+                                &err.to_string(),
+                                &integ.record.url,
+                                &integ.api_key,
+                            );
                             let _ = db
                                 .record_integration_result(&integ.record.id, "error", &msg)
                                 .await;
@@ -477,39 +513,73 @@ pub async fn delete_backup(
     Ok(Json(json!({ "deleted": true })))
 }
 
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreBackupRequest {
+    #[serde(default)]
+    pub include_auth: bool,
+}
+
 pub async fn restore_backup(
     State(state): State<AppState>,
     AxumPath(name): AxumPath<String>,
+    body: axum::body::Bytes,
 ) -> ApiResult<serde_json::Value> {
+    let req: RestoreBackupRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        RestoreBackupRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| ApiError::bad_request(format!("Invalid restore options JSON: {e}")))?
+    };
+    let include_auth = req.include_auth;
+
+    // Hold the exclusive worker/scheduler state lock across activity check, pre-restore safety
+    // snapshot, transactional SQLite restore, stale-job recovery, and watcher reconciliation so
+    // no worker can claim or mutate files mid-restore.
+    let _state_guard = state.workers.lock_state().await;
+
     let active = state.workers.active_job_count().await;
-    if active > 0 {
+    let locked = state.workers.locked_file_ids().await.len();
+    if active > 0 || locked > 0 {
         return Err(ApiError::conflict(format!(
-            "Cannot restore database while {active} job(s) are running; pause nodes or cancel active jobs first"
+            "Cannot restore database while {active} job(s) / {locked} file operation(s) are active; pause nodes or wait for completion first"
         )));
     }
     let backup_path = resolve_backup_path(&state.data_dir, &name)?;
 
-    // Always capture an automatic safety snapshot before restoring
+    // Always capture an automatic collision-resistant safety snapshot before restoring and abort
+    // cleanly if creation fails.
     let stamp = Utc::now().format("%Y%m%d-%H%M%S");
-    let pre_snap = state
-        .data_dir
-        .join("backups")
-        .join(format!("pre-restore-{stamp}.db"));
-    let _ = state.db.backup_to(&pre_snap).await;
+    let suffix = &Uuid::new_v4().simple().to_string()[..8];
+    let safety_name = format!("pre-restore-{stamp}-{suffix}.db");
+    let pre_snap = state.data_dir.join("backups").join(&safety_name);
+    state
+        .db
+        .backup_to(&pre_snap)
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("Pre-restore safety backup failed: {e}")))?;
 
     let restored_tables = state
         .db
-        .restore_from(&backup_path)
+        .restore_from(&backup_path, include_auth)
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
 
+    // Reconcile any in-flight jobs/files/remote nodes captured in a hot snapshot so restored
+    // records are never stranded in `processing` / `running` state.
+    let recovered_jobs = state.db.recover_stale_processing().await?;
+    let _ = state.db.mark_all_remote_nodes_offline().await;
     let _ = state.watchers.sync_watchers().await;
+
+    drop(_state_guard);
     state.workers.notify_work();
 
     Ok(Json(json!({
         "ok": true,
         "restoredFrom": name,
         "restoredTables": restored_tables,
-        "safetyBackup": pre_snap.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+        "recoveredJobs": recovered_jobs,
+        "authPreserved": !include_auth,
+        "safetyBackup": safety_name,
     })))
 }

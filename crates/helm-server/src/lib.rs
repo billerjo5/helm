@@ -1200,7 +1200,8 @@ async fn put_settings(
 async fn create_backup(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
     let backups_dir = state.data_dir.join("backups");
     let stamp = Utc::now().format("%Y%m%d-%H%M%S");
-    let name = format!("helm-{stamp}.db");
+    let suffix = &Uuid::new_v4().simple().to_string()[..6];
+    let name = format!("helm-{stamp}-{suffix}.db");
     let dest = backups_dir.join(&name);
     let size = state.db.backup_to(&dest).await?;
     Ok(Json(json!({
@@ -2415,7 +2416,7 @@ mod tests {
             .unwrap();
         assert_eq!(csrf_res.status(), StatusCode::FORBIDDEN);
 
-        // 5. Create read-scoped API key and verify scope enforcement
+        // 5. Create read-scoped AND write-scoped API keys and verify scope enforcement
         let key_res: CreateApiKeyResponse = client
             .post(format!("{base}/api/v1/auth/api-keys"))
             .header(header::COOKIE, &cookie_pair)
@@ -2426,6 +2427,17 @@ mod tests {
             .json()
             .await
             .unwrap();
+        let write_key_res: CreateApiKeyResponse = client
+            .post(format!("{base}/api/v1/auth/api-keys"))
+            .header(header::COOKIE, &cookie_pair)
+            .json(&json!({ "name": "Operator Key", "scope": "write" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
         let read_ok = client
             .get(format!("{base}/api/v1/libraries"))
             .header("X-Api-Key", &key_res.api_key)
@@ -2447,6 +2459,63 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(read_users_denied.status(), StatusCode::FORBIDDEN);
+
+        // Write/operator scope must be blocked from backup creation/listing/download and
+        // credential-bearing integration mutations
+        let write_backup_denied = client
+            .post(format!("{base}/api/v1/system/backup"))
+            .header("X-Api-Key", &write_key_res.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(write_backup_denied.status(), StatusCode::FORBIDDEN);
+        let write_backups_list_denied = client
+            .get(format!("{base}/api/v1/system/backups"))
+            .header("X-Api-Key", &write_key_res.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(write_backups_list_denied.status(), StatusCode::FORBIDDEN);
+
+        // Create Discord integration as admin, verify non-admin GET redacts webhook token AND
+        // write scope cannot retarget it
+        let discord: IntegrationRecord = client
+            .post(format!("{base}/api/v1/integrations"))
+            .header(header::COOKIE, &cookie_pair)
+            .json(&json!({
+                "name": "Discord Ops",
+                "kind": "discord",
+                "url": "https://discord.com/api/webhooks/123456/super-secret-webhook-token",
+                "events": ["on_job_completed"]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let read_integs: Vec<IntegrationRecord> = client
+            .get(format!("{base}/api/v1/integrations"))
+            .header("X-Api-Key", &key_res.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(read_integs.len(), 1);
+        assert!(
+            !read_integs[0].url.contains("super-secret-webhook-token"),
+            "non-admin listing must redact Discord webhook bearer token"
+        );
+        let write_patch_integ_denied = client
+            .patch(format!("{base}/api/v1/integrations/{}", discord.id))
+            .header("X-Api-Key", &write_key_res.api_key)
+            .json(&json!({ "url": "https://attacker.example/steal" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(write_patch_integ_denied.status(), StatusCode::FORBIDDEN);
 
         // 6. Create and test an external Bash plugin
         let plugin: PluginRecord = client
@@ -2480,7 +2549,7 @@ mod tests {
         assert_eq!(test_res.branch, "pass");
         assert_eq!(test_res.message, "hi from plugin");
 
-        // 7. Create backup, delete plugin, restore backup -> plugin comes back live!
+        // 7. Create backup, delete plugin, restore backup -> plugin comes back live AND auth stays intact!
         let bk: serde_json::Value = client
             .post(format!("{base}/api/v1/system/backup"))
             .header(header::COOKIE, &cookie_pair)
@@ -2509,6 +2578,7 @@ mod tests {
             .unwrap();
         assert_eq!(restore.status(), StatusCode::OK);
         assert!(db.get_plugin(&plugin.id).await.unwrap().is_some());
+        assert!(db.is_auth_enabled().await.unwrap());
 
         server_task.abort();
     }

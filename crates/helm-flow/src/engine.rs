@@ -1513,26 +1513,46 @@ pub async fn execute_flow_with_context(
                             if !res.stderr.is_empty() {
                                 let _ = ltx.send(format!("[helm:plugin:stderr] {}", res.stderr));
                             }
-                            for (k, v) in res.variables {
-                                flow_variables.insert(k, v);
-                            }
-                            if let Some(new_path) = res.new_working_path {
-                                let pb = PathBuf::from(&new_path);
-                                created_cache_files.push(pb.clone());
-                                let probe = probe_file(&pb).await?;
-                                let new_size = fs::metadata(&pb).await?.len() as i64;
-                                let ext = pb
-                                    .extension()
-                                    .and_then(|e| e.to_str())
-                                    .unwrap_or(&st.extension)
-                                    .to_lowercase();
-                                st.apply_verified(pb, &ext, new_size, probe);
-                            }
-                            let port: &'static str = match res.branch.as_str() {
-                                "pass" => "pass",
-                                "alt" => "alt",
-                                _ => "fail",
+                            let port: &'static str = if !res.ok {
+                                "fail"
+                            } else {
+                                match res.branch.as_str() {
+                                    "pass" => "pass",
+                                    "alt" => "alt",
+                                    _ => "fail",
+                                }
                             };
+                            if res.ok && port != "fail" {
+                                for (k, v) in res.variables {
+                                    flow_variables.insert(k, v);
+                                }
+                                if let Some(new_path) = res.new_working_path {
+                                    let pb = PathBuf::from(&new_path);
+                                    created_cache_files.push(pb.clone());
+                                    let ext = pb
+                                        .extension()
+                                        .and_then(|e| e.to_str())
+                                        .unwrap_or(&st.extension)
+                                        .to_lowercase();
+                                    let mut verify_prof = lib.transcode_profile.clone();
+                                    verify_prof.target_container = ext.clone();
+                                    verify_prof.reject_if_larger = false;
+                                    let verified = verify_output_file(
+                                        &pb,
+                                        st.size_bytes,
+                                        st.duration_secs,
+                                        &verify_prof,
+                                    )
+                                    .await
+                                    .map_err(|e| {
+                                        anyhow!(
+                                            "Plugin '{}' output failed media safety verification: {e}",
+                                            plugin.slug
+                                        )
+                                    })?;
+                                    st.apply_verified(pb, &ext, verified.size_bytes, verified.probe);
+                                }
+                            }
                             if port == "fail" && next_node_id(&edges_by_src, nid, "fail").is_none() {
                                 return Err(anyhow!("Plugin '{}' failed: {}", plugin.slug, res.message));
                             }

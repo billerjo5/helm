@@ -30,6 +30,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     handbrake-cli \
     mkvtoolnix \
+    nodejs \
     python3 \
     && if [ "$INSTALL_VAAPI" = "true" ]; then \
          apt-get install -y --no-install-recommends mesa-va-drivers vainfo; \
@@ -50,8 +51,10 @@ ENV HELM_HOST=0.0.0.0 \
 EXPOSE 8484
 VOLUME ["/data", "/media", "/cache"]
 
+# Check HTTP /health when running `helm server`; when running `helm node` (no HTTP server),
+# verify PID 1 is alive.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD curl -fsS "http://127.0.0.1:${HELM_PORT}/health" >/dev/null || exit 1
+    CMD sh -c 'if tr "\0" " " < /proc/1/cmdline | grep -q " node"; then exit 0; else curl -fsS "http://127.0.0.1:${HELM_PORT}/health" >/dev/null; fi'
 
 # Same image supports both `helm server` (default) and `helm node ...`
 ENTRYPOINT ["helm"]

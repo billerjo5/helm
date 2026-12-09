@@ -9,6 +9,48 @@ use sha2::Sha256;
 
 type HmacSha256 = Hmac<Sha256>;
 
+const MAX_RESPONSE_BODY_BYTES: usize = 4096;
+
+/// Redact secret path/query/userinfo components from webhook URLs (e.g. Discord/Slack bearer
+/// URLs or URLs with query tokens) when presenting to non-admin users or persisting errors.
+pub fn redact_integration_url(raw: &str, kind: IntegrationKind) -> String {
+    let trimmed = raw.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return "•••".to_string();
+    };
+    let (authority, path_and_query) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    // Strip any embedded userinfo (`user:pass@host`)
+    let host_only = authority.rsplit('@').next().unwrap_or(authority);
+    let has_userinfo = authority.contains('@');
+    let has_query = path_and_query.contains('?');
+    if matches!(kind, IntegrationKind::Discord | IntegrationKind::Slack)
+        || has_userinfo
+        || has_query
+    {
+        format!("{scheme}://{host_only}/•••")
+    } else {
+        format!("{scheme}://{host_only}{path_and_query}")
+    }
+}
+
+/// Scrub any embedded raw URL or secret token from error strings before persisting to DB logs.
+pub fn sanitize_integration_error(msg: &str, raw_url: &str, api_key: &str) -> String {
+    let mut out = msg.to_string();
+    let trimmed_url = raw_url.trim();
+    if !trimmed_url.is_empty() && out.contains(trimmed_url) {
+        let redacted = redact_integration_url(trimmed_url, IntegrationKind::Discord);
+        out = out.replace(trimmed_url, &redacted);
+    }
+    let trimmed_key = api_key.trim();
+    if trimmed_key.len() >= 4 && out.contains(trimmed_key) {
+        out = out.replace(trimmed_key, "••••");
+    }
+    out.chars().take(400).collect()
+}
+
 fn validate_http_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim().trim_end_matches('/').to_string();
     if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
@@ -27,11 +69,20 @@ fn build_client() -> Result<reqwest::Client> {
         .build()?)
 }
 
-async fn read_short_body(resp: reqwest::Response) -> String {
-    match resp.text().await {
-        Ok(s) => s.chars().take(300).collect(),
-        Err(_) => String::new(),
+async fn read_short_body(mut resp: reqwest::Response) -> String {
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let remaining = MAX_RESPONSE_BODY_BYTES.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = remaining.min(chunk.len());
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= MAX_RESPONSE_BODY_BYTES {
+            break;
+        }
     }
+    String::from_utf8_lossy(&buf).chars().take(300).collect()
 }
 
 /// Test connectivity (or deliver a synthetic test ping for webhook-only targets) for a configured

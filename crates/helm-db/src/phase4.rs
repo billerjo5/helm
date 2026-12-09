@@ -514,24 +514,26 @@ impl Database {
         keep_session_hash: Option<&str>,
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
+        let mut tx = self.pool.begin().await?;
         sqlx::query("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
             .bind(password_hash)
             .bind(&now)
             .bind(user_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
         if let Some(keep) = keep_session_hash {
             sqlx::query("DELETE FROM user_sessions WHERE user_id = ? AND token_hash != ?")
                 .bind(user_id)
                 .bind(keep)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await?;
         } else {
             sqlx::query("DELETE FROM user_sessions WHERE user_id = ?")
                 .bind(user_id)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await?;
         }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -603,6 +605,61 @@ impl Database {
         .await?;
 
         Ok(raw_token)
+    }
+
+    /// Atomically issue a session ONLY if the user's stored `password_hash` still matches the
+    /// hash verified during login, preventing a concurrent password change from being bypassed by
+    /// an in-flight login attempt.
+    pub async fn create_session_if_password_matches(
+        &self,
+        user_id: &str,
+        expected_password_hash: &str,
+        ttl_days: i64,
+    ) -> Result<Option<String>> {
+        let mut tx = self.pool.begin().await?;
+        let current_hash: Option<String> =
+            sqlx::query_scalar("SELECT password_hash FROM users WHERE id = ?")
+                .bind(user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if current_hash.as_deref() != Some(expected_password_hash) {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+
+        let raw_token = generate_secret_token("hlm_sess");
+        let token_hash = hash_secret_token(&raw_token);
+        let now = Utc::now();
+        let expires_at = (now + ChronoDuration::days(ttl_days.clamp(1, 90))).to_rfc3339();
+        let id = Uuid::new_v4().to_string();
+
+        let _ = sqlx::query("DELETE FROM user_sessions WHERE expires_at <= ?")
+            .bind(now.to_rfc3339())
+            .execute(&mut *tx)
+            .await;
+
+        sqlx::query(
+            r#"
+            INSERT INTO user_sessions (id, user_id, token_hash, expires_at, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&id)
+        .bind(user_id)
+        .bind(&token_hash)
+        .bind(&expires_at)
+        .bind(now.to_rfc3339())
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query("UPDATE users SET last_login_at = ? WHERE id = ?")
+            .bind(now.to_rfc3339())
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+        Ok(Some(raw_token))
     }
 
     pub async fn validate_session(&self, raw_token: &str) -> Result<Option<UserRecord>> {
@@ -737,9 +794,15 @@ impl Database {
 
     // ─── Safe Live SQLite Restore ────────────────────────────────────────────
 
-    /// Validate a backup SQLite file and atomically restore all application tables into the live
-    /// WAL database without invalidating active `SqlitePool` file descriptors.
-    pub async fn restore_from(&self, backup_path: &Path) -> Result<usize> {
+    /// Validate a backup SQLite file and atomically restore application tables into the live WAL
+    /// database without invalidating active `SqlitePool` file descriptors.
+    ///
+    /// By default (`include_auth == false`), live authentication tables (`users`, `user_sessions`,
+    /// `api_keys`) and the `auth_enabled` setting are preserved so restoring an older snapshot
+    /// cannot silently reopen an authenticated instance or resurrect invalidated sessions. Even
+    /// when `include_auth == true`, `user_sessions` are cleared so old sessions are never
+    /// resurrected.
+    pub async fn restore_from(&self, backup_path: &Path, include_auth: bool) -> Result<usize> {
         if !backup_path.is_file() {
             return Err(anyhow!("Backup file not found: {}", backup_path.display()));
         }
@@ -828,7 +891,38 @@ impl Database {
             let tx_res: Result<usize> = async {
                 let mut restored_tables = 0usize;
                 for tbl in &main_tables {
+                    // Never resurrect old sessions from snapshots
+                    if tbl == "user_sessions" {
+                        if include_auth {
+                            conn.execute("DELETE FROM main.\"user_sessions\"").await?;
+                        }
+                        continue;
+                    }
+                    // Preserve live users & API keys unless explicit auth rollback was requested
+                    if !include_auth && matches!(tbl.as_str(), "users" | "api_keys") {
+                        continue;
+                    }
+
                     let q_tbl = quote_ident(tbl);
+                    if !include_auth && tbl == "settings" {
+                        // Preserve live `auth_enabled` setting while restoring all other settings
+                        conn.execute("DELETE FROM main.\"settings\" WHERE key != 'auth_enabled'")
+                            .await?;
+                        if let Some(cols) = table_cols.get(tbl) {
+                            let col_list = cols
+                                .iter()
+                                .map(|c| quote_ident(c))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            let sql = format!(
+                                "INSERT INTO main.\"settings\" ({col_list}) SELECT {col_list} FROM restore_src.\"settings\" WHERE key != 'auth_enabled'"
+                            );
+                            conn.execute(sql.as_str()).await?;
+                            restored_tables += 1;
+                        }
+                        continue;
+                    }
+
                     conn.execute(format!("DELETE FROM main.{q_tbl}").as_str())
                         .await?;
                     if let Some(cols) = table_cols.get(tbl) {
@@ -1077,9 +1171,11 @@ mod tests {
         db.delete_plugin(&plugin.id).await.unwrap();
         assert!(db.get_plugin(&plugin.id).await.unwrap().is_none());
 
-        // Restore live DB from backup
-        let restored = db.restore_from(&backup_file).await.unwrap();
-        assert!(restored >= 5);
+        // Restore live DB from backup (preserving auth state by default)
+        let restored = db.restore_from(&backup_file, false).await.unwrap();
+        assert!(restored >= 4);
         assert!(db.get_plugin(&plugin.id).await.unwrap().is_some());
+        // Verify revoked session was NOT resurrected by restore
+        assert!(db.validate_session(&sess).await.unwrap().is_none());
     }
 }
