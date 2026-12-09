@@ -382,71 +382,82 @@ struct SampleWindow {
     subsample_n: Option<u32>,
 }
 
+fn push_bounded_range(
+    windows: &mut Vec<SampleWindow>,
+    range_start: f64,
+    range_dur: f64,
+    fps: Option<f64>,
+    open_ended_tail: bool,
+) {
+    let mut offset = 0.0;
+    while offset < range_dur - 0.05 {
+        let remaining = range_dur - offset;
+        let is_last = remaining <= FULL_CHUNK_SECS * 1.25;
+        let chunk_dur = if is_last { remaining } else { FULL_CHUNK_SECS };
+        let start = range_start + offset;
+        let use_open_tail = is_last && open_ended_tail;
+        windows.push(SampleWindow {
+            start_secs: if start <= 0.0 { None } else { Some(start) },
+            duration_secs: if use_open_tail { None } else { Some(chunk_dur) },
+            frame_limit: if use_open_tail {
+                None
+            } else {
+                fps.map(|f| (f * chunk_dur).round().max(1.0) as u32)
+            },
+            subsample_n: None,
+        });
+        if is_last {
+            break;
+        }
+        offset += FULL_CHUNK_SECS;
+    }
+}
+
+fn plan_full_chunks(duration_secs: Option<f64>, fps: Option<f64>) -> Vec<SampleWindow> {
+    if let Some(total) = duration_secs.filter(|d| d.is_finite() && *d > FULL_CHUNK_SECS * 1.5) {
+        let mut windows = Vec::new();
+        push_bounded_range(&mut windows, 0.0, total, fps, true);
+        windows
+    } else {
+        vec![SampleWindow {
+            start_secs: None,
+            duration_secs: None,
+            frame_limit: None,
+            subsample_n: None,
+        }]
+    }
+}
+
 fn plan_windows(
     opts: &QualityMeasureOptions,
     duration_secs: Option<f64>,
     fps: Option<f64>,
 ) -> Vec<SampleWindow> {
     match opts.sampling_mode {
-        SamplingMode::Full => {
-            if let Some(total) = duration_secs.filter(|d| d.is_finite() && *d > FULL_CHUNK_SECS * 1.5)
-            {
-                let mut windows = Vec::new();
-                let mut start = 0.0;
-                while start < total - 0.05 {
-                    let remaining = total - start;
-                    let is_last = remaining <= FULL_CHUNK_SECS * 1.25;
-                    let dur = if is_last { None } else { Some(FULL_CHUNK_SECS) };
-                    let frame_limit = if is_last {
-                        None
-                    } else {
-                        fps.map(|f| (f * FULL_CHUNK_SECS).round().max(1.0) as u32)
-                    };
-                    windows.push(SampleWindow {
-                        start_secs: if start == 0.0 { None } else { Some(start) },
-                        duration_secs: dur,
-                        frame_limit,
-                        subsample_n: None,
-                    });
-                    if is_last {
-                        break;
-                    }
-                    start += FULL_CHUNK_SECS;
-                }
-                windows
-            } else {
-                vec![SampleWindow {
-                    start_secs: None,
-                    duration_secs: None,
-                    frame_limit: None,
-                    subsample_n: None,
-                }]
-            }
-        }
+        SamplingMode::Full => plan_full_chunks(duration_secs, fps),
         SamplingMode::Subsample => {
             let step = opts.subsample_n.max(1);
+            // Scale source chunk duration by subsample step (capped at SUBSAMPLE_CHUNK_SECS) so
+            // emitted uncompressed Y4M stays bounded to <= FULL_CHUNK_SECS of frames even at step=1.
+            let chunk_secs = (FULL_CHUNK_SECS * (step as f64)).min(SUBSAMPLE_CHUNK_SECS);
             if let Some(total) =
-                duration_secs.filter(|d| d.is_finite() && *d > SUBSAMPLE_CHUNK_SECS * 1.5)
+                duration_secs.filter(|d| d.is_finite() && *d > chunk_secs * 1.5)
             {
                 let mut windows = Vec::new();
                 let mut start = 0.0;
                 while start < total - 0.05 {
                     let remaining = total - start;
-                    let is_last = remaining <= SUBSAMPLE_CHUNK_SECS * 1.25;
+                    let is_last = remaining <= chunk_secs * 1.25;
                     windows.push(SampleWindow {
                         start_secs: if start == 0.0 { None } else { Some(start) },
-                        duration_secs: if is_last {
-                            None
-                        } else {
-                            Some(SUBSAMPLE_CHUNK_SECS)
-                        },
+                        duration_secs: if is_last { None } else { Some(chunk_secs) },
                         frame_limit: None,
                         subsample_n: Some(step),
                     });
                     if is_last {
                         break;
                     }
-                    start += SUBSAMPLE_CHUNK_SECS;
+                    start += chunk_secs;
                 }
                 windows
             } else {
@@ -462,44 +473,31 @@ fn plan_windows(
             let k = opts.sample_segments.clamp(1, 20);
             let seg_dur = opts.segment_secs.clamp(1.0, 60.0);
             let Some(total) = duration_secs.filter(|d| d.is_finite() && *d > 0.0) else {
-                return vec![SampleWindow {
-                    start_secs: None,
-                    duration_secs: Some(seg_dur),
-                    frame_limit: fps.map(|f| (f * seg_dur).round().max(1.0) as u32),
-                    subsample_n: None,
-                }];
+                let mut windows = Vec::new();
+                push_bounded_range(&mut windows, 0.0, seg_dur, fps, false);
+                return windows;
             };
 
-            // If the video is short enough that segments would cover most of it, score the full clip once.
+            // If segments would cover most of the video, score the full video via bounded chunks
+            // so even large sampleSegments * segmentSecs never materialize an unbounded Y4M pair.
             if total <= seg_dur * (k as f64) * 1.25 || total <= seg_dur * 1.5 {
-                return vec![SampleWindow {
-                    start_secs: None,
-                    duration_secs: None,
-                    frame_limit: None,
-                    subsample_n: None,
-                }];
+                return plan_full_chunks(Some(total), fps);
             }
 
             let usable_start = total * 0.10;
             let usable_end = (total * 0.90 - seg_dur).max(usable_start);
-            let frame_limit = fps.map(|f| (f * seg_dur).round().max(1.0) as u32);
 
-            (0..k)
-                .map(|i| {
-                    let frac = if k == 1 {
-                        0.5
-                    } else {
-                        (i as f64) / ((k - 1) as f64)
-                    };
-                    let start = usable_start + frac * (usable_end - usable_start);
-                    SampleWindow {
-                        start_secs: Some(start),
-                        duration_secs: Some(seg_dur),
-                        frame_limit,
-                        subsample_n: None,
-                    }
-                })
-                .collect()
+            let mut windows = Vec::new();
+            for i in 0..k {
+                let frac = if k == 1 {
+                    0.5
+                } else {
+                    (i as f64) / ((k - 1) as f64)
+                };
+                let start = usable_start + frac * (usable_end - usable_start);
+                push_bounded_range(&mut windows, start, seg_dur, fps, false);
+            }
+            windows
         }
     }
 }
@@ -583,10 +581,12 @@ async fn extract_y4m_clip(
     if let Some(ss) = window.start_secs {
         cmd.args(["-ss", &format!("{ss:.6}")]);
     }
-    cmd.arg("-i").arg(input);
+    // Apply -t BEFORE -i so duration limits the source timeline BEFORE `select`/`setpts`
+    // compress output timestamps in subsample mode (preventing overlapping chunk reads).
     if let Some(dur) = window.duration_secs {
         cmd.args(["-t", &format!("{dur:.6}")]);
     }
+    cmd.arg("-i").arg(input);
 
     let map_spec = match stream_index {
         Some(idx) if idx >= 0 => format!("0:{idx}"),
@@ -1463,6 +1463,95 @@ mod tests {
         assert!(windows[0].start_secs.is_none());
         assert!(windows[0].duration_secs.is_some());
         assert!(windows.last().unwrap().duration_secs.is_none());
+    }
+
+    #[test]
+    fn segments_short_video_shortcut_and_long_segments_stay_bounded() {
+        // 5 segments x 60s on a 300s video triggers the short-video shortcut — must still be chunked!
+        let opts = QualityMeasureOptions {
+            sampling_mode: SamplingMode::Segments,
+            sample_segments: 5,
+            segment_secs: 60.0,
+            ..Default::default()
+        };
+        let short_windows = plan_windows(&opts, Some(300.0), Some(24.0));
+        assert!(
+            short_windows.len() >= 25,
+            "expected bounded chunks for 300s video, got {}",
+            short_windows.len()
+        );
+        for w in &short_windows {
+            if let Some(d) = w.duration_secs {
+                assert!(d <= FULL_CHUNK_SECS * 1.25 + 1e-6);
+            }
+        }
+
+        // Long 60s segments on a 2-hour video must also be chunked into <= 10s windows!
+        let long_windows = plan_windows(&opts, Some(7200.0), Some(24.0));
+        assert_eq!(long_windows.len(), 5 * 6);
+        for w in &long_windows {
+            assert!(w.duration_secs.is_some_and(|d| d <= FULL_CHUNK_SECS + 1e-6));
+        }
+    }
+
+    #[tokio::test]
+    async fn subsample_extraction_limits_source_duration_without_overlap() {
+        if Command::new("ffmpeg").arg("-version").output().await.is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let clip_path = dir.path().join("clip_4s.mkv");
+        let y4m_path = dir.path().join("sub_chunk.y4m");
+
+        // 4-second 24fps clip = 96 frames total.
+        assert!(Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x120:rate=24:duration=4",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&clip_path)
+            .status()
+            .await
+            .unwrap()
+            .success());
+
+        // Extract a 1.0s source window with subsample_n = 6 -> must yield ~4 frames (24 / 6),
+        // NOT 16 frames (the whole 4s clip shortened by setpts).
+        let window = SampleWindow {
+            start_secs: Some(1.0),
+            duration_secs: Some(1.0),
+            frame_limit: None,
+            subsample_n: Some(6),
+        };
+        let (_ctx, mut crx) = watch::channel(false);
+        extract_y4m_clip(
+            &clip_path,
+            &y4m_path,
+            Some(0),
+            160,
+            120,
+            Some("24/1"),
+            "yuv420p",
+            &window,
+            &mut crx,
+        )
+        .await
+        .unwrap();
+
+        let frames = count_y4m_frames(&y4m_path).unwrap();
+        assert!(
+            (3..=5).contains(&frames),
+            "expected ~4 subsampled frames from 1s source window (not overlapping whole clip), got {frames}"
+        );
     }
 
     #[cfg(unix)]
