@@ -132,38 +132,97 @@ async fn save_credentials(path: &Path, creds: &PersistedCredentials) -> Result<(
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedAuth {
+    node_id: Option<String>,
+    token: String,
+    join_token_hash: Option<String>,
+    /// True when reusing a legacy credential file (missing `join_token_hash`) while a CLI token
+    /// was also supplied: if the server rejects the saved node token, retry once with the CLI
+    /// token as a replacement enrollment token.
+    fallback_to_cli_on_reject: bool,
+    /// When a legacy credential file is accepted by the server alongside a CLI token, backfill
+    /// `join_token_hash` on disk so subsequent restarts recognize future replacement tokens.
+    backfill_join_hash: Option<String>,
+}
+
 /// Decide whether to reuse persisted node credentials or authenticate with a fresh CLI token.
 /// - Reuses persisted credentials when `--token` is omitted, matches the saved node token, or
 ///   matches the original enrollment token that created the persisted credentials.
+/// - For legacy credential files written before `join_token_hash` existed, prefers the saved
+///   credentials first (so upgrading an existing worker with its original one-use join command
+///   keeps working) and falls back to the CLI token if the server rejects the saved credentials.
 /// - Switches to the CLI token when the operator supplies a brand-new replacement join token.
 fn resolve_auth_credentials(
     persisted: Option<&PersistedCredentials>,
     cli_token: Option<&str>,
     http_base: &str,
     creds_path: &Path,
-) -> Result<(Option<String>, String, Option<String>)> {
+) -> Result<ResolvedAuth> {
     let trimmed_cli = cli_token.map(str::trim).filter(|s| !s.is_empty());
 
     if let Some(c) = persisted.filter(|c| c.server_url == http_base) {
-        let should_reuse = match trimmed_cli {
-            None => true,
-            Some(tok) if tok == c.node_token => true,
+        match trimmed_cli {
+            None => {
+                return Ok(ResolvedAuth {
+                    node_id: Some(c.node_id.clone()),
+                    token: c.node_token.clone(),
+                    join_token_hash: c.join_token_hash.clone(),
+                    fallback_to_cli_on_reject: false,
+                    backfill_join_hash: None,
+                });
+            }
+            Some(tok) if tok == c.node_token => {
+                return Ok(ResolvedAuth {
+                    node_id: Some(c.node_id.clone()),
+                    token: c.node_token.clone(),
+                    join_token_hash: c.join_token_hash.clone(),
+                    fallback_to_cli_on_reject: false,
+                    backfill_join_hash: None,
+                });
+            }
             Some(tok) => {
                 let cli_hash = hash_secret_token(tok);
-                c.join_token_hash.as_deref() == Some(cli_hash.as_str())
+                match c.join_token_hash.as_deref() {
+                    Some(saved_hash) if saved_hash == cli_hash => {
+                        return Ok(ResolvedAuth {
+                            node_id: Some(c.node_id.clone()),
+                            token: c.node_token.clone(),
+                            join_token_hash: c.join_token_hash.clone(),
+                            fallback_to_cli_on_reject: false,
+                            backfill_join_hash: None,
+                        });
+                    }
+                    None => {
+                        // Legacy credential file without `join_token_hash`: try saved credentials
+                        // first so existing workers restarted with their original spent one-use
+                        // join token stay online, with immediate fallback to the CLI token if the
+                        // saved credentials were revoked/deleted.
+                        return Ok(ResolvedAuth {
+                            node_id: Some(c.node_id.clone()),
+                            token: c.node_token.clone(),
+                            join_token_hash: None,
+                            fallback_to_cli_on_reject: true,
+                            backfill_join_hash: Some(cli_hash),
+                        });
+                    }
+                    Some(_) => {
+                        // Saved file records a different join_token_hash; treat CLI token as a
+                        // brand-new replacement enrollment token below.
+                    }
+                }
             }
-        };
-        if should_reuse {
-            return Ok((
-                Some(c.node_id.clone()),
-                c.node_token.clone(),
-                c.join_token_hash.clone(),
-            ));
         }
     }
 
     if let Some(tok) = trimmed_cli {
-        return Ok((None, tok.to_string(), Some(hash_secret_token(tok))));
+        return Ok(ResolvedAuth {
+            node_id: None,
+            token: tok.to_string(),
+            join_token_hash: Some(hash_secret_token(tok)),
+            fallback_to_cli_on_reject: false,
+            backfill_join_hash: None,
+        });
     }
 
     Err(anyhow!(
@@ -207,24 +266,29 @@ pub async fn run_remote_node(cfg: RemoteNodeConfig) -> Result<()> {
         .build()?;
 
     let mut backoff_secs = 1u64;
+    let mut skip_persisted_once = false;
 
     loop {
-        let persisted = load_credentials(&creds_path).await;
-        let (node_id_opt, auth_token, join_token_hash) = resolve_auth_credentials(
+        let persisted = if skip_persisted_once {
+            skip_persisted_once = false;
+            None
+        } else {
+            load_credentials(&creds_path).await
+        };
+        let resolved = resolve_auth_credentials(
             persisted.as_ref(),
             cfg.token.as_deref(),
             &http_base,
             &creds_path,
         )?;
+        let fallback_to_cli_on_reject = resolved.fallback_to_cli_on_reject;
 
         match run_single_ws_session(
             &ws_url,
             &http_base,
             &creds_path,
             &hostname,
-            node_id_opt,
-            auth_token,
-            join_token_hash,
+            resolved,
             cfg.storage_mode,
             &cfg.cache_dir,
             &cfg.version,
@@ -234,6 +298,14 @@ pub async fn run_remote_node(cfg: RemoteNodeConfig) -> Result<()> {
         .await
         {
             Ok(SessionExit::AuthRejected(msg)) => {
+                if fallback_to_cli_on_reject {
+                    warn!(
+                        error = %msg,
+                        "Saved legacy node credentials were rejected; retrying with supplied --token"
+                    );
+                    skip_persisted_once = true;
+                    continue;
+                }
                 return Err(anyhow!("Server rejected node authentication: {msg}"));
             }
             Ok(SessionExit::Disconnected { was_welcomed }) => {
@@ -270,9 +342,7 @@ async fn run_single_ws_session(
     http_base: &str,
     creds_path: &Path,
     node_name: &str,
-    node_id_opt: Option<String>,
-    auth_token: String,
-    join_token_hash: Option<String>,
+    auth: ResolvedAuth,
     storage_mode: StorageMode,
     cache_dir: &Path,
     version: &str,
@@ -286,11 +356,19 @@ async fn run_single_ws_session(
     let (mut ws_sink, mut ws_source) = ws_stream.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<NodeToServerMsg>();
 
+    let ResolvedAuth {
+        node_id: node_id_opt,
+        token: auth_token,
+        join_token_hash,
+        backfill_join_hash,
+        ..
+    } = auth;
+
     // Send Hello handshake immediately
     let hello = NodeToServerMsg::Hello {
         node_id: node_id_opt,
         name: node_name.to_string(),
-        token: auth_token,
+        token: auth_token.clone(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         version: version.to_string(),
@@ -331,6 +409,18 @@ async fn run_single_ws_session(
                             warn!(error = %e, "Failed to persist node credentials");
                         } else {
                             info!(path = %creds_path.display(), "Saved persistent node credentials");
+                        }
+                    } else if let Some(hash) = backfill_join_hash {
+                        let creds = PersistedCredentials {
+                            server_url: http_base.to_string(),
+                            node_id: node_id.clone(),
+                            node_token: auth_token,
+                            join_token_hash: Some(hash),
+                        };
+                        if let Err(e) = save_credentials(creds_path, &creds).await {
+                            warn!(error = %e, "Failed to backfill join token hash in node credentials");
+                        } else {
+                            info!(path = %creds_path.display(), "Upgraded legacy node credentials metadata");
                         }
                     }
                     info!(
@@ -1390,35 +1480,278 @@ mod tests {
         };
 
         // 1. No CLI token -> reuses saved node credentials
-        let (nid, tok, _) =
+        let auth =
             resolve_auth_credentials(Some(&persisted), None, "http://127.0.0.1:8484", creds_path)
                 .unwrap();
-        assert_eq!(nid.as_deref(), Some("node-123"));
-        assert_eq!(tok, "hlm_node_saved");
+        assert_eq!(auth.node_id.as_deref(), Some("node-123"));
+        assert_eq!(auth.token, "hlm_node_saved");
+        assert!(!auth.fallback_to_cli_on_reject);
+        assert_eq!(auth.backfill_join_hash, None);
 
         // 2. Same original join token (e.g. systemd restart) -> reuses saved node credentials
-        let (nid, tok, _) = resolve_auth_credentials(
+        let auth = resolve_auth_credentials(
             Some(&persisted),
             Some(orig_join),
             "http://127.0.0.1:8484",
             creds_path,
         )
         .unwrap();
-        assert_eq!(nid.as_deref(), Some("node-123"));
-        assert_eq!(tok, "hlm_node_saved");
+        assert_eq!(auth.node_id.as_deref(), Some("node-123"));
+        assert_eq!(auth.token, "hlm_node_saved");
+        assert!(!auth.fallback_to_cli_on_reject);
+        assert_eq!(auth.backfill_join_hash, None);
 
         // 3. Brand-new replacement join token -> enrolls fresh with new token!
         let new_join = "hlm_join_replacement_token";
-        let (nid, tok, jhash) = resolve_auth_credentials(
+        let auth = resolve_auth_credentials(
             Some(&persisted),
             Some(new_join),
             "http://127.0.0.1:8484",
             creds_path,
         )
         .unwrap();
-        assert_eq!(nid, None);
-        assert_eq!(tok, new_join);
-        assert_eq!(jhash, Some(hash_secret_token(new_join)));
+        assert_eq!(auth.node_id, None);
+        assert_eq!(auth.token, new_join);
+        assert_eq!(auth.join_token_hash, Some(hash_secret_token(new_join)));
+        assert!(!auth.fallback_to_cli_on_reject);
+        assert_eq!(auth.backfill_join_hash, None);
+    }
+
+    #[test]
+    fn resolve_auth_credentials_preserves_legacy_credentials_with_cli_fallback() {
+        let creds_path = Path::new("/tmp/creds.json");
+        let legacy = PersistedCredentials {
+            server_url: "http://127.0.0.1:8484".into(),
+            node_id: "node-legacy".into(),
+            node_token: "hlm_node_legacy_secret".into(),
+            join_token_hash: None,
+        };
+        let cli_join = "hlm_join_spent_original";
+
+        // 1. Legacy file + CLI token -> tries saved node credentials first, with fallback enabled
+        let auth = resolve_auth_credentials(
+            Some(&legacy),
+            Some(cli_join),
+            "http://127.0.0.1:8484",
+            creds_path,
+        )
+        .unwrap();
+        assert_eq!(auth.node_id.as_deref(), Some("node-legacy"));
+        assert_eq!(auth.token, "hlm_node_legacy_secret");
+        assert!(auth.fallback_to_cli_on_reject);
+        assert_eq!(auth.backfill_join_hash, Some(hash_secret_token(cli_join)));
+
+        // 2. Fallback pass (persisted skipped after AuthRejected) -> enrolls fresh with CLI token
+        let fallback = resolve_auth_credentials(
+            None,
+            Some("hlm_join_fresh_replacement"),
+            "http://127.0.0.1:8484",
+            creds_path,
+        )
+        .unwrap();
+        assert_eq!(fallback.node_id, None);
+        assert_eq!(fallback.token, "hlm_join_fresh_replacement");
+        assert!(!fallback.fallback_to_cli_on_reject);
+        assert_eq!(
+            fallback.join_token_hash,
+            Some(hash_secret_token("hlm_join_fresh_replacement"))
+        );
+
+        // 3. Legacy file + CLI token equal to saved node token -> reuses without backfilling node token as join hash
+        let same_node_tok = resolve_auth_credentials(
+            Some(&legacy),
+            Some("hlm_node_legacy_secret"),
+            "http://127.0.0.1:8484",
+            creds_path,
+        )
+        .unwrap();
+        assert_eq!(same_node_tok.node_id.as_deref(), Some("node-legacy"));
+        assert!(!same_node_tok.fallback_to_cli_on_reject);
+        assert_eq!(same_node_tok.backfill_join_hash, None);
+    }
+
+    #[tokio::test]
+    async fn legacy_credentials_reconnect_and_backfill_join_token_hash() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let http_base = format!("http://{addr}");
+        let ws_url = format!("ws://{addr}/api/v1/nodes/ws");
+
+        let dir = TempDir::new().unwrap();
+        let creds_path = dir.path().join("node-credentials.json");
+        let spent_join = "hlm_join_one_use_spent";
+        let legacy = PersistedCredentials {
+            server_url: http_base.clone(),
+            node_id: "node-legacy-1".into(),
+            node_token: "hlm_node_saved_secret".into(),
+            join_token_hash: None,
+        };
+        save_credentials(&creds_path, &legacy).await.unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let msg = ws.next().await.unwrap().unwrap();
+            let hello: NodeToServerMsg = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            match hello {
+                NodeToServerMsg::Hello { node_id, token, .. } => {
+                    assert_eq!(node_id.as_deref(), Some("node-legacy-1"));
+                    assert_eq!(token, "hlm_node_saved_secret");
+                }
+                other => panic!("unexpected msg: {other:?}"),
+            }
+            let welcome = ServerToNodeMsg::Welcome {
+                node_id: "node-legacy-1".into(),
+                node_token: None,
+                worker_limits: WorkerLimits::default(),
+                storage_mode: StorageMode::Relay,
+                path_mappings: vec![],
+                paused: false,
+                lease_secs: 60,
+            };
+            ws.send(WsMessage::Text(serde_json::to_string(&welcome).unwrap().into()))
+                .await
+                .unwrap();
+            let _ = ws.close(None).await;
+        });
+
+        let resolved = resolve_auth_credentials(
+            Some(&legacy),
+            Some(spent_join),
+            &http_base,
+            &creds_path,
+        )
+        .unwrap();
+        let exit = run_single_ws_session(
+            &ws_url,
+            &http_base,
+            &creds_path,
+            "legacy-worker",
+            resolved,
+            StorageMode::Relay,
+            dir.path(),
+            "0.3.0-test",
+            Arc::new(RwLock::new(NodeCapabilities::default())),
+            reqwest::Client::new(),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+
+        assert!(matches!(exit, SessionExit::Disconnected { was_welcomed: true }));
+        let upgraded = load_credentials(&creds_path).await.unwrap();
+        assert_eq!(upgraded.node_id, "node-legacy-1");
+        assert_eq!(upgraded.node_token, "hlm_node_saved_secret");
+        assert_eq!(
+            upgraded.join_token_hash,
+            Some(hash_secret_token(spent_join))
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_credentials_fallback_to_replacement_cli_token_on_reject() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let http_base = format!("http://{addr}");
+
+        let dir = TempDir::new().unwrap();
+        let cache_dir = dir.path().join("cache");
+        let creds_path = dir.path().join("node-credentials.json");
+        let replacement_join = "hlm_join_fresh_token";
+        let legacy = PersistedCredentials {
+            server_url: http_base.clone(),
+            node_id: "node-deleted".into(),
+            node_token: "hlm_node_revoked".into(),
+            join_token_hash: None,
+        };
+        save_credentials(&creds_path, &legacy).await.unwrap();
+
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            // Attempt 1: agent sends legacy saved credentials -> server rejects
+            let (stream1, _) = listener.accept().await.unwrap();
+            let mut ws1 = tokio_tungstenite::accept_async(stream1).await.unwrap();
+            let msg1 = ws1.next().await.unwrap().unwrap();
+            let hello1: NodeToServerMsg = serde_json::from_str(msg1.to_text().unwrap()).unwrap();
+            match hello1 {
+                NodeToServerMsg::Hello { node_id, token, .. } => {
+                    assert_eq!(node_id.as_deref(), Some("node-deleted"));
+                    assert_eq!(token, "hlm_node_revoked");
+                }
+                other => panic!("unexpected first msg: {other:?}"),
+            }
+            let auth_err = ServerToNodeMsg::AuthError {
+                message: "Unknown or invalid node credentials".into(),
+            };
+            ws1.send(WsMessage::Text(serde_json::to_string(&auth_err).unwrap().into()))
+                .await
+                .unwrap();
+
+            // Attempt 2: agent immediately falls back to CLI replacement join token -> server welcomes
+            let (stream2, _) = listener.accept().await.unwrap();
+            let mut ws2 = tokio_tungstenite::accept_async(stream2).await.unwrap();
+            let msg2 = ws2.next().await.unwrap().unwrap();
+            let hello2: NodeToServerMsg = serde_json::from_str(msg2.to_text().unwrap()).unwrap();
+            match hello2 {
+                NodeToServerMsg::Hello { node_id, token, .. } => {
+                    assert_eq!(node_id, None);
+                    assert_eq!(token, replacement_join);
+                }
+                other => panic!("unexpected second msg: {other:?}"),
+            }
+            let welcome = ServerToNodeMsg::Welcome {
+                node_id: "node-reenrolled".into(),
+                node_token: Some("hlm_node_brand_new".into()),
+                worker_limits: WorkerLimits::default(),
+                storage_mode: StorageMode::Relay,
+                path_mappings: vec![],
+                paused: false,
+                lease_secs: 60,
+            };
+            ws2.send(WsMessage::Text(serde_json::to_string(&welcome).unwrap().into()))
+                .await
+                .unwrap();
+            let _ = done_tx.send(());
+            // Keep socket open briefly while test inspects credentials
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let cfg = RemoteNodeConfig {
+            server_url: http_base.clone(),
+            token: Some(replacement_join.into()),
+            name: Some("fallback-worker".into()),
+            storage_mode: StorageMode::Relay,
+            data_dir: dir.path().to_path_buf(),
+            cache_dir,
+            version: "0.3.0-test".into(),
+        };
+        let agent = tokio::spawn(run_remote_node(cfg));
+
+        tokio::time::timeout(Duration::from_secs(10), done_rx)
+            .await
+            .expect("agent should fall back to CLI token and enroll")
+            .unwrap();
+
+        // Wait briefly for Welcome handler to finish atomic rename of node-credentials.json
+        let mut updated = None;
+        for _ in 0..40 {
+            if let Some(c) = load_credentials(&creds_path).await {
+                if c.node_id == "node-reenrolled" {
+                    updated = Some(c);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        agent.abort();
+        server.abort();
+
+        let creds = updated.expect("credentials should be overwritten after fallback enrollment");
+        assert_eq!(creds.node_token, "hlm_node_brand_new");
+        assert_eq!(
+            creds.join_token_hash,
+            Some(hash_secret_token(replacement_join))
+        );
     }
 
     #[tokio::test]
