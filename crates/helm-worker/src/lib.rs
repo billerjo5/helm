@@ -984,6 +984,7 @@ impl WorkerManager {
             finished_at: None,
             report_path: Some(report_path.to_string_lossy().to_string()),
             error_summary: None,
+            quality_metrics: None,
         };
 
         self.db.insert_job(&job).await?;
@@ -1179,6 +1180,7 @@ impl WorkerManager {
             finished_at: None,
             report_path: Some(report_path.to_string_lossy().to_string()),
             error_summary: None,
+            quality_metrics: None,
         };
 
         self.db.insert_job(&job).await?;
@@ -1393,9 +1395,13 @@ impl WorkerManager {
             return match outcome {
                 FlowExecutionOutcome::Skip {
                     reason,
+                    quality_metrics,
                     post_webhooks,
                     post_integrations,
                 } => {
+                    if let Some(qm) = quality_metrics.as_ref() {
+                        let _ = self.db.set_job_quality_metrics(job_id, qm).await;
+                    }
                     let _ = ltx.send(format!("[helm] Flow skipped file: {reason}"));
                     self.db
                         .update_file_status(&file.id, FileStatus::Skipped, None)
@@ -1405,11 +1411,20 @@ impl WorkerManager {
                         .await;
                     Ok((JobStatus::Completed, Some(source_size)))
                 }
-                FlowExecutionOutcome::Fail { message } => Err(anyhow!(message)),
+                FlowExecutionOutcome::Fail {
+                    message,
+                    quality_metrics,
+                } => {
+                    if let Some(qm) = quality_metrics.as_ref() {
+                        let _ = self.db.set_job_quality_metrics(job_id, qm).await;
+                    }
+                    Err(anyhow!(message))
+                }
                 FlowExecutionOutcome::Stage {
                     cache_file,
                     size_bytes,
                     last_command,
+                    quality_metrics,
                     post_webhooks,
                     post_integrations,
                     ..
@@ -1419,6 +1434,9 @@ impl WorkerManager {
                             .db
                             .update_job_progress(job_id, 100.0, 0.0, 0.0, Some(0.0), "Staged", Some(cmd))
                             .await;
+                    }
+                    if let Some(qm) = quality_metrics.as_ref() {
+                        let _ = self.db.set_job_quality_metrics(job_id, qm).await;
                     }
                     if self.db.get_file(&file.id).await?.is_none()
                         || self.db.get_library(&lib.id).await?.is_none()
@@ -1437,6 +1455,12 @@ impl WorkerManager {
                             source_mtime_ms,
                         )
                         .await?;
+                    if quality_metrics.is_some() {
+                        let _ = self
+                            .db
+                            .set_file_staged_quality_metrics(&file.id, quality_metrics.as_ref())
+                            .await;
+                    }
                     fire_webhooks(&post_webhooks, &ltx, file, "staged", source_size, Some(size_bytes)).await;
                     self.fire_integrations(
                         &post_integrations,
@@ -1455,6 +1479,7 @@ impl WorkerManager {
                     size_bytes,
                     probe,
                     last_command,
+                    quality_metrics,
                     post_webhooks,
                     post_integrations,
                 } => {
@@ -1463,6 +1488,9 @@ impl WorkerManager {
                             .db
                             .update_job_progress(job_id, 100.0, 0.0, 0.0, Some(0.0), "Committing", Some(cmd))
                             .await;
+                    }
+                    if let Some(qm) = quality_metrics.as_ref() {
+                        let _ = self.db.set_job_quality_metrics(job_id, qm).await;
                     }
                     if self.db.get_file(&file.id).await?.is_none()
                         || self.db.get_library(&lib.id).await?.is_none()
@@ -1895,6 +1923,7 @@ impl WorkerManager {
             finished_at: None,
             report_path: Some(report_path.to_string_lossy().to_string()),
             error_summary: None,
+            quality_metrics: None,
         };
 
         self.db.insert_job(&job).await?;
@@ -2022,6 +2051,7 @@ impl WorkerManager {
             finished_at: None,
             report_path: Some(report_path.to_string_lossy().to_string()),
             error_summary: None,
+            quality_metrics: None,
         };
 
         self.db.insert_job(&job).await?;
@@ -2786,6 +2816,7 @@ impl WorkerManager {
                     want_stage,
                     last_command,
                     post_webhooks,
+                    quality_metrics,
                     ..
                 },
             ) => {
@@ -2799,6 +2830,7 @@ impl WorkerManager {
                     &target_container,
                     want_stage,
                     last_command.as_deref(),
+                    quality_metrics.as_ref(),
                     &post_webhooks,
                     source_size,
                     source_mtime_ms,
@@ -2919,6 +2951,7 @@ impl WorkerManager {
         target_container: &str,
         want_stage: bool,
         last_command: Option<&str>,
+        quality_metrics: Option<&QualityMetricsSummary>,
         post_webhooks: &[RemoteWebhook],
         source_size: i64,
         source_mtime_ms: i64,
@@ -3016,6 +3049,9 @@ impl WorkerManager {
                 .update_job_progress(job_id, 100.0, 0.0, 0.0, Some(0.0), "Verifying on server", Some(cmd))
                 .await;
         }
+        if let Some(qm) = quality_metrics {
+            let _ = self.db.set_job_quality_metrics(job_id, qm).await;
+        }
 
         let _ = ltx.send(format!(
             "[helm:server] Verifying remote output at {} with ffprobe...",
@@ -3068,6 +3104,12 @@ impl WorkerManager {
                     source_mtime_ms,
                 )
                 .await?;
+            if quality_metrics.is_some() {
+                let _ = self
+                    .db
+                    .set_file_staged_quality_metrics(&file.id, quality_metrics)
+                    .await;
+            }
             fire_webhooks(&hooks, ltx, file, "staged", source_size, Some(verified.size_bytes)).await;
             return Ok((JobStatus::Staged, Some(verified.size_bytes)));
         }

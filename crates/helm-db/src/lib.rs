@@ -622,6 +622,7 @@ impl Database {
                 staged_size_bytes = ?,
                 staged_source_size_bytes = ?,
                 staged_source_mtime_ms = ?,
+                staged_quality_metrics_json = NULL,
                 last_error = NULL,
                 updated_at = ?
             WHERE id = ?
@@ -631,6 +632,24 @@ impl Database {
         .bind(staged_size)
         .bind(source_size_bytes)
         .bind(source_mtime_ms)
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_file_staged_quality_metrics(
+        &self,
+        id: &str,
+        metrics: Option<&QualityMetricsSummary>,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let json = metrics.map(serde_json::to_string).transpose()?;
+        sqlx::query(
+            "UPDATE media_files SET staged_quality_metrics_json = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(json)
         .bind(&now)
         .bind(id)
         .execute(&self.pool)
@@ -668,6 +687,7 @@ impl Database {
                 status = 'completed',
                 staged_cache_path = NULL, staged_size_bytes = NULL,
                 staged_source_size_bytes = NULL, staged_source_mtime_ms = NULL,
+                staged_quality_metrics_json = NULL,
                 output_path = NULL,
                 last_error = NULL,
                 container = ?, video_codec = ?, video_width = ?, video_height = ?,
@@ -716,6 +736,7 @@ impl Database {
                 staged_size_bytes = NULL,
                 staged_source_size_bytes = NULL,
                 staged_source_mtime_ms = NULL,
+                staged_quality_metrics_json = NULL,
                 last_error = NULL,
                 updated_at = ?
             WHERE id = ?
@@ -732,7 +753,7 @@ impl Database {
     pub async fn clear_file_staged(&self, id: &str, next_status: FileStatus) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         sqlx::query(
-            "UPDATE media_files SET status = ?, staged_cache_path = NULL, staged_size_bytes = NULL, staged_source_size_bytes = NULL, staged_source_mtime_ms = NULL, updated_at = ? WHERE id = ?",
+            "UPDATE media_files SET status = ?, staged_cache_path = NULL, staged_size_bytes = NULL, staged_source_size_bytes = NULL, staged_source_mtime_ms = NULL, staged_quality_metrics_json = NULL, updated_at = ? WHERE id = ?",
         )
         .bind(next_status.as_str())
         .bind(&now)
@@ -950,6 +971,20 @@ impl Database {
         .bind(job_id)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    pub async fn set_job_quality_metrics(
+        &self,
+        job_id: &str,
+        metrics: &QualityMetricsSummary,
+    ) -> Result<()> {
+        let json = serde_json::to_string(metrics)?;
+        sqlx::query("UPDATE jobs SET quality_metrics_json = ? WHERE id = ?")
+            .bind(json)
+            .bind(job_id)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -1774,6 +1809,11 @@ fn row_to_file(r: &sqlx::sqlite::SqliteRow) -> Result<MediaFile> {
         serde_json::from_str(r.get("subtitle_codecs_json")).unwrap_or_default();
     let probe_raw: Option<String> = r.get("probe_json");
     let probe_json = probe_raw.and_then(|s| serde_json::from_str(&s).ok());
+    let staged_quality_metrics = r
+        .try_get::<Option<String>, _>("staged_quality_metrics_json")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok());
 
     Ok(MediaFile {
         id: r.get("id"),
@@ -1802,6 +1842,7 @@ fn row_to_file(r: &sqlx::sqlite::SqliteRow) -> Result<MediaFile> {
         staged_size_bytes: r.get("staged_size_bytes"),
         staged_source_size_bytes: r.get("staged_source_size_bytes"),
         staged_source_mtime_ms: r.get("staged_source_mtime_ms"),
+        staged_quality_metrics,
         output_path: r.get("output_path"),
         last_error: r.get("last_error"),
         created_at: r.get("created_at"),
@@ -1810,6 +1851,11 @@ fn row_to_file(r: &sqlx::sqlite::SqliteRow) -> Result<MediaFile> {
 }
 
 fn row_to_job(r: &sqlx::sqlite::SqliteRow) -> Job {
+    let quality_metrics = r
+        .try_get::<Option<String>, _>("quality_metrics_json")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok());
     Job {
         id: r.get("id"),
         file_id: r.get("file_id"),
@@ -1833,6 +1879,7 @@ fn row_to_job(r: &sqlx::sqlite::SqliteRow) -> Job {
         finished_at: r.get("finished_at"),
         report_path: r.get("report_path"),
         error_summary: r.get("error_summary"),
+        quality_metrics,
     }
 }
 
@@ -2138,6 +2185,7 @@ mod tests {
             finished_at: None,
             report_path: None,
             error_summary: None,
+            quality_metrics: None,
         })
         .await
         .unwrap();

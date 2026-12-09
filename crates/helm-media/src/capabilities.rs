@@ -1,18 +1,23 @@
 use helm_core::NodeCapabilities;
 use tokio::process::Command;
 
+use crate::quality::resolve_vmaf_binary;
+
 async fn first_line_output(bin: &str, args: &[&str]) -> Option<String> {
     let out = Command::new(bin).args(args).output().await.ok()?;
     if !out.status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let line = text.lines().next().map(|l| l.trim().to_string())?;
-    if line.is_empty() {
-        None
-    } else {
-        Some(line)
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if let Some(line) = stdout.lines().map(str::trim).find(|l| !l.is_empty()) {
+        return Some(line.to_string());
     }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    stderr
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(str::to_string)
 }
 
 async fn test_ffmpeg_encoder(encoder: &str) -> bool {
@@ -65,6 +70,10 @@ pub async fn detect_capabilities() -> NodeCapabilities {
     let handbrake_version = first_line_output("HandBrakeCLI", &["--version"]).await;
     let mkvpropedit_version = first_line_output("mkvpropedit", &["--version"]).await;
     let mkvmerge_version = first_line_output("mkvmerge", &["--version"]).await;
+    let vmaf_version = match resolve_vmaf_binary() {
+        Some(bin) => first_line_output(&bin.to_string_lossy(), &["--version"]).await,
+        None => None,
+    };
 
     let mut hw_encoders = Vec::new();
     if let Ok(enc_out) = Command::new("ffmpeg")
@@ -129,6 +138,7 @@ pub async fn detect_capabilities() -> NodeCapabilities {
         handbrake_version,
         mkvpropedit_version,
         mkvmerge_version,
+        vmaf_version,
         hw_encoders,
         gpus,
         cpu_cores,

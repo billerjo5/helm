@@ -965,12 +965,13 @@ async fn execute_local_media_work(
                     })
                     .collect(),
             }),
-            FlowExecutionOutcome::Fail { message } => Err(anyhow!(message)),
+            FlowExecutionOutcome::Fail { message, .. } => Err(anyhow!(message)),
             FlowExecutionOutcome::Stage {
                 cache_file,
                 target_container,
                 size_bytes,
                 last_command,
+                quality_metrics,
                 post_webhooks,
                 ..
             } => {
@@ -981,6 +982,7 @@ async fn execute_local_media_work(
                     size_bytes,
                     true,
                     last_command,
+                    quality_metrics,
                     post_webhooks
                         .into_iter()
                         .map(|w| RemoteWebhook {
@@ -1001,6 +1003,7 @@ async fn execute_local_media_work(
                 target_container,
                 size_bytes,
                 last_command,
+                quality_metrics,
                 post_webhooks,
                 ..
             } => {
@@ -1011,6 +1014,7 @@ async fn execute_local_media_work(
                     size_bytes,
                     false,
                     last_command,
+                    quality_metrics,
                     post_webhooks
                         .into_iter()
                         .map(|w| RemoteWebhook {
@@ -1096,6 +1100,7 @@ async fn execute_local_media_work(
         verified.size_bytes,
         lib.staging_mode,
         Some(built.preview),
+        None,
         vec![],
         http_base,
         http_client,
@@ -1114,6 +1119,7 @@ async fn deliver_transcode_output(
     size_bytes: i64,
     want_stage: bool,
     last_command: Option<String>,
+    quality_metrics: Option<QualityMetricsSummary>,
     post_webhooks: Vec<RemoteWebhook>,
     http_base: &str,
     http_client: &reqwest::Client,
@@ -1136,6 +1142,7 @@ async fn deliver_transcode_output(
                 want_stage,
                 last_command,
                 post_webhooks,
+                quality_metrics,
             })
         }
         StorageMode::Relay => {
@@ -1175,6 +1182,7 @@ async fn deliver_transcode_output(
                 want_stage,
                 last_command,
                 post_webhooks,
+                quality_metrics,
             })
         }
     }

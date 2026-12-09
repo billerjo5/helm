@@ -406,6 +406,8 @@ pub struct MediaFile {
     pub staged_size_bytes: Option<i64>,
     pub staged_source_size_bytes: Option<i64>,
     pub staged_source_mtime_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_quality_metrics: Option<QualityMetricsSummary>,
     pub output_path: Option<String>,
     pub last_error: Option<String>,
     pub created_at: String,
@@ -437,6 +439,37 @@ pub struct Job {
     pub finished_at: Option<String>,
     pub report_path: Option<String>,
     pub error_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_metrics: Option<QualityMetricsSummary>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct QualityMetricStats {
+    pub mean: f64,
+    pub min: f64,
+    pub p5: f64,
+    pub p95: f64,
+    pub max: f64,
+    pub frames: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct QualityMetricsSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vmaf_neg: Option<QualityMetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cambi: Option<QualityMetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssim: Option<QualityMetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssimulacra2: Option<QualityMetricStats>,
+    pub sampling_mode: String,
+    pub frames_evaluated: usize,
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vmaf_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -447,6 +480,8 @@ pub struct NodeCapabilities {
     pub handbrake_version: Option<String>,
     pub mkvpropedit_version: Option<String>,
     pub mkvmerge_version: Option<String>,
+    #[serde(default)]
+    pub vmaf_version: Option<String>,
     pub hw_encoders: Vec<String>,
     pub gpus: Vec<String>,
     pub cpu_cores: usize,

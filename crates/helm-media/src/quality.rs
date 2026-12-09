@@ -1,0 +1,1068 @@
+use std::fs::File;
+use std::io::BufReader as StdBufReader;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{anyhow, Context, Result};
+use helm_core::{QualityMetricStats, QualityMetricsSummary};
+use ssimulacra2::{
+    compute_frame_ssimulacra2, ColorPrimaries, Frame, MatrixCoefficients, Plane,
+    TransferCharacteristic, Yuv, YuvConfig,
+};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::{mpsc, watch};
+
+use crate::probe::MediaProbeSummary;
+use crate::runner::RunProgress;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SamplingMode {
+    Segments,
+    Subsample,
+    Full,
+}
+
+impl SamplingMode {
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_lowercase().as_str() {
+            "subsample" => Self::Subsample,
+            "full" => Self::Full,
+            _ => Self::Segments,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Segments => "segments",
+            Self::Subsample => "subsample",
+            Self::Full => "full",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct QualityMeasureOptions {
+    pub vmaf_neg: bool,
+    pub cambi: bool,
+    pub ssim: bool,
+    pub ssimulacra2: bool,
+    pub sampling_mode: SamplingMode,
+    pub sample_segments: u32,
+    pub segment_secs: f64,
+    pub subsample_n: u32,
+    pub ssimulacra2_stride: u32,
+    pub vmaf_model: String,
+    pub threads: usize,
+}
+
+impl Default for QualityMeasureOptions {
+    fn default() -> Self {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 8))
+            .unwrap_or(4);
+        Self {
+            vmaf_neg: true,
+            cambi: true,
+            ssim: true,
+            ssimulacra2: false,
+            sampling_mode: SamplingMode::Segments,
+            sample_segments: 5,
+            segment_secs: 5.0,
+            subsample_n: 10,
+            ssimulacra2_stride: 5,
+            vmaf_model: "auto".to_string(),
+            threads,
+        }
+    }
+}
+
+/// Locate the standalone `vmaf` binary, checking `$VMAF_BIN`, `$PATH`, and common user/system paths.
+/// Necessary because systemd user services often omit `~/.local/bin` from `PATH`.
+pub fn resolve_vmaf_binary() -> Option<PathBuf> {
+    if let Some(env_bin) = std::env::var_os("VMAF_BIN") {
+        let p = PathBuf::from(env_bin);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    let bin_name = if cfg!(windows) { "vmaf.exe" } else { "vmaf" };
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join(bin_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    let mut fallbacks: Vec<PathBuf> = Vec::new();
+    if let Some(home) = std::env::var_os("HOME") {
+        fallbacks.push(PathBuf::from(home).join(".local/bin").join(bin_name));
+    }
+    fallbacks.push(PathBuf::from("/usr/local/bin").join(bin_name));
+    fallbacks.push(PathBuf::from("/usr/bin").join(bin_name));
+
+    fallbacks.into_iter().find(|p| p.is_file())
+}
+
+/// Compute mean, min, p5, p95, max, and frame count from per-frame metric values.
+pub fn compute_stats(scores: &[f64]) -> Option<QualityMetricStats> {
+    let mut vals: Vec<f64> = scores.iter().copied().filter(|v| v.is_finite()).collect();
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let n = vals.len();
+    let sum: f64 = vals.iter().sum();
+    let mean = sum / (n as f64);
+    let min = vals[0];
+    let max = vals[n - 1];
+    let p5 = percentile_sorted(&vals, 0.05);
+    let p95 = percentile_sorted(&vals, 0.95);
+    Some(QualityMetricStats {
+        mean,
+        min,
+        p5,
+        p95,
+        max,
+        frames: n,
+    })
+}
+
+fn percentile_sorted(sorted: &[f64], q: f64) -> f64 {
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let pos = q.clamp(0.0, 1.0) * ((sorted.len() - 1) as f64);
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    if lo == hi {
+        sorted[lo]
+    } else {
+        let frac = pos - (lo as f64);
+        sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+    }
+}
+
+fn select_vmaf_model(requested: &str, ref_height: i64) -> &'static str {
+    match requested.trim().to_lowercase().as_str() {
+        "4k" | "vmaf_4k_v0.6.1neg" => "vmaf_4k_v0.6.1neg",
+        "1080p" | "hd" | "vmaf_v0.6.1neg" => "vmaf_v0.6.1neg",
+        _ => {
+            if ref_height >= 2160 {
+                "vmaf_4k_v0.6.1neg"
+            } else {
+                "vmaf_v0.6.1neg"
+            }
+        }
+    }
+}
+
+fn parse_fps_from_probe(probe: &MediaProbeSummary) -> Option<f64> {
+    let streams = probe.raw_json.get("streams")?.as_array()?;
+    for s in streams {
+        if s.get("codec_type").and_then(|v| v.as_str()) != Some("video") {
+            continue;
+        }
+        let attached = s
+            .get("disposition")
+            .and_then(|d| d.get("attached_pic"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            == 1;
+        if attached {
+            continue;
+        }
+        for key in ["avg_frame_rate", "r_frame_rate"] {
+            if let Some(rate) = s.get(key).and_then(|v| v.as_str()) {
+                if let Some((num, den)) = rate.split_once('/') {
+                    if let (Ok(n), Ok(d)) = (num.parse::<f64>(), den.parse::<f64>()) {
+                        if d > 0.0 && n > 0.0 {
+                            let fps = n / d;
+                            if fps.is_finite() && fps >= 1.0 && fps <= 240.0 {
+                                return Some(fps);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+struct SampleWindow {
+    start_secs: Option<f64>,
+    duration_secs: Option<f64>,
+    frame_limit: Option<u32>,
+    subsample_n: Option<u32>,
+}
+
+fn plan_windows(opts: &QualityMeasureOptions, duration_secs: Option<f64>, fps: Option<f64>) -> Vec<SampleWindow> {
+    match opts.sampling_mode {
+        SamplingMode::Full => vec![SampleWindow {
+            start_secs: None,
+            duration_secs: None,
+            frame_limit: None,
+            subsample_n: None,
+        }],
+        SamplingMode::Subsample => vec![SampleWindow {
+            start_secs: None,
+            duration_secs: None,
+            frame_limit: None,
+            subsample_n: Some(opts.subsample_n.max(1)),
+        }],
+        SamplingMode::Segments => {
+            let k = opts.sample_segments.clamp(1, 20);
+            let seg_dur = opts.segment_secs.clamp(1.0, 60.0);
+            let Some(total) = duration_secs.filter(|d| d.is_finite() && *d > 0.0) else {
+                return vec![SampleWindow {
+                    start_secs: None,
+                    duration_secs: Some(seg_dur),
+                    frame_limit: fps.map(|f| (f * seg_dur).round().max(1.0) as u32),
+                    subsample_n: None,
+                }];
+            };
+
+            // If the video is short enough that segments would cover most of it, score the full clip once.
+            if total <= seg_dur * (k as f64) * 1.25 || total <= seg_dur * 1.5 {
+                return vec![SampleWindow {
+                    start_secs: None,
+                    duration_secs: None,
+                    frame_limit: None,
+                    subsample_n: None,
+                }];
+            }
+
+            let usable_start = total * 0.10;
+            let usable_end = (total * 0.90 - seg_dur).max(usable_start);
+            let frame_limit = fps.map(|f| (f * seg_dur).round().max(1.0) as u32);
+
+            (0..k)
+                .map(|i| {
+                    let frac = if k == 1 {
+                        0.5
+                    } else {
+                        (i as f64) / ((k - 1) as f64)
+                    };
+                    let start = usable_start + frac * (usable_end - usable_start);
+                    SampleWindow {
+                        start_secs: Some(start),
+                        duration_secs: Some(seg_dur),
+                        frame_limit,
+                        subsample_n: None,
+                    }
+                })
+                .collect()
+        }
+    }
+}
+
+fn infer_yuv_config(probe: &MediaProbeSummary, bit_depth: u8) -> YuvConfig {
+    let hdr = probe.hdr_format.as_deref().unwrap_or("").to_lowercase();
+    let height = probe.video_height.unwrap_or(1080);
+
+    let (primaries, matrix, transfer) = if hdr.contains("hlg") {
+        (
+            ColorPrimaries::BT2020,
+            MatrixCoefficients::BT2020NonConstantLuminance,
+            TransferCharacteristic::HybridLogGamma,
+        )
+    } else if hdr.contains("hdr") || hdr.contains("pq") || hdr.contains("dolby") || hdr.contains("2084") {
+        (
+            ColorPrimaries::BT2020,
+            MatrixCoefficients::BT2020NonConstantLuminance,
+            TransferCharacteristic::PerceptualQuantizer,
+        )
+    } else if height < 720 {
+        (
+            ColorPrimaries::ST170M,
+            MatrixCoefficients::ST170M,
+            TransferCharacteristic::BT1886,
+        )
+    } else {
+        (
+            ColorPrimaries::BT709,
+            MatrixCoefficients::BT709,
+            TransferCharacteristic::BT1886,
+        )
+    };
+
+    YuvConfig {
+        bit_depth,
+        subsampling_x: 1,
+        subsampling_y: 1,
+        full_range: false,
+        matrix_coefficients: matrix,
+        transfer_characteristics: transfer,
+        color_primaries: primaries,
+    }
+}
+
+async fn run_cancellable_command(
+    mut cmd: Command,
+    label: &str,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<(i32, String, String)> {
+    if *cancel_rx.borrow() {
+        return Err(anyhow!("Job cancelled by user"));
+    }
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed to spawn {label}"))?;
+
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+
+    let stdout_task = tokio::spawn(async move {
+        let mut reader = BufReader::new(stdout);
+        let mut out = String::new();
+        let mut line = String::new();
+        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+            if out.len() < 128 * 1024 {
+                out.push_str(&line);
+            }
+            line.clear();
+        }
+        out
+    });
+
+    let stderr_task = tokio::spawn(async move {
+        let mut reader = BufReader::new(stderr);
+        let mut out = String::new();
+        let mut line = String::new();
+        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+            if out.len() < 128 * 1024 {
+                out.push_str(&line);
+            }
+            line.clear();
+        }
+        out
+    });
+
+    let status = tokio::select! {
+        res = child.wait() => res.with_context(|| format!("{label} wait failed"))?,
+        _ = cancel_rx.changed() => {
+            let _ = child.kill().await;
+            let _ = stdout_task.await;
+            let _ = stderr_task.await;
+            return Err(anyhow!("Job cancelled by user"));
+        }
+    };
+
+    let out_str = stdout_task.await.unwrap_or_default();
+    let err_str = stderr_task.await.unwrap_or_default();
+    Ok((status.code().unwrap_or(-1), out_str, err_str))
+}
+
+async fn extract_y4m_clip(
+    input: &Path,
+    output: &Path,
+    target_w: i64,
+    target_h: i64,
+    pix_fmt: &str,
+    window: &SampleWindow,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<()> {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-v", "error", "-nostdin", "-y"]);
+    if let Some(ss) = window.start_secs {
+        cmd.args(["-ss", &format!("{ss:.3}")]);
+    }
+    cmd.arg("-i").arg(input);
+    if let Some(dur) = window.duration_secs {
+        cmd.args(["-t", &format!("{dur:.3}")]);
+    }
+    cmd.args(["-map", "0:v:0", "-an", "-sn", "-dn"]);
+
+    let mut vf_parts: Vec<String> = Vec::new();
+    if let Some(n) = window.subsample_n.filter(|&n| n > 1) {
+        vf_parts.push(format!("select='not(mod(n\\,{n}))',setpts=N/FRAME_RATE/TB"));
+    }
+    vf_parts.push(format!(
+        "scale={target_w}:{target_h}:flags=bicubic,format={pix_fmt}"
+    ));
+    cmd.args(["-vf", &vf_parts.join(",")]);
+
+    if let Some(frames) = window.frame_limit {
+        cmd.args(["-frames:v", &frames.to_string()]);
+    }
+    if window.subsample_n.is_some_and(|n| n > 1) {
+        cmd.args(["-vsync", "0"]);
+    }
+    cmd.args(["-strict", "-1", "-f", "yuv4mpegpipe"]).arg(output);
+
+    let (code, _stdout, stderr) = run_cancellable_command(cmd, "ffmpeg y4m extract", cancel_rx).await?;
+    if code != 0 {
+        return Err(anyhow!(
+            "ffmpeg Y4M extraction failed (exit {}): {}",
+            code,
+            stderr.trim()
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct VmafParsedScores {
+    vmaf: Vec<f64>,
+    cambi: Vec<f64>,
+    ssim: Vec<f64>,
+}
+
+async fn run_vmaf_on_y4m(
+    vmaf_bin: &Path,
+    ref_y4m: &Path,
+    dist_y4m: &Path,
+    out_json: &Path,
+    run_vmaf_neg: bool,
+    run_cambi: bool,
+    run_ssim: bool,
+    model_version: &str,
+    threads: usize,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<VmafParsedScores> {
+    let mut cmd = Command::new(vmaf_bin);
+    cmd.arg("--reference")
+        .arg(ref_y4m)
+        .arg("--distorted")
+        .arg(dist_y4m)
+        .arg("--json")
+        .arg("--output")
+        .arg(out_json)
+        .arg("--threads")
+        .arg(threads.max(1).to_string())
+        .arg("--quiet");
+
+    if run_vmaf_neg {
+        cmd.arg("--model").arg(format!("version={model_version}"));
+    } else {
+        cmd.arg("--no_prediction");
+    }
+    if run_cambi {
+        cmd.args(["--feature", "cambi"]);
+    }
+    if run_ssim {
+        cmd.args(["--feature", "float_ssim"]);
+    }
+
+    let (code, _stdout, stderr) = run_cancellable_command(cmd, "vmaf", cancel_rx).await?;
+    if code != 0 {
+        return Err(anyhow!(
+            "vmaf exited with code {}: {}",
+            code,
+            stderr.trim()
+        ));
+    }
+
+    let raw = tokio::fs::read(out_json)
+        .await
+        .with_context(|| format!("failed to read vmaf json {}", out_json.display()))?;
+    let json: serde_json::Value =
+        serde_json::from_slice(&raw).context("failed to parse vmaf json output")?;
+
+    let mut parsed = VmafParsedScores::default();
+    if let Some(frames) = json.get("frames").and_then(|f| f.as_array()) {
+        for frame in frames {
+            let Some(metrics) = frame.get("metrics") else {
+                continue;
+            };
+            if run_vmaf_neg {
+                if let Some(v) = metrics.get("vmaf").and_then(|x| x.as_f64()) {
+                    parsed.vmaf.push(v);
+                }
+            }
+            if run_cambi {
+                if let Some(v) = metrics.get("cambi").and_then(|x| x.as_f64()) {
+                    parsed.cambi.push(v);
+                }
+            }
+            if run_ssim {
+                if let Some(v) = metrics.get("float_ssim").and_then(|x| x.as_f64()) {
+                    parsed.ssim.push(v);
+                }
+            }
+        }
+    }
+
+    Ok(parsed)
+}
+
+async fn run_ffmpeg_ssim_on_y4m(
+    ref_y4m: &Path,
+    dist_y4m: &Path,
+    stats_file: &Path,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<Vec<f64>> {
+    let stats_escaped = stats_file
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace(':', "\\:");
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-v", "error", "-nostdin"])
+        .arg("-i")
+        .arg(dist_y4m)
+        .arg("-i")
+        .arg(ref_y4m)
+        .args([
+            "-lavfi",
+            &format!("[0:v][1:v]ssim=stats_file={stats_escaped}"),
+            "-f",
+            "null",
+            "-",
+        ]);
+
+    let (code, _stdout, stderr) = run_cancellable_command(cmd, "ffmpeg ssim", cancel_rx).await?;
+    if code != 0 {
+        return Err(anyhow!(
+            "ffmpeg ssim failed (exit {}): {}",
+            code,
+            stderr.trim()
+        ));
+    }
+
+    let text = tokio::fs::read_to_string(stats_file)
+        .await
+        .with_context(|| format!("failed to read ssim stats {}", stats_file.display()))?;
+    Ok(parse_ffmpeg_ssim_stats(&text))
+}
+
+fn parse_ffmpeg_ssim_stats(text: &str) -> Vec<f64> {
+    let mut scores = Vec::new();
+    for line in text.lines() {
+        for token in line.split_whitespace() {
+            if let Some(val_str) = token.strip_prefix("All:") {
+                if let Ok(v) = val_str.parse::<f64>() {
+                    if v.is_finite() {
+                        scores.push(v);
+                    }
+                }
+            }
+        }
+    }
+    scores
+}
+
+fn score_y4m_pair_ssimulacra2(
+    ref_y4m: &Path,
+    dist_y4m: &Path,
+    yuv_cfg: YuvConfig,
+    stride: usize,
+    cancel_flag: &AtomicBool,
+) -> Result<Vec<f64>> {
+    let ref_file = File::open(ref_y4m)
+        .with_context(|| format!("failed to open reference y4m {}", ref_y4m.display()))?;
+    let dist_file = File::open(dist_y4m)
+        .with_context(|| format!("failed to open distorted y4m {}", dist_y4m.display()))?;
+
+    let mut ref_dec = y4m::Decoder::new(StdBufReader::new(ref_file))
+        .map_err(|e| anyhow!("failed to parse reference y4m header: {e}"))?;
+    let mut dist_dec = y4m::Decoder::new(StdBufReader::new(dist_file))
+        .map_err(|e| anyhow!("failed to parse distorted y4m header: {e}"))?;
+
+    let width = ref_dec.get_width();
+    let height = ref_dec.get_height();
+    if width != dist_dec.get_width() || height != dist_dec.get_height() {
+        return Err(anyhow!(
+            "Y4M dimensions mismatch ({}x{} vs {}x{})",
+            width,
+            height,
+            dist_dec.get_width(),
+            dist_dec.get_height()
+        ));
+    }
+    if width < 8 || height < 8 || width % 2 != 0 || height % 2 != 0 {
+        return Err(anyhow!(
+            "Y4M dimensions {width}x{height} must be even and at least 8x8 for SSIMULACRA2"
+        ));
+    }
+
+    let bytes_per_sample = ref_dec.get_bytes_per_sample();
+    if bytes_per_sample != dist_dec.get_bytes_per_sample() {
+        return Err(anyhow!("Y4M bit depth mismatch between reference and distorted"));
+    }
+
+    let chroma_w = width / 2;
+    let chroma_h = height / 2;
+    let step = stride.max(1);
+    let mut scores = Vec::new();
+    let mut frame_idx: usize = 0;
+
+    loop {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(anyhow!("Job cancelled by user"));
+        }
+
+        let ref_frame = match ref_dec.read_frame() {
+            Ok(f) => f,
+            Err(y4m::Error::EOF) => break,
+            Err(e) => return Err(anyhow!("reference y4m decode error: {e}")),
+        };
+        let dist_frame = match dist_dec.read_frame() {
+            Ok(f) => f,
+            Err(y4m::Error::EOF) => break,
+            Err(e) => return Err(anyhow!("distorted y4m decode error: {e}")),
+        };
+
+        let should_score = frame_idx % step == 0;
+        frame_idx += 1;
+        if !should_score {
+            continue;
+        }
+
+        let score = if bytes_per_sample == 1 {
+            let src = y4m_frame_to_yuv_u8(&ref_frame, width, height, chroma_w, chroma_h, yuv_cfg)?;
+            let dst = y4m_frame_to_yuv_u8(&dist_frame, width, height, chroma_w, chroma_h, yuv_cfg)?;
+            compute_frame_ssimulacra2(src, dst)
+                .map_err(|e| anyhow!("ssimulacra2 failed on frame {frame_idx}: {e}"))?
+        } else {
+            let src = y4m_frame_to_yuv_u16(&ref_frame, width, height, chroma_w, chroma_h, yuv_cfg)?;
+            let dst = y4m_frame_to_yuv_u16(&dist_frame, width, height, chroma_w, chroma_h, yuv_cfg)?;
+            compute_frame_ssimulacra2(src, dst)
+                .map_err(|e| anyhow!("ssimulacra2 (10-bit) failed on frame {frame_idx}: {e}"))?
+        };
+
+        if score.is_finite() {
+            scores.push(score);
+        }
+    }
+
+    Ok(scores)
+}
+
+fn y4m_frame_to_yuv_u8(
+    frame: &y4m::Frame<'_>,
+    w: usize,
+    h: usize,
+    cw: usize,
+    ch: usize,
+    cfg: YuvConfig,
+) -> Result<Yuv<u8>> {
+    let mut y = Plane::<u8>::new(w, h, 0, 0, 0, 0);
+    let mut u = Plane::<u8>::new(cw, ch, 1, 1, 0, 0);
+    let mut v = Plane::<u8>::new(cw, ch, 1, 1, 0, 0);
+    y.copy_from_raw_u8(frame.get_y_plane(), w, 1);
+    u.copy_from_raw_u8(frame.get_u_plane(), cw, 1);
+    v.copy_from_raw_u8(frame.get_v_plane(), cw, 1);
+    Yuv::new(Frame { planes: [y, u, v] }, cfg).map_err(|e| anyhow!("Yuv<u8> construction failed: {e}"))
+}
+
+fn y4m_frame_to_yuv_u16(
+    frame: &y4m::Frame<'_>,
+    w: usize,
+    h: usize,
+    cw: usize,
+    ch: usize,
+    cfg: YuvConfig,
+) -> Result<Yuv<u16>> {
+    let mut y = Plane::<u16>::new(w, h, 0, 0, 0, 0);
+    let mut u = Plane::<u16>::new(cw, ch, 1, 1, 0, 0);
+    let mut v = Plane::<u16>::new(cw, ch, 1, 1, 0, 0);
+    y.copy_from_raw_u8(frame.get_y_plane(), w * 2, 2);
+    u.copy_from_raw_u8(frame.get_u_plane(), cw * 2, 2);
+    v.copy_from_raw_u8(frame.get_v_plane(), cw * 2, 2);
+    Yuv::new(Frame { planes: [y, u, v] }, cfg).map_err(|e| anyhow!("Yuv<u16> construction failed: {e}"))
+}
+
+/// Measure perceptual video quality metrics (VMAF NEG, CAMBI, SSIM, and pure-Rust SSIMULACRA2)
+/// comparing `distorted` against `reference`.
+pub async fn measure_video_quality(
+    reference: &Path,
+    distorted: &Path,
+    ref_probe: &MediaProbeSummary,
+    opts: &QualityMeasureOptions,
+    progress_tx: mpsc::UnboundedSender<RunProgress>,
+    log_tx: mpsc::UnboundedSender<String>,
+    mut cancel_rx: watch::Receiver<bool>,
+) -> Result<QualityMetricsSummary> {
+    if !opts.vmaf_neg && !opts.cambi && !opts.ssim && !opts.ssimulacra2 {
+        return Err(anyhow!(
+            "At least one quality metric (VMAF NEG, CAMBI, SSIM, or SSIMULACRA2) must be enabled"
+        ));
+    }
+    if !reference.exists() {
+        return Err(anyhow!("Reference video not found: {}", reference.display()));
+    }
+    if !distorted.exists() {
+        return Err(anyhow!("Distorted video not found: {}", distorted.display()));
+    }
+
+    let started = Instant::now();
+    let vmaf_bin = resolve_vmaf_binary();
+    if (opts.vmaf_neg || opts.cambi) && vmaf_bin.is_none() {
+        return Err(anyhow!(
+            "Standalone `vmaf` binary not found in PATH or ~/.local/bin (required for VMAF NEG / CAMBI)"
+        ));
+    }
+
+    let raw_w = ref_probe.video_width.unwrap_or(1920).max(16);
+    let raw_h = ref_probe.video_height.unwrap_or(1080).max(16);
+    // Guarantee even dimensions for 4:2:0 Y4M & SSIMULACRA2.
+    let target_w = (raw_w / 2) * 2;
+    let target_h = (raw_h / 2) * 2;
+
+    let is_10bit = ref_probe.video_bit_depth.unwrap_or(8) > 8;
+    let (pix_fmt, bit_depth): (&str, u8) = if is_10bit {
+        ("yuv420p10le", 10)
+    } else {
+        ("yuv420p", 8)
+    };
+    let yuv_cfg = infer_yuv_config(ref_probe, bit_depth);
+    let fps = parse_fps_from_probe(ref_probe);
+    let windows = plan_windows(opts, ref_probe.duration_secs, fps);
+    let model_version = select_vmaf_model(&opts.vmaf_model, target_h);
+
+    let use_vmaf_cli = vmaf_bin.is_some() && (opts.vmaf_neg || opts.cambi || opts.ssim);
+    let use_ffmpeg_ssim_fallback = opts.ssim && !use_vmaf_cli;
+
+    let mut enabled_labels = Vec::new();
+    if opts.vmaf_neg {
+        enabled_labels.push(format!("VMAF NEG ({model_version})"));
+    }
+    if opts.cambi {
+        enabled_labels.push("CAMBI".to_string());
+    }
+    if opts.ssim {
+        enabled_labels.push("SSIM".to_string());
+    }
+    if opts.ssimulacra2 {
+        enabled_labels.push("SSIMULACRA2 (Rust)".to_string());
+    }
+
+    let _ = log_tx.send(format!(
+        "[helm] Measuring perceptual quality: {} | {}x{} {} | mode={} ({} window{})",
+        enabled_labels.join(", "),
+        target_w,
+        target_h,
+        pix_fmt,
+        opts.sampling_mode.as_str(),
+        windows.len(),
+        if windows.len() == 1 { "" } else { "s" }
+    ));
+
+    let tmp_dir = tempfile::tempdir().context("failed to create temporary quality scratch dir")?;
+    let mut all_vmaf: Vec<f64> = Vec::new();
+    let mut all_cambi: Vec<f64> = Vec::new();
+    let mut all_ssim: Vec<f64> = Vec::new();
+    let mut all_ssimulacra2: Vec<f64> = Vec::new();
+
+    let total_windows = windows.len().max(1);
+    for (idx, window) in windows.iter().enumerate() {
+        if *cancel_rx.borrow() {
+            return Err(anyhow!("Job cancelled by user"));
+        }
+
+        let base_pct = (idx as f64 / total_windows as f64) * 100.0;
+        let span_pct = 100.0 / (total_windows as f64);
+
+        let _ = progress_tx.send(RunProgress {
+            progress_pct: base_pct,
+            fps: 0.0,
+            speed: 0.0,
+            eta_secs: None,
+            step: format!("Quality: decoding window {}/{}", idx + 1, total_windows),
+        });
+
+        let ref_y4m = tmp_dir.path().join(format!("ref_{idx}.y4m"));
+        let dist_y4m = tmp_dir.path().join(format!("dist_{idx}.y4m"));
+
+        extract_y4m_clip(reference, &ref_y4m, target_w, target_h, pix_fmt, window, &mut cancel_rx)
+            .await?;
+        extract_y4m_clip(distorted, &dist_y4m, target_w, target_h, pix_fmt, window, &mut cancel_rx)
+            .await?;
+
+        if use_vmaf_cli {
+            let _ = progress_tx.send(RunProgress {
+                progress_pct: base_pct + span_pct * 0.35,
+                fps: 0.0,
+                speed: 0.0,
+                eta_secs: None,
+                step: format!("Quality: scoring VMAF/CAMBI/SSIM ({}/{})", idx + 1, total_windows),
+            });
+            let out_json = tmp_dir.path().join(format!("vmaf_{idx}.json"));
+            let parsed = run_vmaf_on_y4m(
+                vmaf_bin.as_ref().unwrap(),
+                &ref_y4m,
+                &dist_y4m,
+                &out_json,
+                opts.vmaf_neg,
+                opts.cambi,
+                opts.ssim,
+                model_version,
+                opts.threads,
+                &mut cancel_rx,
+            )
+            .await?;
+            all_vmaf.extend(parsed.vmaf);
+            all_cambi.extend(parsed.cambi);
+            all_ssim.extend(parsed.ssim);
+            let _ = tokio::fs::remove_file(&out_json).await;
+        } else if use_ffmpeg_ssim_fallback {
+            let _ = progress_tx.send(RunProgress {
+                progress_pct: base_pct + span_pct * 0.35,
+                fps: 0.0,
+                speed: 0.0,
+                eta_secs: None,
+                step: format!("Quality: scoring FFmpeg SSIM ({}/{})", idx + 1, total_windows),
+            });
+            let stats_path = tmp_dir.path().join(format!("ssim_{idx}.log"));
+            let ssim_scores =
+                run_ffmpeg_ssim_on_y4m(&ref_y4m, &dist_y4m, &stats_path, &mut cancel_rx).await?;
+            all_ssim.extend(ssim_scores);
+            let _ = tokio::fs::remove_file(&stats_path).await;
+        }
+
+        if opts.ssimulacra2 {
+            let _ = progress_tx.send(RunProgress {
+                progress_pct: base_pct + span_pct * 0.70,
+                fps: 0.0,
+                speed: 0.0,
+                eta_secs: None,
+                step: format!("Quality: scoring SSIMULACRA2 ({}/{})", idx + 1, total_windows),
+            });
+
+            let cancel_flag = Arc::new(AtomicBool::new(*cancel_rx.borrow()));
+            let flag_clone = cancel_flag.clone();
+            let mut cancel_watch = cancel_rx.clone();
+            let watcher = tokio::spawn(async move {
+                while cancel_watch.changed().await.is_ok() {
+                    if *cancel_watch.borrow() {
+                        flag_clone.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+            });
+
+            let ref_clone = ref_y4m.clone();
+            let dist_clone = dist_y4m.clone();
+            let stride = if opts.sampling_mode == SamplingMode::Subsample {
+                1usize
+            } else {
+                opts.ssimulacra2_stride.max(1) as usize
+            };
+            let flag_for_blocking = cancel_flag.clone();
+            let ssim2_res = tokio::task::spawn_blocking(move || {
+                score_y4m_pair_ssimulacra2(&ref_clone, &dist_clone, yuv_cfg, stride, &flag_for_blocking)
+            })
+            .await
+            .context("ssimulacra2 worker panicked")?;
+            watcher.abort();
+            all_ssimulacra2.extend(ssim2_res?);
+        }
+
+        // Clean up window Y4M files immediately to keep scratch disk footprint low.
+        let _ = tokio::fs::remove_file(&ref_y4m).await;
+        let _ = tokio::fs::remove_file(&dist_y4m).await;
+    }
+
+    let elapsed = started.elapsed();
+    let elapsed_secs = elapsed.as_secs_f64();
+    let duration_ms = elapsed.as_millis() as u64;
+    let vmaf_neg = if opts.vmaf_neg {
+        compute_stats(&all_vmaf)
+    } else {
+        None
+    };
+    let cambi = if opts.cambi {
+        compute_stats(&all_cambi)
+    } else {
+        None
+    };
+    let ssim = if opts.ssim {
+        compute_stats(&all_ssim)
+    } else {
+        None
+    };
+    let ssimulacra2 = if opts.ssimulacra2 {
+        compute_stats(&all_ssimulacra2)
+    } else {
+        None
+    };
+
+    let frames_evaluated = [
+        vmaf_neg.as_ref().map(|s| s.frames).unwrap_or(0),
+        cambi.as_ref().map(|s| s.frames).unwrap_or(0),
+        ssim.as_ref().map(|s| s.frames).unwrap_or(0),
+        ssimulacra2.as_ref().map(|s| s.frames).unwrap_or(0),
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(0);
+
+    if frames_evaluated == 0 {
+        return Err(anyhow!(
+            "Quality measurement produced zero scored frames (check video streams)"
+        ));
+    }
+
+    let summary = QualityMetricsSummary {
+        vmaf_neg,
+        cambi,
+        ssim,
+        ssimulacra2,
+        sampling_mode: opts.sampling_mode.as_str().to_string(),
+        frames_evaluated,
+        duration_ms,
+        vmaf_model: if opts.vmaf_neg {
+            Some(model_version.to_string())
+        } else {
+            None
+        },
+    };
+
+    let mut report_parts = Vec::new();
+    if let Some(v) = &summary.vmaf_neg {
+        report_parts.push(format!("VMAF NEG {:.2} (p5 {:.2}, min {:.2})", v.mean, v.p5, v.min));
+    }
+    if let Some(s2) = &summary.ssimulacra2 {
+        report_parts.push(format!(
+            "SSIMULACRA2 {:.2} (p5 {:.2}, min {:.2})",
+            s2.mean, s2.p5, s2.min
+        ));
+    }
+    if let Some(c) = &summary.cambi {
+        report_parts.push(format!("CAMBI {:.2} (p95 {:.2}, max {:.2})", c.mean, c.p95, c.max));
+    }
+    if let Some(s) = &summary.ssim {
+        report_parts.push(format!("SSIM {:.4} (min {:.4})", s.mean, s.min));
+    }
+
+    let _ = log_tx.send(format!(
+        "[helm] Quality results ({:.1}s, {} frames): {}",
+        elapsed_secs,
+        frames_evaluated,
+        report_parts.join(" | ")
+    ));
+    let _ = progress_tx.send(RunProgress {
+        progress_pct: 100.0,
+        fps: 0.0,
+        speed: 0.0,
+        eta_secs: Some(0.0),
+        step: "Quality measurement complete".to_string(),
+    });
+
+    Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::probe::probe_file;
+
+    #[test]
+    fn compute_stats_calculates_percentiles_and_extrema() {
+        let scores: Vec<f64> = (1..=100).map(|v| v as f64).collect();
+        let st = compute_stats(&scores).expect("stats");
+        assert_eq!(st.frames, 100);
+        assert!((st.min - 1.0).abs() < 1e-6);
+        assert!((st.max - 100.0).abs() < 1e-6);
+        assert!((st.mean - 50.5).abs() < 1e-6);
+        assert!((st.p5 - 5.95).abs() < 1e-6);
+        assert!((st.p95 - 95.05).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parses_ffmpeg_ssim_stats_lines() {
+        let sample = "n:1 Y:0.990 U:0.995 V:0.996 All:0.992100 (21.02)\nn:2 Y:0.985 U:0.991 V:0.992 All:0.987500 (19.03)\n";
+        let scores = parse_ffmpeg_ssim_stats(sample);
+        assert_eq!(scores.len(), 2);
+        assert!((scores[0] - 0.9921).abs() < 1e-6);
+        assert!((scores[1] - 0.9875).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn measure_video_quality_synthetic_clip_computes_all_four_metrics() {
+        if Command::new("ffmpeg").arg("-version").output().await.is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ref_path = dir.path().join("ref.mkv");
+        let dist_path = dir.path().join("dist.mkv");
+
+        // Generate a crisp 1-second 320x180 24fps synthetic reference clip.
+        let status_ref = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=24:duration=1",
+                "-c:v",
+                "libx264",
+                "-crf",
+                "10",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&ref_path)
+            .status()
+            .await
+            .unwrap();
+        assert!(status_ref.success());
+
+        // Encode a slightly compressed distorted version.
+        let status_dist = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&ref_path)
+            .args(["-c:v", "libx264", "-crf", "24", "-pix_fmt", "yuv420p"])
+            .arg(&dist_path)
+            .status()
+            .await
+            .unwrap();
+        assert!(status_dist.success());
+
+        let probe = probe_file(&ref_path).await.unwrap();
+        let has_vmaf = resolve_vmaf_binary().is_some();
+        let opts = QualityMeasureOptions {
+            vmaf_neg: has_vmaf,
+            cambi: has_vmaf,
+            ssim: true,
+            ssimulacra2: true,
+            sampling_mode: SamplingMode::Full,
+            ssimulacra2_stride: 4,
+            ..Default::default()
+        };
+
+        let (ptx, _prx) = mpsc::unbounded_channel();
+        let (ltx, _lrx) = mpsc::unbounded_channel();
+        let (_ctx, crx) = watch::channel(false);
+
+        let summary = measure_video_quality(&ref_path, &dist_path, &probe, &opts, ptx, ltx, crx)
+            .await
+            .expect("quality measurement should succeed");
+
+        let ssim = summary.ssim.expect("ssim should be computed");
+        assert!(ssim.mean > 0.85 && ssim.mean <= 1.0, "unexpected ssim: {}", ssim.mean);
+        assert!(ssim.frames >= 20);
+
+        let ssim2 = summary.ssimulacra2.expect("ssimulacra2 should be computed");
+        assert!(
+            ssim2.mean > 30.0 && ssim2.mean <= 100.0,
+            "unexpected ssimulacra2: {}",
+            ssim2.mean
+        );
+        assert!(ssim2.frames >= 5);
+
+        if has_vmaf {
+            let vmaf = summary.vmaf_neg.expect("vmaf_neg should be computed");
+            assert!(vmaf.mean > 50.0 && vmaf.mean <= 100.0, "unexpected vmaf: {}", vmaf.mean);
+            let cambi = summary.cambi.expect("cambi should be computed");
+            assert!(cambi.mean >= 0.0 && cambi.mean <= 24.0, "unexpected cambi: {}", cambi.mean);
+            assert_eq!(summary.vmaf_model.as_deref(), Some("vmaf_v0.6.1neg"));
+        }
+    }
+}

@@ -2102,6 +2102,7 @@ mod tests {
                     want_stage: true,
                     last_command: Some("ffmpeg ...".into()),
                     post_webhooks: vec![],
+                    quality_metrics: None,
                 },
             )
             .await;
@@ -2308,6 +2309,7 @@ mod tests {
                     want_stage: false,
                     last_command: None,
                     post_webhooks: vec![],
+                    quality_metrics: None,
                 },
             )
             .await;

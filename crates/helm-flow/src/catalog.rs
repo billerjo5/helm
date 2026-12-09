@@ -296,6 +296,59 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
             ],
             outputs: vec![port("pass", "Within Range", "emerald"), port("fail", "Out of Range", "rose")],
         },
+        BlockDefinition {
+            block_type: "check_quality_metric".into(),
+            name: "Check Quality Metric".into(),
+            category: "condition".into(),
+            description: "Branch based on a measured perceptual quality metric (VMAF NEG, SSIMULACRA2, SSIM, or CAMBI) from an upstream Measure Video Quality block.".into(),
+            has_input: true,
+            inputs: vec![
+                select_field(
+                    "metric",
+                    "Metric",
+                    "vmaf_neg",
+                    vec![
+                        opt("vmaf_neg", "VMAF NEG (0–100, higher better)"),
+                        opt("ssimulacra2", "SSIMULACRA2 (0–100, higher better)"),
+                        opt("ssim", "SSIM (0–1, higher better)"),
+                        opt("cambi", "CAMBI Banding (0–24, lower better)"),
+                    ],
+                    None,
+                ),
+                select_field(
+                    "stat",
+                    "Statistic",
+                    "mean",
+                    vec![
+                        opt("mean", "Mean (Average)"),
+                        opt("p5", "5th Percentile (Low tail)"),
+                        opt("min", "Minimum (Worst frame)"),
+                        opt("p95", "95th Percentile (High tail / CAMBI)"),
+                        opt("max", "Maximum (Peak / CAMBI)"),
+                    ],
+                    Some("Use mean/p5/min with >= for VMAF/SSIM/SSIMULACRA2; use mean/p95/max with <= for CAMBI."),
+                ),
+                select_field(
+                    "operator",
+                    "Operator",
+                    "gte",
+                    vec![
+                        opt("gte", ">= (At least)"),
+                        opt("gt", "> (Greater than)"),
+                        opt("lte", "<= (At most)"),
+                        opt("lt", "< (Less than)"),
+                    ],
+                    None,
+                ),
+                number_field(
+                    "threshold",
+                    "Threshold",
+                    93.0,
+                    Some("Typical targets: VMAF NEG >= 93, SSIMULACRA2 >= 75, SSIM >= 0.98, CAMBI <= 5."),
+                ),
+            ],
+            outputs: vec![port("pass", "Pass", "emerald"), port("fail", "Fail", "rose")],
+        },
         // ── Composable FFmpeg Pipeline ──────────────────────────────────────
         BlockDefinition {
             block_type: "ffmpeg_begin".into(),
@@ -519,6 +572,89 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
                 port("corrupted", "Corrupted", "rose"),
             ],
         },
+        BlockDefinition {
+            block_type: "measure_quality".into(),
+            name: "Measure Video Quality".into(),
+            category: "media".into(),
+            description: "Compute perceptual quality metrics (VMAF NEG, SSIMULACRA2, CAMBI, SSIM) comparing the current working file against the original source.".into(),
+            has_input: true,
+            inputs: vec![
+                switch_field(
+                    "vmafNeg",
+                    "VMAF NEG (0–100, higher better)",
+                    true,
+                    Some("Uses standalone vmaf CLI with vmaf_v0.6.1neg / vmaf_4k_v0.6.1neg."),
+                ),
+                switch_field(
+                    "cambi",
+                    "CAMBI Banding (0–24, lower better)",
+                    true,
+                    Some("Netflix banding artifact detector via vmaf CLI."),
+                ),
+                switch_field(
+                    "ssim",
+                    "SSIM (0–1, higher better)",
+                    true,
+                    Some("Structural Similarity via vmaf float_ssim (or FFmpeg fallback)."),
+                ),
+                switch_field(
+                    "ssimulacra2",
+                    "SSIMULACRA2 (Built-in Rust, 0–100)",
+                    false,
+                    Some("Pure-Rust perceptual metric (XYB color space); stride-sampled for speed."),
+                ),
+                select_field(
+                    "samplingMode",
+                    "Sampling Mode",
+                    "segments",
+                    vec![
+                        opt("segments", "Representative Segments (Fastest)"),
+                        opt("subsample", "Every Nth Frame"),
+                        opt("full", "Full Video (Slowest)"),
+                    ],
+                    Some("Segments scores K evenly spaced clips across 10%–90% of duration."),
+                ),
+                number_field(
+                    "sampleSegments",
+                    "Segments Count (Segments mode)",
+                    5.0,
+                    Some("Number of evenly spaced clips (1–20)."),
+                ),
+                number_field(
+                    "segmentSecs",
+                    "Seconds per Segment",
+                    5.0,
+                    Some("Clip duration in seconds (1–60)."),
+                ),
+                number_field(
+                    "subsampleN",
+                    "Frame Step N (Subsample mode)",
+                    10.0,
+                    Some("Score every Nth frame (e.g. 10 = 10% of frames)."),
+                ),
+                number_field(
+                    "ssimulacra2Stride",
+                    "SSIMULACRA2 Frame Stride",
+                    5.0,
+                    Some("Within segments/full, score every Kth frame with SSIMULACRA2 (1 = all frames)."),
+                ),
+                select_field(
+                    "vmafModel",
+                    "VMAF NEG Model",
+                    "auto",
+                    vec![
+                        opt("auto", "Auto (4K if >= 2160p, else 1080p)"),
+                        opt("1080p", "1080p (vmaf_v0.6.1neg)"),
+                        opt("4k", "4K (vmaf_4k_v0.6.1neg)"),
+                    ],
+                    None,
+                ),
+            ],
+            outputs: vec![
+                port("done", "Measured", "emerald"),
+                port("error", "Error", "rose"),
+            ],
+        },
         // ── Outputs & Notifications ─────────────────────────────────────────
         BlockDefinition {
             block_type: "replace_original".into(),
@@ -705,6 +841,36 @@ pub fn validate_flow_graph(graph: &FlowGraph) -> Result<(), String> {
                     "Node '{}' requires an integrationName (or integration ID)",
                     node.label
                 ));
+            }
+        }
+        if node.block_type == "measure_quality" {
+            let vmaf_neg = node.config.get("vmafNeg").and_then(|v| v.as_bool()).unwrap_or(true);
+            let cambi = node.config.get("cambi").and_then(|v| v.as_bool()).unwrap_or(true);
+            let ssim = node.config.get("ssim").and_then(|v| v.as_bool()).unwrap_or(true);
+            let ssim2 = node
+                .config
+                .get("ssimulacra2")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if !vmaf_neg && !cambi && !ssim && !ssim2 {
+                return Err(format!(
+                    "Node '{}' must enable at least one quality metric (VMAF NEG, CAMBI, SSIM, or SSIMULACRA2)",
+                    node.label
+                ));
+            }
+        }
+        if node.block_type == "check_quality_metric" {
+            if let Some(raw) = node.config.get("threshold") {
+                let valid = raw
+                    .as_f64()
+                    .or_else(|| raw.as_str().and_then(|s| s.parse::<f64>().ok()))
+                    .is_some_and(|v| v.is_finite());
+                if !valid {
+                    return Err(format!(
+                        "Node '{}' requires a finite numeric threshold",
+                        node.label
+                    ));
+                }
             }
         }
     }
@@ -953,6 +1119,16 @@ pub fn flow_node_has_required_tools(graph: &FlowGraph, caps: &NodeCapabilities) 
             }
             "mkvtoolnix_remux" => {
                 if caps.mkvmerge_version.is_none() || caps.ffprobe_version.is_none() {
+                    return false;
+                }
+            }
+            "measure_quality" => {
+                if caps.ffmpeg_version.is_none() || caps.ffprobe_version.is_none() {
+                    return false;
+                }
+                let vmaf_neg = node.config.get("vmafNeg").and_then(|v| v.as_bool()).unwrap_or(true);
+                let cambi = node.config.get("cambi").and_then(|v| v.as_bool()).unwrap_or(true);
+                if (vmaf_neg || cambi) && caps.vmaf_version.is_none() {
                     return false;
                 }
             }

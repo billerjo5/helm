@@ -62,6 +62,26 @@ export interface CreateLibraryRequest {
   flowId?: string | null;
 }
 
+export interface QualityMetricStats {
+  mean: number;
+  min: number;
+  p5: number;
+  p95: number;
+  max: number;
+  frames: number;
+}
+
+export interface QualityMetricsSummary {
+  vmafNeg?: QualityMetricStats | null;
+  cambi?: QualityMetricStats | null;
+  ssim?: QualityMetricStats | null;
+  ssimulacra2?: QualityMetricStats | null;
+  samplingMode: string;
+  framesEvaluated: number;
+  durationMs: number;
+  vmafModel?: string | null;
+}
+
 export interface MediaFile {
   id: string;
   libraryId: string;
@@ -87,6 +107,7 @@ export interface MediaFile {
   probeJson: Record<string, unknown> | null;
   stagedCachePath: string | null;
   stagedSizeBytes: number | null;
+  stagedQualityMetrics?: QualityMetricsSummary | null;
   outputPath?: string | null;
   lastError: string | null;
   createdAt: string;
@@ -116,6 +137,7 @@ export interface Job {
   finishedAt: string | null;
   reportPath: string | null;
   errorSummary: string | null;
+  qualityMetrics?: QualityMetricsSummary | null;
 }
 
 export interface NodeCapabilities {
@@ -124,6 +146,7 @@ export interface NodeCapabilities {
   handbrakeVersion: string | null;
   mkvpropeditVersion: string | null;
   mkvmergeVersion: string | null;
+  vmafVersion?: string | null;
   hwEncoders: string[];
   gpus: string[];
   cpuCores: number;
