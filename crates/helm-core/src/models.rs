@@ -815,6 +815,391 @@ pub struct ScanResult {
     pub errors: usize,
 }
 
+// ─── Phase 4: External Plugins ───────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PluginRuntime {
+    Python3,
+    Bash,
+    Node,
+    Executable,
+}
+
+impl PluginRuntime {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Python3 => "python3",
+            Self::Bash => "bash",
+            Self::Node => "node",
+            Self::Executable => "executable",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "python" | "python3" => Self::Python3,
+            "sh" | "bash" => Self::Bash,
+            "node" | "nodejs" | "javascript" => Self::Node,
+            "executable" | "binary" => Self::Executable,
+            _ => Self::Python3,
+        }
+    }
+
+    pub fn script_extension(&self) -> &'static str {
+        match self {
+            Self::Python3 => "py",
+            Self::Bash => "sh",
+            Self::Node => "mjs",
+            Self::Executable => "bin",
+        }
+    }
+}
+
+pub fn validate_plugin_slug(slug: &str) -> Result<(), String> {
+    let s = slug.trim();
+    if s.is_empty() || s.len() > 48 {
+        return Err("Plugin slug must be 1..=48 characters".into());
+    }
+    let bytes = s.as_bytes();
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        return Err("Plugin slug must start with a lowercase letter or digit".into());
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
+    {
+        return Err(
+            "Plugin slug may only contain lowercase letters, digits, hyphens, and underscores"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginRecord {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub runtime: PluginRuntime,
+    pub script_content: String,
+    pub entrypoint: Option<String>,
+    pub timeout_secs: u64,
+    pub enabled: bool,
+    pub last_run_at: Option<String>,
+    pub last_status: Option<String>,
+    pub last_message: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatePluginRequest {
+    pub slug: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_plugin_runtime")]
+    pub runtime: PluginRuntime,
+    #[serde(default)]
+    pub script_content: String,
+    pub entrypoint: Option<String>,
+    #[serde(default = "default_plugin_timeout")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_plugin_runtime() -> PluginRuntime {
+    PluginRuntime::Python3
+}
+
+fn default_plugin_timeout() -> u64 {
+    60
+}
+
+fn default_empty_obj() -> serde_json::Value {
+    serde_json::json!({})
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdatePluginRequest {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub runtime: Option<PluginRuntime>,
+    pub script_content: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub entrypoint: Option<Option<String>>,
+    pub timeout_secs: Option<u64>,
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginTestRequest {
+    pub file_id: Option<String>,
+    #[serde(default = "default_empty_obj")]
+    pub config: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginTestResult {
+    pub ok: bool,
+    pub branch: String,
+    pub message: String,
+    pub new_working_path: Option<String>,
+    pub variables: serde_json::Map<String, serde_json::Value>,
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: Option<i32>,
+    pub duration_ms: u64,
+}
+
+// ─── Phase 4: Integrations ───────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IntegrationKind {
+    Sonarr,
+    Radarr,
+    Plex,
+    Jellyfin,
+    Discord,
+    Slack,
+    Webhook,
+}
+
+impl IntegrationKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Sonarr => "sonarr",
+            Self::Radarr => "radarr",
+            Self::Plex => "plex",
+            Self::Jellyfin => "jellyfin",
+            Self::Discord => "discord",
+            Self::Slack => "slack",
+            Self::Webhook => "webhook",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "sonarr" => Self::Sonarr,
+            "radarr" => Self::Radarr,
+            "plex" => Self::Plex,
+            "jellyfin" => Self::Jellyfin,
+            "discord" => Self::Discord,
+            "slack" => Self::Slack,
+            _ => Self::Webhook,
+        }
+    }
+}
+
+pub fn mask_secret_hint(secret: &str) -> Option<String> {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 4 {
+        Some("••••".to_string())
+    } else {
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        Some(format!("••••{tail}"))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntegrationRecord {
+    pub id: String,
+    pub name: String,
+    pub kind: IntegrationKind,
+    pub enabled: bool,
+    pub url: String,
+    pub has_api_key: bool,
+    pub api_key_hint: Option<String>,
+    pub events: Vec<String>,
+    pub config: serde_json::Value,
+    pub last_triggered_at: Option<String>,
+    pub last_status: Option<String>,
+    pub last_message: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct IntegrationWithSecret {
+    pub record: IntegrationRecord,
+    pub api_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateIntegrationRequest {
+    pub name: String,
+    pub kind: IntegrationKind,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub url: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub events: Vec<String>,
+    #[serde(default = "default_empty_obj")]
+    pub config: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateIntegrationRequest {
+    pub name: Option<String>,
+    pub kind: Option<IntegrationKind>,
+    pub enabled: Option<bool>,
+    pub url: Option<String>,
+    pub api_key: Option<String>,
+    pub clear_api_key: Option<bool>,
+    pub events: Option<Vec<String>>,
+    pub config: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntegrationTestResult {
+    pub ok: bool,
+    pub status_code: Option<u16>,
+    pub message: String,
+    pub duration_ms: u64,
+}
+
+// ─── Phase 4: Local Auth, API Keys & Backups ─────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UserRole {
+    Admin,
+    Operator,
+    Viewer,
+}
+
+impl UserRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Admin => "admin",
+            Self::Operator => "operator",
+            Self::Viewer => "viewer",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "admin" => Self::Admin,
+            "operator" => Self::Operator,
+            _ => Self::Viewer,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserRecord {
+    pub id: String,
+    pub username: String,
+    pub role: UserRole,
+    pub created_at: String,
+    pub updated_at: String,
+    pub last_login_at: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UserWithPassword {
+    pub user: UserRecord,
+    pub password_hash: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ApiKeyScope {
+    Read,
+    Write,
+    Admin,
+}
+
+impl ApiKeyScope {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Admin => "admin",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "admin" => Self::Admin,
+            "write" => Self::Write,
+            _ => Self::Read,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiKeyRecord {
+    pub id: String,
+    pub name: String,
+    pub key_prefix: String,
+    pub scope: ApiKeyScope,
+    pub created_by: Option<String>,
+    pub expires_at: Option<String>,
+    pub last_used_at: Option<String>,
+    pub revoked: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateApiKeyRequest {
+    pub name: String,
+    #[serde(default = "default_api_key_scope")]
+    pub scope: ApiKeyScope,
+    pub expires_in_days: Option<i64>,
+}
+
+fn default_api_key_scope() -> ApiKeyScope {
+    ApiKeyScope::Read
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateApiKeyResponse {
+    pub api_key: String,
+    pub record: ApiKeyRecord,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthStatusResponse {
+    pub auth_enabled: bool,
+    pub has_users: bool,
+    pub authenticated: bool,
+    pub user: Option<UserRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupRecord {
+    pub name: String,
+    pub size_bytes: u64,
+    pub created_at: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

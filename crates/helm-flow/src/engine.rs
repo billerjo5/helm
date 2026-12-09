@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::{anyhow, Result};
 use helm_core::{
     FlowGraph, FlowNode, FlowSimulationResult, HealthCheckMode, HwAccelPreference, Library,
-    MediaEngine, MediaFile, NodeCapabilities, SimulatedStep, TranscodeProfile,
+    MediaEngine, MediaFile, NodeCapabilities, PluginRecord, SimulatedStep, TranscodeProfile,
 };
 use helm_media::{
     build_transcode_command, probe_file, run_health_check, run_transcode, verify_output_file,
@@ -18,6 +18,7 @@ use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
 use crate::catalog::{parse_hw_pref, validate_flow_graph};
+use crate::plugins::{run_external_plugin, PluginExecutionInput, PluginFileContext};
 
 const MAX_FLOW_STEPS: usize = 200;
 
@@ -335,6 +336,18 @@ pub struct PendingWebhook {
     pub event_name: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct PendingIntegration {
+    pub target: String,
+    pub event_name: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FlowRuntimeContext {
+    pub plugins_dir: Option<PathBuf>,
+    pub plugins: HashMap<String, PluginRecord>,
+}
+
 #[derive(Debug)]
 pub enum FlowExecutionOutcome {
     Replace {
@@ -344,6 +357,7 @@ pub enum FlowExecutionOutcome {
         probe: MediaProbeSummary,
         last_command: Option<String>,
         post_webhooks: Vec<PendingWebhook>,
+        post_integrations: Vec<PendingIntegration>,
     },
     Stage {
         cache_file: PathBuf,
@@ -352,10 +366,12 @@ pub enum FlowExecutionOutcome {
         probe: MediaProbeSummary,
         last_command: Option<String>,
         post_webhooks: Vec<PendingWebhook>,
+        post_integrations: Vec<PendingIntegration>,
     },
     Skip {
         reason: String,
         post_webhooks: Vec<PendingWebhook>,
+        post_integrations: Vec<PendingIntegration>,
     },
     Fail {
         message: String,
@@ -1039,6 +1055,26 @@ pub fn simulate_flow(
                 branch_taken = Some("out".into());
                 current_id = next_node_id(&edges_by_src, nid, "out");
             }
+            "notify_integration" => {
+                let target = cfg_str(node, "integrationName", "").trim();
+                let ev = cfg_str(node, "eventName", "helm.flow.completed");
+                summary = if target.is_empty() {
+                    "Integration notify skipped (integrationName empty)".to_string()
+                } else {
+                    format!("Would trigger Integration '{target}' with event '{ev}'")
+                };
+                branch_taken = Some("out".into());
+                current_id = next_node_id(&edges_by_src, nid, "out");
+            }
+            "external_plugin" => {
+                let slug = cfg_str(node, "pluginSlug", "").trim();
+                warnings.push(format!(
+                    "External plugin '{slug}' is not executed during dry-run simulation (assuming 'pass' branch)"
+                ));
+                summary = format!("Would run external plugin '{slug}' (assuming pass in dry-run)");
+                branch_taken = Some("pass".into());
+                current_id = next_node_id(&edges_by_src, nid, "pass");
+            }
             other => {
                 summary = format!("Unknown block '{other}'");
                 current_id = None;
@@ -1079,6 +1115,36 @@ pub async fn execute_flow(
     ltx: mpsc::UnboundedSender<String>,
     cancel_rx: watch::Receiver<bool>,
 ) -> Result<FlowExecutionOutcome> {
+    execute_flow_with_context(
+        job_id,
+        graph,
+        file,
+        lib,
+        source_size_bytes,
+        caps,
+        &FlowRuntimeContext::default(),
+        ptx,
+        ltx,
+        cancel_rx,
+    )
+    .await
+}
+
+/// Execute a validated FlowGraph with optional server-local runtime context (installed external
+/// plugins).
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_flow_with_context(
+    job_id: &str,
+    graph: &FlowGraph,
+    file: &MediaFile,
+    lib: &Library,
+    source_size_bytes: i64,
+    caps: &NodeCapabilities,
+    runtime_ctx: &FlowRuntimeContext,
+    ptx: mpsc::UnboundedSender<RunProgress>,
+    ltx: mpsc::UnboundedSender<String>,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<FlowExecutionOutcome> {
     validate_flow_graph(graph).map_err(|e| anyhow!("Invalid flow graph: {e}"))?;
 
     let node_map: HashMap<&str, &FlowNode> =
@@ -1101,6 +1167,8 @@ pub async fn execute_flow(
     let mut ff = FfmpegBuilderState::default();
     let mut created_cache_files: Vec<PathBuf> = Vec::new();
     let mut post_webhooks: Vec<PendingWebhook> = Vec::new();
+    let mut post_integrations: Vec<PendingIntegration> = Vec::new();
+    let mut flow_variables: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
     let mut pending_commit: Option<&'static str> = None; // "replace" | "stage"
 
     let mut current_id = Some(entry.id.as_str());
@@ -1143,6 +1211,7 @@ pub async fn execute_flow(
                     return Ok(FlowExecutionOutcome::Skip {
                         reason,
                         post_webhooks: std::mem::take(&mut post_webhooks),
+                        post_integrations: std::mem::take(&mut post_integrations),
                     });
                 }
                 "fail_flow" => {
@@ -1386,6 +1455,140 @@ pub async fn execute_flow(
                     }
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
+                "notify_integration" => {
+                    let target = cfg_str(node, "integrationName", "").trim().to_string();
+                    let event_name = cfg_str(node, "eventName", "helm.flow.completed").to_string();
+                    if !target.is_empty() {
+                        post_integrations.push(PendingIntegration { target, event_name });
+                    }
+                    current_id = next_node_id(&edges_by_src, nid, "out");
+                }
+                "external_plugin" => {
+                    let slug = cfg_str(node, "pluginSlug", "").trim().to_string();
+                    let timeout_override = node
+                        .config
+                        .get("timeoutSecs")
+                        .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)))
+                        .filter(|&v| v > 0);
+                    let cfg_val: serde_json::Value = {
+                        let raw = cfg_str(node, "configJson", "{}").trim();
+                        if raw.is_empty() {
+                            json!({})
+                        } else {
+                            serde_json::from_str(raw)
+                                .map_err(|e| anyhow!("Invalid plugin configJson: {e}"))?
+                        }
+                    };
+                    let plugins_root = runtime_ctx.plugins_dir.as_deref().ok_or_else(|| {
+                        anyhow!(
+                            "External plugin '{slug}' cannot run without a server plugins directory"
+                        )
+                    })?;
+                    let plugin = runtime_ctx.plugins.get(&slug).ok_or_else(|| {
+                        anyhow!("External plugin '{slug}' is not installed or is disabled")
+                    })?;
+                    if !plugin.enabled {
+                        return Err(anyhow!("External plugin '{slug}' is disabled"));
+                    }
+                    let input = PluginExecutionInput {
+                        protocol_version: 1,
+                        plugin_id: plugin.id.clone(),
+                        plugin_slug: plugin.slug.clone(),
+                        config: cfg_val,
+                        file: PluginFileContext::from(file),
+                        working_path: st.path.to_string_lossy().to_string(),
+                        cache_dir: cache_dir.to_string_lossy().to_string(),
+                        variables: flow_variables.clone(),
+                    };
+                    let _ = ltx.send(format!(
+                        "[helm:plugin] Running plugin '{}' ({:?})",
+                        plugin.slug, plugin.runtime
+                    ));
+                    match run_external_plugin(plugin, plugins_root, &input, timeout_override, &cancel_rx).await {
+                        Ok(res) => {
+                            let _ = ltx.send(format!(
+                                "[helm:plugin] '{}' -> {} ({}ms): {}",
+                                plugin.slug, res.branch, res.duration_ms, res.message
+                            ));
+                            if !res.stderr.is_empty() {
+                                let _ = ltx.send(format!("[helm:plugin:stderr] {}", res.stderr));
+                            }
+                            let mut port: &'static str = if !res.ok {
+                                "fail"
+                            } else {
+                                match res.branch.as_str() {
+                                    "pass" => "pass",
+                                    "alt" => "alt",
+                                    _ => "fail",
+                                }
+                            };
+                            let mut failure_reason = res.message.clone();
+                            if res.ok && port != "fail" {
+                                if let Some(new_path) = res.new_working_path {
+                                    let pb = PathBuf::from(&new_path);
+                                    created_cache_files.push(pb.clone());
+                                    let ext = pb
+                                        .extension()
+                                        .and_then(|e| e.to_str())
+                                        .unwrap_or(&st.extension)
+                                        .to_lowercase();
+                                    let mut verify_prof = lib.transcode_profile.clone();
+                                    verify_prof.target_container = ext.clone();
+                                    verify_prof.reject_if_larger = false;
+                                    match verify_output_file(
+                                        &pb,
+                                        st.size_bytes,
+                                        st.duration_secs,
+                                        &verify_prof,
+                                    )
+                                    .await
+                                    {
+                                        Ok(verified) => {
+                                            st.apply_verified(
+                                                pb,
+                                                &ext,
+                                                verified.size_bytes,
+                                                verified.probe,
+                                            );
+                                            for (k, v) in res.variables {
+                                                flow_variables.insert(k, v);
+                                            }
+                                        }
+                                        Err(err) => {
+                                            failure_reason = format!(
+                                                "output failed media safety verification: {err}"
+                                            );
+                                            let _ = ltx.send(format!(
+                                                "[helm:plugin] '{}' {failure_reason}",
+                                                plugin.slug
+                                            ));
+                                            port = "fail";
+                                        }
+                                    }
+                                } else {
+                                    for (k, v) in res.variables {
+                                        flow_variables.insert(k, v);
+                                    }
+                                }
+                            }
+                            if port == "fail" && next_node_id(&edges_by_src, nid, "fail").is_none() {
+                                return Err(anyhow!(
+                                    "Plugin '{}' failed: {failure_reason}",
+                                    plugin.slug
+                                ));
+                            }
+                            current_id = next_node_id(&edges_by_src, nid, port);
+                        }
+                        Err(err) => {
+                            let _ = ltx.send(format!("[helm:plugin] '{}' error: {err}", plugin.slug));
+                            if let Some(fail_next) = next_node_id(&edges_by_src, nid, "fail") {
+                                current_id = Some(fail_next);
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
                 other => {
                     return Err(anyhow!("Unsupported block type '{other}'"));
                 }
@@ -1399,6 +1602,7 @@ pub async fn execute_flow(
                     return Ok(FlowExecutionOutcome::Skip {
                         reason: "Flow reached Replace Original without modifying the file".into(),
                         post_webhooks,
+                        post_integrations,
                     });
                 }
                 let probe = match st.latest_probe {
@@ -1412,6 +1616,7 @@ pub async fn execute_flow(
                     probe,
                     last_command: st.last_command.clone(),
                     post_webhooks,
+                    post_integrations,
                 })
             }
             Some("stage") => {
@@ -1419,6 +1624,7 @@ pub async fn execute_flow(
                     return Ok(FlowExecutionOutcome::Skip {
                         reason: "Flow reached Hold in Staging without modifying the file".into(),
                         post_webhooks,
+                        post_integrations,
                     });
                 }
                 let probe = match st.latest_probe {
@@ -1432,11 +1638,13 @@ pub async fn execute_flow(
                     probe,
                     last_command: st.last_command.clone(),
                     post_webhooks,
+                    post_integrations,
                 })
             }
             _ => Ok(FlowExecutionOutcome::Skip {
                 reason: "Flow finished without a Replace or Stage action".into(),
                 post_webhooks,
+                post_integrations,
             }),
         }
     }

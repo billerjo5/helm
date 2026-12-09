@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -363,8 +364,16 @@ pub async fn scan_library(
     Ok(result)
 }
 
+struct WatcherGeneration {
+    watchers: HashMap<String, RecommendedWatcher>,
+    stopped: Arc<AtomicBool>,
+}
+
 pub struct FolderWatchManager {
-    watchers: RwLock<HashMap<String, RecommendedWatcher>>,
+    state: RwLock<WatcherGeneration>,
+    /// Shared/exclusive barrier synchronizing all library scans (manual, periodic, automation,
+    /// and folder-watcher triggered) against live database restore.
+    scan_barrier: Arc<RwLock<()>>,
     db: Database,
     events: broadcast::Sender<LiveEvent>,
     on_scan_done: Arc<dyn Fn() + Send + Sync>,
@@ -377,17 +386,49 @@ impl FolderWatchManager {
         on_scan_done: Arc<dyn Fn() + Send + Sync>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            watchers: RwLock::new(HashMap::new()),
+            state: RwLock::new(WatcherGeneration {
+                watchers: HashMap::new(),
+                stopped: Arc::new(AtomicBool::new(false)),
+            }),
+            scan_barrier: Arc::new(RwLock::new(())),
             db,
             events,
             on_scan_done,
         })
     }
 
+    /// Execute a library scan under the shared scan barrier, re-reading the latest library
+    /// definition from SQLite once the barrier is acquired so scans queued behind a live restore
+    /// never write using stale pre-restore library settings.
+    pub async fn scan_library(&self, library_id: &str, fresh: bool) -> Result<ScanResult> {
+        let _scan_guard = self.scan_barrier.read().await;
+        let lib = self
+            .db
+            .get_library(library_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("Library not found"))?;
+        scan_library(&self.db, &self.events, &lib, fresh).await
+    }
+
+    /// Stop all active folder watchers and acquire the exclusive scan barrier so every in-flight
+    /// scan (including watcher-triggered probes) drains to completion and no new scan can start
+    /// until the returned guard is dropped.
+    pub async fn drain_and_lock_scans(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        {
+            let mut guard = self.state.write().await;
+            guard.stopped.store(true, Ordering::SeqCst);
+            guard.watchers.clear();
+        }
+        self.scan_barrier.write().await
+    }
+
     pub async fn sync_watchers(self: &Arc<Self>) -> Result<()> {
         let libs = self.db.list_libraries().await?;
-        let mut guard = self.watchers.write().await;
-        guard.clear();
+        let mut guard = self.state.write().await;
+        guard.stopped.store(true, Ordering::SeqCst);
+        guard.watchers.clear();
+        let gen_stopped = Arc::new(AtomicBool::new(false));
+        guard.stopped = gen_stopped.clone();
 
         for lib in libs {
             if !lib.folder_watch || lib.paused {
@@ -427,11 +468,20 @@ impl FolderWatchManager {
                 let db_c = self.db.clone();
                 let ev_c = self.events.clone();
                 let cb = self.on_scan_done.clone();
+                let barrier = self.scan_barrier.clone();
+                let stopped = gen_stopped.clone();
                 let lib_id = lib.id.clone();
                 tokio::spawn(async move {
                     while rx.recv().await.is_some() {
                         tokio::time::sleep(Duration::from_secs(3)).await;
                         while rx.try_recv().is_ok() {}
+                        if stopped.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let _scan_guard = barrier.read().await;
+                        if stopped.load(Ordering::SeqCst) {
+                            break;
+                        }
                         if let Ok(Some(fresh_lib)) = db_c.get_library(&lib_id).await {
                             if !fresh_lib.paused && fresh_lib.folder_watch {
                                 if let Ok(res) = scan_library(&db_c, &ev_c, &fresh_lib, false).await {
@@ -443,7 +493,7 @@ impl FolderWatchManager {
                         }
                     }
                 });
-                guard.insert(lib.id.clone(), watcher);
+                guard.watchers.insert(lib.id.clone(), watcher);
             }
         }
         Ok(())

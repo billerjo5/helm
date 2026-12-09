@@ -43,7 +43,7 @@ const EMPTY_BLOCKS: BlockDefinition[] = [];
 const EMPTY_FLOWS: FlowRecord[] = [];
 const NODE_TYPES = { helmNode: HelmFlowNode };
 
-const CATEGORIES = ['condition', 'ffmpeg', 'media', 'output', 'control', 'entry'] as const;
+const CATEGORIES = ['condition', 'ffmpeg', 'media', 'plugin', 'output', 'control', 'entry'] as const;
 
 function buildDefaultConfig(def: BlockDefinition): Record<string, unknown> {
   const cfg: Record<string, unknown> = {};
