@@ -261,3 +261,43 @@ export function StatCard({
     </div>
   );
 }
+
+
+export function Modal({
+  open,
+  onClose,
+  title,
+  maxWidth = 'max-w-lg',
+  children,
+}: {
+  open: boolean;
+  onClose: () => void;
+  title: React.ReactNode;
+  maxWidth?: string;
+  children: React.ReactNode;
+}) {
+  if (!open) return null;
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
+      onClick={onClose}
+    >
+      <div
+        className={`w-full ${maxWidth} max-h-[90vh] flex flex-col rounded-2xl border border-slate-800 bg-[#0d1119] shadow-2xl`}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between gap-3 border-b border-slate-800 px-4 py-3">
+          <h3 className="text-sm font-semibold text-slate-100 truncate">{title}</h3>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-md px-2 py-0.5 text-xs text-slate-400 hover:bg-slate-800 hover:text-slate-100 cursor-pointer"
+          >
+            ✕
+          </button>
+        </div>
+        <div className="overflow-y-auto p-4">{children}</div>
+      </div>
+    </div>
+  );
+}

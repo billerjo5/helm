@@ -1,0 +1,574 @@
+import { useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  CheckCircle2,
+  Code2,
+  FlaskConical,
+  Pencil,
+  Plus,
+  Puzzle,
+  Trash2,
+  XCircle,
+} from 'lucide-react';
+import { helmApi } from '../api/helm';
+import type { PluginRecord, PluginRuntime, PluginTestResult } from '../types/helm';
+import {
+  Badge,
+  Button,
+  EmptyState,
+  Input,
+  Modal,
+  Panel,
+  PanelHeader,
+  Select,
+  Switch,
+  Textarea,
+} from '../components/ui';
+import { useToast } from '../components/Toast';
+import { formatRelativeTime } from '../lib/format';
+
+const PLUGIN_TEMPLATES: {
+  id: string;
+  label: string;
+  slug: string;
+  name: string;
+  description: string;
+  runtime: PluginRuntime;
+  script: string;
+}[] = [
+  {
+    id: 'python-size-gate',
+    label: 'Python: Size & Codec Gate',
+    slug: 'size-codec-gate',
+    name: 'Size & Codec Gate (Python)',
+    description: 'Routes large non-HEVC files to pass and smaller/already-HEVC files to alt.',
+    runtime: 'python3',
+    script: `import json, sys
+
+payload = json.load(sys.stdin)
+f = payload["file"]
+cfg = payload.get("config") or {}
+min_mb = float(cfg.get("minMb", 500))
+size_mb = f.get("sizeBytes", 0) / (1024 * 1024)
+codec = (f.get("videoCodec") or "").lower()
+
+if codec in ("hevc", "h265", "av1"):
+    out = {"branch": "alt", "message": f"Already modern codec ({codec})"}
+elif size_mb >= min_mb:
+    out = {
+        "branch": "pass",
+        "message": f"{size_mb:.1f} MB >= {min_mb:.0f} MB ({codec})",
+        "variables": {"sizeMb": round(size_mb, 1)},
+    }
+else:
+    out = {"branch": "alt", "message": f"Below threshold ({size_mb:.1f} MB < {min_mb:.0f} MB)"}
+
+print(json.dumps(out))
+`,
+  },
+  {
+    id: 'bash-filename-router',
+    label: 'Bash: Filename Tag Router',
+    slug: 'filename-tag-router',
+    name: 'Filename Tag Router (Bash)',
+    description: 'Branches on a substring match (e.g. REMUX or 2160p) in the file name.',
+    runtime: 'bash',
+    script: `#!/usr/bin/env bash
+set -euo pipefail
+payload="$(cat)"
+if echo "$payload" | grep -qiE 'REMUX|2160p'; then
+  echo '{"branch":"pass","message":"Matched high-bitrate/4K tag"}'
+else
+  echo '{"branch":"alt","message":"Standard release tag"}'
+fi
+`,
+  },
+  {
+    id: 'node-audio-audit',
+    label: 'Node.js: Audio Codec Inspector',
+    slug: 'audio-codec-audit',
+    name: 'Audio Codec Inspector (Node.js)',
+    description: 'Passes files containing lossless DTS/TrueHD tracks for audio transcoding.',
+    runtime: 'node',
+    script: `import fs from 'node:fs';
+
+const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+const audio = (input.file.audioCodecs || []).map((c) => String(c).toLowerCase());
+const hasLossless = audio.some((c) => ['dts', 'truehd', 'pcm', 'flac'].some((t) => c.includes(t)));
+
+console.log(JSON.stringify({
+  branch: hasLossless ? 'pass' : 'alt',
+  message: hasLossless ? \`Lossless audio detected: \${audio.join(', ')}\` : \`Standard audio: \${audio.join(', ') || 'none'}\`,
+  variables: { hasLossless },
+}));
+`,
+  },
+];
+
+export function PluginsPage() {
+  const qc = useQueryClient();
+  const { notify } = useToast();
+
+  const { data: plugins = [] } = useQuery({
+    queryKey: ['plugins'],
+    queryFn: helmApi.listPlugins,
+  });
+
+  const { data: filesPage } = useQuery({
+    queryKey: ['files-plugin-picker'],
+    queryFn: () => helmApi.listFiles({ limit: 50, offset: 0 }),
+  });
+
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [editing, setEditing] = useState<PluginRecord | null>(null);
+  const [slug, setSlug] = useState('');
+  const [name, setName] = useState('');
+  const [description, setDescription] = useState('');
+  const [runtime, setRuntime] = useState<PluginRuntime>('python3');
+  const [scriptContent, setScriptContent] = useState(PLUGIN_TEMPLATES[0].script);
+  const [entrypoint, setEntrypoint] = useState('');
+  const [timeoutSecs, setTimeoutSecs] = useState(60);
+  const [saving, setSaving] = useState(false);
+
+  const [testingPlugin, setTestingPlugin] = useState<PluginRecord | null>(null);
+  const [testFileId, setTestFileId] = useState('');
+  const [testConfigJson, setTestConfigJson] = useState('{"minMb": 500}');
+  const [testRunning, setTestRunning] = useState(false);
+  const [testResult, setTestResult] = useState<PluginTestResult | null>(null);
+
+  const openCreate = (tplIdx?: number) => {
+    const tpl = tplIdx !== undefined ? PLUGIN_TEMPLATES[tplIdx] : PLUGIN_TEMPLATES[0];
+    setEditing(null);
+    setSlug(tpl.slug);
+    setName(tpl.name);
+    setDescription(tpl.description);
+    setRuntime(tpl.runtime);
+    setScriptContent(tpl.script);
+    setEntrypoint('');
+    setTimeoutSecs(60);
+    setEditorOpen(true);
+  };
+
+  const openEdit = (p: PluginRecord) => {
+    setEditing(p);
+    setSlug(p.slug);
+    setName(p.name);
+    setDescription(p.description);
+    setRuntime(p.runtime);
+    setScriptContent(p.scriptContent);
+    setEntrypoint(p.entrypoint ?? '');
+    setTimeoutSecs(p.timeoutSecs);
+    setEditorOpen(true);
+  };
+
+  const handleSave = async () => {
+    if (!name.trim() || (!editing && !slug.trim())) {
+      notify('error', 'Name and slug are required');
+      return;
+    }
+    setSaving(true);
+    try {
+      if (editing) {
+        await helmApi.updatePlugin(editing.id, {
+          name: name.trim(),
+          description: description.trim(),
+          runtime,
+          scriptContent,
+          entrypoint: runtime === 'executable' ? entrypoint.trim() || null : null,
+          timeoutSecs,
+        });
+        notify('success', 'Plugin updated', name.trim());
+      } else {
+        await helmApi.createPlugin({
+          slug: slug.trim().toLowerCase(),
+          name: name.trim(),
+          description: description.trim(),
+          runtime,
+          scriptContent,
+          entrypoint: runtime === 'executable' ? entrypoint.trim() || null : null,
+          timeoutSecs,
+          enabled: true,
+        });
+        notify('success', 'Plugin installed', slug.trim().toLowerCase());
+      }
+      setEditorOpen(false);
+      qc.invalidateQueries({ queryKey: ['plugins'] });
+    } catch (e) {
+      notify('error', 'Save failed', e instanceof Error ? e.message : undefined);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleToggle = async (p: PluginRecord) => {
+    try {
+      await helmApi.updatePlugin(p.id, { enabled: !p.enabled });
+      qc.invalidateQueries({ queryKey: ['plugins'] });
+    } catch (e) {
+      notify('error', 'Update failed', e instanceof Error ? e.message : undefined);
+    }
+  };
+
+  const handleDelete = async (p: PluginRecord) => {
+    if (!window.confirm(`Delete plugin "${p.name}" (${p.slug})?`)) return;
+    try {
+      await helmApi.deletePlugin(p.id);
+      notify('info', 'Plugin deleted', p.slug);
+      qc.invalidateQueries({ queryKey: ['plugins'] });
+    } catch (e) {
+      notify('error', 'Delete failed', e instanceof Error ? e.message : undefined);
+    }
+  };
+
+  const handleRunTest = async () => {
+    if (!testingPlugin) return;
+    let parsedCfg: Record<string, unknown> = {};
+    if (testConfigJson.trim()) {
+      try {
+        const val = JSON.parse(testConfigJson);
+        if (typeof val !== 'object' || val === null || Array.isArray(val)) {
+          notify('error', 'Test config must be a JSON object');
+          return;
+        }
+        parsedCfg = val as Record<string, unknown>;
+      } catch (e) {
+        notify('error', 'Invalid config JSON', e instanceof Error ? e.message : undefined);
+        return;
+      }
+    }
+    setTestRunning(true);
+    setTestResult(null);
+    try {
+      const res = await helmApi.testPlugin(testingPlugin.id, {
+        fileId: testFileId || null,
+        config: parsedCfg,
+      });
+      setTestResult(res);
+      qc.invalidateQueries({ queryKey: ['plugins'] });
+    } catch (e) {
+      notify('error', 'Plugin test failed', e instanceof Error ? e.message : undefined);
+    } finally {
+      setTestRunning(false);
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      {/* Header & Protocol Overview */}
+      <Panel>
+        <PanelHeader
+          title="External Plugin Manager"
+          subtitle="Process-isolated JSON-over-stdin/stdout plugins callable from any Flow Studio DAG via the 'Run External Plugin' block"
+          icon={<Puzzle className="h-4 w-4 text-fuchsia-400" />}
+          action={
+            <Button variant="primary" size="xs" onClick={() => openCreate(0)}>
+              <Plus className="h-3.5 w-3.5" /> New Plugin
+            </Button>
+          }
+        />
+        <div className="p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="text-slate-400">
+            Quick-start templates:
+            <span className="ml-2 inline-flex flex-wrap gap-1.5">
+              {PLUGIN_TEMPLATES.map((tpl, idx) => (
+                <Button
+                  key={tpl.id}
+                  variant="secondary"
+                  size="xs"
+                  onClick={() => openCreate(idx)}
+                >
+                  <Code2 className="h-3 w-3 text-fuchsia-300" /> {tpl.label}
+                </Button>
+              ))}
+            </span>
+          </div>
+          <div className="font-mono text-[11px] text-slate-400">
+            Protocol v1 · stdin JSON → stdout{' '}
+            <span className="text-cyan-300">
+              {'{"branch":"pass"|"alt"|"fail","message":"..."}'}
+            </span>
+          </div>
+        </div>
+      </Panel>
+
+      {/* Installed Plugins */}
+      <Panel>
+        <PanelHeader
+          title={`Installed Plugins (${plugins.length})`}
+          subtitle="Scripts execute on the Helm server host with strict timeout, cancellation, and cache-directory containment"
+        />
+        <div className="p-4">
+          {plugins.length === 0 ? (
+            <EmptyState
+              icon={<Puzzle className="h-7 w-7 text-slate-500" />}
+              title="No external plugins installed"
+              description="Create a Python, Bash, Node.js, or custom executable plugin to add custom decision logic or media transforms to Flow Studio."
+              action={
+                <Button variant="primary" size="sm" onClick={() => openCreate(0)}>
+                  <Plus className="h-3.5 w-3.5" /> Install Starter Plugin
+                </Button>
+              }
+            />
+          ) : (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+              {plugins.map((p) => (
+                <div
+                  key={p.id}
+                  className="rounded-xl border border-slate-800 bg-[#090d14] p-4 flex flex-col justify-between gap-3"
+                >
+                  <div className="space-y-1.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-sm font-semibold text-slate-100 truncate">
+                            {p.name}
+                          </span>
+                          <Badge variant="violet">{p.runtime}</Badge>
+                          <Badge variant="neutral" className="font-mono">
+                            {p.slug}
+                          </Badge>
+                        </div>
+                        {p.description && (
+                          <p className="text-xs text-slate-400 mt-1">{p.description}</p>
+                        )}
+                      </div>
+                      <Switch checked={p.enabled} onChange={() => handleToggle(p)} />
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] text-slate-400 font-mono">
+                      <span>timeout: {p.timeoutSecs}s</span>
+                      {p.lastStatus && (
+                        <Badge variant={p.lastStatus === 'ok' ? 'emerald' : 'rose'}>
+                          {p.lastStatus === 'ok' ? (
+                            <CheckCircle2 className="h-3 w-3" />
+                          ) : (
+                            <XCircle className="h-3 w-3" />
+                          )}
+                          {p.lastStatus}
+                        </Badge>
+                      )}
+                      {p.lastRunAt && <span>ran {formatRelativeTime(p.lastRunAt)}</span>}
+                    </div>
+                    {p.lastMessage && (
+                      <div className="text-[11px] text-slate-400 truncate font-mono">
+                        {p.lastMessage}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex items-center justify-end gap-1.5 border-t border-slate-800/80 pt-2.5">
+                    <Button
+                      variant="emerald"
+                      size="xs"
+                      onClick={() => {
+                        setTestingPlugin(p);
+                        setTestResult(null);
+                      }}
+                    >
+                      <FlaskConical className="h-3.5 w-3.5" /> Test
+                    </Button>
+                    <Button variant="secondary" size="xs" onClick={() => openEdit(p)}>
+                      <Pencil className="h-3.5 w-3.5" /> Edit
+                    </Button>
+                    <Button variant="danger" size="xs" onClick={() => handleDelete(p)}>
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </Button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </Panel>
+
+      {/* Create / Edit Modal */}
+      <Modal
+        open={editorOpen}
+        onClose={() => setEditorOpen(false)}
+        title={editing ? `Edit Plugin: ${editing.slug}` : 'Create External Plugin'}
+        maxWidth="max-w-3xl"
+      >
+        <div className="space-y-3.5 text-xs">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <div>
+              <label className="block text-[11px] text-slate-400 mb-1">Name</label>
+              <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="Size Gate" />
+            </div>
+            <div>
+              <label className="block text-[11px] text-slate-400 mb-1">
+                Slug (referenced in Flow blocks)
+              </label>
+              <Input
+                value={slug}
+                disabled={Boolean(editing)}
+                onChange={(e) => setSlug(e.target.value)}
+                placeholder="size-gate"
+                className="font-mono"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">Runtime</label>
+                <Select
+                  value={runtime}
+                  onChange={(e) => setRuntime(e.target.value as PluginRuntime)}
+                >
+                  <option value="python3">python3</option>
+                  <option value="bash">bash</option>
+                  <option value="node">node</option>
+                  <option value="executable">executable</option>
+                </Select>
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">Timeout (s)</label>
+                <Input
+                  type="number"
+                  min={1}
+                  max={600}
+                  value={timeoutSecs}
+                  onChange={(e) =>
+                    setTimeoutSecs(Math.max(1, Math.min(600, Number(e.target.value) || 60)))
+                  }
+                />
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-[11px] text-slate-400 mb-1">Description</label>
+            <Input
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              placeholder="What does this plugin inspect or do?"
+            />
+          </div>
+
+          {runtime === 'executable' ? (
+            <div>
+              <label className="block text-[11px] text-slate-400 mb-1">
+                Entrypoint Filename (inside {'<dataDir>/plugins/<slug>/'})
+              </label>
+              <Input
+                value={entrypoint}
+                onChange={(e) => setEntrypoint(e.target.value)}
+                placeholder="my-plugin-bin"
+                className="font-mono"
+              />
+            </div>
+          ) : (
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-[11px] text-slate-400">
+                  Script Source (reads JSON on stdin, writes JSON to stdout)
+                </label>
+                <span className="text-[10px] font-mono text-slate-500">
+                  output: {'{"branch":"pass"|"alt"|"fail","message":"...","variables":{}}'}
+                </span>
+              </div>
+              <Textarea
+                rows={14}
+                value={scriptContent}
+                onChange={(e) => setScriptContent(e.target.value)}
+                className="font-mono text-[11.5px] leading-relaxed"
+              />
+            </div>
+          )}
+
+          <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+            <Button variant="ghost" onClick={() => setEditorOpen(false)}>
+              Cancel
+            </Button>
+            <Button variant="primary" disabled={saving} onClick={handleSave}>
+              {saving ? 'Saving…' : editing ? 'Save Changes' : 'Install Plugin'}
+            </Button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Interactive Plugin Test Runner Modal */}
+      <Modal
+        open={Boolean(testingPlugin)}
+        onClose={() => setTestingPlugin(null)}
+        title={`Test Plugin: ${testingPlugin?.name ?? ''}`}
+        maxWidth="max-w-2xl"
+      >
+        <div className="space-y-3.5 text-xs">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-[11px] text-slate-400 mb-1">Sample Media File</label>
+              <Select value={testFileId} onChange={(e) => setTestFileId(e.target.value)}>
+                <option value="">Synthetic 1080p H.264 Sample (2.5 GB)</option>
+                {(filesPage?.items ?? []).map((f) => (
+                  <option key={f.id} value={f.id}>
+                    {f.fileName} ({f.videoCodec ?? '?'})
+                  </option>
+                ))}
+              </Select>
+            </div>
+            <div>
+              <label className="block text-[11px] text-slate-400 mb-1">
+                Plugin Config JSON
+              </label>
+              <Input
+                value={testConfigJson}
+                onChange={(e) => setTestConfigJson(e.target.value)}
+                className="font-mono"
+              />
+            </div>
+          </div>
+
+          <div className="flex justify-end">
+            <Button variant="primary" disabled={testRunning} onClick={handleRunTest}>
+              <FlaskConical className="h-3.5 w-3.5" />
+              {testRunning ? 'Running…' : 'Run Live Test'}
+            </Button>
+          </div>
+
+          {testResult && (
+            <div className="rounded-xl border border-slate-800 bg-[#080b11] p-3.5 space-y-2.5 font-mono text-[11px]">
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <div className="flex items-center gap-2">
+                  <Badge variant={testResult.ok ? 'emerald' : 'rose'}>
+                    {testResult.ok ? 'OK' : 'FAILED'}
+                  </Badge>
+                  <Badge variant="cyan">branch: {testResult.branch}</Badge>
+                  <span className="text-slate-400">exit: {testResult.exitCode ?? '—'}</span>
+                </div>
+                <span className="text-slate-400">{testResult.durationMs} ms</span>
+              </div>
+
+              <div className="text-slate-200">{testResult.message}</div>
+
+              {Object.keys(testResult.variables ?? {}).length > 0 && (
+                <div>
+                  <div className="text-slate-500 mb-0.5">variables:</div>
+                  <pre className="rounded bg-slate-950 p-2 text-cyan-300 overflow-x-auto">
+                    {JSON.stringify(testResult.variables, null, 2)}
+                  </pre>
+                </div>
+              )}
+
+              {testResult.stdout && (
+                <div>
+                  <div className="text-slate-500 mb-0.5">stdout:</div>
+                  <pre className="rounded bg-slate-950 p-2 text-slate-300 overflow-x-auto max-h-36">
+                    {testResult.stdout}
+                  </pre>
+                </div>
+              )}
+
+              {testResult.stderr && (
+                <div>
+                  <div className="text-rose-400 mb-0.5">stderr:</div>
+                  <pre className="rounded bg-slate-950 p-2 text-rose-300 overflow-x-auto max-h-36">
+                    {testResult.stderr}
+                  </pre>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </Modal>
+    </div>
+  );
+}

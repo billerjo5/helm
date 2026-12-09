@@ -15,6 +15,7 @@ const CAT_ACCENT: Record<string, string> = {
   condition: 'border-t-amber-400',
   ffmpeg: 'border-t-violet-400',
   media: 'border-t-sky-400',
+  plugin: 'border-t-fuchsia-400',
   output: 'border-t-emerald-400',
   control: 'border-t-slate-400',
 };

@@ -328,7 +328,7 @@ export interface BlockPort {
 export interface BlockDefinition {
   blockType: string;
   name: string;
-  category: 'entry' | 'condition' | 'ffmpeg' | 'media' | 'output' | 'control';
+  category: 'entry' | 'condition' | 'ffmpeg' | 'media' | 'plugin' | 'output' | 'control';
   description: string;
   hasInput: boolean;
   inputs: BlockInputField[];
@@ -359,7 +359,12 @@ export interface AutomationRecord {
   enabled: boolean;
   triggerType: 'manual' | 'interval' | 'event';
   triggerConfig: Record<string, unknown>;
-  actionType: 'scan_library' | 'requeue_errors' | 'queue_health_checks' | 'http_webhook';
+  actionType:
+    | 'scan_library'
+    | 'requeue_errors'
+    | 'queue_health_checks'
+    | 'http_webhook'
+    | 'notify_integration';
   targetLibraryId: string | null;
   flowId: string | null;
   actionConfig: Record<string, unknown>;
@@ -403,3 +408,112 @@ export type LiveEvent =
   | { type: 'node_metrics'; node_id: string; metrics: NodeMetrics }
   | { type: 'node_status_changed'; node_id: string; status: string }
   | { type: 'server_notice'; level: string; message: string };
+
+// ─── Phase 4: Plugins, Integrations, Auth & Backups ──────────────────────────
+
+export type PluginRuntime = 'python3' | 'bash' | 'node' | 'executable';
+
+export interface PluginRecord {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  runtime: PluginRuntime;
+  scriptContent: string;
+  entrypoint: string | null;
+  timeoutSecs: number;
+  enabled: boolean;
+  lastRunAt: string | null;
+  lastStatus: string | null;
+  lastMessage: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PluginTestResult {
+  ok: boolean;
+  branch: string;
+  message: string;
+  newWorkingPath: string | null;
+  variables: Record<string, unknown>;
+  stdout: string;
+  stderr: string;
+  exitCode: number | null;
+  durationMs: number;
+}
+
+export type IntegrationKind =
+  | 'sonarr'
+  | 'radarr'
+  | 'plex'
+  | 'jellyfin'
+  | 'discord'
+  | 'slack'
+  | 'webhook';
+
+export interface IntegrationRecord {
+  id: string;
+  name: string;
+  kind: IntegrationKind;
+  enabled: boolean;
+  url: string;
+  hasApiKey: boolean;
+  apiKeyHint: string | null;
+  events: string[];
+  config: Record<string, unknown>;
+  lastTriggeredAt: string | null;
+  lastStatus: string | null;
+  lastMessage: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface IntegrationTestResult {
+  ok: boolean;
+  statusCode: number | null;
+  message: string;
+  durationMs: number;
+}
+
+export type UserRole = 'admin' | 'operator' | 'viewer';
+
+export interface UserRecord {
+  id: string;
+  username: string;
+  role: UserRole;
+  createdAt: string;
+  updatedAt: string;
+  lastLoginAt: string | null;
+}
+
+export type ApiKeyScope = 'read' | 'write' | 'admin';
+
+export interface ApiKeyRecord {
+  id: string;
+  name: string;
+  keyPrefix: string;
+  scope: ApiKeyScope;
+  createdBy: string | null;
+  expiresAt: string | null;
+  lastUsedAt: string | null;
+  revoked: boolean;
+  createdAt: string;
+}
+
+export interface CreateApiKeyResponse {
+  apiKey: string;
+  record: ApiKeyRecord;
+}
+
+export interface AuthStatusResponse {
+  authEnabled: boolean;
+  hasUsers: boolean;
+  authenticated: boolean;
+  user: UserRecord | null;
+}
+
+export interface BackupRecord {
+  name: string;
+  sizeBytes: number;
+  createdAt: string;
+}

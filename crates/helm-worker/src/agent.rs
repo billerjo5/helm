@@ -954,6 +954,7 @@ async fn execute_local_media_work(
             FlowExecutionOutcome::Skip {
                 reason,
                 post_webhooks,
+                ..
             } => Ok(RemoteJobResult::Skipped {
                 reason,
                 post_webhooks: post_webhooks

@@ -46,9 +46,11 @@ export function formatDurationMs(ms?: number | null): string {
   return formatUptime(ms / 1000);
 }
 
-export function formatRelativeTime(ts?: number | null): string {
-  if (!ts) return '—';
-  const diff = Date.now() - ts;
+export function formatRelativeTime(ts?: number | string | null): string {
+  if (ts === undefined || ts === null || ts === '') return '—';
+  const ms = typeof ts === 'string' ? Date.parse(ts) : ts;
+  if (!Number.isFinite(ms)) return '—';
+  const diff = Date.now() - ms;
   if (Math.abs(diff) < 60_000) return 'just now';
   const mins = Math.floor(Math.abs(diff) / 60_000);
   const suffix = diff >= 0 ? 'ago' : 'from now';

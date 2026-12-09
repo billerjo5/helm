@@ -1,0 +1,649 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, Result};
+use argon2::password_hash::rand_core::OsRng;
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::Argon2;
+use axum::extract::{Path as AxumPath, Request, State};
+use axum::http::header::{AUTHORIZATION, COOKIE, HOST, ORIGIN, SET_COOKIE};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use helm_core::{
+    ApiKeyRecord, ApiKeyScope, AuthStatusResponse, CreateApiKeyRequest, CreateApiKeyResponse,
+    UserRecord, UserRole,
+};
+use helm_db::hash_secret_token;
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::{ApiError, ApiResult, AppState};
+
+pub const SESSION_COOKIE_NAME: &str = "helm_session";
+const SESSION_TTL_DAYS: i64 = 7;
+
+#[derive(Debug, Clone)]
+pub struct AuthIdentity {
+    pub user: Option<UserRecord>,
+    pub scope: ApiKeyScope,
+    pub via_cookie: bool,
+    pub session_token_hash: Option<String>,
+}
+
+/// Simple in-memory sliding-window login failure tracker to resist password brute-forcing.
+#[derive(Clone, Default)]
+pub struct LoginRateLimiter {
+    attempts: Arc<Mutex<HashMap<String, Vec<Instant>>>>,
+}
+
+impl LoginRateLimiter {
+    const WINDOW: Duration = Duration::from_secs(300);
+    const MAX_FAILURES: usize = 10;
+
+    pub fn is_limited(&self, key: &str) -> bool {
+        let Ok(mut map) = self.attempts.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        let entry = map.entry(key.to_string()).or_default();
+        entry.retain(|t| now.duration_since(*t) < Self::WINDOW);
+        entry.len() >= Self::MAX_FAILURES
+    }
+
+    pub fn record_failure(&self, key: &str) {
+        let Ok(mut map) = self.attempts.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        let entry = map.entry(key.to_string()).or_default();
+        entry.retain(|t| now.duration_since(*t) < Self::WINDOW);
+        entry.push(now);
+    }
+
+    pub fn clear(&self, key: &str) {
+        if let Ok(mut map) = self.attempts.lock() {
+            map.remove(key);
+        }
+    }
+}
+
+pub fn validate_username(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 3 || trimmed.len() > 64 {
+        return Err("Username must be between 3 and 64 characters".into());
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("Username may only contain letters, digits, '.', '_' and '-'".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_password(raw: &str) -> Result<(), String> {
+    if raw.len() < 8 {
+        return Err("Password must be at least 8 characters".into());
+    }
+    if raw.len() > 128 {
+        return Err("Password must be at most 128 characters".into());
+    }
+    Ok(())
+}
+
+pub async fn hash_password(password: String) -> Result<String> {
+    tokio::task::spawn_blocking(move || {
+        let salt = SaltString::generate(&mut OsRng);
+        Argon2::default()
+            .hash_password(password.as_bytes(), &salt)
+            .map(|h| h.to_string())
+            .map_err(|e| anyhow!("Password hashing failed: {e}"))
+    })
+    .await?
+}
+
+pub async fn verify_password(password: String, hash: String) -> Result<bool> {
+    tokio::task::spawn_blocking(move || {
+        let parsed = PasswordHash::new(&hash)
+            .map_err(|e| anyhow!("Invalid stored password hash: {e}"))?;
+        Ok(Argon2::default()
+            .verify_password(password.as_bytes(), &parsed)
+            .is_ok())
+    })
+    .await?
+}
+
+pub fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    for val in headers.get_all(COOKIE) {
+        let Ok(s) = val.to_str() else { continue };
+        for part in s.split(';') {
+            let mut kv = part.trim().splitn(2, '=');
+            let k = kv.next()?.trim();
+            let v = kv.next()?.trim();
+            if k == name && !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn extract_api_key(headers: &HeaderMap) -> Option<String> {
+    if let Some(v) = headers.get("x-api-key").and_then(|h| h.to_str().ok()) {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Some(auth) = headers.get(AUTHORIZATION).and_then(|h| h.to_str().ok()) {
+        if let Some(tok) = auth.trim().strip_prefix("Bearer ") {
+            let trimmed = tok.trim();
+            if trimmed.starts_with("hlm_key_") {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_https_request(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("https"))
+}
+
+fn build_session_cookie(token: &str, max_age_secs: i64, secure: bool) -> HeaderValue {
+    let mut s = format!(
+        "{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age_secs}"
+    );
+    if secure {
+        s.push_str("; Secure");
+    }
+    HeaderValue::from_str(&s).unwrap_or_else(|_| {
+        HeaderValue::from_static("helm_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0")
+    })
+}
+
+fn role_to_scope(role: UserRole) -> ApiKeyScope {
+    match role {
+        UserRole::Admin => ApiKeyScope::Admin,
+        UserRole::Operator => ApiKeyScope::Write,
+        UserRole::Viewer => ApiKeyScope::Read,
+    }
+}
+
+fn is_public_api_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/auth/status"
+            | "/auth/setup"
+            | "/auth/login"
+            | "/auth/logout"
+            | "/nodes/ws"
+            | "/api/v1/auth/status"
+            | "/api/v1/auth/setup"
+            | "/api/v1/auth/login"
+            | "/api/v1/auth/logout"
+            | "/api/v1/nodes/ws"
+    ) || path.starts_with("/relay/jobs/")
+        || path.starts_with("/api/v1/relay/jobs/")
+}
+
+fn is_admin_only_path(path: &str, method: &Method) -> bool {
+    let p = path.strip_prefix("/api/v1").unwrap_or(path);
+    if p.starts_with("/auth/users")
+        || p.starts_with("/auth/api-keys")
+        || p == "/auth/mode"
+    {
+        return true;
+    }
+    if p.starts_with("/system/backups/") && p.ends_with("/restore") {
+        return true;
+    }
+    if p.starts_with("/system/backups/") && *method == Method::DELETE {
+        return true;
+    }
+    if p == "/system/settings" && *method != Method::GET {
+        return true;
+    }
+    if p.starts_with("/plugins") && *method != Method::GET {
+        return true;
+    }
+    false
+}
+
+fn scope_permits(scope: ApiKeyScope, method: &Method, path: &str) -> bool {
+    let p = path.strip_prefix("/api/v1").unwrap_or(path);
+    match scope {
+        ApiKeyScope::Admin => true,
+        ApiKeyScope::Write => !is_admin_only_path(p, method),
+        ApiKeyScope::Read => {
+            if *method != Method::GET && *method != Method::HEAD {
+                return false;
+            }
+            // Read-scoped keys cannot read admin-only user/api-key listings or download raw DB backups
+            !(p.starts_with("/auth/users")
+                || p.starts_with("/auth/api-keys")
+                || p.starts_with("/system/backups"))
+        }
+    }
+}
+
+fn check_same_origin(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let Some(host) = headers.get(HOST).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let origin_host = origin
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| origin.trim().strip_prefix("http://"))
+        .map(|rest| rest.split('/').next().unwrap_or(""))
+        .unwrap_or("");
+    origin_host.eq_ignore_ascii_case(host.trim())
+}
+
+pub async fn resolve_request_identity(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Option<AuthIdentity>> {
+    if let Some(raw_key) = extract_api_key(headers) {
+        if let Some(key) = state.db.validate_api_key(&raw_key).await? {
+            return Ok(Some(AuthIdentity {
+                user: None,
+                scope: key.scope,
+                via_cookie: false,
+                session_token_hash: None,
+            }));
+        }
+        return Ok(None);
+    }
+    if let Some(sess_tok) = extract_cookie(headers, SESSION_COOKIE_NAME) {
+        if let Some(user) = state.db.validate_session(&sess_tok).await? {
+            return Ok(Some(AuthIdentity {
+                scope: role_to_scope(user.role),
+                user: Some(user),
+                via_cookie: true,
+                session_token_hash: Some(hash_secret_token(&sess_tok)),
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// Axum middleware protecting `/api/v1/*` whenever local authentication is enabled.
+/// When zero users exist (or auth is disabled), all requests pass through transparently.
+pub async fn auth_middleware(
+    State(state): State<AppState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path().to_string();
+    let method = req.method().clone();
+
+    if is_public_api_path(&path) || method == Method::OPTIONS {
+        return next.run(req).await;
+    }
+
+    let auth_enabled = match state.db.is_auth_enabled().await {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Auth state error: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    if !auth_enabled {
+        return next.run(req).await;
+    }
+
+    let identity = match resolve_request_identity(&state, req.headers()).await {
+        Ok(Some(id)) => id,
+        Ok(None) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "Authentication required" })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Auth check failed: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    // CSRF guard on state-changing cookie-authenticated requests
+    if identity.via_cookie
+        && !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS)
+        && !check_same_origin(req.headers())
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Cross-origin state-changing request rejected" })),
+        )
+            .into_response();
+    }
+
+    // Allow authenticated users to change their own password regardless of role
+    let norm_path = path.strip_prefix("/api/v1").unwrap_or(&path);
+    let permitted = if norm_path == "/auth/change-password" && identity.user.is_some() {
+        true
+    } else {
+        scope_permits(identity.scope, &method, norm_path)
+    };
+
+    if !permitted {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Insufficient permissions for this endpoint" })),
+        )
+            .into_response();
+    }
+
+    req.extensions_mut().insert(identity);
+    next.run(req).await
+}
+
+// ─── Auth HTTP Handlers ──────────────────────────────────────────────────────
+
+pub async fn get_auth_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<AuthStatusResponse> {
+    let has_users = state.db.count_users().await? > 0;
+    let auth_enabled = state.db.is_auth_enabled().await?;
+    let identity = resolve_request_identity(&state, &headers).await?;
+    Ok(Json(AuthStatusResponse {
+        auth_enabled,
+        has_users,
+        authenticated: !auth_enabled || identity.is_some(),
+        user: identity.and_then(|i| i.user),
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthCredentialsPayload {
+    pub username: String,
+    pub password: String,
+}
+
+pub async fn setup_initial_admin(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<AuthCredentialsPayload>,
+) -> std::result::Result<Response, ApiError> {
+    let username = validate_username(&body.username).map_err(ApiError::bad_request)?;
+    validate_password(&body.password).map_err(ApiError::bad_request)?;
+    let hash = hash_password(body.password).await?;
+
+    let Some(user) = state.db.create_initial_admin_user(&username, &hash).await? else {
+        return Err(ApiError::conflict(
+            "Initial admin account already exists; please sign in instead",
+        ));
+    };
+
+    let session_token = state.db.create_session(&user.id, SESSION_TTL_DAYS).await?;
+    let cookie = build_session_cookie(
+        &session_token,
+        SESSION_TTL_DAYS * 86400,
+        is_https_request(&headers),
+    );
+    let mut resp = Json(json!({
+        "ok": true,
+        "user": user,
+    }))
+    .into_response();
+    resp.headers_mut().insert(SET_COOKIE, cookie);
+    Ok(resp)
+}
+
+pub async fn login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<AuthCredentialsPayload>,
+) -> std::result::Result<Response, ApiError> {
+    let username = body.username.trim().to_string();
+    let rl_key = username.to_ascii_lowercase();
+    if state.login_limiter.is_limited(&rl_key) {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many failed login attempts; please wait a few minutes".into(),
+        ));
+    }
+
+    let Some(uwp) = state.db.get_user_by_username_with_password(&username).await? else {
+        state.login_limiter.record_failure(&rl_key);
+        return Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "Invalid username or password".into(),
+        ));
+    };
+
+    let valid = verify_password(body.password, uwp.password_hash)
+        .await
+        .unwrap_or(false);
+    if !valid {
+        state.login_limiter.record_failure(&rl_key);
+        return Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "Invalid username or password".into(),
+        ));
+    }
+
+    state.login_limiter.clear(&rl_key);
+    let _ = state.db.touch_user_login(&uwp.user.id).await;
+    // Re-enabling auth if a user logs in after previously disabling it? Keep setting untouched;
+    // simply issue a fresh session cookie.
+    let session_token = state
+        .db
+        .create_session(&uwp.user.id, SESSION_TTL_DAYS)
+        .await?;
+    let cookie = build_session_cookie(
+        &session_token,
+        SESSION_TTL_DAYS * 86400,
+        is_https_request(&headers),
+    );
+    let mut resp = Json(json!({
+        "ok": true,
+        "user": uwp.user,
+    }))
+    .into_response();
+    resp.headers_mut().insert(SET_COOKIE, cookie);
+    Ok(resp)
+}
+
+pub async fn logout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> std::result::Result<Response, ApiError> {
+    if let Some(tok) = extract_cookie(&headers, SESSION_COOKIE_NAME) {
+        let _ = state.db.delete_session_by_token(&tok).await;
+    }
+    let cookie = build_session_cookie("", 0, is_https_request(&headers));
+    let mut resp = Json(json!({ "ok": true })).into_response();
+    resp.headers_mut().insert(SET_COOKIE, cookie);
+    Ok(resp)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangePasswordPayload {
+    pub current_password: String,
+    pub new_password: String,
+}
+
+pub async fn change_password(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ChangePasswordPayload>,
+) -> ApiResult<serde_json::Value> {
+    validate_password(&body.new_password).map_err(ApiError::bad_request)?;
+    let identity = resolve_request_identity(&state, &headers)
+        .await?
+        .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "Authentication required".into()))?;
+    let user = identity
+        .user
+        .ok_or_else(|| ApiError::bad_request("Password change requires a user session"))?;
+
+    let uwp = state
+        .db
+        .get_user_by_id_with_password(&user.id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("User not found"))?;
+    let valid = verify_password(body.current_password, uwp.password_hash)
+        .await
+        .unwrap_or(false);
+    if !valid {
+        return Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "Current password is incorrect".into(),
+        ));
+    }
+
+    let new_hash = hash_password(body.new_password).await?;
+    state
+        .db
+        .update_user_password(&user.id, &new_hash, identity.session_token_hash.as_deref())
+        .await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToggleAuthPayload {
+    pub enabled: bool,
+    pub password: Option<String>,
+}
+
+pub async fn set_auth_mode(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ToggleAuthPayload>,
+) -> ApiResult<serde_json::Value> {
+    if state.db.count_users().await? == 0 {
+        return Err(ApiError::bad_request(
+            "Create an initial admin user via /api/v1/auth/setup first",
+        ));
+    }
+    if !body.enabled {
+        // Confirm password when disabling authentication if a user session is active
+        if let Some(id) = resolve_request_identity(&state, &headers).await? {
+            if let Some(user) = id.user {
+                let pw = body
+                    .password
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ApiError::bad_request("Confirm your password to disable authentication")
+                    })?;
+                let uwp = state
+                    .db
+                    .get_user_by_id_with_password(&user.id)
+                    .await?
+                    .ok_or_else(|| ApiError::not_found("User not found"))?;
+                if !verify_password(pw.to_string(), uwp.password_hash)
+                    .await
+                    .unwrap_or(false)
+                {
+                    return Err(ApiError(StatusCode::UNAUTHORIZED, "Incorrect password".into()));
+                }
+            }
+        }
+    }
+    state.db.set_auth_enabled(body.enabled).await?;
+    Ok(Json(json!({ "ok": true, "authEnabled": body.enabled })))
+}
+
+pub async fn list_users(State(state): State<AppState>) -> ApiResult<Vec<UserRecord>> {
+    Ok(Json(state.db.list_users().await?))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateUserPayload {
+    pub username: String,
+    pub password: String,
+    #[serde(default = "default_operator_role")]
+    pub role: UserRole,
+}
+
+fn default_operator_role() -> UserRole {
+    UserRole::Operator
+}
+
+pub async fn create_user(
+    State(state): State<AppState>,
+    Json(body): Json<CreateUserPayload>,
+) -> ApiResult<UserRecord> {
+    let username = validate_username(&body.username).map_err(ApiError::bad_request)?;
+    validate_password(&body.password).map_err(ApiError::bad_request)?;
+    if state
+        .db
+        .get_user_by_username_with_password(&username)
+        .await?
+        .is_some()
+    {
+        return Err(ApiError::conflict(format!(
+            "Username '{username}' already exists"
+        )));
+    }
+    let hash = hash_password(body.password).await?;
+    let user = state.db.create_user(&username, &hash, body.role).await?;
+    Ok(Json(user))
+}
+
+pub async fn delete_user(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<serde_json::Value> {
+    match state.db.delete_user(&id).await {
+        Ok(true) => Ok(Json(json!({ "deleted": true }))),
+        Ok(false) => Err(ApiError::not_found("User not found")),
+        Err(e) => Err(ApiError::bad_request(e.to_string())),
+    }
+}
+
+pub async fn list_api_keys(State(state): State<AppState>) -> ApiResult<Vec<ApiKeyRecord>> {
+    Ok(Json(state.db.list_api_keys().await?))
+}
+
+pub async fn create_api_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateApiKeyRequest>,
+) -> ApiResult<CreateApiKeyResponse> {
+    let created_by = resolve_request_identity(&state, &headers)
+        .await?
+        .and_then(|i| i.user)
+        .map(|u| u.id);
+    let created = state
+        .db
+        .create_api_key(req, created_by.as_deref())
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    Ok(Json(created))
+}
+
+pub async fn delete_api_key(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<serde_json::Value> {
+    let ok = state.db.delete_api_key(&id).await?;
+    if !ok {
+        return Err(ApiError::not_found("API key not found"));
+    }
+    Ok(Json(json!({ "deleted": true })))
+}

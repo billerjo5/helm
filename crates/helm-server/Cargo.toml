@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+argon2.workspace = true
 axum.workspace = true
 bytes.workspace = true
 chrono.workspace = true
@@ -15,12 +16,14 @@ helm-flow.workspace = true
 helm-media.workspace = true
 helm-worker.workspace = true
 hex.workspace = true
+hmac.workspace = true
 mime_guess.workspace = true
 notify.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+subtle.workspace = true
 sysinfo.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true

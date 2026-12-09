@@ -30,14 +30,24 @@ export function AutomationsPage() {
     queryFn: helmApi.listLibraries,
   });
 
+  const { data: integrations = [] } = useQuery({
+    queryKey: ['integrations'],
+    queryFn: helmApi.listIntegrations,
+  });
+
   const [name, setName] = useState('');
   const [triggerType, setTriggerType] = useState<'manual' | 'interval' | 'event'>('interval');
   const [intervalMins, setIntervalMins] = useState(60);
   const [eventName, setEventName] = useState('on_job_completed');
   const [actionType, setActionType] = useState<
-    'scan_library' | 'requeue_errors' | 'queue_health_checks' | 'http_webhook'
+    | 'scan_library'
+    | 'requeue_errors'
+    | 'queue_health_checks'
+    | 'http_webhook'
+    | 'notify_integration'
   >('scan_library');
   const [targetLibraryId, setTargetLibraryId] = useState('');
+  const [targetIntegrationId, setTargetIntegrationId] = useState('');
   const [webhookUrl, setWebhookUrl] = useState('');
   const [creating, setCreating] = useState(false);
 
@@ -57,18 +67,24 @@ export function AutomationsPage() {
       const actionConfig =
         actionType === 'http_webhook'
           ? { url: webhookUrl.trim(), eventName: 'helm.automation.triggered' }
-          : {};
+          : actionType === 'notify_integration'
+            ? { integrationId: targetIntegrationId, eventName: 'helm.automation.triggered' }
+            : {};
       await helmApi.createAutomation({
         name: name.trim(),
         enabled: true,
         triggerType,
         triggerConfig,
         actionType,
-        targetLibraryId: actionType === 'http_webhook' ? null : targetLibraryId || null,
+        targetLibraryId:
+          actionType === 'http_webhook' || actionType === 'notify_integration'
+            ? null
+            : targetLibraryId || null,
         actionConfig,
       });
       setName('');
       setWebhookUrl('');
+      setTargetIntegrationId('');
       notify('success', 'Automation created');
       qc.invalidateQueries({ queryKey: ['automations'] });
     } catch (e) {
@@ -175,7 +191,8 @@ export function AutomationsPage() {
                     | 'scan_library'
                     | 'requeue_errors'
                     | 'queue_health_checks'
-                    | 'http_webhook',
+                    | 'http_webhook'
+                    | 'notify_integration',
                 )
               }
             >
@@ -183,6 +200,7 @@ export function AutomationsPage() {
               <option value="requeue_errors">Requeue Failed Files</option>
               <option value="queue_health_checks">Queue Unscanned Health Checks</option>
               <option value="http_webhook">POST HTTP Webhook</option>
+              <option value="notify_integration">Notify Integration (Sonarr/Radarr/Plex/…)</option>
             </Select>
           </div>
 
@@ -194,6 +212,21 @@ export function AutomationsPage() {
                 value={webhookUrl}
                 onChange={(e) => setWebhookUrl(e.target.value)}
               />
+            </div>
+          ) : actionType === 'notify_integration' ? (
+            <div className="md:col-span-2">
+              <label className="block text-[11px] text-slate-400 mb-1">Target Integration</label>
+              <Select
+                value={targetIntegrationId}
+                onChange={(e) => setTargetIntegrationId(e.target.value)}
+              >
+                <option value="">Select integration…</option>
+                {integrations.map((i) => (
+                  <option key={i.id} value={i.id}>
+                    {i.name} ({i.kind})
+                  </option>
+                ))}
+              </Select>
             </div>
           ) : (
             <div>

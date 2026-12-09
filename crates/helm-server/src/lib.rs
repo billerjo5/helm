@@ -1,5 +1,7 @@
+pub mod auth;
 pub mod automations;
 pub mod nodes_ws;
+pub mod phase4_routes;
 pub mod scanner;
 
 use std::convert::Infallible;
@@ -10,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
-use axum::http::{header, StatusCode, Uri};
+use axum::http::{header, HeaderMap, StatusCode, Uri};
+use axum::middleware;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
@@ -53,6 +56,7 @@ pub struct AppState {
     pub web_dir: Option<PathBuf>,
     pub started_at: Instant,
     pub version: String,
+    pub login_limiter: auth::LoginRateLimiter,
 }
 
 pub async fn run_server(cfg: ServerConfig) -> Result<()> {
@@ -101,9 +105,11 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
         web_dir: cfg.web_dir.clone(),
         started_at: Instant::now(),
         version,
+        login_limiter: auth::LoginRateLimiter::default(),
     };
 
     spawn_automation_loops(state.clone());
+    phase4_routes::spawn_integration_event_loop(state.clone());
 
     // Periodic interval scanner loop
     let periodic_state = state.clone();
@@ -212,7 +218,58 @@ pub fn build_router(state: AppState) -> Router {
         .route("/system/capabilities", get(get_capabilities))
         .route("/system/settings", get(get_settings).put(put_settings))
         .route("/system/backup", post(create_backup))
-        .route("/fs/list", get(list_directory));
+        .route("/system/backups", get(phase4_routes::list_backups))
+        .route(
+            "/system/backups/{name}/download",
+            get(phase4_routes::download_backup),
+        )
+        .route(
+            "/system/backups/{name}",
+            delete(phase4_routes::delete_backup),
+        )
+        .route(
+            "/system/backups/{name}/restore",
+            post(phase4_routes::restore_backup),
+        )
+        .route(
+            "/plugins",
+            get(phase4_routes::list_plugins).post(phase4_routes::create_plugin),
+        )
+        .route(
+            "/plugins/{id}",
+            patch(phase4_routes::update_plugin).delete(phase4_routes::delete_plugin),
+        )
+        .route("/plugins/{id}/test", post(phase4_routes::test_plugin))
+        .route(
+            "/integrations",
+            get(phase4_routes::list_integrations).post(phase4_routes::create_integration),
+        )
+        .route(
+            "/integrations/{id}",
+            patch(phase4_routes::update_integration).delete(phase4_routes::delete_integration),
+        )
+        .route(
+            "/integrations/{id}/test",
+            post(phase4_routes::test_integration_handler),
+        )
+        .route("/auth/status", get(auth::get_auth_status))
+        .route("/auth/setup", post(auth::setup_initial_admin))
+        .route("/auth/login", post(auth::login))
+        .route("/auth/logout", post(auth::logout))
+        .route("/auth/change-password", post(auth::change_password))
+        .route("/auth/mode", post(auth::set_auth_mode))
+        .route("/auth/users", get(auth::list_users).post(auth::create_user))
+        .route("/auth/users/{id}", delete(auth::delete_user))
+        .route(
+            "/auth/api-keys",
+            get(auth::list_api_keys).post(auth::create_api_key),
+        )
+        .route("/auth/api-keys/{id}", delete(auth::delete_api_key))
+        .route("/fs/list", get(list_directory))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::auth_middleware,
+        ));
 
     Router::new()
         .route("/health", get(health))
@@ -225,16 +282,16 @@ pub fn build_router(state: AppState) -> Router {
 
 // ─── Error helper ────────────────────────────────────────────────────────────
 
-struct ApiError(StatusCode, String);
+pub struct ApiError(pub StatusCode, pub String);
 
 impl ApiError {
-    fn bad_request(msg: impl Into<String>) -> Self {
+    pub fn bad_request(msg: impl Into<String>) -> Self {
         Self(StatusCode::BAD_REQUEST, msg.into())
     }
-    fn not_found(msg: impl Into<String>) -> Self {
+    pub fn not_found(msg: impl Into<String>) -> Self {
         Self(StatusCode::NOT_FOUND, msg.into())
     }
-    fn conflict(msg: impl std::fmt::Display) -> Self {
+    pub fn conflict(msg: impl std::fmt::Display) -> Self {
         Self(StatusCode::CONFLICT, msg.to_string())
     }
 }
@@ -257,18 +314,32 @@ impl IntoResponse for ApiError {
     }
 }
 
-type ApiResult<T> = std::result::Result<Json<T>, ApiError>;
+pub type ApiResult<T> = std::result::Result<Json<T>, ApiError>;
 
 // ─── Handlers ────────────────────────────────────────────────────────────────
 
-async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
-    Json(json!({
+async fn health(State(state): State<AppState>, headers: HeaderMap) -> Json<serde_json::Value> {
+    let auth_enabled = state.db.is_auth_enabled().await.unwrap_or(false);
+    let show_data_dir = if !auth_enabled {
+        true
+    } else {
+        auth::resolve_request_identity(&state, &headers)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+    };
+    let mut obj = json!({
         "ok": true,
         "name": "helm",
         "version": state.version,
         "uptimeSecs": state.started_at.elapsed().as_secs(),
-        "dataDir": state.data_dir.to_string_lossy(),
-    }))
+        "authEnabled": auth_enabled,
+    });
+    if show_data_dir {
+        obj["dataDir"] = json!(state.data_dir.to_string_lossy());
+    }
+    Json(obj)
 }
 
 async fn sse_events(
@@ -1129,12 +1200,15 @@ async fn put_settings(
 async fn create_backup(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
     let backups_dir = state.data_dir.join("backups");
     let stamp = Utc::now().format("%Y%m%d-%H%M%S");
-    let dest = backups_dir.join(format!("helm-{stamp}.db"));
+    let name = format!("helm-{stamp}.db");
+    let dest = backups_dir.join(&name);
     let size = state.db.backup_to(&dest).await?;
     Ok(Json(json!({
         "ok": true,
+        "name": name,
         "path": dest.to_string_lossy(),
         "sizeBytes": size,
+        "createdAt": Utc::now().to_rfc3339(),
     })))
 }
 
@@ -1440,6 +1514,7 @@ mod tests {
             web_dir: None,
             started_at: Instant::now(),
             version: "0.1.0-test".into(),
+            login_limiter: auth::LoginRateLimiter::default(),
         };
 
         let app = build_router(state);
@@ -2246,5 +2321,195 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("only permits staging"));
+    }
+
+    #[tokio::test]
+    async fn phase4_auth_scoped_keys_plugins_and_live_backup_restore_end_to_end() {
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let db = Database::connect(&data_dir.join("helm.db")).await.unwrap();
+        let (events_tx, _) = broadcast::channel::<LiveEvent>(64);
+        let workers = WorkerManager::new(
+            db.clone(),
+            events_tx.clone(),
+            data_dir.clone(),
+            "0.1.0-test".into(),
+        )
+        .await
+        .unwrap();
+        let watchers = FolderWatchManager::new(db.clone(), events_tx.clone(), Arc::new(|| {}));
+        let state = AppState {
+            db: db.clone(),
+            workers,
+            watchers,
+            events: events_tx,
+            data_dir: data_dir.clone(),
+            web_dir: None,
+            started_at: Instant::now(),
+            version: "0.1.0-test".into(),
+            login_limiter: auth::LoginRateLimiter::default(),
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 1. Auth disabled initially -> API is open
+        let r = client.get(format!("{base}/api/v1/libraries")).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        // 2. Setup initial admin -> sets HttpOnly session cookie & enables auth
+        let setup_res = client
+            .post(format!("{base}/api/v1/auth/setup"))
+            .json(&json!({ "username": "admin", "password": "strongpassword123" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(setup_res.status(), StatusCode::OK);
+        let set_cookie = setup_res
+            .headers()
+            .get(header::SET_COOKIE)
+            .expect("setup must set session cookie")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(set_cookie.contains("helm_session="));
+        assert!(set_cookie.contains("HttpOnly"));
+        let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+        // Second setup attempt must be rejected with 409
+        let dup_setup = client
+            .post(format!("{base}/api/v1/auth/setup"))
+            .json(&json!({ "username": "evil", "password": "strongpassword123" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dup_setup.status(), StatusCode::CONFLICT);
+
+        // 3. Unauthenticated request now returns 401; /health hides dataDir
+        let unauth = client.get(format!("{base}/api/v1/libraries")).send().await.unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        let health_unauth: serde_json::Value = client
+            .get(format!("{base}/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(health_unauth.get("dataDir").is_none());
+
+        // 4. Cross-origin cookie mutation is rejected (CSRF protection)
+        let csrf_res = client
+            .post(format!("{base}/api/v1/system/backup"))
+            .header(header::COOKIE, &cookie_pair)
+            .header(header::ORIGIN, "https://evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(csrf_res.status(), StatusCode::FORBIDDEN);
+
+        // 5. Create read-scoped API key and verify scope enforcement
+        let key_res: CreateApiKeyResponse = client
+            .post(format!("{base}/api/v1/auth/api-keys"))
+            .header(header::COOKIE, &cookie_pair)
+            .json(&json!({ "name": "CI Reader", "scope": "read" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let read_ok = client
+            .get(format!("{base}/api/v1/libraries"))
+            .header("X-Api-Key", &key_res.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(read_ok.status(), StatusCode::OK);
+        let read_write_denied = client
+            .post(format!("{base}/api/v1/system/backup"))
+            .header("X-Api-Key", &key_res.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(read_write_denied.status(), StatusCode::FORBIDDEN);
+        let read_users_denied = client
+            .get(format!("{base}/api/v1/auth/users"))
+            .header("X-Api-Key", &key_res.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(read_users_denied.status(), StatusCode::FORBIDDEN);
+
+        // 6. Create and test an external Bash plugin
+        let plugin: PluginRecord = client
+            .post(format!("{base}/api/v1/plugins"))
+            .header(header::COOKIE, &cookie_pair)
+            .json(&json!({
+                "slug": "hello-plugin",
+                "name": "Hello Plugin",
+                "runtime": "bash",
+                "scriptContent": "#!/usr/bin/env bash\necho '{\"branch\":\"pass\",\"message\":\"hi from plugin\"}'\n",
+                "timeoutSecs": 15,
+                "enabled": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let test_res: PluginTestResult = client
+            .post(format!("{base}/api/v1/plugins/{}/test", plugin.id))
+            .header(header::COOKIE, &cookie_pair)
+            .json(&json!({ "config": {} }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(test_res.ok);
+        assert_eq!(test_res.branch, "pass");
+        assert_eq!(test_res.message, "hi from plugin");
+
+        // 7. Create backup, delete plugin, restore backup -> plugin comes back live!
+        let bk: serde_json::Value = client
+            .post(format!("{base}/api/v1/system/backup"))
+            .header(header::COOKIE, &cookie_pair)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let bk_name = bk["name"].as_str().unwrap().to_string();
+
+        let del = client
+            .delete(format!("{base}/api/v1/plugins/{}", plugin.id))
+            .header(header::COOKIE, &cookie_pair)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del.status(), StatusCode::OK);
+        assert!(db.get_plugin(&plugin.id).await.unwrap().is_none());
+
+        let restore = client
+            .post(format!("{base}/api/v1/system/backups/{bk_name}/restore"))
+            .header(header::COOKIE, &cookie_pair)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(restore.status(), StatusCode::OK);
+        assert!(db.get_plugin(&plugin.id).await.unwrap().is_some());
+
+        server_task.abort();
     }
 }

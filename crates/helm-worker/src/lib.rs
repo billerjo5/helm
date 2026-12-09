@@ -12,8 +12,10 @@ use chrono::{Datelike, Duration as ChronoDuration, Timelike, Utc};
 use helm_core::*;
 use helm_db::{generate_secret_token, hash_secret_token, Database};
 use helm_flow::{
-    execute_flow, flow_node_has_required_tools, flow_output_verification_spec, flow_uses_gpu,
-    send_webhook, FlowExecutionOutcome, FlowOutputVerificationSpec, PendingWebhook,
+    dispatch_integration, execute_flow_with_context, flow_node_has_required_tools,
+    flow_output_verification_spec, flow_requires_embedded_node, flow_uses_gpu, send_webhook,
+    FlowExecutionOutcome, FlowOutputVerificationSpec, FlowRuntimeContext, PendingIntegration,
+    PendingWebhook,
 };
 use helm_media::{
     build_transcode_command, compute_destination_path, detect_capabilities, probe_file,
@@ -229,6 +231,76 @@ impl WorkerManager {
             file_id: file_id.to_string(),
             busy_files: self.busy_files.clone(),
         })
+    }
+
+    pub async fn active_job_count(&self) -> usize {
+        self.active_jobs.read().await.len()
+    }
+
+    async fn fire_integrations(
+        &self,
+        targets: &[PendingIntegration],
+        ltx: &mpsc::UnboundedSender<String>,
+        file: &MediaFile,
+        outcome: &str,
+        original_size_bytes: i64,
+        output_size_bytes: Option<i64>,
+    ) {
+        for item in targets {
+            let found = match self.db.get_integration_with_secret(&item.target).await {
+                Ok(Some(v)) => Some(v),
+                _ => self
+                    .db
+                    .get_integration_by_name_with_secret(&item.target)
+                    .await
+                    .ok()
+                    .flatten(),
+            };
+            let Some(integ) = found else {
+                let _ = ltx.send(format!(
+                    "[helm:integration] Target '{}' not found; skipping",
+                    item.target
+                ));
+                continue;
+            };
+            if !integ.record.enabled {
+                let _ = ltx.send(format!(
+                    "[helm:integration] '{}' is disabled; skipping",
+                    integ.record.name
+                ));
+                continue;
+            }
+            let payload = serde_json::json!({
+                "fileId": file.id,
+                "libraryId": file.library_id,
+                "fileName": file.file_name,
+                "filePath": file.abs_path,
+                "status": outcome,
+                "originalSizeBytes": original_size_bytes,
+                "outputSizeBytes": output_size_bytes,
+            });
+            let summary = format!("{} — {} ({})", file.file_name, outcome, item.event_name);
+            match dispatch_integration(&integ, &item.event_name, &summary, payload).await {
+                Ok(msg) => {
+                    let _ = self
+                        .db
+                        .record_integration_result(&integ.record.id, "ok", &msg)
+                        .await;
+                    let _ = ltx.send(format!("[helm:integration] {}: {msg}", integ.record.name));
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    let _ = self
+                        .db
+                        .record_integration_result(&integ.record.id, "error", &msg)
+                        .await;
+                    let _ = ltx.send(format!(
+                        "[helm:integration] {} failed: {msg}",
+                        integ.record.name
+                    ));
+                }
+            }
+        }
     }
 
     pub async fn locked_file_ids(&self) -> Vec<String> {
@@ -806,6 +878,9 @@ impl WorkerManager {
                     if let Some(flow_id) = lib.flow_id.as_deref().filter(|s| !s.trim().is_empty()) {
                         match flow_snapshots.get(&lib.id) {
                             Some(flow) => {
+                                if !node.is_embedded && flow_requires_embedded_node(&flow.graph) {
+                                    continue;
+                                }
                                 if !flow_node_has_required_tools(&flow.graph, &node_caps) {
                                     continue;
                                 }
@@ -1287,13 +1362,24 @@ impl WorkerManager {
                 flow.name, flow.version, file.file_name
             ));
 
-            let outcome = execute_flow(
+            let installed_plugins = self.db.list_plugins().await.unwrap_or_default();
+            let runtime_ctx = FlowRuntimeContext {
+                plugins_dir: Some(self.data_dir.join("plugins")),
+                plugins: installed_plugins
+                    .into_iter()
+                    .filter(|p| p.enabled)
+                    .map(|p| (p.slug.clone(), p))
+                    .collect(),
+            };
+
+            let outcome = execute_flow_with_context(
                 job_id,
                 &flow.graph,
                 file,
                 lib,
                 source_size,
                 caps,
+                &runtime_ctx,
                 ptx,
                 ltx.clone(),
                 cancel_rx,
@@ -1304,12 +1390,15 @@ impl WorkerManager {
                 FlowExecutionOutcome::Skip {
                     reason,
                     post_webhooks,
+                    post_integrations,
                 } => {
                     let _ = ltx.send(format!("[helm] Flow skipped file: {reason}"));
                     self.db
                         .update_file_status(&file.id, FileStatus::Skipped, None)
                         .await?;
                     fire_webhooks(&post_webhooks, &ltx, file, "skipped", source_size, None).await;
+                    self.fire_integrations(&post_integrations, &ltx, file, "skipped", source_size, None)
+                        .await;
                     Ok((JobStatus::Completed, Some(source_size)))
                 }
                 FlowExecutionOutcome::Fail { message } => Err(anyhow!(message)),
@@ -1318,6 +1407,7 @@ impl WorkerManager {
                     size_bytes,
                     last_command,
                     post_webhooks,
+                    post_integrations,
                     ..
                 } => {
                     if let Some(cmd) = last_command.as_deref() {
@@ -1344,6 +1434,15 @@ impl WorkerManager {
                         )
                         .await?;
                     fire_webhooks(&post_webhooks, &ltx, file, "staged", source_size, Some(size_bytes)).await;
+                    self.fire_integrations(
+                        &post_integrations,
+                        &ltx,
+                        file,
+                        "staged",
+                        source_size,
+                        Some(size_bytes),
+                    )
+                    .await;
                     Ok((JobStatus::Staged, Some(size_bytes)))
                 }
                 FlowExecutionOutcome::Replace {
@@ -1353,6 +1452,7 @@ impl WorkerManager {
                     probe,
                     last_command,
                     post_webhooks,
+                    post_integrations,
                 } => {
                     if let Some(cmd) = last_command.as_deref() {
                         let _ = self
@@ -1386,6 +1486,15 @@ impl WorkerManager {
                     }
                     let _ = ltx.send("[helm] Flow safely committed output file".to_string());
                     fire_webhooks(&post_webhooks, &ltx, file, "completed", source_size, Some(size_bytes)).await;
+                    self.fire_integrations(
+                        &post_integrations,
+                        &ltx,
+                        file,
+                        "completed",
+                        source_size,
+                        Some(size_bytes),
+                    )
+                    .await;
                     Ok((JobStatus::Completed, Some(size_bytes)))
                 }
             };

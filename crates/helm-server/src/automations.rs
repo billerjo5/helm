@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use helm_core::{AutomationRecord, JobStatus, LiveEvent};
-use helm_flow::send_webhook;
+use helm_flow::{dispatch_integration, send_webhook};
 use serde_json::json;
 use tracing::{info, warn};
 
@@ -23,10 +23,14 @@ pub fn validate_automation_request(
     }
     if !matches!(
         action_type,
-        "scan_library" | "requeue_errors" | "queue_health_checks" | "http_webhook"
+        "scan_library"
+            | "requeue_errors"
+            | "queue_health_checks"
+            | "http_webhook"
+            | "notify_integration"
     ) {
         return Err(format!(
-            "Unsupported actionType '{action_type}'; expected scan_library, requeue_errors, queue_health_checks, or http_webhook"
+            "Unsupported actionType '{action_type}'; expected scan_library, requeue_errors, queue_health_checks, http_webhook, or notify_integration"
         ));
     }
     if matches!(
@@ -44,6 +48,17 @@ pub fn validate_automation_request(
             .trim();
         if !url.starts_with("http://") && !url.starts_with("https://") {
             return Err("Webhook action requires actionConfig.url starting with http:// or https://".to_string());
+        }
+    }
+    if action_type == "notify_integration" {
+        let target = action_config
+            .get("integrationId")
+            .or_else(|| action_config.get("integrationName"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if target.is_empty() {
+            return Err("Integration action requires actionConfig.integrationId or integrationName".to_string());
         }
     }
     Ok(())
@@ -145,6 +160,56 @@ async fn execute_automation_inner(state: &AppState, auto: &AutomationRecord) -> 
             )
             .await?;
             Ok(format!("Delivered webhook '{event_name}' to {url}"))
+        }
+        "notify_integration" => {
+            let target = auto
+                .action_config
+                .get("integrationId")
+                .or_else(|| auto.action_config.get("integrationName"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("Missing integrationId / integrationName"))?;
+            let integ = match state.db.get_integration_with_secret(target).await? {
+                Some(v) => v,
+                None => state
+                    .db
+                    .get_integration_by_name_with_secret(target)
+                    .await?
+                    .ok_or_else(|| anyhow!("Integration '{target}' not found"))?,
+            };
+            let event_name = auto
+                .action_config
+                .get("eventName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("helm.automation.triggered");
+            let msg = dispatch_integration(
+                &integ,
+                event_name,
+                &format!("Automation '{}' triggered", auto.name),
+                json!({
+                    "automationId": auto.id,
+                    "automationName": auto.name,
+                    "targetLibraryId": auto.target_library_id,
+                }),
+            )
+            .await;
+            match msg {
+                Ok(m) => {
+                    let _ = state
+                        .db
+                        .record_integration_result(&integ.record.id, "ok", &m)
+                        .await;
+                    Ok(m)
+                }
+                Err(err) => {
+                    let _ = state
+                        .db
+                        .record_integration_result(&integ.record.id, "error", &err.to_string())
+                        .await;
+                    Err(err)
+                }
+            }
         }
         other => Err(anyhow!("Unsupported automation action '{other}'")),
     }

@@ -1,7 +1,12 @@
 import type {
   AnalyticsSummary,
+  ApiKeyRecord,
+  ApiKeyScope,
+  AuthStatusResponse,
   AutomationRecord,
+  BackupRecord,
   BlockDefinition,
+  CreateApiKeyResponse,
   CreateEnrollmentTokenResponse,
   CreateLibraryRequest,
   DashboardSummary,
@@ -10,6 +15,9 @@ import type {
   FlowGraph,
   FlowRecord,
   FlowSimulationResult,
+  IntegrationKind,
+  IntegrationRecord,
+  IntegrationTestResult,
   Job,
   Library,
   MediaFile,
@@ -17,14 +25,26 @@ import type {
   NodeRecord,
   PagedResult,
   PathMapping,
+  PluginRecord,
+  PluginRuntime,
+  PluginTestResult,
   ScanResult,
   StorageMode,
   TestPathMappingsResponse,
+  UserRecord,
+  UserRole,
   WorkerLimits,
 } from '../types/helm';
 
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setUnauthorizedHandler(fn: (() => void) | null) {
+  unauthorizedHandler = fn;
+}
+
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
+    credentials: 'same-origin',
     ...init,
     headers: {
       'Content-Type': 'application/json',
@@ -33,6 +53,9 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   });
   const text = await res.text();
   if (!res.ok) {
+    if (res.status === 401 && unauthorizedHandler && !path.startsWith('/api/v1/auth/')) {
+      unauthorizedHandler();
+    }
     let message = `HTTP ${res.status}`;
     try {
       const parsed = JSON.parse(text);
@@ -47,9 +70,14 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const helmApi = {
   health: () =>
-    apiFetch<{ ok: boolean; name: string; version: string; uptimeSecs: number; dataDir: string }>(
-      '/health',
-    ),
+    apiFetch<{
+      ok: boolean;
+      name: string;
+      version: string;
+      uptimeSecs: number;
+      dataDir?: string;
+      authEnabled?: boolean;
+    }>('/health'),
   dashboard: () => apiFetch<DashboardSummary>('/api/v1/dashboard'),
   analytics: () => apiFetch<AnalyticsSummary>('/api/v1/analytics'),
 
@@ -187,8 +215,150 @@ export const helmApi = {
       body: JSON.stringify(body),
     }),
   createBackup: () =>
-    apiFetch<{ ok: boolean; path: string; sizeBytes: number }>('/api/v1/system/backup', {
+    apiFetch<{ ok: boolean; name: string; path: string; sizeBytes: number; createdAt: string }>(
+      '/api/v1/system/backup',
+      {
+        method: 'POST',
+      },
+    ),
+  listBackups: () => apiFetch<BackupRecord[]>('/api/v1/system/backups'),
+  deleteBackup: (name: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/v1/system/backups/${encodeURIComponent(name)}`, {
+      method: 'DELETE',
+    }),
+  restoreBackup: (name: string) =>
+    apiFetch<{ ok: boolean; restoredFrom: string; restoredTables: number; safetyBackup: string }>(
+      `/api/v1/system/backups/${encodeURIComponent(name)}/restore`,
+      { method: 'POST' },
+    ),
+  backupDownloadUrl: (name: string) =>
+    `/api/v1/system/backups/${encodeURIComponent(name)}/download`,
+
+  // Plugins
+  listPlugins: () => apiFetch<PluginRecord[]>('/api/v1/plugins'),
+  createPlugin: (body: {
+    slug: string;
+    name: string;
+    description?: string;
+    runtime: PluginRuntime;
+    scriptContent?: string;
+    entrypoint?: string | null;
+    timeoutSecs?: number;
+    enabled?: boolean;
+  }) =>
+    apiFetch<PluginRecord>('/api/v1/plugins', {
       method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updatePlugin: (
+    id: string,
+    body: Partial<{
+      name: string;
+      description: string;
+      runtime: PluginRuntime;
+      scriptContent: string;
+      entrypoint: string | null;
+      timeoutSecs: number;
+      enabled: boolean;
+    }>,
+  ) =>
+    apiFetch<PluginRecord>(`/api/v1/plugins/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  deletePlugin: (id: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/v1/plugins/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  testPlugin: (id: string, body: { fileId?: string | null; config?: Record<string, unknown> }) =>
+    apiFetch<PluginTestResult>(`/api/v1/plugins/${encodeURIComponent(id)}/test`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  // Integrations
+  listIntegrations: () => apiFetch<IntegrationRecord[]>('/api/v1/integrations'),
+  createIntegration: (body: {
+    name: string;
+    kind: IntegrationKind;
+    enabled?: boolean;
+    url: string;
+    apiKey?: string;
+    events?: string[];
+    config?: Record<string, unknown>;
+  }) =>
+    apiFetch<IntegrationRecord>('/api/v1/integrations', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateIntegration: (
+    id: string,
+    body: Partial<{
+      name: string;
+      kind: IntegrationKind;
+      enabled: boolean;
+      url: string;
+      apiKey: string;
+      clearApiKey: boolean;
+      events: string[];
+      config: Record<string, unknown>;
+    }>,
+  ) =>
+    apiFetch<IntegrationRecord>(`/api/v1/integrations/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  deleteIntegration: (id: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/v1/integrations/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  testIntegration: (id: string) =>
+    apiFetch<IntegrationTestResult>(`/api/v1/integrations/${encodeURIComponent(id)}/test`, {
+      method: 'POST',
+    }),
+
+  // Auth, Users & API Keys
+  authStatus: () => apiFetch<AuthStatusResponse>('/api/v1/auth/status'),
+  authSetup: (username: string, password: string) =>
+    apiFetch<{ ok: boolean; user: UserRecord }>('/api/v1/auth/setup', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
+  authLogin: (username: string, password: string) =>
+    apiFetch<{ ok: boolean; user: UserRecord }>('/api/v1/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
+  authLogout: () => apiFetch<{ ok: boolean }>('/api/v1/auth/logout', { method: 'POST' }),
+  authChangePassword: (currentPassword: string, newPassword: string) =>
+    apiFetch<{ ok: boolean }>('/api/v1/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify({ currentPassword, newPassword }),
+    }),
+  authSetMode: (enabled: boolean, password?: string) =>
+    apiFetch<{ ok: boolean; authEnabled: boolean }>('/api/v1/auth/mode', {
+      method: 'POST',
+      body: JSON.stringify({ enabled, password }),
+    }),
+  listUsers: () => apiFetch<UserRecord[]>('/api/v1/auth/users'),
+  createUser: (username: string, password: string, role: UserRole) =>
+    apiFetch<UserRecord>('/api/v1/auth/users', {
+      method: 'POST',
+      body: JSON.stringify({ username, password, role }),
+    }),
+  deleteUser: (id: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/v1/auth/users/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  listApiKeys: () => apiFetch<ApiKeyRecord[]>('/api/v1/auth/api-keys'),
+  createApiKey: (body: { name: string; scope: ApiKeyScope; expiresInDays?: number | null }) =>
+    apiFetch<CreateApiKeyResponse>('/api/v1/auth/api-keys', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  deleteApiKey: (id: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/v1/auth/api-keys/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
     }),
 
   // Filesystem

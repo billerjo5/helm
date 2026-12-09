@@ -550,6 +550,36 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
             ],
             outputs: vec![port("out", "Next", "cyan")],
         },
+        BlockDefinition {
+            block_type: "notify_integration".into(),
+            name: "Notify Integration".into(),
+            category: "output".into(),
+            description: "Trigger a configured Helm Integration (Sonarr, Radarr, Plex, Jellyfin, Discord, Slack, or signed Webhook) after commit/stage.".into(),
+            has_input: true,
+            inputs: vec![
+                text_field("integrationName", "Integration Name or ID", "", "Plex Main", Some("Matches an enabled Integration configured under Integrations.")),
+                text_field("eventName", "Event Label", "helm.flow.completed", "helm.flow.completed", None),
+            ],
+            outputs: vec![port("out", "Next", "cyan")],
+        },
+        // ── External Plugins ────────────────────────────────────────────────
+        BlockDefinition {
+            block_type: "external_plugin".into(),
+            name: "Run External Plugin".into(),
+            category: "plugin".into(),
+            description: "Invoke an installed process-isolated plugin (Python/Bash/Node/Executable) via JSON stdin/stdout and branch on pass/alt/fail.".into(),
+            has_input: true,
+            inputs: vec![
+                text_field("pluginSlug", "Plugin Slug", "", "size-gate", Some("Slug of an enabled plugin configured in the Plugins tab.")),
+                text_field("configJson", "Plugin Config JSON", "{}", "{\"minMb\": 100}", Some("Optional JSON object passed under input.config.")),
+                number_field("timeoutSecs", "Timeout (secs)", 60.0, Some("Maximum execution time (1-600s) before killing the plugin process.")),
+            ],
+            outputs: vec![
+                port("pass", "Pass", "emerald"),
+                port("alt", "Alt / False", "amber"),
+                port("fail", "Error", "rose"),
+            ],
+        },
     ]
 }
 
@@ -630,6 +660,49 @@ pub fn validate_flow_graph(graph: &FlowGraph) -> Result<(), String> {
             if codec.eq_ignore_ascii_case("copy") {
                 return Err(format!(
                     "Node '{}' (HandBrakeCLI) does not support video stream copy",
+                    node.label
+                ));
+            }
+        }
+        if node.block_type == "external_plugin" {
+            let slug = node
+                .config
+                .get("pluginSlug")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if slug.is_empty() {
+                return Err(format!("Node '{}' requires a non-empty pluginSlug", node.label));
+            }
+            helm_core::validate_plugin_slug(slug)
+                .map_err(|e| format!("Invalid pluginSlug in node '{}': {e}", node.label))?;
+            let cfg_raw = node
+                .config
+                .get("configJson")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if !cfg_raw.is_empty() {
+                let parsed: serde_json::Value = serde_json::from_str(cfg_raw)
+                    .map_err(|e| format!("Invalid configJson in node '{}': {e}", node.label))?;
+                if !parsed.is_object() {
+                    return Err(format!(
+                        "configJson in node '{}' must be a JSON object",
+                        node.label
+                    ));
+                }
+            }
+        }
+        if node.block_type == "notify_integration" {
+            let target = node
+                .config
+                .get("integrationName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if target.is_empty() {
+                return Err(format!(
+                    "Node '{}' requires an integrationName (or integration ID)",
                     node.label
                 ));
             }
@@ -1005,4 +1078,44 @@ pub fn flow_output_verification_spec(graph: &FlowGraph) -> FlowOutputVerificatio
         allows_replace,
         allows_stage,
     }
+}
+
+/// Returns `true` if any reachable block in `graph` requires server-local resources (external
+/// plugins or integration credentials) and therefore must execute on the embedded node rather
+/// than a remote worker node.
+pub fn flow_requires_embedded_node(graph: &FlowGraph) -> bool {
+    let node_map: HashMap<&str, &FlowNode> =
+        graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let Some(entry) = graph.nodes.iter().find(|n| n.block_type == "input_file") else {
+        return false;
+    };
+    let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
+    for edge in &graph.edges {
+        if node_map.contains_key(edge.source.as_str())
+            && node_map.contains_key(edge.target.as_str())
+        {
+            adj.entry(edge.source.as_str())
+                .or_default()
+                .push(edge.target.as_str());
+        }
+    }
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut stack: Vec<&str> = vec![entry.id.as_str()];
+    while let Some(nid) = stack.pop() {
+        if !visited.insert(nid) {
+            continue;
+        }
+        if let Some(node) = node_map.get(nid) {
+            if matches!(
+                node.block_type.as_str(),
+                "external_plugin" | "notify_integration"
+            ) {
+                return true;
+            }
+        }
+        if let Some(nexts) = adj.get(nid) {
+            stack.extend(nexts.iter().copied());
+        }
+    }
+    false
 }

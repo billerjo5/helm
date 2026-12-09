@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Activity,
   BarChart3,
@@ -6,6 +7,9 @@ import {
   FileVideo,
   GitBranch,
   Layers,
+  LogOut,
+  Plug,
+  Puzzle,
   Server,
   Settings,
   Terminal,
@@ -13,18 +17,22 @@ import {
   WifiOff,
   Zap,
 } from 'lucide-react';
+import { helmApi, setUnauthorizedHandler } from './api/helm';
 import { LiveEventsProvider, useLiveEvents } from './hooks/useLiveEvents';
 import { JobReportDrawer } from './components/JobReportDrawer';
+import { LoginScreen } from './components/LoginScreen';
 import { DashboardPage } from './pages/DashboardPage';
 import { FilesPage } from './pages/FilesPage';
 import { LibrariesPage } from './pages/LibrariesPage';
 import { FlowsPage } from './pages/FlowsPage';
 import { AutomationsPage } from './pages/AutomationsPage';
 import { NodesPage } from './pages/NodesPage';
+import { PluginsPage } from './pages/PluginsPage';
+import { IntegrationsPage } from './pages/IntegrationsPage';
 import { ReportsPage } from './pages/ReportsPage';
 import { AnalyticsPage } from './pages/AnalyticsPage';
 import { SettingsPage } from './pages/SettingsPage';
-import type { Job } from './types/helm';
+import type { AuthStatusResponse, Job } from './types/helm';
 import { Badge, Button, Panel } from './components/ui';
 
 type NavKey =
@@ -34,6 +42,8 @@ type NavKey =
   | 'flows'
   | 'automations'
   | 'nodes'
+  | 'plugins'
+  | 'integrations'
   | 'reports'
   | 'analytics'
   | 'settings';
@@ -49,6 +59,8 @@ const NAV_ITEMS: {
   { key: 'flows', label: 'Flow Studio', icon: GitBranch },
   { key: 'automations', label: 'Automations', icon: Zap },
   { key: 'nodes', label: 'Worker Nodes', icon: Server },
+  { key: 'plugins', label: 'Plugins', icon: Puzzle },
+  { key: 'integrations', label: 'Integrations', icon: Plug },
   { key: 'reports', label: 'Jobs & Logs', icon: Terminal },
   { key: 'analytics', label: 'Analytics', icon: BarChart3 },
   { key: 'settings', label: 'System', icon: Settings },
@@ -80,10 +92,24 @@ class ViewErrorBoundary extends React.Component<
   }
 }
 
-function HelmShell() {
+function HelmShell({
+  authStatus,
+  onAuthChanged,
+}: {
+  authStatus?: AuthStatusResponse;
+  onAuthChanged: () => void;
+}) {
   const [activeTab, setActiveTab] = useState<NavKey>('dashboard');
   const [selectedJob, setSelectedJob] = useState<Job | null>(null);
   const { connected } = useLiveEvents();
+
+  const handleLogout = async () => {
+    try {
+      await helmApi.authLogout();
+    } finally {
+      onAuthChanged();
+    }
+  };
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[#080a0f] text-slate-100">
@@ -148,6 +174,16 @@ function HelmShell() {
           </h1>
           <div className="flex items-center gap-2 text-xs text-slate-400">
             <Badge variant="cyan">Standalone Engine</Badge>
+            {authStatus?.authEnabled && authStatus.user && (
+              <>
+                <Badge variant="neutral" className="font-mono">
+                  {authStatus.user.username}
+                </Badge>
+                <Button variant="ghost" size="xs" onClick={handleLogout} title="Sign Out">
+                  <LogOut className="h-3.5 w-3.5" />
+                </Button>
+              </>
+            )}
           </div>
         </header>
 
@@ -165,9 +201,11 @@ function HelmShell() {
               {activeTab === 'flows' && <FlowsPage />}
               {activeTab === 'automations' && <AutomationsPage />}
               {activeTab === 'nodes' && <NodesPage />}
+              {activeTab === 'plugins' && <PluginsPage />}
+              {activeTab === 'integrations' && <IntegrationsPage />}
               {activeTab === 'reports' && <ReportsPage onOpenJobLog={setSelectedJob} />}
               {activeTab === 'analytics' && <AnalyticsPage />}
-              {activeTab === 'settings' && <SettingsPage />}
+              {activeTab === 'settings' && <SettingsPage onAuthChanged={onAuthChanged} />}
             </ViewErrorBoundary>
           </div>
         </main>
@@ -179,9 +217,48 @@ function HelmShell() {
 }
 
 export default function App() {
+  const qc = useQueryClient();
+  const { data: authStatus, isLoading, refetch } = useQuery({
+    queryKey: ['auth-status'],
+    queryFn: helmApi.authStatus,
+    retry: false,
+  });
+
+  const handleAuthChanged = () => {
+    qc.invalidateQueries({ queryKey: ['auth-status'] });
+    void refetch();
+  };
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      qc.invalidateQueries({ queryKey: ['auth-status'] });
+      void refetch();
+    });
+    return () => setUnauthorizedHandler(null);
+  }, [qc, refetch]);
+
+  if (isLoading) {
+    return (
+      <div className="min-h-screen w-screen bg-[#080a0f] text-slate-400 flex items-center justify-center text-xs font-mono">
+        Connecting to Helm…
+      </div>
+    );
+  }
+
+  if (authStatus?.authEnabled && !authStatus.authenticated) {
+    return (
+      <LoginScreen
+        onAuthenticated={() => {
+          qc.clear();
+          void refetch();
+        }}
+      />
+    );
+  }
+
   return (
     <LiveEventsProvider>
-      <HelmShell />
+      <HelmShell authStatus={authStatus} onAuthChanged={handleAuthChanged} />
     </LiveEventsProvider>
   );
 }
