@@ -1791,6 +1791,51 @@ pub fn referenced_sub_flow_ids(graph: &FlowGraph) -> Vec<String> {
     out
 }
 
+/// Rewrite `config.flowId` on all `sub_flow` and `retry_sub_flow` nodes according to `id_map`.
+pub fn remap_sub_flow_ids(graph: &mut FlowGraph, id_map: &HashMap<String, String>) {
+    for node in &mut graph.nodes {
+        if matches!(node.block_type.as_str(), "sub_flow" | "retry_sub_flow") {
+            if let Some(fid) = node
+                .config
+                .get("flowId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            {
+                if let Some(mapped) = id_map.get(&fid) {
+                    node.config.insert(
+                        "flowId".to_string(),
+                        serde_json::Value::String(mapped.clone()),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Collect unique `pluginSlug` values referenced by `external_plugin` nodes in `graph`.
+pub fn referenced_plugin_slugs(graph: &FlowGraph) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for node in &graph.nodes {
+        if node.block_type == "external_plugin" {
+            if let Some(slug) = node
+                .config
+                .get("pluginSlug")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if seen.insert(slug.to_string()) {
+                    out.push(slug.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Validate cross-flow references for a flow being created (`self_flow_id = None`) or updated
 /// (`self_flow_id = Some(id)`):
 /// - Every referenced `flowId` exists in `all_flows`

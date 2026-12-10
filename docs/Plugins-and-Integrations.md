@@ -4,7 +4,24 @@
 
 Helm supports process-isolated external plugins written in **Python (`python3`)**, **Bash (`bash`)**, **Node.js (`node`)**, or any standalone **executable** binary.
 
-Manage plugins in the **Plugins** tab (create from built-in starter templates, edit inline, enable/disable, or dry-run with the **Test Runner**) and invoke them inside Flows with the **Run External Plugin** (`external_plugin`) block.
+Manage plugins in the **Plugins** tab: browse and install official plugins in 1 click from the **Curated Plugin Registry**, import/export `.helm-plugin.json` bundles, edit inline, enable/disable, or dry-run with the **Test Runner**, and invoke them inside Flows with the **Run External Plugin** (`external_plugin`) block.
+
+### Curated Plugin Registry & Portable Plugin Bundles
+
+Helm ships an offline-ready **Curated Plugin Registry** (`GET /api/v1/plugins/registry`, admin install via `POST /api/v1/plugins/registry/{slug}/install`) with 8 verified v1 plugins:
+
+| Slug | Runtime | Category | Purpose |
+|---|---|---|---|
+| `size-codec-gate` | `python3` | Routing | Routes large non-HEVC/AV1 files (`>= minMb`) to `pass` and skips smaller or already-modern files. |
+| `release-tag-router` | `bash` | Routing | Matches configurable release markers (`REMUX\|2160p\|IMAX`) in filenames and paths. |
+| `lossless-audio-audit` | `node` | Audio | Detects true lossless audio tracks (TrueHD, DTS-HD MA, PCM, FLAC, MLP, ALAC) using stream profiles so lossy DTS core is not misclassified. |
+| `hdr-dolby-vision-guard` | `python3` | Routing | Protects Dolby Vision, HDR10/HDR10+, or 10-bit video by routing them onto dedicated branches. |
+| `bitrate-per-pixel-gate` | `python3` | Quality | Computes bits-per-pixel efficiency (`minBpp`) so already-compressed files are skipped. |
+| `subtitle-count-audit` | `python3` | Subtitles | Flags files with too many subtitle tracks or bitmap subtitles (PGS/VobSub/DVB). |
+| `aspect-ratio-crop-detect` | `python3` | Quality | Samples video with FFmpeg `cropdetect` to detect letterbox black bars and emit `detectedCrop`. |
+| `duration-episode-classifier` | `python3` | Routing | Separates feature-length movies from TV episodes and short clips via `mediaClass`. |
+
+Inspect any registry plugin's full source code and sample `configJson` before installing, reset a customized plugin back to the official registry script, or export/import any plugin as a versioned `.helm-plugin.json` (`schemaVersion: 1`, `kind: "helm.plugin"`).
 
 ### Protocol Contract (JSON over `stdin` / `stdout`)
 
@@ -28,8 +45,11 @@ Helm writes one JSON object to the plugin's `stdin` and expects one JSON object 
     "videoCodec": "h264",
     "videoWidth": 1920,
     "videoHeight": 1080,
+    "videoBitrateBps": 3500000,
     "audioCodecs": ["aac"],
     "subtitleCodecs": ["subrip"],
+    "audioTracks": [{ "codecName": "aac", "profile": "LC", "channels": 2, "bitrateBps": 192000, "language": "eng" }],
+    "subtitleTracks": [{ "codecName": "subrip", "language": "eng" }],
     "durationSecs": 5400.0
   },
   "workingPath": "/media/Movies/Movie.mkv",

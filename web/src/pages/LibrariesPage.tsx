@@ -1,6 +1,9 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  Check,
+  Copy,
+  Download,
   Folder,
   FolderSearch,
   Layers,
@@ -8,6 +11,7 @@ import {
   RefreshCw,
   Save,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import { helmApi } from '../api/helm';
 import { useLiveEvents } from '../hooks/useLiveEvents';
@@ -16,6 +20,7 @@ import type {
   HwAccelPreference,
   Library,
   MediaEngine,
+  ProfileBundle,
   TranscodeProfile,
 } from '../types/helm';
 import {
@@ -23,10 +28,12 @@ import {
   Button,
   EmptyState,
   Input,
+  Modal,
   Panel,
   PanelHeader,
   Select,
   Switch,
+  Textarea,
 } from '../components/ui';
 import { DirectoryPickerModal } from '../components/DirectoryPickerModal';
 import { useToast } from '../components/Toast';
@@ -122,8 +129,36 @@ export function LibrariesPage() {
     queryFn: helmApi.listFlows,
   });
 
+  const { data: profilePresets = [] } = useQuery({
+    queryKey: ['profile-presets'],
+    queryFn: helmApi.listProfilePresets,
+  });
+
   const [draft, setDraft] = useState<LibraryDraft | null>(null);
+  const draftSessionRef = useRef(0);
+  const profileImportReqRef = useRef(0);
   const [saving, setSaving] = useState(false);
+  const [profileExportOpen, setProfileExportOpen] = useState(false);
+  const [copiedProfile, setCopiedProfile] = useState(false);
+  const [profileImportOpen, setProfileImportOpen] = useState(false);
+  const [profileImportText, setProfileImportText] = useState('');
+  const [profileImportError, setProfileImportError] = useState<string | null>(null);
+  const [validatingProfile, setValidatingProfile] = useState(false);
+
+  const closeProfileImportModal = () => {
+    profileImportReqRef.current += 1;
+    setProfileImportOpen(false);
+    setValidatingProfile(false);
+  };
+
+  const selectDraft = (next: LibraryDraft | null) => {
+    draftSessionRef.current += 1;
+    profileImportReqRef.current += 1;
+    setProfileExportOpen(false);
+    setProfileImportOpen(false);
+    setValidatingProfile(false);
+    setDraft(next);
+  };
   const [pickerTarget, setPickerTarget] = useState<
     | { kind: 'source'; idx: number; initial?: string }
     | { kind: 'cache'; initial?: string }
@@ -184,7 +219,7 @@ export function LibrariesPage() {
     }
     try {
       await helmApi.deleteLibrary(id);
-      if (draft?.id === id) setDraft(null);
+      if (draft?.id === id) selectDraft(null);
       notify('info', 'Library deleted', name);
       qc.invalidateQueries({ queryKey: ['libraries'] });
       qc.invalidateQueries({ queryKey: ['dashboard'] });
@@ -223,7 +258,7 @@ export function LibrariesPage() {
           subtitle={`${libraries.length} configured`}
           icon={<Layers className="h-4 w-4 text-cyan-400" />}
           action={
-            <Button variant="primary" size="xs" onClick={() => setDraft(toDraft())}>
+            <Button variant="primary" size="xs" onClick={() => selectDraft(toDraft())}>
               <Plus className="h-3.5 w-3.5" /> New
             </Button>
           }
@@ -242,7 +277,7 @@ export function LibrariesPage() {
               return (
                 <div
                   key={lib.id}
-                  onClick={() => setDraft(toDraft(lib))}
+                  onClick={() => selectDraft(toDraft(lib))}
                   className={`rounded-xl border p-3 transition-colors cursor-pointer ${
                     active
                       ? 'border-cyan-500/60 bg-cyan-500/10'
@@ -277,7 +312,7 @@ export function LibrariesPage() {
               title="Select a library or create a new one"
               description="Configure source folders, cache directory, FFmpeg / HandBrakeCLI / MKVToolNix encoding rules, health checks, and 7×24 schedules."
               action={
-                <Button variant="primary" onClick={() => setDraft(toDraft())}>
+                <Button variant="primary" onClick={() => selectDraft(toDraft())}>
                   <Plus className="h-4 w-4" /> Create Library
                 </Button>
               }
@@ -515,11 +550,54 @@ export function LibrariesPage() {
                         : 'Direct FFmpeg, HandBrakeCLI, or MKVToolNix settings when no Flow is assigned.'}
                     </div>
                   </div>
-                  <Switch
-                    checked={draft.transcodeProfile.enabled}
-                    onChange={(v) => setProfile({ enabled: v })}
-                    label="Enabled"
-                  />
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <Select
+                      className="!w-48"
+                      value=""
+                      onChange={(e) => {
+                        const preset = profilePresets.find((p) => p.id === e.target.value);
+                        if (preset) {
+                          setProfile({ ...preset.profile });
+                          notify('success', 'Applied profile preset', preset.name);
+                        }
+                      }}
+                    >
+                      <option value="">Apply Quick Preset…</option>
+                      {profilePresets.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name}
+                        </option>
+                      ))}
+                    </Select>
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      onClick={() => {
+                        setCopiedProfile(false);
+                        setProfileExportOpen(true);
+                      }}
+                      title="Export Quick Transcode Profile JSON"
+                    >
+                      <Download className="h-3.5 w-3.5" /> Export
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      onClick={() => {
+                        setProfileImportText('');
+                        setProfileImportError(null);
+                        setProfileImportOpen(true);
+                      }}
+                      title="Import Quick Transcode Profile JSON"
+                    >
+                      <Upload className="h-3.5 w-3.5" /> Import
+                    </Button>
+                    <Switch
+                      checked={draft.transcodeProfile.enabled}
+                      onChange={(v) => setProfile({ enabled: v })}
+                      label="Enabled"
+                    />
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -768,6 +846,198 @@ export function LibrariesPage() {
           }
         }}
       />
+
+      {/* Export Quick Transcode Profile Modal */}
+      <Modal
+        open={profileExportOpen && Boolean(draft)}
+        onClose={() => setProfileExportOpen(false)}
+        title={`Export Quick Profile: ${draft?.name || 'Library'}`}
+        maxWidth="max-w-xl"
+      >
+        {draft && (() => {
+          const bundle: ProfileBundle = {
+            schemaVersion: 1,
+            kind: 'helm.profile',
+            name: draft.name.trim() || 'Helm Quick Profile',
+            description: `Exported from library "${draft.name.trim() || 'Library'}"`,
+            exportedAt: new Date().toISOString(),
+            profile: draft.transcodeProfile,
+          };
+          const jsonText = JSON.stringify(bundle, null, 2);
+          return (
+            <div className="space-y-3.5 text-xs">
+              <div className="flex items-center gap-2 flex-wrap">
+                <Badge variant="cyan" className="font-mono">
+                  helm.profile v1
+                </Badge>
+                <Badge variant="neutral" className="font-mono">
+                  {draft.transcodeProfile.engine} · {draft.transcodeProfile.targetCodec} →{' '}
+                  {draft.transcodeProfile.targetContainer} · CQ {draft.transcodeProfile.quality}
+                </Badge>
+              </div>
+              <pre className="rounded-lg border border-slate-800 bg-[#06090f] p-3 font-mono text-[10.5px] text-slate-300 overflow-x-auto max-h-72 leading-relaxed">
+                {jsonText}
+              </pre>
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+                <Button variant="ghost" onClick={() => setProfileExportOpen(false)}>
+                  Close
+                </Button>
+                <Button
+                  variant="secondary"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(jsonText);
+                      setCopiedProfile(true);
+                      setTimeout(() => setCopiedProfile(false), 1800);
+                    } catch {
+                      notify('error', 'Clipboard unavailable');
+                    }
+                  }}
+                >
+                  {copiedProfile ? (
+                    <Check className="h-3.5 w-3.5 text-emerald-400" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
+                  {copiedProfile ? 'Copied JSON' : 'Copy JSON'}
+                </Button>
+                <Button
+                  variant="primary"
+                  onClick={() => {
+                    const blob = new Blob([jsonText], { type: 'application/json' });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    const slug = (draft.name || 'helm-profile')
+                      .toLowerCase()
+                      .replace(/[^a-z0-9]+/g, '-')
+                      .replace(/^-|-$/g, '');
+                    a.download = `${slug || 'helm-profile'}.helm-profile.json`;
+                    a.click();
+                    URL.revokeObjectURL(url);
+                    notify('success', 'Profile exported', a.download);
+                  }}
+                >
+                  <Download className="h-3.5 w-3.5" /> Download .helm-profile.json
+                </Button>
+              </div>
+            </div>
+          );
+        })()}
+      </Modal>
+
+      {/* Import Quick Transcode Profile Modal */}
+      <Modal
+        open={profileImportOpen && Boolean(draft)}
+        onClose={closeProfileImportModal}
+        title="Import Quick Transcode Profile (.helm-profile.json)"
+        maxWidth="max-w-xl"
+      >
+        <div className="space-y-3.5 text-xs">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <span className="text-slate-400">
+              Upload a <span className="font-mono text-slate-200">.helm-profile.json</span> file or paste JSON below.
+            </span>
+            <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/90 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700 cursor-pointer">
+              <Upload className="h-3.5 w-3.5" /> Choose File
+              <input
+                type="file"
+                accept=".json"
+                className="hidden"
+                onChange={async (e) => {
+                  const f = e.target.files?.[0];
+                  if (f) {
+                    setProfileImportText(await f.text());
+                    setProfileImportError(null);
+                  }
+                  e.target.value = '';
+                }}
+              />
+            </label>
+          </div>
+
+          <Textarea
+            rows={10}
+            value={profileImportText}
+            onChange={(e) => {
+              setProfileImportText(e.target.value);
+              setProfileImportError(null);
+            }}
+            placeholder='{"schemaVersion":1,"kind":"helm.profile","profile":{"enabled":true,"engine":"ffmpeg","targetCodec":"hevc",...}}'
+            className="font-mono text-[11px] leading-relaxed"
+          />
+
+          {profileImportError && (
+            <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-2.5 text-rose-200">
+              {profileImportError}
+            </div>
+          )}
+
+          <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+            <Button variant="ghost" onClick={closeProfileImportModal}>
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              disabled={!profileImportText.trim() || validatingProfile}
+              onClick={async () => {
+                setProfileImportError(null);
+                let parsed: unknown;
+                try {
+                  parsed = JSON.parse(profileImportText);
+                } catch (e) {
+                  setProfileImportError(
+                    `Invalid JSON: ${e instanceof Error ? e.message : 'parse error'}`,
+                  );
+                  return;
+                }
+                const capturedSession = draftSessionRef.current;
+                const capturedReq = ++profileImportReqRef.current;
+                setValidatingProfile(true);
+                try {
+                  const res = await helmApi.validateProfileBundle(parsed);
+                  if (
+                    draftSessionRef.current !== capturedSession ||
+                    profileImportReqRef.current !== capturedReq
+                  ) {
+                    return;
+                  }
+                  setProfile({ ...res.profile });
+                  setProfileImportOpen(false);
+                  notify(
+                    'success',
+                    'Profile applied to draft',
+                    `${res.name ?? `${res.profile.engine} ${res.profile.targetCodec}`} — click Save Library to persist`,
+                  );
+                  if (res.warnings.length > 0) {
+                    notify('warn', 'Profile import warnings', res.warnings.join(' '));
+                  }
+                } catch (e) {
+                  if (
+                    draftSessionRef.current !== capturedSession ||
+                    profileImportReqRef.current !== capturedReq
+                  ) {
+                    return;
+                  }
+                  setProfileImportError(
+                    e instanceof Error ? e.message : 'Profile validation failed',
+                  );
+                } finally {
+                  if (
+                    draftSessionRef.current === capturedSession &&
+                    profileImportReqRef.current === capturedReq
+                  ) {
+                    setValidatingProfile(false);
+                  }
+                }
+              }}
+            >
+              <Upload className="h-3.5 w-3.5" />
+              {validatingProfile ? 'Validating…' : 'Validate & Apply to Draft'}
+            </Button>
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 }

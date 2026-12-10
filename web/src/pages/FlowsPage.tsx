@@ -15,6 +15,7 @@ import {
 } from '@xyflow/react';
 import {
   ArrowLeft,
+  Check,
   Copy,
   Download,
   FlaskConical,
@@ -33,6 +34,7 @@ import {
 import { helmApi } from '../api/helm';
 import type {
   BlockDefinition,
+  FlowBundle,
   FlowGraph,
   FlowRecord,
   FlowSimulationResult,
@@ -44,6 +46,7 @@ import {
   Button,
   EmptyState,
   Input,
+  Modal,
   Panel,
   PanelHeader,
   Select,
@@ -382,6 +385,19 @@ function FlowStudioInner() {
   const [simulating, setSimulating] = useState(false);
   const [simResult, setSimResult] = useState<FlowSimulationResult | null>(null);
 
+  const [exportModal, setExportModal] = useState<{
+    bundle: FlowBundle;
+    hasUnsavedEdits: boolean;
+  } | null>(null);
+  const [exportLoading, setExportLoading] = useState(false);
+  const [copiedBundle, setCopiedBundle] = useState(false);
+
+  const [importModalOpen, setImportModalOpen] = useState(false);
+  const [importJsonText, setImportJsonText] = useState('');
+  const [importNameOverride, setImportNameOverride] = useState('');
+  const [importingBundle, setImportingBundle] = useState(false);
+  const [importServerError, setImportServerError] = useState<string | null>(null);
+
   const [nodes, setNodes, onNodesChange] = useNodesState<Node<HelmCanvasNodeData>>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
 
@@ -701,40 +717,193 @@ function FlowStudioInner() {
     await handleDeleteFlowByRecord(activeFlow);
   };
 
-  const exportFlowJson = (name: string, description: string, graph: FlowGraph) => {
-    const payload = { name, description, graph };
-    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const downloadFlowBundle = (bundle: FlowBundle) => {
+    const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${(name || 'helm-flow').toLowerCase().replace(/[^a-z0-9]+/g, '-')}.json`;
+    const slug = (bundle.primaryFlow.name || 'helm-flow')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '');
+    a.download = `${slug || 'helm-flow'}.helm-flow.json`;
     a.click();
     URL.revokeObjectURL(url);
   };
 
-  const handleExportJson = () => {
-    if (!activeFlow) return;
-    exportFlowJson(flowName, flowDesc, serializeGraph(nodes, edges));
+  const openExportFlowModal = async (flowId: string, hasUnsavedEdits = false) => {
+    setExportLoading(true);
+    try {
+      const bundle = await helmApi.exportFlowBundle(flowId);
+      setCopiedBundle(false);
+      setExportModal({ bundle, hasUnsavedEdits });
+    } catch (e) {
+      notify('error', 'Export failed', e instanceof Error ? e.message : undefined);
+    } finally {
+      setExportLoading(false);
+    }
   };
 
-  const handleImportJson = async (file: File) => {
-    if (selectedFlowId && !confirmDiscardIfDirty('import a flow')) return;
+  const handleExportJson = () => {
+    if (!activeFlow) return;
+    void openExportFlowModal(activeFlow.id, dirty);
+  };
+
+  const openImportModal = () => {
+    if (selectedFlowId && !confirmDiscardIfDirty('import a flow bundle')) return;
+    setImportJsonText('');
+    setImportNameOverride('');
+    setImportServerError(null);
+    setImportModalOpen(true);
+  };
+
+  const parsedImportPreview = useMemo(() => {
+    const raw = importJsonText.trim();
+    if (!raw)
+      return {
+        bundle: null as FlowBundle | null,
+        error: null as string | null,
+        plugins: [] as string[],
+      };
     try {
-      const text = await file.text();
-      const parsed = JSON.parse(text);
-      const graph: FlowGraph = parsed.graph ?? parsed;
-      const created = await helmApi.createFlow({
-        name: parsed.name || file.name.replace(/\.json$/i, ''),
-        description: parsed.description || 'Imported flow JSON',
-        graph,
-      });
-      qc.setQueryData<FlowRecord[]>(['flows'], (old) => [...(old ?? []), created]);
+      const obj = JSON.parse(raw) as Record<string, unknown>;
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+        return { bundle: null, error: 'Expected a JSON object.', plugins: [] };
+      }
+      const isValidGraph = (g: unknown): g is FlowGraph => {
+        if (!g || typeof g !== 'object' || Array.isArray(g)) return false;
+        const gr = g as Record<string, unknown>;
+        return Array.isArray(gr.nodes) && Array.isArray(gr.edges);
+      };
+
+      let bundle: FlowBundle;
+      if (obj.kind === 'helm.flow_bundle' || obj.primaryFlow) {
+        if (obj.schemaVersion !== 1) {
+          return {
+            bundle: null,
+            error: `Unsupported schemaVersion "${String(obj.schemaVersion)}" (expected 1).`,
+            plugins: [],
+          };
+        }
+        if (obj.kind !== 'helm.flow_bundle') {
+          return {
+            bundle: null,
+            error: `Unexpected bundle kind "${String(obj.kind)}" (expected "helm.flow_bundle").`,
+            plugins: [],
+          };
+        }
+        const pf = obj.primaryFlow as Record<string, unknown> | undefined;
+        if (!pf || typeof pf !== 'object' || Array.isArray(pf) || !isValidGraph(pf.graph)) {
+          return {
+            bundle: null,
+            error: 'Bundle is missing a valid primaryFlow.graph with nodes and edges arrays.',
+            plugins: [],
+          };
+        }
+        const rawSubs = obj.subFlows === undefined ? [] : obj.subFlows;
+        if (!Array.isArray(rawSubs)) {
+          return { bundle: null, error: 'Bundle subFlows must be an array.', plugins: [] };
+        }
+        const parsedSubs: FlowBundle['subFlows'] = [];
+        for (let idx = 0; idx < rawSubs.length; idx++) {
+          const sf = rawSubs[idx] as Record<string, unknown> | undefined;
+          if (!sf || typeof sf !== 'object' || Array.isArray(sf) || !isValidGraph(sf.graph)) {
+            return {
+              bundle: null,
+              error: `Bundled subFlows[${idx}] is missing a valid graph with nodes and edges arrays.`,
+              plugins: [],
+            };
+          }
+          parsedSubs.push({
+            exportKey: String(sf.exportKey ?? `sub_${idx}`),
+            name: String(sf.name ?? `Sub-Flow ${idx + 1}`),
+            description: String(sf.description ?? ''),
+            graph: sf.graph,
+          });
+        }
+        bundle = {
+          schemaVersion: 1,
+          kind: 'helm.flow_bundle',
+          exportedAt: String(obj.exportedAt ?? new Date().toISOString()),
+          primaryFlow: {
+            exportKey: String(pf.exportKey ?? 'primary'),
+            name: String(pf.name ?? 'Imported Flow'),
+            description: String(pf.description ?? ''),
+            graph: pf.graph,
+          },
+          subFlows: parsedSubs,
+        };
+      } else {
+        // Backwards-compatible support for legacy bare `{ name, description, graph }` or bare FlowGraph
+        const candidateGraph = obj.graph ?? obj;
+        if (!isValidGraph(candidateGraph)) {
+          return {
+            bundle: null,
+            error:
+              'JSON does not match a Helm flow bundle (missing primaryFlow or graph.nodes/edges).',
+            plugins: [],
+          };
+        }
+        bundle = {
+          schemaVersion: 1,
+          kind: 'helm.flow_bundle',
+          exportedAt: new Date().toISOString(),
+          primaryFlow: {
+            exportKey: 'legacy-primary',
+            name: String(obj.name ?? 'Imported Flow'),
+            description: String(obj.description ?? ''),
+            graph: candidateGraph,
+          },
+          subFlows: [],
+        };
+      }
+
+      const pluginSlugs = new Set<string>();
+      for (const f of [bundle.primaryFlow, ...bundle.subFlows]) {
+        for (const n of f.graph?.nodes ?? []) {
+          if (n.blockType === 'external_plugin') {
+            const slug = String((n.config as Record<string, unknown>)?.pluginSlug ?? '').trim();
+            if (slug) pluginSlugs.add(slug);
+          }
+        }
+      }
+      return { bundle, error: null, plugins: Array.from(pluginSlugs) };
+    } catch (e) {
+      return {
+        bundle: null,
+        error: `Invalid JSON: ${e instanceof Error ? e.message : 'parse error'}`,
+        plugins: [],
+      };
+    }
+  }, [importJsonText]);
+
+  const handleConfirmImportBundle = async () => {
+    if (!parsedImportPreview.bundle) return;
+    setImportingBundle(true);
+    setImportServerError(null);
+    try {
+      const res = await helmApi.importFlowBundle(
+        parsedImportPreview.bundle,
+        importNameOverride.trim() || undefined,
+      );
+      const importedAll = [...res.importedSubFlows, res.primaryFlow];
+      qc.setQueryData<FlowRecord[]>(['flows'], (old) => [...(old ?? []), ...importedAll]);
       qc.invalidateQueries({ queryKey: ['flows'] });
       hydratedFlowKey.current = '';
-      setSelectedFlowId(created.id);
-      notify('success', 'Imported flow', created.name);
+      setSelectedFlowId(res.primaryFlow.id);
+      setImportModalOpen(false);
+      const subNote =
+        res.importedSubFlows.length > 0
+          ? ` (+ ${res.importedSubFlows.length} sub-flow${res.importedSubFlows.length > 1 ? 's' : ''})`
+          : '';
+      notify('success', 'Imported flow bundle', `${res.primaryFlow.name}${subNote}`);
+      if (res.warnings.length > 0) {
+        notify('warn', 'Imported with plugin warnings', res.warnings.join(' '));
+      }
     } catch (e) {
-      notify('error', 'Import failed', e instanceof Error ? e.message : undefined);
+      setImportServerError(e instanceof Error ? e.message : 'Failed to import flow bundle');
+    } finally {
+      setImportingBundle(false);
     }
   };
 
@@ -790,6 +959,207 @@ function FlowStudioInner() {
   const customCount = useMemo(() => flows.filter((f) => !f.isTemplate).length, [flows]);
   const templateCount = useMemo(() => flows.filter((f) => f.isTemplate).length, [flows]);
 
+  const flowBundleModals = (
+    <>
+      <Modal
+        open={Boolean(exportModal)}
+        onClose={() => setExportModal(null)}
+        title={
+          exportModal
+            ? `Export Flow Bundle: ${exportModal.bundle.primaryFlow.name}`
+            : 'Export Flow Bundle'
+        }
+        maxWidth="max-w-2xl"
+      >
+        {exportModal && (
+          <div className="space-y-3.5 text-xs">
+            {exportModal.hasUnsavedEdits && (
+              <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 text-amber-200">
+                You have unsaved changes in the editor. Save the flow first if you want your latest
+                edits included in this exported bundle.
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge variant="cyan" className="font-mono">
+                {exportModal.bundle.kind} v{exportModal.bundle.schemaVersion}
+              </Badge>
+              <Badge variant="neutral" className="font-mono">
+                {exportModal.bundle.primaryFlow.graph.nodes.length} blocks ·{' '}
+                {exportModal.bundle.primaryFlow.graph.edges.length} edges
+              </Badge>
+              {exportModal.bundle.subFlows.length > 0 && (
+                <Badge variant="violet">
+                  + {exportModal.bundle.subFlows.length} bundled sub-flow
+                  {exportModal.bundle.subFlows.length > 1 ? 's' : ''}
+                </Badge>
+              )}
+            </div>
+
+            {exportModal.bundle.subFlows.length > 0 && (
+              <div className="text-[11px] text-slate-400">
+                Bundled sub-flows:{' '}
+                <span className="text-slate-200">
+                  {exportModal.bundle.subFlows.map((s) => s.name).join(', ')}
+                </span>
+              </div>
+            )}
+
+            <pre className="rounded-lg border border-slate-800 bg-[#06090f] p-3 font-mono text-[10.5px] text-slate-300 overflow-x-auto max-h-72 leading-relaxed">
+              {JSON.stringify(exportModal.bundle, null, 2)}
+            </pre>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+              <Button variant="ghost" onClick={() => setExportModal(null)}>
+                Close
+              </Button>
+              <Button
+                variant="secondary"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(
+                      JSON.stringify(exportModal.bundle, null, 2),
+                    );
+                    setCopiedBundle(true);
+                    setTimeout(() => setCopiedBundle(false), 1800);
+                  } catch {
+                    notify('error', 'Clipboard unavailable');
+                  }
+                }}
+              >
+                {copiedBundle ? (
+                  <Check className="h-3.5 w-3.5 text-emerald-400" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                {copiedBundle ? 'Copied JSON' : 'Copy JSON'}
+              </Button>
+              <Button
+                variant="primary"
+                onClick={() => {
+                  downloadFlowBundle(exportModal.bundle);
+                  notify('success', 'Downloaded flow bundle', exportModal.bundle.primaryFlow.name);
+                }}
+              >
+                <Download className="h-3.5 w-3.5" /> Download .helm-flow.json
+              </Button>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      <Modal
+        open={importModalOpen}
+        onClose={() => setImportModalOpen(false)}
+        title="Import Flow Bundle (.helm-flow.json)"
+        maxWidth="max-w-2xl"
+      >
+        <div className="space-y-3.5 text-xs">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <span className="text-slate-400">
+              Upload a <span className="font-mono text-slate-200">.helm-flow.json</span> bundle
+              (including nested sub-flows) or paste JSON below.
+            </span>
+            <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/90 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700 cursor-pointer">
+              <Upload className="h-3.5 w-3.5" /> Choose File
+              <input
+                type="file"
+                accept=".json"
+                className="hidden"
+                onChange={async (e) => {
+                  const f = e.target.files?.[0];
+                  if (f) {
+                    setImportJsonText(await f.text());
+                    setImportServerError(null);
+                  }
+                  e.target.value = '';
+                }}
+              />
+            </label>
+          </div>
+
+          <Textarea
+            rows={10}
+            value={importJsonText}
+            onChange={(e) => {
+              setImportJsonText(e.target.value);
+              setImportServerError(null);
+            }}
+            placeholder='{"schemaVersion":1,"kind":"helm.flow_bundle","primaryFlow":{...},"subFlows":[]}'
+            className="font-mono text-[11px] leading-relaxed"
+          />
+
+          <div>
+            <label className="block text-[11px] text-slate-400 mb-1">
+              Optional Name Override (leave blank to use bundled name)
+            </label>
+            <Input
+              value={importNameOverride}
+              onChange={(e) => setImportNameOverride(e.target.value)}
+              placeholder={
+                parsedImportPreview.bundle?.primaryFlow.name ?? 'e.g. 4K HEVC Pipeline'
+              }
+            />
+          </div>
+
+          {parsedImportPreview.bundle && (
+            <div className="rounded-xl border border-slate-800 bg-[#080b11] p-3 space-y-1.5">
+              <div className="flex items-center gap-2 flex-wrap">
+                <Badge variant="emerald">Valid Bundle Preview</Badge>
+                <span className="font-semibold text-slate-100">
+                  {importNameOverride.trim() || parsedImportPreview.bundle.primaryFlow.name}
+                </span>
+                <Badge variant="neutral" className="font-mono">
+                  {parsedImportPreview.bundle.primaryFlow.graph.nodes.length} blocks
+                </Badge>
+                {parsedImportPreview.bundle.subFlows.length > 0 && (
+                  <Badge variant="violet">
+                    + {parsedImportPreview.bundle.subFlows.length} sub-flow
+                    {parsedImportPreview.bundle.subFlows.length > 1 ? 's' : ''}
+                  </Badge>
+                )}
+              </div>
+              {parsedImportPreview.bundle.subFlows.length > 0 && (
+                <div className="text-[11px] text-slate-400">
+                  Sub-flows to import &amp; wire automatically:{' '}
+                  <span className="text-slate-200">
+                    {parsedImportPreview.bundle.subFlows.map((s) => s.name).join(', ')}
+                  </span>
+                </div>
+              )}
+              {parsedImportPreview.plugins.length > 0 && (
+                <div className="text-[11px] text-amber-300/90">
+                  References external plugins:{' '}
+                  <span className="font-mono">{parsedImportPreview.plugins.join(', ')}</span>
+                </div>
+              )}
+            </div>
+          )}
+
+          {(parsedImportPreview.error || importServerError) && (
+            <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-2.5 text-rose-200">
+              {importServerError || parsedImportPreview.error}
+            </div>
+          )}
+
+          <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+            <Button variant="ghost" onClick={() => setImportModalOpen(false)}>
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              disabled={!parsedImportPreview.bundle || importingBundle}
+              onClick={handleConfirmImportBundle}
+            >
+              <Upload className="h-3.5 w-3.5" />
+              {importingBundle ? 'Importing…' : 'Import Flow Bundle'}
+            </Button>
+          </div>
+        </div>
+      </Modal>
+    </>
+  );
+
   if (!activeFlow) {
     return (
       <div className="mx-auto max-w-7xl space-y-5">
@@ -801,19 +1171,9 @@ function FlowStudioInner() {
             action={
               canWrite ? (
                 <div className="flex items-center gap-2">
-                  <label className="inline-flex items-center gap-1 rounded-lg border border-slate-700/80 bg-slate-800/90 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700/90 cursor-pointer">
-                    <Upload className="h-3.5 w-3.5" /> Import JSON
-                    <input
-                      type="file"
-                      accept=".json"
-                      className="hidden"
-                      onChange={(e) => {
-                        const f = e.target.files?.[0];
-                        if (f) handleImportJson(f);
-                        e.target.value = '';
-                      }}
-                    />
-                  </label>
+                  <Button variant="secondary" size="xs" onClick={openImportModal}>
+                    <Upload className="h-3.5 w-3.5" /> Import Flow
+                  </Button>
                   <Button variant="primary" size="xs" onClick={handleCreateNew}>
                     <Plus className="h-3.5 w-3.5" /> New Flow
                   </Button>
@@ -980,8 +1340,9 @@ function FlowStudioInner() {
                         <Button
                           variant="secondary"
                           size="xs"
-                          onClick={() => exportFlowJson(flow.name, flow.description, flow.graph)}
-                          title="Export JSON"
+                          disabled={exportLoading}
+                          onClick={() => openExportFlowModal(flow.id, false)}
+                          title="Export portable flow bundle (includes sub-flows)"
                         >
                           <Download className="h-3.5 w-3.5" />
                         </Button>
@@ -1003,6 +1364,7 @@ function FlowStudioInner() {
             )}
           </div>
         </Panel>
+        {flowBundleModals}
       </div>
     );
   }
@@ -1062,23 +1424,18 @@ function FlowStudioInner() {
               </Button>
             </>
           )}
-          <Button variant="secondary" size="xs" onClick={handleExportJson} disabled={!activeFlow}>
+          <Button
+            variant="secondary"
+            size="xs"
+            onClick={handleExportJson}
+            disabled={!activeFlow || exportLoading}
+          >
             <Download className="h-3.5 w-3.5" /> Export
           </Button>
           {canWrite && (
-            <label className="inline-flex items-center gap-1 rounded-lg border border-slate-700/80 bg-slate-800/90 px-2 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700/90 cursor-pointer">
+            <Button variant="secondary" size="xs" onClick={openImportModal}>
               <Upload className="h-3.5 w-3.5" /> Import
-              <input
-                type="file"
-                accept=".json"
-                className="hidden"
-                onChange={(e) => {
-                  const f = e.target.files?.[0];
-                  if (f) handleImportJson(f);
-                  e.target.value = '';
-                }}
-              />
-            </label>
+            </Button>
           )}
           <Button
             variant="secondary"
@@ -1495,6 +1852,7 @@ function FlowStudioInner() {
           </div>
         </div>
       </div>
+      {flowBundleModals}
     </div>
   );
 }
