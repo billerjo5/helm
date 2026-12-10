@@ -1812,34 +1812,7 @@ pub async fn execute_flow_with_context(
                     let out_path = cache_dir.join(format!("helm-{job_id}-s{steps}-{}.{ext}", Uuid::new_v4().simple()));
                     created_cache_files.push(out_path.clone());
 
-                    let built = if ff.track_plan.is_active() {
-                        prof.validate().map_err(|msg| anyhow!(msg))?;
-                        // Always probe live working file if latest_probe isn't populated yet so
-                        // explicit stream indices match the exact file on disk.
-                        let live_probe = if let Some(p) = &st.latest_probe {
-                            p.clone()
-                        } else {
-                            let p = probe_file(&st.path).await?;
-                            st.current_probe_json = Some(p.raw_json.clone());
-                            st.latest_probe = Some(p.clone());
-                            p
-                        };
-                        let inv = parse_track_inventory(&live_probe.raw_json);
-                        let (cmd, notes) = build_ffmpeg_command_with_tracks(
-                            &st.path,
-                            &out_path,
-                            &prof,
-                            caps,
-                            Some(&inv),
-                            Some(&ff.track_plan),
-                        );
-                        for note in notes {
-                            let _ = ltx.send(format!("[helm:tracks] {note}"));
-                        }
-                        cmd
-                    } else {
-                        build_transcode_command(&st.path, &out_path, &prof, caps)?
-                    };
+                    let built = build_transcode_command(&st.path, &out_path, &prof, caps)?;
                     st.last_command = Some(built.preview.clone());
                     let run_res = run_transcode(
                         &built,
@@ -1885,34 +1858,7 @@ pub async fn execute_flow_with_context(
                     let out_path = cache_dir.join(format!("helm-{job_id}-s{steps}-{}.mkv", Uuid::new_v4().simple()));
                     created_cache_files.push(out_path.clone());
 
-                    let built = if ff.track_plan.is_active() {
-                        prof.validate().map_err(|msg| anyhow!(msg))?;
-                        // Always probe live working file if latest_probe isn't populated yet so
-                        // explicit stream indices match the exact file on disk.
-                        let live_probe = if let Some(p) = &st.latest_probe {
-                            p.clone()
-                        } else {
-                            let p = probe_file(&st.path).await?;
-                            st.current_probe_json = Some(p.raw_json.clone());
-                            st.latest_probe = Some(p.clone());
-                            p
-                        };
-                        let inv = parse_track_inventory(&live_probe.raw_json);
-                        let (cmd, notes) = build_ffmpeg_command_with_tracks(
-                            &st.path,
-                            &out_path,
-                            &prof,
-                            caps,
-                            Some(&inv),
-                            Some(&ff.track_plan),
-                        );
-                        for note in notes {
-                            let _ = ltx.send(format!("[helm:tracks] {note}"));
-                        }
-                        cmd
-                    } else {
-                        build_transcode_command(&st.path, &out_path, &prof, caps)?
-                    };
+                    let built = build_transcode_command(&st.path, &out_path, &prof, caps)?;
                     st.last_command = Some(built.preview.clone());
                     let run_res = run_transcode(
                         &built,

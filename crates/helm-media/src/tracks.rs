@@ -601,6 +601,45 @@ pub fn audio_matches_compat(track: &AudioTrackInfo, mode: CompatTrackMode) -> bo
     }
 }
 
+/// Shared primary audio track selection used by both `is_missing_compat_track` and
+/// `resolve_track_mapping` so condition checks and track cleanup always agree on the primary track.
+fn select_primary_audio_track<'a>(
+    tracks: &[&'a AudioTrackInfo],
+    preferred_languages: &[String],
+) -> Option<&'a AudioTrackInfo> {
+    let main_candidates: Vec<&AudioTrackInfo> = tracks
+        .iter()
+        .copied()
+        .filter(|a| !a.is_commentary && !a.is_descriptive)
+        .collect();
+    let pool: &[&AudioTrackInfo] = if main_candidates.is_empty() {
+        tracks
+    } else {
+        &main_candidates
+    };
+    pool.iter().copied().min_by_key(|a| {
+        let lang_rank = if preferred_languages.is_empty() {
+            0usize
+        } else {
+            preferred_languages
+                .iter()
+                .position(|l| l == &a.normalized_language())
+                .unwrap_or(preferred_languages.len())
+        };
+        let aux_rank = if a.is_commentary || a.is_descriptive {
+            1u8
+        } else {
+            0u8
+        };
+        (
+            lang_rank,
+            aux_rank,
+            std::cmp::Reverse(a.channels),
+            a.audio_ordinal,
+        )
+    })
+}
+
 /// Determine whether a track inventory is missing a compatibility audio track for its primary audio.
 pub fn is_missing_compat_track(
     inv: &TrackInventory,
@@ -620,11 +659,7 @@ pub fn is_missing_compat_track(
                     || preferred_languages.contains(&a.normalized_language()))
         })
         .collect();
-    let Some(primary) = candidates
-        .iter()
-        .copied()
-        .max_by_key(|a| (a.channels, a.is_default))
-    else {
+    let Some(primary) = select_primary_audio_track(&candidates, preferred_languages) else {
         return false;
     };
     let primary_lang = primary.normalized_language();
@@ -736,19 +771,36 @@ pub fn resolve_track_mapping(
 
         // Optional synthesized compatibility track (e.g. AAC Stereo or AC3 5.1 alongside TrueHD/DTS)
         if acfg.add_compat_track != CompatTrackMode::None && !kept.is_empty() {
-            if let Some(primary) = kept
-                .iter()
-                .copied()
-                .find(|a| !a.is_commentary && !a.is_descriptive)
-                .or_else(|| kept.first().copied())
-            {
+            if let Some(primary) = select_primary_audio_track(&kept, &acfg.keep_languages) {
                 let primary_lang = primary.normalized_language();
-                let already_has_compat = kept.iter().any(|a| {
-                    a.normalized_language() == primary_lang
-                        && audio_matches_compat(a, acfg.add_compat_track)
-                });
-                if !already_has_compat {
-                    let target_ch = acfg.add_compat_track.target_channels().min(primary.channels.max(1));
+                let existing_compat_stream = kept
+                    .iter()
+                    .copied()
+                    .find(|a| {
+                        a.normalized_language() == primary_lang
+                            && audio_matches_compat(a, acfg.add_compat_track)
+                    })
+                    .map(|a| a.index);
+
+                if let Some(compat_stream_idx) = existing_compat_stream {
+                    // Honor requested compatPlacement even on idempotent re-runs when a matching
+                    // compatibility track already exists so FirstDefault stays first/default.
+                    if acfg.compat_placement == CompatPlacement::FirstDefault {
+                        if let Some(pos) = outputs
+                            .iter()
+                            .position(|o| o.source_stream_index == compat_stream_idx)
+                        {
+                            if pos != 0 {
+                                let existing = outputs.remove(pos);
+                                outputs.insert(0, existing);
+                            }
+                        }
+                    }
+                } else {
+                    let target_ch = acfg
+                        .add_compat_track
+                        .target_channels()
+                        .min(primary.channels.max(1));
                     let compat_title = format!(
                         "{} {}",
                         language_display_name(&primary_lang),
@@ -770,8 +822,11 @@ pub fn resolve_track_mapping(
                     match acfg.compat_placement {
                         CompatPlacement::FirstDefault => outputs.insert(0, compat_out),
                         CompatPlacement::AfterPrimary => {
-                            let insert_at = if outputs.is_empty() { 0 } else { 1 };
-                            outputs.insert(insert_at, compat_out);
+                            let primary_pos = outputs
+                                .iter()
+                                .position(|o| o.source_stream_index == primary.index)
+                                .unwrap_or(0);
+                            outputs.insert((primary_pos + 1).min(outputs.len()), compat_out);
                         }
                     }
                     resolved.notes.push(format!(
@@ -1354,5 +1409,51 @@ mod tests {
         let resolved = resolve_track_mapping(&inv, &plan, "mkv", false);
         assert_eq!(resolved.audio_outputs.len(), 2);
         assert!(resolved.audio_outputs.iter().all(|a| a.synthesized_compat.is_none()));
+    }
+
+    #[test]
+    fn first_default_placement_is_preserved_for_existing_compat_track_on_rerun() {
+        let raw = json!({
+            "streams": [
+                { "index": 0, "codec_type": "video", "codec_name": "hevc", "width": 1920, "height": 1080 },
+                { "index": 1, "codec_type": "audio", "codec_name": "aac", "channels": 2, "tags": { "language": "eng" }, "disposition": { "default": 1 } },
+                { "index": 2, "codec_type": "audio", "codec_name": "truehd", "channels": 8, "tags": { "language": "eng" }, "disposition": { "default": 0 } }
+            ]
+        });
+        let inv = parse_track_inventory(&raw);
+        let plan = TrackProcessingPlan {
+            audio: Some(AudioTrackFilterConfig {
+                keep_languages: vec!["eng".into()],
+                reorder_by_language: true,
+                set_default_first: true,
+                add_compat_track: CompatTrackMode::AacStereo,
+                compat_placement: CompatPlacement::FirstDefault,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let resolved = resolve_track_mapping(&inv, &plan, "mkv", false);
+        assert_eq!(resolved.audio_outputs.len(), 2);
+        // Existing AAC stereo compat track must stay first and default on second cleanup pass.
+        assert_eq!(resolved.audio_outputs[0].source_stream_index, 1);
+        assert!(resolved.audio_outputs[0].is_default);
+        assert_eq!(resolved.audio_outputs[1].source_stream_index, 2);
+        assert!(!resolved.audio_outputs[1].is_default);
+    }
+
+    #[test]
+    fn missing_compat_check_and_resolver_agree_on_language_priority() {
+        let raw = json!({
+            "streams": [
+                { "index": 0, "codec_type": "video", "codec_name": "hevc", "width": 1920, "height": 1080 },
+                { "index": 1, "codec_type": "audio", "codec_name": "aac", "channels": 2, "tags": { "language": "eng" } },
+                { "index": 2, "codec_type": "audio", "codec_name": "truehd", "channels": 8, "tags": { "language": "und" } }
+            ]
+        });
+        let inv = parse_track_inventory(&raw);
+        let langs = vec!["eng".into(), "und".into()];
+        // English is highest-priority language and already has AAC stereo, so check must NOT claim
+        // a missing compat track when cleanup would also pick English and add nothing.
+        assert!(!is_missing_compat_track(&inv, CompatTrackMode::AacStereo, &langs));
     }
 }
