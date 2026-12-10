@@ -4,6 +4,7 @@ pub mod nodes_ws;
 pub mod phase4_routes;
 pub mod scanner;
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
@@ -22,7 +23,10 @@ use chrono::Utc;
 use futures_util::stream::Stream;
 use helm_core::*;
 use helm_db::{Database, FileQuery};
-use helm_flow::{builtin_blocks, default_flow_templates, simulate_flow, validate_flow_graph};
+use helm_flow::{
+    builtin_blocks, default_flow_templates, referenced_sub_flow_ids, simulate_flow_with_subflows,
+    validate_flow_graph, validate_flow_references,
+};
 use helm_media::probe_file;
 use helm_worker::WorkerManager;
 use serde::Deserialize;
@@ -926,6 +930,19 @@ async fn create_flow(
     if let Err(msg) = validate_flow_graph(&req.graph) {
         return Err(ApiError::bad_request(msg));
     }
+    let _guard = state.workers.lock_state().await;
+    if !referenced_sub_flow_ids(&req.graph).is_empty() {
+        let all_flows: HashMap<String, FlowRecord> = state
+            .db
+            .list_flows()
+            .await?
+            .into_iter()
+            .map(|f| (f.id.clone(), f))
+            .collect();
+        if let Err(msg) = validate_flow_references(None, &req.graph, &all_flows) {
+            return Err(ApiError::bad_request(msg));
+        }
+    }
     Ok(Json(state.db.create_flow(req).await?))
 }
 
@@ -936,6 +953,19 @@ async fn update_flow(
 ) -> ApiResult<FlowRecord> {
     if let Some(graph) = &req.graph {
         if let Err(msg) = validate_flow_graph(graph) {
+            return Err(ApiError::bad_request(msg));
+        }
+    }
+    let _guard = state.workers.lock_state().await;
+    if let Some(graph) = &req.graph {
+        let all_flows: HashMap<String, FlowRecord> = state
+            .db
+            .list_flows()
+            .await?
+            .into_iter()
+            .map(|f| (f.id.clone(), f))
+            .collect();
+        if let Err(msg) = validate_flow_references(Some(&id), graph, &all_flows) {
             return Err(ApiError::bad_request(msg));
         }
     }
@@ -958,6 +988,20 @@ async fn delete_flow(
             "Cannot delete flow while {refs} library(ies) still reference it; unassign it first"
         )));
     }
+    let referencing_flows: Vec<String> = state
+        .db
+        .list_flows()
+        .await?
+        .into_iter()
+        .filter(|f| f.id != id && referenced_sub_flow_ids(&f.graph).iter().any(|rid| rid == &id))
+        .map(|f| f.name)
+        .collect();
+    if !referencing_flows.is_empty() {
+        return Err(ApiError::conflict(format!(
+            "Cannot delete flow while referenced as a sub-flow by: {}",
+            referencing_flows.join(", ")
+        )));
+    }
     let deleted = state.db.delete_flow(&id).await?;
     if !deleted {
         return Err(ApiError::not_found("Flow not found"));
@@ -970,17 +1014,34 @@ async fn simulate_flow_handler(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<SimulateFlowRequest>,
 ) -> ApiResult<FlowSimulationResult> {
+    let mut all_flows: HashMap<String, FlowRecord> = state
+        .db
+        .list_flows()
+        .await?
+        .into_iter()
+        .map(|f| (f.id.clone(), f))
+        .collect();
     let graph = match req.graph {
-        Some(g) => g,
-        None => {
-            state
-                .db
-                .get_flow(&id)
-                .await?
-                .ok_or_else(|| ApiError::not_found("Flow not found"))?
-                .graph
+        Some(g) => {
+            if let Some(rec) = all_flows.get_mut(&id) {
+                rec.graph = g.clone();
+            }
+            g
         }
+        None => all_flows
+            .get(&id)
+            .ok_or_else(|| ApiError::not_found("Flow not found"))?
+            .graph
+            .clone(),
     };
+    if let Err(msg) = validate_flow_graph(&graph) {
+        return Err(ApiError::bad_request(msg));
+    }
+    if !referenced_sub_flow_ids(&graph).is_empty() {
+        if let Err(msg) = validate_flow_references(Some(&id), &graph, &all_flows) {
+            return Err(ApiError::bad_request(msg));
+        }
+    }
     let file = state
         .db
         .get_file(&req.file_id)
@@ -993,7 +1054,8 @@ async fn simulate_flow_handler(
         .map(|l| l.cache_dir)
         .unwrap_or_else(|| "/tmp/helm-cache".to_string());
     let caps = state.workers.capabilities().await;
-    let sim = simulate_flow(&graph, &file, &cache_dir, &caps).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let sim = simulate_flow_with_subflows(&graph, &file, &cache_dir, &caps, &all_flows)
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
     Ok(Json(sim))
 }
 
@@ -2581,6 +2643,136 @@ mod tests {
         assert_eq!(restore.status(), StatusCode::OK);
         assert!(db.get_plugin(&plugin.id).await.unwrap().is_some());
         assert!(db.is_auth_enabled().await.unwrap());
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn sub_flow_api_blocks_cycles_missing_refs_and_in_use_deletes() {
+        let dir = TempDir::new().unwrap();
+        let db = Database::connect(&dir.path().join("helm.db")).await.unwrap();
+        let (events, _) = broadcast::channel(64);
+        let workers = WorkerManager::new(db.clone(), events.clone(), dir.path().to_path_buf(), "test".into())
+            .await
+            .unwrap();
+        let watchers = FolderWatchManager::new(db.clone(), events.clone(), Arc::new(|| {}));
+        let state = AppState {
+            db: db.clone(),
+            workers,
+            watchers,
+            events,
+            data_dir: dir.path().to_path_buf(),
+            web_dir: None,
+            started_at: Instant::now(),
+            version: "test".into(),
+            login_limiter: auth::LoginRateLimiter::default(),
+        };
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+
+        // 1. Create leaf flow A
+        let flow_a: FlowRecord = client
+            .post(format!("{base}/api/v1/flows"))
+            .json(&json!({
+                "name": "Stage A",
+                "description": "",
+                "graph": {
+                    "nodes": [{"id": "n1", "blockType": "input_file", "label": "In", "position": {"x": 0, "y": 0}, "config": {}}],
+                    "edges": []
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // 2. Reject creating flow referencing missing sub-flow ID
+        let bad_create = client
+            .post(format!("{base}/api/v1/flows"))
+            .json(&json!({
+                "name": "Bad Parent",
+                "description": "",
+                "graph": {
+                    "nodes": [
+                        {"id": "n1", "blockType": "input_file", "label": "In", "position": {"x": 0, "y": 0}, "config": {}},
+                        {"id": "n2", "blockType": "sub_flow", "label": "Call", "position": {"x": 200, "y": 0}, "config": {"flowId": "does-not-exist", "inputSource": "working"}}
+                    ],
+                    "edges": [{"id": "e1", "source": "n1", "sourceHandle": "out", "target": "n2", "targetHandle": "in"}]
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_create.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Create parent flow B referencing Stage A
+        let flow_b: FlowRecord = client
+            .post(format!("{base}/api/v1/flows"))
+            .json(&json!({
+                "name": "Parent B",
+                "description": "",
+                "graph": {
+                    "nodes": [
+                        {"id": "n1", "blockType": "input_file", "label": "In", "position": {"x": 0, "y": 0}, "config": {}},
+                        {"id": "n2", "blockType": "sub_flow", "label": "Call A", "position": {"x": 200, "y": 0}, "config": {"flowId": flow_a.id, "inputSource": "working"}}
+                    ],
+                    "edges": [{"id": "e1", "source": "n1", "sourceHandle": "out", "target": "n2", "targetHandle": "in"}]
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // 4. Reject updating Stage A to call Parent B (2-node cycle)
+        let cyc_upd = client
+            .patch(format!("{base}/api/v1/flows/{}", flow_a.id))
+            .json(&json!({
+                "graph": {
+                    "nodes": [
+                        {"id": "n1", "blockType": "input_file", "label": "In", "position": {"x": 0, "y": 0}, "config": {}},
+                        {"id": "n2", "blockType": "sub_flow", "label": "Call B", "position": {"x": 200, "y": 0}, "config": {"flowId": flow_b.id, "inputSource": "working"}}
+                    ],
+                    "edges": [{"id": "e1", "source": "n1", "sourceHandle": "out", "target": "n2", "targetHandle": "in"}]
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cyc_upd.status(), StatusCode::BAD_REQUEST);
+
+        // 5. Reject deleting Stage A while Parent B references it (409 Conflict)
+        let del_conflict = client
+            .delete(format!("{base}/api/v1/flows/{}", flow_a.id))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_conflict.status(), StatusCode::CONFLICT);
+
+        // 6. Delete Parent B, then deleting Stage A succeeds
+        let del_b = client
+            .delete(format!("{base}/api/v1/flows/{}", flow_b.id))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_b.status(), StatusCode::OK);
+        let del_a = client
+            .delete(format!("{base}/api/v1/flows/{}", flow_a.id))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_a.status(), StatusCode::OK);
 
         server_task.abort();
     }

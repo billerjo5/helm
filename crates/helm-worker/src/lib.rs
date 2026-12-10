@@ -12,8 +12,9 @@ use chrono::{Datelike, Duration as ChronoDuration, Timelike, Utc};
 use helm_core::*;
 use helm_db::{generate_secret_token, hash_secret_token, Database};
 use helm_flow::{
-    dispatch_integration, execute_flow_with_context, flow_node_has_required_tools,
-    flow_output_verification_spec, flow_requires_embedded_node, flow_uses_gpu,
+    collect_sub_flow_snapshots, dispatch_integration, execute_flow_with_context,
+    flow_node_has_required_tools_with_subflows, flow_output_verification_spec_with_subflows,
+    flow_requires_embedded_node_with_subflows, flow_uses_gpu_with_subflows,
     sanitize_integration_error, send_webhook, FlowExecutionOutcome, FlowOutputVerificationSpec,
     FlowRuntimeContext, PendingIntegration, PendingWebhook,
 };
@@ -756,13 +757,28 @@ impl WorkerManager {
             return Ok(());
         }
 
-        // Snapshot all referenced flows ONCE under state_lock so concurrent flow edits
-        // cannot switch a reserved CPU slot into a GPU encode (or vice versa) on any node.
-        let mut flow_snapshots: HashMap<String, FlowRecord> = HashMap::new();
-        for lib in active_libs.values() {
-            if let Some(flow_id) = lib.flow_id.as_deref().filter(|s| !s.trim().is_empty()) {
-                if let Some(flow) = self.db.get_flow(flow_id).await? {
-                    flow_snapshots.insert(lib.id.clone(), flow);
+        // Snapshot all referenced flows and their transitive sub-flows ONCE under state_lock so
+        // concurrent flow edits cannot switch a reserved CPU slot into a GPU encode (or vice versa)
+        // on any node.
+        let mut flow_snapshots: HashMap<String, (FlowRecord, HashMap<String, FlowRecord>)> =
+            HashMap::new();
+        let has_any_flow = active_libs
+            .values()
+            .any(|l| l.flow_id.as_deref().is_some_and(|s| !s.trim().is_empty()));
+        if has_any_flow {
+            let all_flows: HashMap<String, FlowRecord> = self
+                .db
+                .list_flows()
+                .await?
+                .into_iter()
+                .map(|f| (f.id.clone(), f))
+                .collect();
+            for lib in active_libs.values() {
+                if let Some(flow_id) = lib.flow_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                    if let Some(flow) = all_flows.get(flow_id) {
+                        let subs = collect_sub_flow_snapshots(&flow.graph, &all_flows);
+                        flow_snapshots.insert(lib.id.clone(), (flow.clone(), subs));
+                    }
                 }
             }
         }
@@ -881,14 +897,20 @@ impl WorkerManager {
                 let uses_gpu =
                     if let Some(flow_id) = lib.flow_id.as_deref().filter(|s| !s.trim().is_empty()) {
                         match flow_snapshots.get(&lib.id) {
-                            Some(flow) => {
-                                if !node.is_embedded && flow_requires_embedded_node(&flow.graph) {
+                            Some((flow, subs)) => {
+                                if !node.is_embedded
+                                    && flow_requires_embedded_node_with_subflows(&flow.graph, subs)
+                                {
                                     continue;
                                 }
-                                if !flow_node_has_required_tools(&flow.graph, &node_caps) {
+                                if !flow_node_has_required_tools_with_subflows(
+                                    &flow.graph,
+                                    subs,
+                                    &node_caps,
+                                ) {
                                     continue;
                                 }
-                                flow_uses_gpu(&flow.graph, &node_caps)
+                                flow_uses_gpu_with_subflows(&flow.graph, subs, &node_caps)
                             }
                             None => {
                                 warn!(library_id = %lib.id, flow_id = %flow_id, "Assigned flow missing");
@@ -916,13 +938,23 @@ impl WorkerManager {
                     break;
                 };
                 if let Some(lib) = active_libs.get(&file.library_id).cloned() {
-                    let flow_snap = flow_snapshots.get(&lib.id).cloned();
+                    let (flow_snap, sub_flows) = match flow_snapshots.get(&lib.id).cloned() {
+                        Some((f, subs)) => (Some(f), subs),
+                        None => (None, HashMap::new()),
+                    };
                     if node.is_embedded {
-                        self.spawn_transcode_job(file, lib, flow_snap, node_caps.clone(), true)
-                            .await?;
+                        self.spawn_transcode_job(
+                            file,
+                            lib,
+                            flow_snap,
+                            sub_flows,
+                            node_caps.clone(),
+                            true,
+                        )
+                        .await?;
                         running_gpu += 1;
                     } else if self
-                        .spawn_remote_transcode_job(&node, file, lib, flow_snap, true)
+                        .spawn_remote_transcode_job(&node, file, lib, flow_snap, sub_flows, true)
                         .await?
                     {
                         running_gpu += 1;
@@ -938,13 +970,23 @@ impl WorkerManager {
                     break;
                 };
                 if let Some(lib) = active_libs.get(&file.library_id).cloned() {
-                    let flow_snap = flow_snapshots.get(&lib.id).cloned();
+                    let (flow_snap, sub_flows) = match flow_snapshots.get(&lib.id).cloned() {
+                        Some((f, subs)) => (Some(f), subs),
+                        None => (None, HashMap::new()),
+                    };
                     if node.is_embedded {
-                        self.spawn_transcode_job(file, lib, flow_snap, node_caps.clone(), false)
-                            .await?;
+                        self.spawn_transcode_job(
+                            file,
+                            lib,
+                            flow_snap,
+                            sub_flows,
+                            node_caps.clone(),
+                            false,
+                        )
+                        .await?;
                         running_cpu += 1;
                     } else if self
-                        .spawn_remote_transcode_job(&node, file, lib, flow_snap, false)
+                        .spawn_remote_transcode_job(&node, file, lib, flow_snap, sub_flows, false)
                         .await?
                     {
                         running_cpu += 1;
@@ -1145,11 +1187,13 @@ impl WorkerManager {
         self.notify_work();
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn spawn_transcode_job(
         &self,
         file: MediaFile,
         lib: Library,
         flow_snapshot: Option<FlowRecord>,
+        sub_flows: HashMap<String, FlowRecord>,
         caps: NodeCapabilities,
         uses_gpu: bool,
     ) -> Result<()> {
@@ -1201,8 +1245,17 @@ impl WorkerManager {
 
         let mgr = self.clone();
         tokio::spawn(async move {
-            mgr.execute_transcode_job(job_id, file, lib, flow_snapshot, caps, report_path, cancel_rx)
-                .await;
+            mgr.execute_transcode_job(
+                job_id,
+                file,
+                lib,
+                flow_snapshot,
+                sub_flows,
+                caps,
+                report_path,
+                cancel_rx,
+            )
+            .await;
         });
         Ok(())
     }
@@ -1214,6 +1267,7 @@ impl WorkerManager {
         file: MediaFile,
         lib: Library,
         flow_snapshot: Option<FlowRecord>,
+        sub_flows: HashMap<String, FlowRecord>,
         caps: NodeCapabilities,
         report_path: PathBuf,
         cancel_rx: watch::Receiver<bool>,
@@ -1282,6 +1336,7 @@ impl WorkerManager {
                 &file,
                 &lib,
                 flow_snapshot.as_ref(),
+                &sub_flows,
                 profile,
                 &caps,
                 ptx,
@@ -1346,6 +1401,7 @@ impl WorkerManager {
         file: &MediaFile,
         lib: &Library,
         flow_snapshot: Option<&FlowRecord>,
+        sub_flows: &HashMap<String, FlowRecord>,
         profile: &TranscodeProfile,
         caps: &NodeCapabilities,
         ptx: mpsc::UnboundedSender<helm_media::RunProgress>,
@@ -1376,6 +1432,7 @@ impl WorkerManager {
                     .filter(|p| p.enabled)
                     .map(|p| (p.slug.clone(), p))
                     .collect(),
+                sub_flows: sub_flows.clone(),
             };
 
             let outcome = execute_flow_with_context(
@@ -1936,6 +1993,7 @@ impl WorkerManager {
             file: file.clone(),
             library: lib.clone(),
             flow_snapshot: None,
+            sub_flows: HashMap::new(),
             uses_gpu: false,
             storage_mode: node.storage_mode,
             path_mappings: node.path_mappings.clone(),
@@ -1985,12 +2043,14 @@ impl WorkerManager {
         Ok(true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn spawn_remote_transcode_job(
         &self,
         node: &NodeRecord,
         file: MediaFile,
         lib: Library,
         flow_snapshot: Option<FlowRecord>,
+        sub_flows: HashMap<String, FlowRecord>,
         uses_gpu: bool,
     ) -> Result<bool> {
         let (session_id, tx) = {
@@ -2060,7 +2120,7 @@ impl WorkerManager {
 
         let flow_verify_spec = flow_snapshot
             .as_ref()
-            .map(|f| flow_output_verification_spec(&f.graph));
+            .map(|f| flow_output_verification_spec_with_subflows(&f.graph, &sub_flows));
 
         let assignment = RemoteJobAssignment {
             job_id: job_id.clone(),
@@ -2068,6 +2128,7 @@ impl WorkerManager {
             file: file.clone(),
             library: lib.clone(),
             flow_snapshot,
+            sub_flows,
             uses_gpu,
             storage_mode: node.storage_mode,
             path_mappings: node.path_mappings.clone(),

@@ -1,12 +1,12 @@
 # Flow Studio & Automations
 
-Helm includes a native visual **DAG Flow Studio** (powered by React Flow) with **31 built-in blocks**, strict graph validation, starter templates, and a **Dry-Run Flow Simulator**.
+Helm includes a native visual **DAG Flow Studio** (powered by React Flow) with **37 built-in blocks**, reusable **Sub-Flows**, **Bounded Quality Step-Down / Retry Loops**, strict graph validation, starter templates, and a **Dry-Run Flow Simulator**.
 
 ## Flows Overview & Editor
 
 Opening **Flows** lands on the **Flows Overview** grid, where each Flow displays:
 - Custom Flow vs Starter Template badge
-- Highlight tags (`FFmpeg`, `HandBrake`, `MKVToolNix`, `Quality Metrics`, `Track Cleanup`, `Health Check`, `Plugin`, `Staging`, `Replace`, `Notify`)
+- Highlight tags (`FFmpeg`, `HandBrake`, `MKVToolNix`, `Quality Metrics`, `Step-Down Loop`, `Sub-Flow`, `Track Cleanup`, `Health Check`, `Plugin`, `Staging`, `Replace`, `Notify`)
 - Node & edge counts and which Libraries currently use the Flow
 - Quick actions: **Open in Studio**, **Clone**, **Delete**
 
@@ -14,11 +14,13 @@ Inside **Flow Studio**, drag blocks from the left palette, connect output ports 
 
 ## Graph Validation Rules
 
-Every Flow is validated before saving and before execution (`validate_flow_graph` in `crates/helm-flow/src/catalog.rs`):
+Every Flow is validated before saving and before execution (`validate_flow_graph` and `validate_flow_references` in `crates/helm-flow/src/catalog.rs`):
 - Exactly one `input_file` entry node.
-- Strictly acyclic DAG (cycles and self-loops are rejected).
+- Strictly acyclic DAG (intra-flow cycles, self-loops, and cross-flow sub-flow recursion cycles like `A -> B -> A` are rejected).
+- Maximum sub-flow nesting depth is bounded at `8`, and total execution steps across parent + sub-flows + retries are capped at `400`.
 - Every output port may have at most one outgoing edge.
-- Block-specific parameters are strictly validated (regex syntax, `http(s)://` webhook URLs, plugin slugs & JSON configs, finite numeric thresholds, valid metric/operator/stat/track enum options).
+- Flows currently referenced by a Library **or** another Flow's `sub_flow` / `retry_sub_flow` block cannot be deleted (`409 Conflict`).
+- Block-specific parameters are strictly validated (regex syntax, `http(s)://` webhook URLs, plugin slugs & JSON configs, finite numeric thresholds, step-down/retry attempt & CRF bounds, and valid enum options).
 
 ---
 
@@ -33,7 +35,7 @@ Click **Simulate** in Flow Studio and pick any scanned file from any library. He
 
 ---
 
-## Complete Built-in Block Reference (31 Blocks)
+## Complete Built-in Block Reference (37 Blocks)
 
 ### Entry & Control
 | Block Type | Name | Ports | Purpose |
@@ -42,6 +44,8 @@ Click **Simulate** in Flow Studio and pick any scanned file from any library. He
 | `stop_skip` | Stop / Skip File | *(none)* | Cleanly ends the flow without replacing the file (marks `skipped`). |
 | `fail_flow` | Fail Flow | *(none)* | Aborts the flow with a custom error message (preserves measured quality metrics on the job report). |
 | `comment` | Comment / Passthrough | `out` | Adds inline documentation and passes execution straight through. |
+| `sub_flow` | Call Sub-Flow | `done`, `skipped`, `error` | Invokes another saved Flow as a reusable stage (`working` chained or `original` fresh start, optional commit propagation; rolls back state & deletes temp files on skip/error). Works on both embedded and remote nodes. |
+| `retry_sub_flow` | Bounded Retry / Step-Down Loop | `pass`, `skipped`, `exhausted` | Runs a Sub-Flow up to `maxAttempts` (1–10) from the pre-loop file snapshot (zero generational loss), stepping FFmpeg/HandBrake CRF/CQ by `qualityStep` on each retry until it passes. |
 
 ### Conditions
 | Block Type | Name | Ports | Purpose |
@@ -71,6 +75,7 @@ Click **Simulate** in Flow Studio and pick any scanned file from any library. He
 | `ffmpeg_metadata` | FFmpeg Clean Metadata / Titles | `out` | Strips noisy container/stream titles, metadata, or chapters, and optionally normalizes audio titles. |
 | `ffmpeg_custom_args` | FFmpeg Extra Output Args | `out` | Appends raw whitespace-split output args (no shell expansion). |
 | `ffmpeg_execute` | FFmpeg Execute | `success`, `error` | Executes the built FFmpeg command into cache and verifies output with `ffprobe` + duration tolerance. |
+| `ffmpeg_quality_stepdown` | FFmpeg Adaptive Quality Step-Down | `pass`, `exhausted`, `error` | Runs the active FFmpeg builder in a bounded encode → verify → measure-quality → step-CRF loop (always from the pre-loop input, zero generational loss) until the perceptual metric and optional `maxSizePct` pass. |
 
 ### Other Media Runners, Quality & Health
 | Block Type | Name | Ports | Purpose |
@@ -93,13 +98,30 @@ Click **Simulate** in Flow Studio and pick any scanned file from any library. He
 
 ## Built-in Starter Templates
 
-Fresh Helm installations seed 6 starter templates:
+Fresh Helm installations seed 7 starter templates:
 1. **HEVC GPU / Auto Transcode (Staged)**
 2. **AV1 High-Efficiency Pipeline (Auto Replace)**
 3. **MKV Remux & Cleanup (MKVToolNix)**
 4. **Thorough Health Check**
 5. **HEVC Quality-Gated (VMAF NEG + SSIMULACRA2)**
 6. **Plex / Jellyfin Track Cleanup & Stereo Compat (Lossless Remux)**
+7. **Adaptive HEVC Quality Step-Down (VMAF NEG >= 93)**
+
+---
+
+## Multi-Stage Sub-Flows & Bounded Retry Loops
+
+### Reusable Sub-Flows (`sub_flow`)
+- Compose multi-stage pipelines (e.g. Stage 1 Video Encode → Stage 2 Track Cleanup & Stereo Compat) or route 4K HDR vs 1080p SDR files to dedicated reusable sub-flows.
+- **`inputSource`:** `working` chains the current working file across stages; `original` restarts cleanly from the library source file.
+- **`propagateCommit`:** Off by default so a sub-flow's `replace_original` / `stage_for_approval` returns to the parent (`done`) for further chaining; turn on to delegate the terminal commit decision to the sub-flow.
+- **Distributed Workers:** Helm automatically snapshots all transitively referenced sub-flows into `RemoteJobAssignment.subFlows` and analyzes GPU, required binaries (`ffmpeg`, `vmaf`, etc.), embedded-node requirements (`external_plugin` / `notify_integration`), and output verification specs across the full sub-flow tree.
+
+### Bounded Quality Step-Down (`ffmpeg_quality_stepdown` & `retry_sub_flow`)
+- **Zero Generational Loss:** Every retry/step-down iteration always re-encodes from the **pre-loop input snapshot** (never re-encoding a previous failed attempt's lossy output).
+- **Immediate Cache Hygiene:** Discarded attempt files are deleted immediately between attempts so cache disk usage stays bounded.
+- **Single-Flow Mode (`ffmpeg_quality_stepdown`):** Drops right into any composable FFmpeg chain (`ffmpeg_begin → ffmpeg_video → ... → ffmpeg_quality_stepdown`), stepping CRF/CQ by `qualityStep` within `[minQuality, maxQuality]` up to `maxAttempts` until the target perceptual metric (`vmaf_neg`, `ssimulacra2`, `ssim`, or `cambi`) and optional `maxSizePct` pass. Set `keepBestOnExhaust` to retain the highest-scoring attempt on the `exhausted` branch for manual staging review.
+- **Multi-Block Loop Mode (`retry_sub_flow`):** Wraps any arbitrary Sub-Flow (multi-metric gates, size checks, track cleanup, external plugins) in a bounded 1–10 attempt retry loop that shifts `ffmpeg_video` and `handbrake_encode` quality by `(attempt - 1) * qualityStep` on every retry and exposes `retryAttempt`, `retryMaxAttempts`, and `retryQualityOffset` in `flow_variables`.
 
 ---
 

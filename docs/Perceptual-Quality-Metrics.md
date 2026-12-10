@@ -20,7 +20,7 @@ Each measured metric records full distribution statistics:
 
 - **SSIMULACRA2** and **SSIM** require **no extra binaries** beyond `ffmpeg`/`ffprobe`.
 - **VMAF NEG** and **CAMBI** use the standalone `vmaf` CLI binary (`resolve_vmaf_binary()` checks `$VMAF_BIN`, `$PATH`, `~/.local/bin/vmaf`, `/usr/local/bin/vmaf`, and `/usr/bin/vmaf`, skipping non-executable files and reading version strings from both `stdout` and `stderr`).
-- When a Flow's reachable `measure_quality` node enables VMAF NEG or CAMBI, the cluster scheduler automatically restricts dispatch to worker nodes reporting `vmafVersion` in their capabilities.
+- When a Flow's reachable `measure_quality` or `ffmpeg_quality_stepdown` node (including inside referenced Sub-Flows) enables VMAF NEG or CAMBI, the cluster scheduler automatically restricts dispatch to worker nodes reporting `vmafVersion` in their capabilities.
 
 ---
 
@@ -55,6 +55,10 @@ Connect `measure_quality` → `check_quality_metric`:
 - **Statistic:** `mean`, `p5`, `min`, `p95`, or `max`
 - **Operator:** `gte` (`>=`), `gt` (`>`), `lte` (`<=`), `lt` (`<`)
 - **Threshold:** Finite numeric target (e.g., `93.0` for VMAF NEG, `75.0` for SSIMULACRA2, `5.0` for CAMBI with `lte`).
+
+### Adaptive Quality Step-Down (`ffmpeg_quality_stepdown` & `retry_sub_flow`)
+- Use **`ffmpeg_quality_stepdown`** directly in an FFmpeg pipeline to automatically step CRF/CQ across up to 10 bounded attempts (e.g. `CQ 26 → 24 → 22 → 20`) until your target metric (`vmaf_neg`, `ssimulacra2`, `ssim`, or `cambi`) and optional `maxSizePct` pass — always re-encoding from the pre-loop input with zero generational loss and deleting failed attempts immediately.
+- Use **`retry_sub_flow`** when you want a bounded retry/step-down loop across multiple quality gates (e.g. `VMAF NEG >= 93` **and** `CAMBI <= 5` **and** `size <= 90%`) inside a reusable Sub-Flow.
 
 ### Stale-Metric Protection
 - Starting a new `measure_quality` node or modifying the working file via any subsequent encode/remux/plugin automatically clears both working-state metrics and `flow_variables["qualityMetrics"]`.

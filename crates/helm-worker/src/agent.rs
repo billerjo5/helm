@@ -8,7 +8,7 @@ use anyhow::{anyhow, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use helm_core::*;
 use helm_db::hash_secret_token;
-use helm_flow::{execute_flow, FlowExecutionOutcome};
+use helm_flow::{execute_flow_with_context, FlowExecutionOutcome, FlowRuntimeContext};
 use helm_media::{
     build_transcode_command, detect_capabilities, run_health_check, run_transcode,
     verify_output_file,
@@ -939,13 +939,20 @@ async fn execute_local_media_work(
             flow.name, flow.version, file.file_name
         ));
 
-        let outcome = execute_flow(
+        let runtime_ctx = FlowRuntimeContext {
+            plugins_dir: None,
+            plugins: HashMap::new(),
+            sub_flows: assignment.sub_flows.clone(),
+        };
+
+        let outcome = execute_flow_with_context(
             job_id,
             &flow.graph,
             &local_file,
             &local_lib,
             assignment.source_size_bytes,
             caps,
+            &runtime_ctx,
             ptx,
             ltx.clone(),
             cancel_rx.clone(),

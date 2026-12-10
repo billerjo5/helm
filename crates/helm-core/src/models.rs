@@ -700,7 +700,7 @@ pub struct BlockSelectOption {
 pub struct BlockInputField {
     pub key: String,
     pub label: String,
-    pub input_type: String, // "text" | "number" | "select" | "switch" | "textarea"
+    pub input_type: String, // "text" | "number" | "select" | "switch" | "textarea" | "flow_select"
     pub default_value: serde_json::Value,
     #[serde(default)]
     pub placeholder: Option<String>,
@@ -739,6 +739,10 @@ pub struct SimulatedStep {
     pub branch_taken: Option<String>,
     pub summary: String,
     pub command_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_flow_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

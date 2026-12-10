@@ -335,7 +335,7 @@ export interface BlockSelectOption {
 export interface BlockInputField {
   key: string;
   label: string;
-  inputType: 'text' | 'number' | 'select' | 'switch' | 'textarea';
+  inputType: 'text' | 'number' | 'select' | 'switch' | 'textarea' | 'flow_select';
   defaultValue: unknown;
   placeholder?: string | null;
   help?: string | null;
@@ -365,6 +365,8 @@ export interface SimulatedStep {
   branchTaken: string | null;
   summary: string;
   commandPreview: string | null;
+  subFlowName?: string | null;
+  attempt?: number | null;
 }
 
 export interface FlowSimulationResult {

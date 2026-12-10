@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::models::{
@@ -76,6 +78,8 @@ pub struct RemoteJobAssignment {
     pub file: MediaFile,
     pub library: Library,
     pub flow_snapshot: Option<FlowRecord>,
+    #[serde(default)]
+    pub sub_flows: HashMap<String, FlowRecord>,
     pub uses_gpu: bool,
     pub storage_mode: StorageMode,
     pub path_mappings: Vec<PathMapping>,

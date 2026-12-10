@@ -63,7 +63,11 @@ function summarizeFlowHighlights(
 ): { label: string; variant: 'cyan' | 'emerald' | 'amber' | 'violet' | 'neutral' }[] {
   const types = new Set(flow.graph.nodes.map((n) => n.blockType));
   const tags: { label: string; variant: 'cyan' | 'emerald' | 'amber' | 'violet' | 'neutral' }[] = [];
-  if (types.has('ffmpeg_execute') || types.has('ffmpeg_begin')) {
+  if (
+    types.has('ffmpeg_execute') ||
+    types.has('ffmpeg_begin') ||
+    types.has('ffmpeg_quality_stepdown')
+  ) {
     tags.push({ label: 'FFmpeg', variant: 'violet' });
   }
   if (types.has('handbrake_encode')) {
@@ -75,8 +79,18 @@ function summarizeFlowHighlights(
   if (types.has('health_check')) {
     tags.push({ label: 'Health Check', variant: 'emerald' });
   }
-  if (types.has('measure_quality') || types.has('check_quality_metric')) {
+  if (
+    types.has('measure_quality') ||
+    types.has('check_quality_metric') ||
+    types.has('ffmpeg_quality_stepdown')
+  ) {
     tags.push({ label: 'Quality Metrics', variant: 'cyan' });
+  }
+  if (types.has('ffmpeg_quality_stepdown') || types.has('retry_sub_flow')) {
+    tags.push({ label: 'Step-Down Loop', variant: 'amber' });
+  }
+  if (types.has('sub_flow') || types.has('retry_sub_flow')) {
+    tags.push({ label: 'Sub-Flow', variant: 'violet' });
   }
   if (
     types.has('ffmpeg_audio_tracks') ||
@@ -116,10 +130,12 @@ function hydrateNodes(
   graph: FlowGraph,
   blockMap: Map<string, BlockDefinition>,
   sim: FlowSimulationResult | null,
+  flowNames: Record<string, string>,
 ): Node<HelmCanvasNodeData>[] {
   const simIdx = new Map<string, { order: number; branch: string | null }>();
   if (sim) {
-    sim.visitedSteps.forEach((s, idx) => {
+    const topSteps = sim.visitedSteps.filter((s) => !s.subFlowName);
+    topSteps.forEach((s, idx) => {
       simIdx.set(s.nodeId, { order: idx + 1, branch: s.branchTaken });
     });
   }
@@ -135,6 +151,7 @@ function hydrateNodes(
         label: n.label,
         config: { ...(n.config ?? {}) },
         schema: blockMap.get(n.blockType),
+        flowNames,
         simOrder: trace?.order,
         simBranch: trace?.branch,
       },
@@ -145,9 +162,10 @@ function hydrateNodes(
 function hydrateEdges(graph: FlowGraph, sim: FlowSimulationResult | null): Edge[] {
   const visitedEdges = new Set<string>();
   if (sim) {
-    for (let i = 0; i + 1 < sim.visitedSteps.length; i++) {
-      const a = sim.visitedSteps[i];
-      const b = sim.visitedSteps[i + 1];
+    const topSteps = sim.visitedSteps.filter((s) => !s.subFlowName);
+    for (let i = 0; i + 1 < topSteps.length; i++) {
+      const a = topSteps[i];
+      const b = topSteps[i + 1];
       visitedEdges.add(`${a.nodeId}:${a.branchTaken ?? ''}->${b.nodeId}`);
     }
   }
@@ -330,6 +348,14 @@ function FlowStudioInner() {
   const blockMapRef = useRef(blockMap);
   blockMapRef.current = blockMap;
 
+  const flowNameMap = useMemo(() => {
+    const m: Record<string, string> = {};
+    for (const f of flows) m[f.id] = f.name;
+    return m;
+  }, [flows]);
+  const flowNameMapRef = useRef(flowNameMap);
+  flowNameMapRef.current = flowNameMap;
+
   const librariesByFlow = useMemo(() => {
     const m = new Map<string, Library[]>();
     for (const lib of libraries) {
@@ -383,39 +409,49 @@ function FlowStudioInner() {
     hydratedFlowKey.current = key;
     setFlowName(activeFlow.name);
     setFlowDesc(activeFlow.description);
-    setNodes(hydrateNodes(activeFlow.graph, blockMapRef.current, null));
+    setNodes(hydrateNodes(activeFlow.graph, blockMapRef.current, null, flowNameMapRef.current));
     setEdges(hydrateEdges(activeFlow.graph, null));
     setSelectedNodeId(null);
     setSimResult(null);
     setDirty(false);
   }, [activeFlow, setNodes, setEdges]);
 
-  // Attach block schemas once catalog arrives (guarded to prevent re-render loops)
+  // Attach block schemas and flow-name lookups once data arrives (guarded to prevent re-render loops)
   useEffect(() => {
-    if (blockMap.size === 0) return;
+    if (blockMap.size === 0 && Object.keys(flowNameMap).length === 0) return;
     setNodes((prev) => {
       let changed = false;
       const next = prev.map((n) => {
         const schema = blockMap.get(n.data.blockType);
-        if (schema && n.data.schema !== schema) {
+        const schemaChanged = Boolean(schema && n.data.schema !== schema);
+        const namesChanged = n.data.flowNames !== flowNameMap;
+        if (schemaChanged || namesChanged) {
           changed = true;
-          return { ...n, data: { ...n.data, schema } };
+          return {
+            ...n,
+            data: {
+              ...n.data,
+              schema: schema ?? n.data.schema,
+              flowNames: flowNameMap,
+            },
+          };
         }
         return n;
       });
       return changed ? next : prev;
     });
-  }, [blockMap, setNodes]);
+  }, [blockMap, flowNameMap, setNodes]);
 
-  // Apply simulation trace highlights onto canvas nodes & edges (no-op when unchanged)
+  // Apply simulation trace highlights onto parent canvas nodes & edges (ignoring nested sub-flow steps)
   useEffect(() => {
     const simIdx = new Map<string, { order: number; branch: string | null }>();
     const visitedEdges = new Set<string>();
     if (simResult) {
-      simResult.visitedSteps.forEach((s, i) => {
+      const topSteps = simResult.visitedSteps.filter((s) => !s.subFlowName);
+      topSteps.forEach((s, i) => {
         simIdx.set(s.nodeId, { order: i + 1, branch: s.branchTaken });
-        if (i + 1 < simResult.visitedSteps.length) {
-          const nextStep = simResult.visitedSteps[i + 1];
+        if (i + 1 < topSteps.length) {
+          const nextStep = topSteps[i + 1];
           visitedEdges.add(`${s.nodeId}:${s.branchTaken ?? ''}->${nextStep.nodeId}`);
         }
       });
@@ -494,6 +530,7 @@ function FlowStudioInner() {
         label: def.name,
         config: buildDefaultConfig(def),
         schema: def,
+        flowNames: flowNameMap,
       },
     };
     setNodes((prev) => [...prev, newNode]);
@@ -1249,6 +1286,43 @@ function FlowStudioInner() {
                             ))}
                           </Select>
                         )}
+                        {field.inputType === 'flow_select' && (() => {
+                          const currentId = String(val ?? '');
+                          const selectableFlows = flows.filter((f) => f.id !== activeFlow?.id);
+                          const hasCurrent = selectableFlows.some((f) => f.id === currentId);
+                          return (
+                            <div className="space-y-1.5">
+                              <Select
+                                value={currentId}
+                                disabled={!canWrite}
+                                onChange={(e) => setVal(e.target.value)}
+                              >
+                                <option value="">Select a saved Flow…</option>
+                                {currentId && !hasCurrent && (
+                                  <option value={currentId}>
+                                    Unknown / deleted flow ({currentId})
+                                  </option>
+                                )}
+                                {selectableFlows.map((f) => (
+                                  <option key={f.id} value={f.id}>
+                                    {f.isTemplate ? '★ ' : ''}
+                                    {f.name} (v{f.version})
+                                  </option>
+                                ))}
+                              </Select>
+                              {currentId && hasCurrent && (
+                                <Button
+                                  variant="ghost"
+                                  size="xs"
+                                  onClick={() => openFlowInEditor(currentId)}
+                                >
+                                  <GitBranch className="h-3 w-3 text-violet-400" />
+                                  Open Sub-Flow in Editor
+                                </Button>
+                              )}
+                            </div>
+                          );
+                        })()}
                         {field.inputType === 'text' && (
                           <Input
                             value={String(val ?? '')}
@@ -1385,13 +1459,25 @@ function FlowStudioInner() {
                       {simResult.visitedSteps.map((st, idx) => (
                         <div
                           key={`${st.nodeId}-${idx}`}
-                          className="rounded-lg border border-slate-800 bg-[#090d14] p-2 text-[11px] space-y-1"
+                          className={`rounded-lg border p-2 text-[11px] space-y-1 ${
+                            st.subFlowName
+                              ? 'ml-3 border-violet-500/35 bg-violet-500/5'
+                              : 'border-slate-800 bg-[#090d14]'
+                          }`}
                         >
-                          <div className="flex items-center justify-between gap-1">
+                          <div className="flex items-center justify-between gap-1 flex-wrap">
                             <span className="font-semibold text-slate-200 truncate">
                               {idx + 1}. {st.label}
                             </span>
-                            {st.branchTaken && <Badge variant="cyan">{st.branchTaken}</Badge>}
+                            <div className="flex items-center gap-1">
+                              {st.subFlowName && (
+                                <Badge variant="violet">↳ {st.subFlowName}</Badge>
+                              )}
+                              {typeof st.attempt === 'number' && (
+                                <Badge variant="amber">Attempt #{st.attempt}</Badge>
+                              )}
+                              {st.branchTaken && <Badge variant="cyan">{st.branchTaken}</Badge>}
+                            </div>
                           </div>
                           <div className="text-slate-400">{st.summary}</div>
                           {st.commandPreview && (

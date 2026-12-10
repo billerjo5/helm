@@ -1,12 +1,14 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use helm_core::{
-    FlowGraph, FlowNode, FlowSimulationResult, HealthCheckMode, HwAccelPreference, Library,
-    MediaEngine, MediaFile, NodeCapabilities, PluginRecord, QualityMetricsSummary, SimulatedStep,
-    TranscodeProfile,
+    FlowGraph, FlowNode, FlowRecord, FlowSimulationResult, HealthCheckMode, HwAccelPreference,
+    Library, MediaEngine, MediaFile, NodeCapabilities, PluginRecord, QualityMetricsSummary,
+    SimulatedStep, TranscodeProfile,
 };
 use helm_media::{
     build_ffmpeg_command_with_tracks, build_transcode_command, is_missing_compat_track,
@@ -22,10 +24,145 @@ use tokio::fs;
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
-use crate::catalog::{parse_hw_pref, validate_flow_graph};
+use crate::catalog::{parse_hw_pref, validate_flow_graph, MAX_SUBFLOW_DEPTH};
 use crate::plugins::{run_external_plugin, PluginExecutionInput, PluginFileContext};
 
-const MAX_FLOW_STEPS: usize = 200;
+const MAX_FLOW_STEPS: usize = 400;
+
+#[derive(Debug, Clone, Copy)]
+struct QualityAdjustment {
+    offset: i32,
+    min: u8,
+    max: u8,
+}
+
+impl QualityAdjustment {
+    fn apply(self, base_quality: u8) -> u8 {
+        if self.offset == 0 {
+            return base_quality;
+        }
+        (base_quality as i32 + self.offset).clamp(self.min as i32, self.max as i32) as u8
+    }
+
+    fn compose(
+        outer: Option<QualityAdjustment>,
+        inner_offset: i32,
+        inner_min: u8,
+        inner_max: u8,
+    ) -> QualityAdjustment {
+        let total_offset = outer
+            .map(|o| o.offset.saturating_add(inner_offset))
+            .unwrap_or(inner_offset);
+        QualityAdjustment {
+            offset: total_offset,
+            min: inner_min,
+            max: inner_max,
+        }
+    }
+}
+
+fn compute_stepdown_ladder(
+    start_q: u8,
+    step: i32,
+    min_q: u8,
+    max_q: u8,
+    max_attempts: usize,
+) -> Vec<u8> {
+    let clamped_start = start_q.clamp(min_q, max_q);
+    let mut ladder = Vec::with_capacity(max_attempts);
+    let mut cur = clamped_start;
+    for _ in 0..max_attempts {
+        ladder.push(cur);
+        let next = (cur as i32 + step).clamp(min_q as i32, max_q as i32) as u8;
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    ladder
+}
+
+fn is_better_metric_score(candidate: f64, incumbent: f64, op: &str) -> bool {
+    match op {
+        "lte" | "lt" => candidate < incumbent,
+        _ => candidate > incumbent,
+    }
+}
+
+fn evaluate_quality_threshold(
+    summary: &QualityMetricsSummary,
+    metric: &str,
+    stat: &str,
+    op: &str,
+    threshold: f64,
+) -> Result<(bool, Option<f64>, String)> {
+    let (label, stats_opt) = match metric {
+        "vmaf_neg" => ("VMAF NEG", summary.vmaf_neg.as_ref()),
+        "ssimulacra2" => ("SSIMULACRA2", summary.ssimulacra2.as_ref()),
+        "ssim" => ("SSIM", summary.ssim.as_ref()),
+        "cambi" => ("CAMBI", summary.cambi.as_ref()),
+        other => return Err(anyhow!("Unsupported quality metric '{other}'")),
+    };
+    let Some(stats) = stats_opt else {
+        return Ok((
+            false,
+            None,
+            format!("{label} was not enabled in upstream Measure Video Quality block -> fail"),
+        ));
+    };
+    let actual = match stat {
+        "mean" => stats.mean,
+        "min" => stats.min,
+        "p5" => stats.p5,
+        "p95" => stats.p95,
+        "max" => stats.max,
+        other => return Err(anyhow!("Unsupported quality stat '{other}'")),
+    };
+    let ok = match op {
+        "gte" => actual >= threshold,
+        "gt" => actual > threshold,
+        "lte" => actual <= threshold,
+        "lt" => actual < threshold,
+        other => return Err(anyhow!("Unsupported quality operator '{other}'")),
+    };
+    let fmt_val = if metric == "ssim" {
+        format!("{actual:.4}")
+    } else {
+        format!("{actual:.2}")
+    };
+    Ok((
+        ok,
+        Some(actual),
+        format!("{label} ({stat}) = {fmt_val} {op} {threshold} -> {ok}"),
+    ))
+}
+
+fn stepdown_measure_options(
+    node: &FlowNode,
+    metric: &str,
+    cache_dir: &Path,
+) -> Result<QualityMeasureOptions> {
+    let (vmaf_neg, cambi, ssim, ssimulacra2) = match metric {
+        "vmaf_neg" | "cambi" => (true, true, true, false),
+        "ssim" => (false, false, true, false),
+        "ssimulacra2" => (false, false, false, true),
+        other => return Err(anyhow!("Unsupported quality metric '{other}'")),
+    };
+    Ok(QualityMeasureOptions {
+        vmaf_neg,
+        cambi,
+        ssim,
+        ssimulacra2,
+        sampling_mode: SamplingMode::from_str_strict(cfg_str(node, "samplingMode", "segments"))?,
+        sample_segments: cfg_f64(node, "sampleSegments", 5.0).clamp(1.0, 20.0) as u32,
+        segment_secs: cfg_f64(node, "segmentSecs", 5.0).clamp(1.0, 60.0),
+        subsample_n: cfg_f64(node, "subsampleN", 10.0).clamp(1.0, 120.0) as u32,
+        ssimulacra2_stride: cfg_f64(node, "ssimulacra2Stride", 5.0).clamp(1.0, 60.0) as u32,
+        vmaf_model: cfg_str(node, "vmafModel", "auto").to_string(),
+        scratch_dir: Some(cache_dir.to_path_buf()),
+        ..Default::default()
+    })
+}
 
 #[derive(Debug, Clone)]
 struct FfmpegBuilderState {
@@ -33,6 +170,7 @@ struct FfmpegBuilderState {
     hw_accel: HwAccelPreference,
     codec: String,
     quality: u8,
+    quality_adjusted_by_retry: bool,
     preset: String,
     max_height: i64,
     audio_mode: String,
@@ -48,6 +186,7 @@ impl Default for FfmpegBuilderState {
             hw_accel: HwAccelPreference::Auto,
             codec: "hevc".to_string(),
             quality: 24,
+            quality_adjusted_by_retry: false,
             preset: "medium".to_string(),
             max_height: 0,
             audio_mode: "copy".to_string(),
@@ -372,6 +511,7 @@ pub struct PendingIntegration {
 pub struct FlowRuntimeContext {
     pub plugins_dir: Option<PathBuf>,
     pub plugins: HashMap<String, PluginRecord>,
+    pub sub_flows: HashMap<String, FlowRecord>,
 }
 
 #[derive(Debug)]
@@ -601,43 +741,8 @@ fn evaluate_condition(node: &FlowNode, file: &MediaFile, st: &WorkingState) -> R
                     format!("Quality metric '{metric}' was not measured upstream -> fail"),
                 ));
             };
-            let (label, stats_opt) = match metric {
-                "vmaf_neg" => ("VMAF NEG", summary.vmaf_neg.as_ref()),
-                "ssimulacra2" => ("SSIMULACRA2", summary.ssimulacra2.as_ref()),
-                "ssim" => ("SSIM", summary.ssim.as_ref()),
-                "cambi" => ("CAMBI", summary.cambi.as_ref()),
-                other => return Err(anyhow!("Unsupported quality metric '{other}'")),
-            };
-            let Some(stats) = stats_opt else {
-                return Ok((
-                    "fail",
-                    format!("{label} was not enabled in upstream Measure Video Quality block -> fail"),
-                ));
-            };
-            let actual = match stat {
-                "mean" => stats.mean,
-                "min" => stats.min,
-                "p5" => stats.p5,
-                "p95" => stats.p95,
-                "max" => stats.max,
-                other => return Err(anyhow!("Unsupported quality stat '{other}'")),
-            };
-            let ok = match op {
-                "gte" => actual >= threshold,
-                "gt" => actual > threshold,
-                "lte" => actual <= threshold,
-                "lt" => actual < threshold,
-                other => return Err(anyhow!("Unsupported quality operator '{other}'")),
-            };
-            let fmt_val = if metric == "ssim" {
-                format!("{actual:.4}")
-            } else {
-                format!("{actual:.2}")
-            };
-            Ok((
-                if ok { "pass" } else { "fail" },
-                format!("{label} ({stat}) = {fmt_val} {op} {threshold} -> {ok}"),
-            ))
+            let (ok, _, desc) = evaluate_quality_threshold(summary, metric, stat, op, threshold)?;
+            Ok((if ok { "pass" } else { "fail" }, desc))
         }
         "check_audio_tracks" => {
             let mode = cfg_str(node, "mode", "missing_compat_stereo");
@@ -874,7 +979,7 @@ fn build_mkv_profile(node: &FlowNode) -> TranscodeProfile {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct SimUncertainty {
     video_codec: bool,
     resolution: bool,
@@ -925,6 +1030,25 @@ impl SimUncertainty {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SimSubOutcome {
+    Completed { commit: Option<&'static str> },
+    Skipped,
+    Failed,
+}
+
+struct SimRunCtx<'a> {
+    file: &'a MediaFile,
+    cache_dir: &'a str,
+    caps: &'a NodeCapabilities,
+    sub_flows: &'a HashMap<String, FlowRecord>,
+    visited: Vec<SimulatedStep>,
+    warnings: Vec<String>,
+    uses_gpu: bool,
+    steps: usize,
+    call_stack: Vec<String>,
+}
+
 /// Dry-run a Flow against a MediaFile's stored ffprobe metadata without spawning external commands,
 /// touching disk, or sending webhooks.
 pub fn simulate_flow(
@@ -933,6 +1057,80 @@ pub fn simulate_flow(
     cache_dir: &str,
     caps: &NodeCapabilities,
 ) -> Result<FlowSimulationResult> {
+    simulate_flow_with_subflows(graph, file, cache_dir, caps, &HashMap::new())
+}
+
+/// Dry-run a Flow with access to saved Sub-Flows for nested `sub_flow` and `retry_sub_flow` blocks.
+pub fn simulate_flow_with_subflows(
+    graph: &FlowGraph,
+    file: &MediaFile,
+    cache_dir: &str,
+    caps: &NodeCapabilities,
+    sub_flows: &HashMap<String, FlowRecord>,
+) -> Result<FlowSimulationResult> {
+    validate_flow_graph(graph).map_err(|e| anyhow!(e))?;
+
+    let mut st = WorkingState::from_media_file(file, file.size_bytes);
+    let mut uncertainty = SimUncertainty::default();
+    let mut sim_measured_metrics: HashSet<&'static str> = HashSet::new();
+    let mut sim_metrics_plugin_uncertain = false;
+
+    let mut ctx = SimRunCtx {
+        file,
+        cache_dir,
+        caps,
+        sub_flows,
+        visited: Vec::new(),
+        warnings: Vec::new(),
+        uses_gpu: false,
+        steps: 0,
+        call_stack: Vec::new(),
+    };
+
+    let outcome = simulate_graph_inner(
+        graph,
+        &mut st,
+        &mut uncertainty,
+        &mut sim_measured_metrics,
+        &mut sim_metrics_plugin_uncertain,
+        &mut ctx,
+        None,
+        None,
+        None,
+        0,
+    )?;
+
+    let final_outcome = match outcome {
+        SimSubOutcome::Completed { commit: Some("replace") } => "replace".to_string(),
+        SimSubOutcome::Completed { commit: Some("stage") } => "stage".to_string(),
+        SimSubOutcome::Completed { .. } => "no_terminal_action".to_string(),
+        SimSubOutcome::Skipped => "skip".to_string(),
+        SimSubOutcome::Failed => "fail".to_string(),
+    };
+
+    Ok(FlowSimulationResult {
+        file_id: file.id.clone(),
+        file_name: file.file_name.clone(),
+        visited_steps: ctx.visited,
+        final_outcome,
+        uses_gpu: ctx.uses_gpu,
+        warnings: ctx.warnings,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn simulate_graph_inner(
+    graph: &FlowGraph,
+    st: &mut WorkingState,
+    uncertainty: &mut SimUncertainty,
+    sim_measured_metrics: &mut HashSet<&'static str>,
+    sim_metrics_plugin_uncertain: &mut bool,
+    ctx: &mut SimRunCtx<'_>,
+    sub_flow_name: Option<&str>,
+    attempt: Option<u32>,
+    quality_adj: Option<QualityAdjustment>,
+    depth: usize,
+) -> Result<SimSubOutcome> {
     validate_flow_graph(graph).map_err(|e| anyhow!(e))?;
 
     let node_map: HashMap<&str, &FlowNode> =
@@ -948,24 +1146,15 @@ pub fn simulate_flow(
         .find(|n| n.block_type == "input_file")
         .ok_or_else(|| anyhow!("No input_file node"))?;
 
-    let mut st = WorkingState::from_media_file(file, file.size_bytes);
     let mut ff = FfmpegBuilderState::default();
-    let mut visited = Vec::new();
-    let mut warnings = Vec::new();
-    let mut uses_gpu = false;
-    let mut final_outcome = "no_terminal_action".to_string();
-    let mut uncertainty = SimUncertainty::default();
-    let mut sim_measured_metrics: std::collections::HashSet<&'static str> =
-        std::collections::HashSet::new();
-    let mut sim_metrics_plugin_uncertain = false;
-
+    let mut pending_commit: Option<&'static str> = None;
     let mut current_id = Some(entry.id.as_str());
-    let mut steps = 0usize;
 
     while let Some(nid) = current_id {
-        steps += 1;
-        if steps > MAX_FLOW_STEPS {
-            warnings.push("Simulation hit max step limit (200)".to_string());
+        ctx.steps += 1;
+        if ctx.steps > MAX_FLOW_STEPS {
+            ctx.warnings
+                .push(format!("Simulation hit max step limit ({MAX_FLOW_STEPS})"));
             break;
         }
         let node = node_map[nid];
@@ -977,10 +1166,10 @@ pub fn simulate_flow(
             "input_file" => {
                 summary = format!(
                     "Loaded {} ({:?} {}p, {} bytes)",
-                    file.file_name,
-                    file.video_codec.as_deref().unwrap_or("unknown"),
-                    file.video_height.unwrap_or(0),
-                    file.size_bytes
+                    ctx.file.file_name,
+                    st.video_codec.as_deref().unwrap_or("unknown"),
+                    st.video_height.unwrap_or(0),
+                    st.size_bytes
                 );
                 branch_taken = Some("out".into());
                 current_id = next_node_id(&edges_by_src, nid, "out");
@@ -992,15 +1181,300 @@ pub fn simulate_flow(
             }
             "stop_skip" => {
                 summary = format!("Skip: {}", cfg_str(node, "reason", "Skipped by flow"));
-                if final_outcome == "no_terminal_action" {
-                    final_outcome = "skip".to_string();
+                ctx.visited.push(SimulatedStep {
+                    node_id: node.id.clone(),
+                    block_type: node.block_type.clone(),
+                    label: node.label.clone(),
+                    branch_taken: None,
+                    summary,
+                    command_preview: None,
+                    sub_flow_name: sub_flow_name.map(str::to_string),
+                    attempt,
+                });
+                if let Some(c) = pending_commit {
+                    return Ok(SimSubOutcome::Completed { commit: Some(c) });
                 }
-                current_id = None;
+                return Ok(SimSubOutcome::Skipped);
             }
             "fail_flow" => {
                 summary = format!("Fail: {}", cfg_str(node, "message", "Flow failed"));
-                final_outcome = "fail".to_string();
-                current_id = None;
+                ctx.visited.push(SimulatedStep {
+                    node_id: node.id.clone(),
+                    block_type: node.block_type.clone(),
+                    label: node.label.clone(),
+                    branch_taken: None,
+                    summary,
+                    command_preview: None,
+                    sub_flow_name: sub_flow_name.map(str::to_string),
+                    attempt,
+                });
+                return Ok(SimSubOutcome::Failed);
+            }
+            "sub_flow" => {
+                let target_id = cfg_str(node, "flowId", "").trim();
+                let input_source = cfg_str(node, "inputSource", "working");
+                let propagate_commit = cfg_bool(node, "propagateCommit", false);
+
+                let step_idx = ctx.visited.len();
+                ctx.visited.push(SimulatedStep {
+                    node_id: node.id.clone(),
+                    block_type: node.block_type.clone(),
+                    label: node.label.clone(),
+                    branch_taken: None,
+                    summary: String::new(),
+                    command_preview: None,
+                    sub_flow_name: sub_flow_name.map(str::to_string),
+                    attempt,
+                });
+
+                let (port, desc) = if depth >= MAX_SUBFLOW_DEPTH {
+                    let msg = format!("Sub-flow depth limit ({MAX_SUBFLOW_DEPTH}) exceeded");
+                    ctx.warnings.push(msg.clone());
+                    ("error", msg)
+                } else if ctx.call_stack.iter().any(|s| s == target_id) {
+                    let msg = format!("Recursive sub-flow call to '{target_id}' blocked");
+                    ctx.warnings.push(msg.clone());
+                    ("error", msg)
+                } else if let Some(sub_rec) = ctx.sub_flows.get(target_id) {
+                    let pre_st = st.clone();
+                    let pre_unc = uncertainty.clone();
+                    let pre_metrics = sim_measured_metrics.clone();
+                    let pre_plugin_unc = *sim_metrics_plugin_uncertain;
+
+                    if input_source == "original" {
+                        *st = WorkingState::from_media_file(ctx.file, ctx.file.size_bytes);
+                        *uncertainty = SimUncertainty::default();
+                        sim_measured_metrics.clear();
+                        *sim_metrics_plugin_uncertain = false;
+                    }
+
+                    ctx.call_stack.push(target_id.to_string());
+                    let child_res = simulate_graph_inner(
+                        &sub_rec.graph,
+                        st,
+                        uncertainty,
+                        sim_measured_metrics,
+                        sim_metrics_plugin_uncertain,
+                        ctx,
+                        Some(&sub_rec.name),
+                        attempt,
+                        quality_adj,
+                        depth + 1,
+                    );
+                    ctx.call_stack.pop();
+
+                    match child_res {
+                        Ok(SimSubOutcome::Completed { commit }) => {
+                            if input_source == "original" && !st.is_modified {
+                                // Retain parent's working file AND its measurement state; never
+                                // apply an unmodified original-source child's scores to parent.
+                                *st = pre_st;
+                                *uncertainty = pre_unc;
+                                *sim_measured_metrics = pre_metrics;
+                                *sim_metrics_plugin_uncertain = pre_plugin_unc;
+                            }
+                            if propagate_commit {
+                                if let Some(c) = commit {
+                                    pending_commit = Some(c);
+                                }
+                            }
+                            (
+                                "done",
+                                format!(
+                                    "Sub-flow '{}' completed (input={input_source}{})",
+                                    sub_rec.name,
+                                    if propagate_commit && commit.is_some() {
+                                        format!(", propagated commit={}", commit.unwrap_or(""))
+                                    } else {
+                                        String::new()
+                                    }
+                                ),
+                            )
+                        }
+                        Ok(SimSubOutcome::Skipped) => {
+                            *st = pre_st;
+                            *uncertainty = pre_unc;
+                            *sim_measured_metrics = pre_metrics;
+                            *sim_metrics_plugin_uncertain = pre_plugin_unc;
+                            (
+                                "skipped",
+                                format!("Sub-flow '{}' skipped (working state preserved)", sub_rec.name),
+                            )
+                        }
+                        Ok(SimSubOutcome::Failed) => {
+                            *st = pre_st;
+                            *uncertainty = pre_unc;
+                            *sim_measured_metrics = pre_metrics;
+                            *sim_metrics_plugin_uncertain = pre_plugin_unc;
+                            (
+                                "error",
+                                format!("Sub-flow '{}' failed (working state rolled back)", sub_rec.name),
+                            )
+                        }
+                        Err(e) => {
+                            *st = pre_st;
+                            *uncertainty = pre_unc;
+                            *sim_measured_metrics = pre_metrics;
+                            *sim_metrics_plugin_uncertain = pre_plugin_unc;
+                            ctx.warnings.push(format!("Sub-flow '{}' error: {e}", sub_rec.name));
+                            ("error", format!("Sub-flow '{}' error: {e}", sub_rec.name))
+                        }
+                    }
+                } else {
+                    let msg = format!("Referenced sub-flow '{target_id}' not found");
+                    ctx.warnings.push(msg.clone());
+                    ("error", msg)
+                };
+
+                ctx.visited[step_idx].branch_taken = Some(port.to_string());
+                ctx.visited[step_idx].summary = desc;
+                let next = next_node_id(&edges_by_src, nid, port);
+                if port == "error" && next.is_none() {
+                    return Ok(SimSubOutcome::Failed);
+                }
+                current_id = next;
+                continue;
+            }
+            "retry_sub_flow" => {
+                let target_id = cfg_str(node, "flowId", "").trim();
+                let max_attempts = cfg_f64(node, "maxAttempts", 3.0).clamp(1.0, 10.0) as u32;
+                let quality_step = cfg_f64(node, "qualityStep", -2.0).clamp(-20.0, 20.0) as i32;
+                let min_q = cfg_f64(node, "minQuality", 14.0).clamp(0.0, 51.0) as u8;
+                let max_q = cfg_f64(node, "maxQuality", 36.0).clamp(0.0, 51.0) as u8;
+                let retry_on_skip = cfg_bool(node, "retryOnSkip", false);
+                let propagate_commit = cfg_bool(node, "propagateCommit", false);
+
+                let step_idx = ctx.visited.len();
+                ctx.visited.push(SimulatedStep {
+                    node_id: node.id.clone(),
+                    block_type: node.block_type.clone(),
+                    label: node.label.clone(),
+                    branch_taken: None,
+                    summary: String::new(),
+                    command_preview: None,
+                    sub_flow_name: sub_flow_name.map(str::to_string),
+                    attempt,
+                });
+
+                let schedule: Vec<String> = (0..max_attempts as i32)
+                    .map(|i| format!("{:+}", i * quality_step))
+                    .collect();
+
+                let (port, desc) = if depth >= MAX_SUBFLOW_DEPTH {
+                    let msg = format!("Sub-flow depth limit ({MAX_SUBFLOW_DEPTH}) exceeded");
+                    ctx.warnings.push(msg.clone());
+                    ("exhausted", msg)
+                } else if ctx.call_stack.iter().any(|s| s == target_id) {
+                    let msg = format!("Recursive sub-flow call to '{target_id}' blocked");
+                    ctx.warnings.push(msg.clone());
+                    ("exhausted", msg)
+                } else if let Some(sub_rec) = ctx.sub_flows.get(target_id) {
+                    ctx.warnings.push(format!(
+                        "Node '{}' retries '{}' up to {max_attempts}x with quality offset schedule [{}] (clamped Q {min_q}..={max_q}); dry-run previews Attempt #1.",
+                        node.label,
+                        sub_rec.name,
+                        schedule.join(", ")
+                    ));
+                    let pre_st = st.clone();
+                    let pre_unc = uncertainty.clone();
+                    let pre_metrics = sim_measured_metrics.clone();
+                    let pre_plugin_unc = *sim_metrics_plugin_uncertain;
+                    let attempt_adj = QualityAdjustment::compose(quality_adj, 0, min_q, max_q);
+
+                    ctx.call_stack.push(target_id.to_string());
+                    let child_res = simulate_graph_inner(
+                        &sub_rec.graph,
+                        st,
+                        uncertainty,
+                        sim_measured_metrics,
+                        sim_metrics_plugin_uncertain,
+                        ctx,
+                        Some(&sub_rec.name),
+                        Some(1),
+                        Some(attempt_adj),
+                        depth + 1,
+                    );
+                    ctx.call_stack.pop();
+
+                    match child_res {
+                        Ok(SimSubOutcome::Completed { commit }) => {
+                            if propagate_commit {
+                                if let Some(c) = commit {
+                                    pending_commit = Some(c);
+                                }
+                            }
+                            (
+                                "pass",
+                                format!(
+                                    "Attempt 1/{max_attempts} of '{}' passed (retry offsets [{}])",
+                                    sub_rec.name,
+                                    schedule.join(", ")
+                                ),
+                            )
+                        }
+                        Ok(SimSubOutcome::Skipped) if !retry_on_skip => {
+                            *st = pre_st;
+                            *uncertainty = pre_unc;
+                            *sim_measured_metrics = pre_metrics;
+                            *sim_metrics_plugin_uncertain = pre_plugin_unc;
+                            (
+                                "skipped",
+                                format!(
+                                    "Attempt 1/{max_attempts} of '{}' hit Stop/Skip -> exited immediately",
+                                    sub_rec.name
+                                ),
+                            )
+                        }
+                        Ok(SimSubOutcome::Skipped) => {
+                            *st = pre_st;
+                            *uncertainty = pre_unc;
+                            *sim_measured_metrics = pre_metrics;
+                            *sim_metrics_plugin_uncertain = pre_plugin_unc;
+                            (
+                                "exhausted",
+                                format!(
+                                    "Attempt 1/{max_attempts} of '{}' skipped (retryOnSkip=true -> would retry up to {max_attempts}x)",
+                                    sub_rec.name
+                                ),
+                            )
+                        }
+                        Ok(SimSubOutcome::Failed) => {
+                            *st = pre_st;
+                            *uncertainty = pre_unc;
+                            *sim_measured_metrics = pre_metrics;
+                            *sim_metrics_plugin_uncertain = pre_plugin_unc;
+                            (
+                                "exhausted",
+                                format!(
+                                    "Attempt 1/{max_attempts} of '{}' failed (would retry with offsets [{}])",
+                                    sub_rec.name,
+                                    schedule.join(", ")
+                                ),
+                            )
+                        }
+                        Err(e) => {
+                            *st = pre_st;
+                            *uncertainty = pre_unc;
+                            *sim_measured_metrics = pre_metrics;
+                            *sim_metrics_plugin_uncertain = pre_plugin_unc;
+                            ctx.warnings.push(format!("Retry sub-flow '{}' error: {e}", sub_rec.name));
+                            ("exhausted", format!("Sub-flow '{}' error: {e}", sub_rec.name))
+                        }
+                    }
+                } else {
+                    let msg = format!("Referenced sub-flow '{target_id}' not found");
+                    ctx.warnings.push(msg.clone());
+                    ("exhausted", msg)
+                };
+
+                ctx.visited[step_idx].branch_taken = Some(port.to_string());
+                ctx.visited[step_idx].summary = desc;
+                let next = next_node_id(&edges_by_src, nid, port);
+                if port == "exhausted" && next.is_none() {
+                    return Ok(SimSubOutcome::Failed);
+                }
+                current_id = next;
+                continue;
             }
             "check_video_codec"
             | "check_resolution"
@@ -1014,12 +1488,12 @@ pub fn simulate_flow(
             | "check_path_regex"
             | "compare_output_size" => {
                 let uncertain = if let Some(warn) = uncertainty.warning_for(node) {
-                    warnings.push(warn);
+                    ctx.warnings.push(warn);
                     true
                 } else {
                     false
                 };
-                let (port, desc) = evaluate_condition(node, file, &st)?;
+                let (port, desc) = evaluate_condition(node, ctx.file, st)?;
                 summary = if uncertain {
                     if matches!(
                         node.block_type.as_str(),
@@ -1041,13 +1515,13 @@ pub fn simulate_flow(
                 let op = cfg_str(node, "operator", "gte");
                 let threshold = cfg_f64(node, "threshold", 93.0);
                 if sim_measured_metrics.contains(metric) {
-                    if sim_metrics_plugin_uncertain {
-                        warnings.push(format!(
+                    if *sim_metrics_plugin_uncertain {
+                        ctx.warnings.push(format!(
                             "Node '{}' checks {} after an external plugin; if that plugin outputs a new working file, previously measured quality metrics will be invalidated and remeasurement will be required.",
                             node.label, metric
                         ));
                     } else {
-                        warnings.push(format!(
+                        ctx.warnings.push(format!(
                             "Node '{}' checks {} ({stat} {op} {threshold}) which requires real frame scoring (assuming 'pass' in dry-run).",
                             node.label, metric
                         ));
@@ -1058,7 +1532,7 @@ pub fn simulate_flow(
                     branch_taken = Some("pass".into());
                     current_id = next_node_id(&edges_by_src, nid, "pass");
                 } else {
-                    warnings.push(format!(
+                    ctx.warnings.push(format!(
                         "Node '{}' checks '{}' without an upstream Measure Video Quality block enabling it.",
                         node.label, metric
                     ));
@@ -1082,13 +1556,25 @@ pub fn simulate_flow(
             }
             "ffmpeg_video" => {
                 ff.codec = cfg_str(node, "codec", "hevc").to_string();
-                ff.quality = cfg_f64(node, "quality", 24.0).clamp(0.0, 51.0) as u8;
+                let base_q = cfg_f64(node, "quality", 24.0).clamp(0.0, 51.0) as u8;
+                if !ff.codec.eq_ignore_ascii_case("copy") {
+                    ff.quality = quality_adj.map(|a| a.apply(base_q)).unwrap_or(base_q);
+                    ff.quality_adjusted_by_retry = quality_adj.is_some();
+                } else {
+                    ff.quality = base_q;
+                    ff.quality_adjusted_by_retry = false;
+                }
                 ff.preset = cfg_str(node, "preset", "medium").to_string();
                 ff.max_height = cfg_f64(node, "maxHeight", 0.0) as i64;
                 summary = format!(
-                    "Video: codec={}, Q={}, preset={}{}",
+                    "Video: codec={}, Q={}{}, preset={}{}",
                     ff.codec,
                     ff.quality,
+                    if ff.quality != base_q {
+                        format!(" (base {base_q})")
+                    } else {
+                        String::new()
+                    },
                     ff.preset,
                     if ff.max_height > 0 {
                         format!(", maxHeight={}p", ff.max_height)
@@ -1170,15 +1656,21 @@ pub fn simulate_flow(
             }
             "ffmpeg_execute" => {
                 let tol = cfg_f64(node, "durationTolerancePct", 5.0);
-                let built_res = ff.to_profile(st.video_height, tol).and_then(|prof| {
+                let mut exec_ff = ff.clone();
+                if !exec_ff.quality_adjusted_by_retry && !exec_ff.codec.eq_ignore_ascii_case("copy") {
+                    if let Some(adj) = quality_adj {
+                        exec_ff.quality = adj.apply(exec_ff.quality);
+                    }
+                }
+                let built_res = exec_ff.to_profile(st.video_height, tol).and_then(|prof| {
                     let ext = prof.target_container.trim().trim_start_matches('.');
                     let ext = if ext.is_empty() { "mkv" } else { ext }.to_string();
-                    let sim_out = PathBuf::from(cache_dir).join(format!("helm-sim.{ext}"));
-                    if ff.track_plan.is_active() {
+                    let sim_out = PathBuf::from(ctx.cache_dir).join(format!("helm-sim.{ext}"));
+                    if exec_ff.track_plan.is_active() {
                         prof.validate().map_err(|msg| anyhow!(msg))?;
                         let inv = st.track_inventory();
                         if inv.is_none() {
-                            warnings.push(
+                            ctx.warnings.push(
                                 "File has no stored ffprobe stream data; track-level FFmpeg preview fell back to default stream mapping"
                                     .to_string(),
                             );
@@ -1187,100 +1679,36 @@ pub fn simulate_flow(
                             &st.path,
                             &sim_out,
                             &prof,
-                            caps,
+                            ctx.caps,
                             inv.as_ref(),
-                            Some(&ff.track_plan),
+                            Some(&exec_ff.track_plan),
                         );
                         Ok((prof, ext, sim_out, built, notes))
                     } else {
-                        let built = build_transcode_command(&st.path, &sim_out, &prof, caps)?;
+                        let built = build_transcode_command(&st.path, &sim_out, &prof, ctx.caps)?;
                         Ok((prof, ext, sim_out, built, vec![]))
                     }
                 });
                 match built_res {
                     Ok((prof, ext, sim_out, built, notes)) => {
                         for note in notes {
-                            warnings.push(note);
+                            ctx.warnings.push(note);
                         }
                         if built.uses_gpu {
-                            uses_gpu = true;
+                            ctx.uses_gpu = true;
                         }
                         cmd_preview = Some(built.preview.clone());
-                        // Update predictable output fields and track uncertain fields so downstream
-                        // conditions preview accurately or warn when real probing is required.
-                        st.path = sim_out;
-                        st.is_modified = true;
-                        st.extension = ext.to_lowercase();
-                        sim_measured_metrics.clear();
-                        sim_metrics_plugin_uncertain = false;
-                        uncertainty.size = true;
-                        uncertainty.bitrate = true;
-                        uncertainty.track_inventory = true;
-                        if ff.track_plan.audio.is_some() {
-                            uncertainty.audio_codecs = true;
-                        }
-
-                        let custom_vcodec = ff.has_custom_video_codec();
-                        let custom_vscale = ff.has_custom_video_scale();
-                        let fc_kind = ff.filter_complex_kind();
-                        let has_video_fc = fc_kind == FilterComplexKind::VideoOrUnknown;
-                        let has_any_fc = fc_kind != FilterComplexKind::None;
-                        let custom_hdr = ff.has_custom_hdr_args();
-                        let custom_audio = ff.has_custom_audio_args();
+                        apply_simulated_ffmpeg_state(
+                            &exec_ff,
+                            &prof,
+                            &ext,
+                            sim_out,
+                            st,
+                            uncertainty,
+                            sim_measured_metrics,
+                            sim_metrics_plugin_uncertain,
+                        );
                         let is_video_copy = prof.target_codec.eq_ignore_ascii_case("copy");
-
-                        if custom_vcodec {
-                            uncertainty.video_codec = true;
-                            uncertainty.resolution = true;
-                            uncertainty.hdr = true;
-                        } else if !is_video_copy {
-                            st.video_codec = Some(prof.target_codec.to_lowercase());
-                            uncertainty.video_codec = false;
-                            uncertainty.hdr = true;
-                            st.size_bytes = ((st.size_bytes as f64) * 0.65) as i64;
-                            st.bitrate_bps = st.bitrate_bps.map(|b| ((b as f64) * 0.65) as i64);
-                        }
-
-                        if custom_vscale || has_video_fc {
-                            uncertainty.resolution = true;
-                            uncertainty.hdr = true;
-                        } else if !is_video_copy && !custom_vcodec && ff.max_height > 0 && !uncertainty.resolution {
-                            match st.video_height {
-                                Some(h) if h > ff.max_height => {
-                                    st.video_height = Some(ff.max_height);
-                                }
-                                Some(_) => {}
-                                None => {
-                                    uncertainty.resolution = true;
-                                }
-                            }
-                        }
-
-                        if custom_hdr {
-                            uncertainty.hdr = true;
-                        }
-
-                        if custom_audio || has_any_fc {
-                            uncertainty.audio_codecs = true;
-                        } else {
-                            match prof.audio_mode.as_str() {
-                                "aac_stereo" | "aac_51" => {
-                                    if !uncertainty.audio_codecs && !st.audio_codecs.is_empty() {
-                                        st.audio_codecs = vec!["aac".to_string()];
-                                    }
-                                }
-                                "opus" => {
-                                    if !uncertainty.audio_codecs && !st.audio_codecs.is_empty() {
-                                        st.audio_codecs = vec!["opus".to_string()];
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-
-                        if prof.strip_subtitles {
-                            st.subtitle_codecs.clear();
-                        }
                         summary = if !is_video_copy {
                             format!(
                                 "Would execute FFmpeg ({}) -> simulated size ~65%",
@@ -1294,31 +1722,192 @@ pub fn simulate_flow(
                     }
                     Err(e) => {
                         summary = format!("Invalid FFmpeg config: {e}");
-                        warnings.push(summary.clone());
+                        ctx.warnings.push(summary.clone());
                         branch_taken = Some("error".into());
                         current_id = next_node_id(&edges_by_src, nid, "error");
                     }
                 }
             }
+            "ffmpeg_quality_stepdown" => {
+                if ff.codec.eq_ignore_ascii_case("copy") {
+                    summary = "Adaptive Quality Step-Down requires a video encoder (codec cannot be 'copy')".to_string();
+                    ctx.warnings.push(summary.clone());
+                    let next = next_node_id(&edges_by_src, nid, "error");
+                    ctx.visited.push(SimulatedStep {
+                        node_id: node.id.clone(),
+                        block_type: node.block_type.clone(),
+                        label: node.label.clone(),
+                        branch_taken: Some("error".into()),
+                        summary,
+                        command_preview: None,
+                        sub_flow_name: sub_flow_name.map(str::to_string),
+                        attempt,
+                    });
+                    if next.is_none() {
+                        return Ok(SimSubOutcome::Failed);
+                    }
+                    current_id = next;
+                    continue;
+                } else {
+                    let start_cfg = cfg_f64(node, "startQuality", 0.0).clamp(0.0, 51.0) as u8;
+                    let step = cfg_f64(node, "qualityStep", -2.0).clamp(-20.0, 20.0) as i32;
+                    let min_q = cfg_f64(node, "minQuality", 16.0).clamp(0.0, 51.0) as u8;
+                    let max_q = cfg_f64(node, "maxQuality", 34.0).clamp(0.0, 51.0) as u8;
+                    let max_attempts = cfg_f64(node, "maxAttempts", 4.0).clamp(1.0, 10.0) as usize;
+                    let metric = cfg_str(node, "metric", "vmaf_neg");
+                    let stat = cfg_str(node, "stat", "mean");
+                    let op = cfg_str(node, "operator", "gte");
+                    let threshold = cfg_f64(node, "threshold", 93.0);
+                    let max_size_pct = cfg_f64(node, "maxSizePct", 99.0);
+                    let tol = cfg_f64(node, "durationTolerancePct", 5.0);
+
+                    if matches!(metric, "vmaf_neg" | "cambi") && ctx.caps.vmaf_version.is_none() {
+                        ctx.warnings.push(
+                            "Standalone `vmaf` binary is not installed on this host (required for VMAF NEG / CAMBI)"
+                                .into(),
+                        );
+                    }
+
+                    // Apply retry quality_adj at most once: either to explicit startQuality, or to
+                    // inherited ff.quality only if ffmpeg_video did not already apply it.
+                    let effective_start = if start_cfg > 0 {
+                        quality_adj.map(|a| a.apply(start_cfg)).unwrap_or(start_cfg)
+                    } else if ff.quality_adjusted_by_retry {
+                        ff.quality
+                    } else {
+                        quality_adj.map(|a| a.apply(ff.quality)).unwrap_or(ff.quality)
+                    };
+                    let ladder = compute_stepdown_ladder(
+                        effective_start,
+                        if step == 0 { -2 } else { step },
+                        min_q.min(max_q),
+                        max_q.max(min_q),
+                        max_attempts,
+                    );
+                    let mut attempt_ff = ff.clone();
+                    attempt_ff.quality = ladder.first().copied().unwrap_or(effective_start);
+
+                    let built_res = attempt_ff.to_profile(st.video_height, tol).and_then(|prof| {
+                        let ext = prof.target_container.trim().trim_start_matches('.');
+                        let ext = if ext.is_empty() { "mkv" } else { ext }.to_string();
+                        let sim_out = PathBuf::from(ctx.cache_dir).join(format!("helm-sim.{ext}"));
+                        if attempt_ff.track_plan.is_active() {
+                            prof.validate().map_err(|msg| anyhow!(msg))?;
+                            let inv = st.track_inventory();
+                            let (built, notes) = build_ffmpeg_command_with_tracks(
+                                &st.path,
+                                &sim_out,
+                                &prof,
+                                ctx.caps,
+                                inv.as_ref(),
+                                Some(&attempt_ff.track_plan),
+                            );
+                            Ok((prof, ext, sim_out, built, notes))
+                        } else {
+                            let built = build_transcode_command(&st.path, &sim_out, &prof, ctx.caps)?;
+                            Ok((prof, ext, sim_out, built, vec![]))
+                        }
+                    });
+
+                    match built_res {
+                        Ok((prof, ext, sim_out, built, notes)) => {
+                            for note in notes {
+                                ctx.warnings.push(note);
+                            }
+                            if built.uses_gpu {
+                                ctx.uses_gpu = true;
+                            }
+                            cmd_preview = Some(built.preview.clone());
+                            apply_simulated_ffmpeg_state(
+                                &attempt_ff,
+                                &prof,
+                                &ext,
+                                sim_out,
+                                st,
+                                uncertainty,
+                                sim_measured_metrics,
+                                sim_metrics_plugin_uncertain,
+                            );
+                            match metric {
+                                "vmaf_neg" | "cambi" => {
+                                    sim_measured_metrics.insert("vmaf_neg");
+                                    sim_measured_metrics.insert("cambi");
+                                    sim_measured_metrics.insert("ssim");
+                                }
+                                "ssim" => {
+                                    sim_measured_metrics.insert("ssim");
+                                }
+                                "ssimulacra2" => {
+                                    sim_measured_metrics.insert("ssimulacra2");
+                                }
+                                _ => {}
+                            }
+                            let ladder_str = ladder
+                                .iter()
+                                .map(|q| format!("Q{q}"))
+                                .collect::<Vec<_>>()
+                                .join(" -> ");
+                            let size_note = if max_size_pct > 0.0 {
+                                format!(", size <= {max_size_pct:.0}%")
+                            } else {
+                                String::new()
+                            };
+                            ctx.warnings.push(format!(
+                                "Node '{}' runs adaptive step-down [{ladder_str}] targeting {metric} ({stat}) {op} {threshold}{size_note} (real frame scoring required; assuming 'pass' in dry-run).",
+                                node.label
+                            ));
+                            summary = format!(
+                                "Adaptive step-down ({}) ladder [{ladder_str}] until {metric} {op} {threshold}{size_note}",
+                                if built.uses_gpu { "GPU" } else { "CPU" }
+                            );
+                            branch_taken = Some("pass".into());
+                            current_id = next_node_id(&edges_by_src, nid, "pass");
+                        }
+                        Err(e) => {
+                            summary = format!("Invalid FFmpeg step-down config: {e}");
+                            ctx.warnings.push(summary.clone());
+                            let next = next_node_id(&edges_by_src, nid, "error");
+                            ctx.visited.push(SimulatedStep {
+                                node_id: node.id.clone(),
+                                block_type: node.block_type.clone(),
+                                label: node.label.clone(),
+                                branch_taken: Some("error".into()),
+                                summary,
+                                command_preview: None,
+                                sub_flow_name: sub_flow_name.map(str::to_string),
+                                attempt,
+                            });
+                            if next.is_none() {
+                                return Ok(SimSubOutcome::Failed);
+                            }
+                            current_id = next;
+                            continue;
+                        }
+                    }
+                }
+            }
             "handbrake_encode" => {
-                let prof = build_handbrake_profile(node);
+                let mut prof = build_handbrake_profile(node);
+                if let Some(adj) = quality_adj {
+                    prof.quality = adj.apply(prof.quality);
+                }
                 let ext = prof.target_container.trim().trim_start_matches('.');
                 let ext = if ext.is_empty() { "mkv" } else { ext };
-                let sim_out = PathBuf::from(cache_dir).join(format!("helm-sim.{ext}"));
-                if caps.handbrake_version.is_none() {
-                    warnings.push("HandBrakeCLI is not installed on this host".to_string());
+                let sim_out = PathBuf::from(ctx.cache_dir).join(format!("helm-sim.{ext}"));
+                if ctx.caps.handbrake_version.is_none() {
+                    ctx.warnings.push("HandBrakeCLI is not installed on this host".to_string());
                 }
-                match build_transcode_command(&st.path, &sim_out, &prof, caps) {
+                match build_transcode_command(&st.path, &sim_out, &prof, ctx.caps) {
                     Ok(built) => {
                         if built.uses_gpu {
-                            uses_gpu = true;
+                            ctx.uses_gpu = true;
                         }
                         cmd_preview = Some(built.preview.clone());
                         st.path = sim_out;
                         st.is_modified = true;
                         st.extension = ext.to_lowercase();
                         sim_measured_metrics.clear();
-                        sim_metrics_plugin_uncertain = false;
+                        *sim_metrics_plugin_uncertain = false;
                         st.video_codec = Some(prof.target_codec.to_lowercase());
                         st.size_bytes = ((st.size_bytes as f64) * 0.65) as i64;
                         st.bitrate_bps = st.bitrate_bps.map(|b| ((b as f64) * 0.65) as i64);
@@ -1351,15 +1940,16 @@ pub fn simulate_flow(
                             st.subtitle_codecs.clear();
                         }
                         summary = format!(
-                            "Would execute HandBrakeCLI ({}) -> simulated size ~65%",
-                            if built.uses_gpu { "GPU" } else { "CPU" }
+                            "Would execute HandBrakeCLI ({}, RF {}) -> simulated size ~65%",
+                            if built.uses_gpu { "GPU" } else { "CPU" },
+                            prof.quality
                         );
                         branch_taken = Some("success".into());
                         current_id = next_node_id(&edges_by_src, nid, "success");
                     }
                     Err(e) => {
                         summary = format!("Invalid HandBrakeCLI config: {e}");
-                        warnings.push(summary.clone());
+                        ctx.warnings.push(summary.clone());
                         branch_taken = Some("error".into());
                         current_id = next_node_id(&edges_by_src, nid, "error");
                     }
@@ -1367,18 +1957,18 @@ pub fn simulate_flow(
             }
             "mkvtoolnix_remux" => {
                 let prof = build_mkv_profile(node);
-                let sim_out = PathBuf::from(cache_dir).join("helm-sim.mkv");
-                if caps.mkvmerge_version.is_none() {
-                    warnings.push("mkvmerge is not installed on this host".to_string());
+                let sim_out = PathBuf::from(ctx.cache_dir).join("helm-sim.mkv");
+                if ctx.caps.mkvmerge_version.is_none() {
+                    ctx.warnings.push("mkvmerge is not installed on this host".to_string());
                 }
-                match build_transcode_command(&st.path, &sim_out, &prof, caps) {
+                match build_transcode_command(&st.path, &sim_out, &prof, ctx.caps) {
                     Ok(built) => {
                         cmd_preview = Some(built.preview.clone());
                         st.path = sim_out;
                         st.is_modified = true;
                         st.extension = "mkv".to_string();
                         sim_measured_metrics.clear();
-                        sim_metrics_plugin_uncertain = false;
+                        *sim_metrics_plugin_uncertain = false;
                         uncertainty.size = true;
                         uncertainty.bitrate = true;
                         uncertainty.track_inventory = true;
@@ -1394,7 +1984,7 @@ pub fn simulate_flow(
                     }
                     Err(e) => {
                         summary = format!("Invalid MKVToolNix config: {e}");
-                        warnings.push(summary.clone());
+                        ctx.warnings.push(summary.clone());
                         branch_taken = Some("error".into());
                         current_id = next_node_id(&edges_by_src, nid, "error");
                     }
@@ -1414,19 +2004,19 @@ pub fn simulate_flow(
                 let mode = cfg_str(node, "samplingMode", "segments");
 
                 if !st.is_modified {
-                    warnings.push(
+                    ctx.warnings.push(
                         "Measure Video Quality reached before any encode/remux block produced a working file"
                             .into(),
                     );
                 }
-                if (vmaf_neg || cambi) && caps.vmaf_version.is_none() {
-                    warnings.push(
+                if (vmaf_neg || cambi) && ctx.caps.vmaf_version.is_none() {
+                    ctx.warnings.push(
                         "Standalone `vmaf` binary is not installed on this host (required for VMAF NEG / CAMBI)"
                             .into(),
                     );
                 }
                 sim_measured_metrics.clear();
-                sim_metrics_plugin_uncertain = false;
+                *sim_metrics_plugin_uncertain = false;
                 let mut names = Vec::new();
                 if vmaf_neg {
                     sim_measured_metrics.insert("vmaf_neg");
@@ -1453,19 +2043,19 @@ pub fn simulate_flow(
             }
             "replace_original" => {
                 if !st.is_modified {
-                    warnings.push("Replace Original reached before any encode/remux block produced a working file".into());
+                    ctx.warnings.push("Replace Original reached before any encode/remux block produced a working file".into());
                 }
                 summary = "Would verify source unchanged and atomically commit output".to_string();
-                final_outcome = "replace".to_string();
+                pending_commit = Some("replace");
                 branch_taken = Some("done".into());
                 current_id = next_node_id(&edges_by_src, nid, "done");
             }
             "stage_for_approval" => {
                 if !st.is_modified {
-                    warnings.push("Hold in Staging reached before any encode/remux block produced a working file".into());
+                    ctx.warnings.push("Hold in Staging reached before any encode/remux block produced a working file".into());
                 }
                 summary = "Would hold verified output in Staging Queue for approval".to_string();
-                final_outcome = "stage".to_string();
+                pending_commit = Some("stage");
                 branch_taken = Some("done".into());
                 current_id = next_node_id(&edges_by_src, nid, "done");
             }
@@ -1494,9 +2084,9 @@ pub fn simulate_flow(
             "external_plugin" => {
                 let slug = cfg_str(node, "pluginSlug", "").trim();
                 if !sim_measured_metrics.is_empty() {
-                    sim_metrics_plugin_uncertain = true;
+                    *sim_metrics_plugin_uncertain = true;
                 }
-                warnings.push(format!(
+                ctx.warnings.push(format!(
                     "External plugin '{slug}' is not executed during dry-run simulation (assuming 'pass' branch)"
                 ));
                 summary = format!("Would run external plugin '{slug}' (assuming pass in dry-run)");
@@ -1509,24 +2099,107 @@ pub fn simulate_flow(
             }
         }
 
-        visited.push(SimulatedStep {
+        ctx.visited.push(SimulatedStep {
             node_id: node.id.clone(),
             block_type: node.block_type.clone(),
             label: node.label.clone(),
             branch_taken,
             summary,
             command_preview: cmd_preview,
+            sub_flow_name: sub_flow_name.map(str::to_string),
+            attempt,
         });
     }
 
-    Ok(FlowSimulationResult {
-        file_id: file.id.clone(),
-        file_name: file.file_name.clone(),
-        visited_steps: visited,
-        final_outcome,
-        uses_gpu,
-        warnings,
+    Ok(SimSubOutcome::Completed {
+        commit: pending_commit,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_simulated_ffmpeg_state(
+    ff: &FfmpegBuilderState,
+    prof: &TranscodeProfile,
+    ext: &str,
+    sim_out: PathBuf,
+    st: &mut WorkingState,
+    uncertainty: &mut SimUncertainty,
+    sim_measured_metrics: &mut HashSet<&'static str>,
+    sim_metrics_plugin_uncertain: &mut bool,
+) {
+    st.path = sim_out;
+    st.is_modified = true;
+    st.extension = ext.to_lowercase();
+    sim_measured_metrics.clear();
+    *sim_metrics_plugin_uncertain = false;
+    uncertainty.size = true;
+    uncertainty.bitrate = true;
+    uncertainty.track_inventory = true;
+    if ff.track_plan.audio.is_some() {
+        uncertainty.audio_codecs = true;
+    }
+
+    let custom_vcodec = ff.has_custom_video_codec();
+    let custom_vscale = ff.has_custom_video_scale();
+    let fc_kind = ff.filter_complex_kind();
+    let has_video_fc = fc_kind == FilterComplexKind::VideoOrUnknown;
+    let has_any_fc = fc_kind != FilterComplexKind::None;
+    let custom_hdr = ff.has_custom_hdr_args();
+    let custom_audio = ff.has_custom_audio_args();
+    let is_video_copy = prof.target_codec.eq_ignore_ascii_case("copy");
+
+    if custom_vcodec {
+        uncertainty.video_codec = true;
+        uncertainty.resolution = true;
+        uncertainty.hdr = true;
+    } else if !is_video_copy {
+        st.video_codec = Some(prof.target_codec.to_lowercase());
+        uncertainty.video_codec = false;
+        uncertainty.hdr = true;
+        st.size_bytes = ((st.size_bytes as f64) * 0.65) as i64;
+        st.bitrate_bps = st.bitrate_bps.map(|b| ((b as f64) * 0.65) as i64);
+    }
+
+    if custom_vscale || has_video_fc {
+        uncertainty.resolution = true;
+        uncertainty.hdr = true;
+    } else if !is_video_copy && !custom_vcodec && ff.max_height > 0 && !uncertainty.resolution {
+        match st.video_height {
+            Some(h) if h > ff.max_height => {
+                st.video_height = Some(ff.max_height);
+            }
+            Some(_) => {}
+            None => {
+                uncertainty.resolution = true;
+            }
+        }
+    }
+
+    if custom_hdr {
+        uncertainty.hdr = true;
+    }
+
+    if custom_audio || has_any_fc {
+        uncertainty.audio_codecs = true;
+    } else {
+        match prof.audio_mode.as_str() {
+            "aac_stereo" | "aac_51" => {
+                if !uncertainty.audio_codecs && !st.audio_codecs.is_empty() {
+                    st.audio_codecs = vec!["aac".to_string()];
+                }
+            }
+            "opus" => {
+                if !uncertainty.audio_codecs && !st.audio_codecs.is_empty() {
+                    st.audio_codecs = vec!["opus".to_string()];
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if prof.strip_subtitles {
+        st.subtitle_codecs.clear();
+    }
 }
 
 /// Execute a validated FlowGraph on a real media file, streaming progress & logs and cleaning up
@@ -1558,8 +2231,50 @@ pub async fn execute_flow(
     .await
 }
 
+enum SubFlowStatus {
+    Completed { pending_commit: Option<&'static str> },
+    Skipped { reason: String },
+    Failed { message: String },
+}
+
+struct ExecEnv<'a> {
+    job_id: &'a str,
+    file: &'a MediaFile,
+    lib: &'a Library,
+    source_size_bytes: i64,
+    cache_dir: &'a Path,
+    caps: &'a NodeCapabilities,
+    runtime_ctx: &'a FlowRuntimeContext,
+    ptx: mpsc::UnboundedSender<RunProgress>,
+    ltx: mpsc::UnboundedSender<String>,
+    cancel_rx: watch::Receiver<bool>,
+}
+
+struct ExecState {
+    st: WorkingState,
+    /// Diagnostic quality metrics from a failed/exhausted attempt or sub-flow, kept strictly
+    /// separate from `st.quality_metrics` so downstream quality gates and plugins never evaluate
+    /// a discarded candidate's score against the retained working file.
+    diagnostic_quality_metrics: Option<QualityMetricsSummary>,
+    created_cache_files: Vec<PathBuf>,
+    post_webhooks: Vec<PendingWebhook>,
+    post_integrations: Vec<PendingIntegration>,
+    flow_variables: serde_json::Map<String, serde_json::Value>,
+    steps: usize,
+    call_stack: Vec<String>,
+}
+
+async fn cleanup_unkept_cache_files(files: Vec<PathBuf>, keep_a: Option<&Path>, keep_b: Option<&Path>) {
+    for p in files {
+        if keep_a.is_some_and(|k| k == p.as_path()) || keep_b.is_some_and(|k| k == p.as_path()) {
+            continue;
+        }
+        let _ = fs::remove_file(&p).await;
+    }
+}
+
 /// Execute a validated FlowGraph with optional server-local runtime context (installed external
-/// plugins).
+/// plugins and transitive sub-flow snapshots).
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_flow_with_context(
     job_id: &str,
@@ -1575,46 +2290,181 @@ pub async fn execute_flow_with_context(
 ) -> Result<FlowExecutionOutcome> {
     validate_flow_graph(graph).map_err(|e| anyhow!("Invalid flow graph: {e}"))?;
 
-    let node_map: HashMap<&str, &FlowNode> =
-        graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-    let mut edges_by_src: HashMap<(&str, &str), &str> = HashMap::new();
-    for e in &graph.edges {
-        edges_by_src.insert((e.source.as_str(), e.source_handle.as_str()), e.target.as_str());
-    }
-
-    let entry = graph
-        .nodes
-        .iter()
-        .find(|n| n.block_type == "input_file")
-        .ok_or_else(|| anyhow!("Flow has no input_file node"))?;
-
     let cache_dir = PathBuf::from(&lib.cache_dir);
     fs::create_dir_all(&cache_dir).await?;
 
-    let mut st = WorkingState::from_media_file(file, source_size_bytes);
-    let mut ff = FfmpegBuilderState::default();
-    let mut created_cache_files: Vec<PathBuf> = Vec::new();
-    let mut post_webhooks: Vec<PendingWebhook> = Vec::new();
-    let mut post_integrations: Vec<PendingIntegration> = Vec::new();
-    let mut flow_variables: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
-    let mut pending_commit: Option<&'static str> = None; // "replace" | "stage"
+    let env = ExecEnv {
+        job_id,
+        file,
+        lib,
+        source_size_bytes,
+        cache_dir: &cache_dir,
+        caps,
+        runtime_ctx,
+        ptx,
+        ltx,
+        cancel_rx,
+    };
 
-    let mut current_id = Some(entry.id.as_str());
-    let mut steps = 0usize;
+    let mut state = ExecState {
+        st: WorkingState::from_media_file(file, source_size_bytes),
+        diagnostic_quality_metrics: None,
+        created_cache_files: Vec::new(),
+        post_webhooks: Vec::new(),
+        post_integrations: Vec::new(),
+        flow_variables: serde_json::Map::new(),
+        steps: 0,
+        call_stack: Vec::new(),
+    };
 
-    let result: Result<FlowExecutionOutcome> = async {
+    let status_res = execute_graph_inner(graph, &env, &mut state, None, 0).await;
+
+    let report_metrics_for_skip_or_fail = || {
+        state
+            .st
+            .quality_metrics
+            .clone()
+            .or_else(|| state.diagnostic_quality_metrics.clone())
+    };
+
+    let result: Result<FlowExecutionOutcome> = match status_res {
+        Err(e) => Err(e),
+        Ok(SubFlowStatus::Skipped { reason }) => Ok(FlowExecutionOutcome::Skip {
+            reason,
+            quality_metrics: report_metrics_for_skip_or_fail(),
+            post_webhooks: std::mem::take(&mut state.post_webhooks),
+            post_integrations: std::mem::take(&mut state.post_integrations),
+        }),
+        Ok(SubFlowStatus::Failed { message }) => Ok(FlowExecutionOutcome::Fail {
+            message,
+            quality_metrics: report_metrics_for_skip_or_fail(),
+        }),
+        Ok(SubFlowStatus::Completed { pending_commit }) => match pending_commit {
+            Some("replace") => {
+                if !state.st.is_modified {
+                    Ok(FlowExecutionOutcome::Skip {
+                        reason: "Flow reached Replace Original without modifying the file".into(),
+                        quality_metrics: report_metrics_for_skip_or_fail(),
+                        post_webhooks: std::mem::take(&mut state.post_webhooks),
+                        post_integrations: std::mem::take(&mut state.post_integrations),
+                    })
+                } else {
+                    let probe = match state.st.latest_probe.take() {
+                        Some(p) => p,
+                        None => probe_file(&state.st.path).await?,
+                    };
+                    Ok(FlowExecutionOutcome::Replace {
+                        cache_file: state.st.path.clone(),
+                        target_container: state.st.extension.clone(),
+                        size_bytes: state.st.size_bytes,
+                        probe,
+                        last_command: state.st.last_command.clone(),
+                        quality_metrics: state.st.quality_metrics.clone(),
+                        post_webhooks: std::mem::take(&mut state.post_webhooks),
+                        post_integrations: std::mem::take(&mut state.post_integrations),
+                    })
+                }
+            }
+            Some("stage") => {
+                if !state.st.is_modified {
+                    Ok(FlowExecutionOutcome::Skip {
+                        reason: "Flow reached Hold in Staging without modifying the file".into(),
+                        quality_metrics: report_metrics_for_skip_or_fail(),
+                        post_webhooks: std::mem::take(&mut state.post_webhooks),
+                        post_integrations: std::mem::take(&mut state.post_integrations),
+                    })
+                } else {
+                    let probe = match state.st.latest_probe.take() {
+                        Some(p) => p,
+                        None => probe_file(&state.st.path).await?,
+                    };
+                    Ok(FlowExecutionOutcome::Stage {
+                        cache_file: state.st.path.clone(),
+                        target_container: state.st.extension.clone(),
+                        size_bytes: state.st.size_bytes,
+                        probe,
+                        last_command: state.st.last_command.clone(),
+                        quality_metrics: state.st.quality_metrics.clone(),
+                        post_webhooks: std::mem::take(&mut state.post_webhooks),
+                        post_integrations: std::mem::take(&mut state.post_integrations),
+                    })
+                }
+            }
+            _ => Ok(FlowExecutionOutcome::Skip {
+                reason: "Flow finished without a Replace or Stage action".into(),
+                quality_metrics: report_metrics_for_skip_or_fail(),
+                post_webhooks: std::mem::take(&mut state.post_webhooks),
+                post_integrations: std::mem::take(&mut state.post_integrations),
+            }),
+        },
+    };
+
+    // Clean up ALL intermediate cache files, keeping only the winning final cache_file (if any)
+    let keep_path: Option<&Path> = match &result {
+        Ok(FlowExecutionOutcome::Replace { cache_file, .. })
+        | Ok(FlowExecutionOutcome::Stage { cache_file, .. }) => Some(cache_file.as_path()),
+        _ => None,
+    };
+    cleanup_unkept_cache_files(state.created_cache_files, keep_path, None).await;
+
+    result
+}
+
+fn execute_graph_inner<'a>(
+    graph: &'a FlowGraph,
+    env: &'a ExecEnv<'a>,
+    state: &'a mut ExecState,
+    quality_adj: Option<QualityAdjustment>,
+    depth: usize,
+) -> Pin<Box<dyn Future<Output = Result<SubFlowStatus>> + Send + 'a>> {
+    Box::pin(async move {
+        validate_flow_graph(graph).map_err(|e| anyhow!("Invalid flow graph: {e}"))?;
+
+        let node_map: HashMap<&str, &FlowNode> =
+            graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+        let mut edges_by_src: HashMap<(&str, &str), &str> = HashMap::new();
+        for e in &graph.edges {
+            edges_by_src.insert((e.source.as_str(), e.source_handle.as_str()), e.target.as_str());
+        }
+
+        let entry = graph
+            .nodes
+            .iter()
+            .find(|n| n.block_type == "input_file")
+            .ok_or_else(|| anyhow!("Flow has no input_file node"))?;
+
+        let mut ff = FfmpegBuilderState::default();
+        let mut pending_commit: Option<&'static str> = None; // "replace" | "stage"
+        let mut current_id = Some(entry.id.as_str());
+        let depth_prefix = if depth > 0 {
+            format!("[sub:d{depth}] ")
+        } else {
+            String::new()
+        };
+
+        let job_id = env.job_id;
+        let file = env.file;
+        let lib = env.lib;
+        let cache_dir = env.cache_dir;
+        let caps = env.caps;
+        let runtime_ctx = env.runtime_ctx;
+        let ptx = &env.ptx;
+        let ltx = &env.ltx;
+        let cancel_rx = &env.cancel_rx;
+
         while let Some(nid) = current_id {
             if *cancel_rx.borrow() {
                 return Err(anyhow!("Job cancelled by user"));
             }
-            steps += 1;
-            if steps > MAX_FLOW_STEPS {
+            state.steps += 1;
+            if state.steps > MAX_FLOW_STEPS {
                 return Err(anyhow!("Flow exceeded maximum step limit ({MAX_FLOW_STEPS})"));
             }
 
+            let steps = state.steps;
             let node = node_map[nid];
             let _ = ltx.send(format!(
-                "[helm:flow] Step {steps}: {} ({})",
+                "[helm:flow] {depth_prefix}Step {steps}: {} ({})",
                 node.label, node.block_type
             ));
 
@@ -1631,24 +2481,425 @@ pub async fn execute_flow_with_context(
                         // Match simulator: a commit/stage action already occurred on this path,
                         // so stopping here preserves that pending output instead of discarding it.
                         let _ = ltx.send(format!(
-                            "[helm:flow] Stopping branch after pending output action: {reason}"
+                            "[helm:flow] {depth_prefix}Stopping branch after pending output action: {reason}"
                         ));
                         break;
                     }
-                    let _ = ltx.send(format!("[helm:flow] Stopping cleanly: {reason}"));
-                    return Ok(FlowExecutionOutcome::Skip {
-                        reason,
-                        quality_metrics: st.quality_metrics.clone(),
-                        post_webhooks: std::mem::take(&mut post_webhooks),
-                        post_integrations: std::mem::take(&mut post_integrations),
-                    });
+                    let _ = ltx.send(format!("[helm:flow] {depth_prefix}Stopping cleanly: {reason}"));
+                    return Ok(SubFlowStatus::Skipped { reason });
                 }
                 "fail_flow" => {
                     let msg = cfg_str(node, "message", "Flow failed").to_string();
-                    return Ok(FlowExecutionOutcome::Fail {
-                        message: msg,
-                        quality_metrics: st.quality_metrics.clone(),
-                    });
+                    return Ok(SubFlowStatus::Failed { message: msg });
+                }
+                "sub_flow" => {
+                    let target_id = cfg_str(node, "flowId", "").trim().to_string();
+                    let input_source = cfg_str(node, "inputSource", "working");
+                    let propagate_commit = cfg_bool(node, "propagateCommit", false);
+
+                    if depth >= MAX_SUBFLOW_DEPTH {
+                        let err = anyhow!("Sub-flow nesting depth limit ({MAX_SUBFLOW_DEPTH}) exceeded");
+                        let _ = ltx.send(format!("[helm:subflow] {err}"));
+                        if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                            current_id = Some(err_next);
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    if state.call_stack.iter().any(|s| s == &target_id) {
+                        let err = anyhow!("Recursive sub-flow call to '{target_id}' blocked");
+                        let _ = ltx.send(format!("[helm:subflow] {err}"));
+                        if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                            current_id = Some(err_next);
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    let Some(sub_rec) = runtime_ctx.sub_flows.get(&target_id) else {
+                        let err = anyhow!("Referenced sub-flow '{target_id}' not found in runtime snapshot");
+                        let _ = ltx.send(format!("[helm:subflow] {err}"));
+                        if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                            current_id = Some(err_next);
+                            continue;
+                        }
+                        return Err(err);
+                    };
+
+                    let _ = ltx.send(format!(
+                        "[helm:subflow] Entering '{}' (v{}, input={input_source}, propagateCommit={propagate_commit})",
+                        sub_rec.name, sub_rec.version
+                    ));
+
+                    let pre_path = state.st.path.clone();
+                    let parent_qm_var = state.flow_variables.get("qualityMetrics").cloned();
+                    let mut child_vars = state.flow_variables.clone();
+                    let child_start_st = if input_source == "original" {
+                        // Switching input to the original source invalidates the parent encode's
+                        // plugin-visible qualityMetrics inside the child.
+                        child_vars.remove("qualityMetrics");
+                        WorkingState::from_media_file(file, env.source_size_bytes)
+                    } else {
+                        state.st.clone()
+                    };
+                    let mut child_state = ExecState {
+                        st: child_start_st,
+                        diagnostic_quality_metrics: None,
+                        created_cache_files: Vec::new(),
+                        post_webhooks: Vec::new(),
+                        post_integrations: Vec::new(),
+                        flow_variables: child_vars,
+                        steps: state.steps,
+                        call_stack: state.call_stack.clone(),
+                    };
+                    child_state.call_stack.push(target_id.clone());
+
+                    let child_res = execute_graph_inner(
+                        &sub_rec.graph,
+                        env,
+                        &mut child_state,
+                        quality_adj,
+                        depth + 1,
+                    )
+                    .await;
+                    state.steps = child_state.steps;
+
+                    match child_res {
+                        Ok(SubFlowStatus::Completed { pending_commit: child_commit }) => {
+                            let adopt_st = input_source == "working" || child_state.st.is_modified;
+                            if adopt_st {
+                                let keep_child_path = child_state.st.path.clone();
+                                // Clean up intermediate child cache files immediately, keeping the winning output
+                                let mut to_remove = Vec::new();
+                                for p in child_state.created_cache_files {
+                                    if p == keep_child_path {
+                                        state.created_cache_files.push(p);
+                                    } else {
+                                        to_remove.push(p);
+                                    }
+                                }
+                                cleanup_unkept_cache_files(
+                                    to_remove,
+                                    Some(keep_child_path.as_path()),
+                                    Some(pre_path.as_path()),
+                                )
+                                .await;
+                                state.st = child_state.st;
+                                state.diagnostic_quality_metrics = child_state.diagnostic_quality_metrics;
+                                state.flow_variables = child_state.flow_variables;
+                                if let Some(qm) = state.st.quality_metrics.as_ref() {
+                                    if let Ok(val) = serde_json::to_value(qm) {
+                                        state.flow_variables.insert("qualityMetrics".into(), val);
+                                    }
+                                } else {
+                                    state.flow_variables.remove("qualityMetrics");
+                                }
+                            } else {
+                                cleanup_unkept_cache_files(
+                                    child_state.created_cache_files,
+                                    Some(pre_path.as_path()),
+                                    None,
+                                )
+                                .await;
+                                // Parent retained its own working file: preserve parent's
+                                // quality_metrics and plugin-visible qualityMetrics verbatim!
+                                state.flow_variables = child_state.flow_variables;
+                                match parent_qm_var {
+                                    Some(val) => {
+                                        state.flow_variables.insert("qualityMetrics".into(), val);
+                                    }
+                                    None => {
+                                        state.flow_variables.remove("qualityMetrics");
+                                    }
+                                }
+                            }
+                            state.post_webhooks.extend(child_state.post_webhooks);
+                            state.post_integrations.extend(child_state.post_integrations);
+                            if propagate_commit {
+                                if let Some(c) = child_commit {
+                                    pending_commit = Some(c);
+                                }
+                            }
+                            let _ = ltx.send(format!(
+                                "[helm:subflow] '{}' completed -> branch 'done'",
+                                sub_rec.name
+                            ));
+                            current_id = next_node_id(&edges_by_src, nid, "done");
+                        }
+                        Ok(SubFlowStatus::Skipped { reason }) => {
+                            cleanup_unkept_cache_files(
+                                child_state.created_cache_files,
+                                Some(pre_path.as_path()),
+                                None,
+                            )
+                            .await;
+                            if let Some(diag) = child_state
+                                .st
+                                .quality_metrics
+                                .or(child_state.diagnostic_quality_metrics)
+                            {
+                                state.diagnostic_quality_metrics = Some(diag);
+                            }
+                            let _ = ltx.send(format!(
+                                "[helm:subflow] '{}' skipped ({reason}) -> branch 'skipped'",
+                                sub_rec.name
+                            ));
+                            current_id = next_node_id(&edges_by_src, nid, "skipped");
+                        }
+                        Ok(SubFlowStatus::Failed { message }) => {
+                            cleanup_unkept_cache_files(
+                                child_state.created_cache_files,
+                                Some(pre_path.as_path()),
+                                None,
+                            )
+                            .await;
+                            if let Some(diag) = child_state
+                                .st
+                                .quality_metrics
+                                .or(child_state.diagnostic_quality_metrics)
+                            {
+                                state.diagnostic_quality_metrics = Some(diag);
+                            }
+                            let _ = ltx.send(format!(
+                                "[helm:subflow] '{}' failed: {message}",
+                                sub_rec.name
+                            ));
+                            if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                                current_id = Some(err_next);
+                            } else {
+                                return Ok(SubFlowStatus::Failed { message });
+                            }
+                        }
+                        Err(err) => {
+                            cleanup_unkept_cache_files(
+                                child_state.created_cache_files,
+                                Some(pre_path.as_path()),
+                                None,
+                            )
+                            .await;
+                            if err.to_string().contains("cancelled") || *cancel_rx.borrow() {
+                                return Err(err);
+                            }
+                            let _ = ltx.send(format!(
+                                "[helm:subflow] '{}' error: {err}",
+                                sub_rec.name
+                            ));
+                            if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                                current_id = Some(err_next);
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+                "retry_sub_flow" => {
+                    let target_id = cfg_str(node, "flowId", "").trim().to_string();
+                    let max_attempts = cfg_f64(node, "maxAttempts", 3.0).clamp(1.0, 10.0) as u32;
+                    let quality_step = cfg_f64(node, "qualityStep", -2.0).clamp(-20.0, 20.0) as i32;
+                    let min_q = cfg_f64(node, "minQuality", 14.0).clamp(0.0, 51.0) as u8;
+                    let max_q = cfg_f64(node, "maxQuality", 36.0).clamp(0.0, 51.0) as u8;
+                    let retry_on_skip = cfg_bool(node, "retryOnSkip", false);
+                    let propagate_commit = cfg_bool(node, "propagateCommit", false);
+
+                    if depth >= MAX_SUBFLOW_DEPTH {
+                        let err = anyhow!("Sub-flow nesting depth limit ({MAX_SUBFLOW_DEPTH}) exceeded");
+                        let _ = ltx.send(format!("[helm:retry] {err}"));
+                        if let Some(ex_next) = next_node_id(&edges_by_src, nid, "exhausted") {
+                            current_id = Some(ex_next);
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    if state.call_stack.iter().any(|s| s == &target_id) {
+                        let err = anyhow!("Recursive sub-flow call to '{target_id}' blocked");
+                        let _ = ltx.send(format!("[helm:retry] {err}"));
+                        if let Some(ex_next) = next_node_id(&edges_by_src, nid, "exhausted") {
+                            current_id = Some(ex_next);
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    let Some(sub_rec) = runtime_ctx.sub_flows.get(&target_id) else {
+                        let err = anyhow!("Referenced sub-flow '{target_id}' not found in runtime snapshot");
+                        let _ = ltx.send(format!("[helm:retry] {err}"));
+                        if let Some(ex_next) = next_node_id(&edges_by_src, nid, "exhausted") {
+                            current_id = Some(ex_next);
+                            continue;
+                        }
+                        return Err(err);
+                    };
+
+                    let base_st = state.st.clone();
+                    let base_vars = state.flow_variables.clone();
+                    let mut last_attempt_metrics: Option<QualityMetricsSummary> = None;
+                    let mut last_error_msg: Option<String> = None;
+                    let mut loop_branch: &'static str = "exhausted";
+
+                    for attempt in 1..=max_attempts {
+                        if *cancel_rx.borrow() {
+                            return Err(anyhow!("Job cancelled by user"));
+                        }
+                        let offset = (attempt as i32 - 1) * quality_step;
+                        let attempt_adj = QualityAdjustment::compose(
+                            quality_adj,
+                            offset,
+                            min_q.min(max_q),
+                            max_q.max(min_q),
+                        );
+
+                        let _ = ltx.send(format!(
+                            "[helm:retry] Attempt {attempt}/{max_attempts} invoking '{}' (qualityOffset={:+}, clamp {}..={})",
+                            sub_rec.name,
+                            attempt_adj.offset,
+                            attempt_adj.min,
+                            attempt_adj.max
+                        ));
+
+                        let mut attempt_vars = base_vars.clone();
+                        attempt_vars.insert("retryAttempt".into(), json!(attempt));
+                        attempt_vars.insert("retryMaxAttempts".into(), json!(max_attempts));
+                        attempt_vars.insert("retryQualityOffset".into(), json!(attempt_adj.offset));
+
+                        let mut child_state = ExecState {
+                            st: base_st.clone(),
+                            diagnostic_quality_metrics: None,
+                            created_cache_files: Vec::new(),
+                            post_webhooks: Vec::new(),
+                            post_integrations: Vec::new(),
+                            flow_variables: attempt_vars,
+                            steps: state.steps,
+                            call_stack: state.call_stack.clone(),
+                        };
+                        child_state.call_stack.push(target_id.clone());
+
+                        let child_res = execute_graph_inner(
+                            &sub_rec.graph,
+                            env,
+                            &mut child_state,
+                            Some(attempt_adj),
+                            depth + 1,
+                        )
+                        .await;
+                        state.steps = child_state.steps;
+
+                        match child_res {
+                            Ok(SubFlowStatus::Completed { pending_commit: child_commit }) => {
+                                let keep_child_path = child_state.st.path.clone();
+                                let mut to_remove = Vec::new();
+                                for p in child_state.created_cache_files {
+                                    if p == keep_child_path {
+                                        state.created_cache_files.push(p);
+                                    } else {
+                                        to_remove.push(p);
+                                    }
+                                }
+                                cleanup_unkept_cache_files(
+                                    to_remove,
+                                    Some(keep_child_path.as_path()),
+                                    Some(base_st.path.as_path()),
+                                )
+                                .await;
+
+                                state.st = child_state.st;
+                                state.diagnostic_quality_metrics = child_state.diagnostic_quality_metrics;
+                                state.post_webhooks.extend(child_state.post_webhooks);
+                                state.post_integrations.extend(child_state.post_integrations);
+                                state.flow_variables = child_state.flow_variables;
+                                if propagate_commit {
+                                    if let Some(c) = child_commit {
+                                        pending_commit = Some(c);
+                                    }
+                                }
+                                let _ = ltx.send(format!(
+                                    "[helm:retry] Attempt {attempt}/{max_attempts} passed -> branch 'pass'"
+                                ));
+                                loop_branch = "pass";
+                                break;
+                            }
+                            Ok(SubFlowStatus::Skipped { reason }) => {
+                                cleanup_unkept_cache_files(
+                                    child_state.created_cache_files,
+                                    Some(base_st.path.as_path()),
+                                    None,
+                                )
+                                .await;
+                                if let Some(diag) = child_state
+                                    .st
+                                    .quality_metrics
+                                    .or(child_state.diagnostic_quality_metrics)
+                                {
+                                    last_attempt_metrics = Some(diag);
+                                }
+                                if !retry_on_skip {
+                                    let _ = ltx.send(format!(
+                                        "[helm:retry] Attempt {attempt}/{max_attempts} skipped ({reason}) -> exiting loop via 'skipped'"
+                                    ));
+                                    loop_branch = "skipped";
+                                    break;
+                                }
+                                let _ = ltx.send(format!(
+                                    "[helm:retry] Attempt {attempt}/{max_attempts} skipped ({reason}); retrying..."
+                                ));
+                                last_error_msg = Some(reason);
+                            }
+                            Ok(SubFlowStatus::Failed { message }) => {
+                                cleanup_unkept_cache_files(
+                                    child_state.created_cache_files,
+                                    Some(base_st.path.as_path()),
+                                    None,
+                                )
+                                .await;
+                                if let Some(diag) = child_state
+                                    .st
+                                    .quality_metrics
+                                    .or(child_state.diagnostic_quality_metrics)
+                                {
+                                    last_attempt_metrics = Some(diag);
+                                }
+                                let _ = ltx.send(format!(
+                                    "[helm:retry] Attempt {attempt}/{max_attempts} failed: {message}"
+                                ));
+                                last_error_msg = Some(message);
+                            }
+                            Err(err) => {
+                                cleanup_unkept_cache_files(
+                                    child_state.created_cache_files,
+                                    Some(base_st.path.as_path()),
+                                    None,
+                                )
+                                .await;
+                                if err.to_string().contains("cancelled") || *cancel_rx.borrow() {
+                                    return Err(err);
+                                }
+                                let _ = ltx.send(format!(
+                                    "[helm:retry] Attempt {attempt}/{max_attempts} errored: {err}"
+                                ));
+                                last_error_msg = Some(err.to_string());
+                            }
+                        }
+                    }
+
+                    if loop_branch == "exhausted" {
+                        if let Some(diag) = last_attempt_metrics {
+                            state.diagnostic_quality_metrics = Some(diag);
+                        }
+                        let msg = last_error_msg
+                            .unwrap_or_else(|| format!("All {max_attempts} retry attempts exhausted"));
+                        let _ = ltx.send(format!(
+                            "[helm:retry] All {max_attempts} attempt(s) exhausted: {msg}"
+                        ));
+                        if let Some(ex_next) = next_node_id(&edges_by_src, nid, "exhausted") {
+                            current_id = Some(ex_next);
+                        } else {
+                            return Ok(SubFlowStatus::Failed { message: msg });
+                        }
+                    } else {
+                        if loop_branch == "skipped" {
+                            if let Some(diag) = last_attempt_metrics {
+                                state.diagnostic_quality_metrics = Some(diag);
+                            }
+                        }
+                        current_id = next_node_id(&edges_by_src, nid, loop_branch);
+                    }
                 }
                 "check_video_codec"
                 | "check_resolution"
@@ -1665,16 +2916,16 @@ pub async fn execute_flow_with_context(
                     if matches!(
                         node.block_type.as_str(),
                         "check_audio_tracks" | "check_subtitle_codec"
-                    ) && st.latest_probe.is_none()
-                        && st.current_probe_json.is_none()
+                    ) && state.st.latest_probe.is_none()
+                        && state.st.current_probe_json.is_none()
                     {
-                        if let Ok(live_probe) = probe_file(&st.path).await {
-                            st.current_probe_json = Some(live_probe.raw_json.clone());
-                            st.latest_probe = Some(live_probe);
+                        if let Ok(live_probe) = probe_file(&state.st.path).await {
+                            state.st.current_probe_json = Some(live_probe.raw_json.clone());
+                            state.st.latest_probe = Some(live_probe);
                         }
                     }
-                    let (port, desc) = evaluate_condition(node, file, &st)?;
-                    let _ = ltx.send(format!("[helm:flow]   -> {desc} (branch: {port})"));
+                    let (port, desc) = evaluate_condition(node, file, &state.st)?;
+                    let _ = ltx.send(format!("[helm:flow] {depth_prefix}  -> {desc} (branch: {port})"));
                     current_id = next_node_id(&edges_by_src, nid, port);
                 }
                 "ffmpeg_begin" => {
@@ -1687,7 +2938,20 @@ pub async fn execute_flow_with_context(
                 }
                 "ffmpeg_video" => {
                     ff.codec = cfg_str(node, "codec", "hevc").to_string();
-                    ff.quality = cfg_f64(node, "quality", 24.0).clamp(0.0, 51.0) as u8;
+                    let base_q = cfg_f64(node, "quality", 24.0).clamp(0.0, 51.0) as u8;
+                    if !ff.codec.eq_ignore_ascii_case("copy") {
+                        ff.quality = quality_adj.map(|a| a.apply(base_q)).unwrap_or(base_q);
+                        ff.quality_adjusted_by_retry = quality_adj.is_some();
+                    } else {
+                        ff.quality = base_q;
+                        ff.quality_adjusted_by_retry = false;
+                    }
+                    if ff.quality != base_q {
+                        let _ = ltx.send(format!(
+                            "[helm:flow] {depth_prefix}  -> Retry quality adjustment applied: Q={base_q} -> Q={}",
+                            ff.quality
+                        ));
+                    }
                     ff.preset = cfg_str(node, "preset", "medium").to_string();
                     ff.max_height = cfg_f64(node, "maxHeight", 0.0) as i64;
                     current_id = next_node_id(&edges_by_src, nid, "out");
@@ -1720,7 +2984,20 @@ pub async fn execute_flow_with_context(
                 }
                 "ffmpeg_execute" => {
                     let tol = cfg_f64(node, "durationTolerancePct", 5.0);
-                    let prof = match ff.to_profile(st.video_height, tol) {
+                    let mut exec_ff = ff.clone();
+                    if !exec_ff.quality_adjusted_by_retry && !exec_ff.codec.eq_ignore_ascii_case("copy") {
+                        if let Some(adj) = quality_adj {
+                            let base_q = exec_ff.quality;
+                            exec_ff.quality = adj.apply(base_q);
+                            if exec_ff.quality != base_q {
+                                let _ = ltx.send(format!(
+                                    "[helm:flow] {depth_prefix}  -> Retry quality adjustment applied: Q={base_q} -> Q={}",
+                                    exec_ff.quality
+                                ));
+                            }
+                        }
+                    }
+                    let prof = match exec_ff.to_profile(state.st.video_height, tol) {
                         Ok(p) => p,
                         Err(err) => {
                             let _ = ltx.send(format!("[helm:flow] Invalid FFmpeg config: {err}"));
@@ -1734,42 +3011,45 @@ pub async fn execute_flow_with_context(
                     };
                     let ext = prof.target_container.trim().trim_start_matches('.');
                     let ext = if ext.is_empty() { "mkv" } else { ext };
-                    let out_path = cache_dir.join(format!("helm-{job_id}-s{steps}-{}.{ext}", Uuid::new_v4().simple()));
-                    created_cache_files.push(out_path.clone());
+                    let out_path = cache_dir.join(format!(
+                        "helm-{job_id}-s{steps}-{}.{ext}",
+                        Uuid::new_v4().simple()
+                    ));
+                    state.created_cache_files.push(out_path.clone());
 
-                    let built = if ff.track_plan.is_active() {
+                    let built = if exec_ff.track_plan.is_active() {
                         prof.validate().map_err(|msg| anyhow!(msg))?;
                         // Always probe live working file if latest_probe isn't populated yet so
                         // explicit stream indices match the exact file on disk.
-                        let live_probe = if let Some(p) = &st.latest_probe {
+                        let live_probe = if let Some(p) = &state.st.latest_probe {
                             p.clone()
                         } else {
-                            let p = probe_file(&st.path).await?;
-                            st.current_probe_json = Some(p.raw_json.clone());
-                            st.latest_probe = Some(p.clone());
+                            let p = probe_file(&state.st.path).await?;
+                            state.st.current_probe_json = Some(p.raw_json.clone());
+                            state.st.latest_probe = Some(p.clone());
                             p
                         };
                         let inv = parse_track_inventory(&live_probe.raw_json);
                         let (cmd, notes) = build_ffmpeg_command_with_tracks(
-                            &st.path,
+                            &state.st.path,
                             &out_path,
                             &prof,
                             caps,
                             Some(&inv),
-                            Some(&ff.track_plan),
+                            Some(&exec_ff.track_plan),
                         );
                         for note in notes {
                             let _ = ltx.send(format!("[helm:tracks] {note}"));
                         }
                         cmd
                     } else {
-                        build_transcode_command(&st.path, &out_path, &prof, caps)?
+                        build_transcode_command(&state.st.path, &out_path, &prof, caps)?
                     };
-                    st.last_command = Some(built.preview.clone());
+                    state.st.last_command = Some(built.preview.clone());
                     let run_res = run_transcode(
                         &built,
                         MediaEngine::Ffmpeg,
-                        st.duration_secs,
+                        state.st.duration_secs,
                         ptx.clone(),
                         ltx.clone(),
                         cancel_rx.clone(),
@@ -1777,10 +3057,17 @@ pub async fn execute_flow_with_context(
                     .await;
 
                     match run_res {
-                        Ok(_) => match verify_output_file(&out_path, st.size_bytes, st.duration_secs, &prof).await {
+                        Ok(_) => match verify_output_file(
+                            &out_path,
+                            state.st.size_bytes,
+                            state.st.duration_secs,
+                            &prof,
+                        )
+                        .await
+                        {
                             Ok(v) => {
-                                st.apply_verified(out_path, ext, v.size_bytes, v.probe);
-                                flow_variables.remove("qualityMetrics");
+                                state.st.apply_verified(out_path, ext, v.size_bytes, v.probe);
+                                state.flow_variables.remove("qualityMetrics");
                                 current_id = next_node_id(&edges_by_src, nid, "success");
                             }
                             Err(err) => {
@@ -1805,19 +3092,423 @@ pub async fn execute_flow_with_context(
                         }
                     }
                 }
+                "ffmpeg_quality_stepdown" => {
+                    if ff.codec.eq_ignore_ascii_case("copy") {
+                        let err = anyhow!(
+                            "FFmpeg Adaptive Quality Step-Down requires a video encoder (codec cannot be 'copy')"
+                        );
+                        let _ = ltx.send(format!("[helm:stepdown] {err}"));
+                        if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                            current_id = Some(err_next);
+                            continue;
+                        }
+                        return Err(err);
+                    }
+
+                    let start_cfg = cfg_f64(node, "startQuality", 0.0).clamp(0.0, 51.0) as u8;
+                    let step = cfg_f64(node, "qualityStep", -2.0).clamp(-20.0, 20.0) as i32;
+                    let min_q = cfg_f64(node, "minQuality", 16.0).clamp(0.0, 51.0) as u8;
+                    let max_q = cfg_f64(node, "maxQuality", 34.0).clamp(0.0, 51.0) as u8;
+                    let max_attempts = cfg_f64(node, "maxAttempts", 4.0).clamp(1.0, 10.0) as usize;
+                    let metric = cfg_str(node, "metric", "vmaf_neg");
+                    let stat = cfg_str(node, "stat", "mean");
+                    let op = cfg_str(node, "operator", "gte");
+                    let threshold = cfg_f64(node, "threshold", 93.0);
+                    let max_size_pct = cfg_f64(node, "maxSizePct", 99.0);
+                    let tol = cfg_f64(node, "durationTolerancePct", 5.0);
+                    let keep_best = cfg_bool(node, "keepBestOnExhaust", false);
+
+                    let opts = match stepdown_measure_options(node, metric, cache_dir) {
+                        Ok(o) => o,
+                        Err(err) => {
+                            let _ = ltx.send(format!("[helm:stepdown] Invalid metric options: {err}"));
+                            if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                                current_id = Some(err_next);
+                                continue;
+                            }
+                            return Err(err);
+                        }
+                    };
+
+                    // Apply retry quality_adj at most once: either to explicit startQuality, or to
+                    // inherited ff.quality only if ffmpeg_video did not already apply it.
+                    let effective_start = if start_cfg > 0 {
+                        quality_adj.map(|a| a.apply(start_cfg)).unwrap_or(start_cfg)
+                    } else if ff.quality_adjusted_by_retry {
+                        ff.quality
+                    } else {
+                        quality_adj.map(|a| a.apply(ff.quality)).unwrap_or(ff.quality)
+                    };
+                    let ladder = compute_stepdown_ladder(
+                        effective_start,
+                        if step == 0 { -2 } else { step },
+                        min_q.min(max_q),
+                        max_q.max(min_q),
+                        max_attempts,
+                    );
+
+                    // Probe the reference source ONCE and (if track_plan active) the pre-loop input ONCE.
+                    let ref_path = Path::new(&file.abs_path);
+                    let ref_probe = match probe_file(ref_path).await {
+                        Ok(p) => p,
+                        Err(err) => {
+                            let _ = ltx.send(format!("[helm:stepdown] Failed to probe reference file: {err}"));
+                            if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                                current_id = Some(err_next);
+                                continue;
+                            }
+                            return Err(err);
+                        }
+                    };
+                    let track_inv_opt = if ff.track_plan.is_active() {
+                        let live_probe = if let Some(p) = &state.st.latest_probe {
+                            p.clone()
+                        } else {
+                            let p = probe_file(&state.st.path).await?;
+                            state.st.current_probe_json = Some(p.raw_json.clone());
+                            state.st.latest_probe = Some(p.clone());
+                            p
+                        };
+                        Some(parse_track_inventory(&live_probe.raw_json))
+                    } else {
+                        None
+                    };
+
+                    struct StepdownCandidate {
+                        path: PathBuf,
+                        ext: String,
+                        size_bytes: i64,
+                        probe: MediaProbeSummary,
+                        last_command: String,
+                        quality_metrics: QualityMetricsSummary,
+                        metric_value: f64,
+                        size_ok: bool,
+                        quality: u8,
+                        attempt: usize,
+                    }
+
+                    let base_input_path = state.st.path.clone();
+                    let base_input_size = state.st.size_bytes;
+                    let base_input_duration = state.st.duration_secs;
+                    let base_input_height = state.st.video_height;
+                    let orig_size = state.st.original_size_bytes;
+
+                    let mut best: Option<StepdownCandidate> = None;
+                    let mut last_metrics: Option<QualityMetricsSummary> = None;
+                    let mut attempt_history: Vec<serde_json::Value> = Vec::new();
+                    let mut passed_candidate: Option<StepdownCandidate> = None;
+                    let mut fatal_error: Option<anyhow::Error> = None;
+
+                    let total_planned = ladder.len();
+                    for (idx, &q) in ladder.iter().enumerate() {
+                        if *cancel_rx.borrow() {
+                            if let Some(b) = best.take() {
+                                let _ = fs::remove_file(&b.path).await;
+                            }
+                            return Err(anyhow!("Job cancelled by user"));
+                        }
+                        let attempt_num = idx + 1;
+                        let _ = ltx.send(format!(
+                            "[helm:stepdown] Attempt {attempt_num}/{total_planned}: encoding with Q={q} from {}",
+                            base_input_path.display()
+                        ));
+
+                        let mut attempt_ff = ff.clone();
+                        attempt_ff.quality = q;
+                        let prof = match attempt_ff.to_profile(base_input_height, tol) {
+                            Ok(p) => p,
+                            Err(err) => {
+                                fatal_error = Some(err);
+                                break;
+                            }
+                        };
+                        let ext = prof.target_container.trim().trim_start_matches('.');
+                        let ext = if ext.is_empty() { "mkv" } else { ext }.to_string();
+                        let out_path = cache_dir.join(format!(
+                            "helm-{job_id}-s{steps}-a{attempt_num}-{}.{ext}",
+                            Uuid::new_v4().simple()
+                        ));
+                        state.created_cache_files.push(out_path.clone());
+
+                        let built = if attempt_ff.track_plan.is_active() {
+                            if let Err(msg) = prof.validate() {
+                                fatal_error = Some(anyhow!(msg));
+                                break;
+                            }
+                            let (cmd, notes) = build_ffmpeg_command_with_tracks(
+                                &base_input_path,
+                                &out_path,
+                                &prof,
+                                caps,
+                                track_inv_opt.as_ref(),
+                                Some(&attempt_ff.track_plan),
+                            );
+                            if attempt_num == 1 {
+                                for note in notes {
+                                    let _ = ltx.send(format!("[helm:tracks] {note}"));
+                                }
+                            }
+                            cmd
+                        } else {
+                            match build_transcode_command(&base_input_path, &out_path, &prof, caps) {
+                                Ok(c) => c,
+                                Err(err) => {
+                                    fatal_error = Some(err);
+                                    break;
+                                }
+                            }
+                        };
+                        let cmd_preview = built.preview.clone();
+                        state.st.last_command = Some(cmd_preview.clone());
+
+                        let run_res = run_transcode(
+                            &built,
+                            MediaEngine::Ffmpeg,
+                            base_input_duration,
+                            ptx.clone(),
+                            ltx.clone(),
+                            cancel_rx.clone(),
+                        )
+                        .await;
+
+                        let verified = match run_res {
+                            Ok(_) => match verify_output_file(
+                                &out_path,
+                                base_input_size,
+                                base_input_duration,
+                                &prof,
+                            )
+                            .await
+                            {
+                                Ok(v) => v,
+                                Err(err) => {
+                                    let _ = fs::remove_file(&out_path).await;
+                                    fatal_error = Some(err);
+                                    break;
+                                }
+                            },
+                            Err(err) => {
+                                let _ = fs::remove_file(&out_path).await;
+                                if err.to_string().contains("cancelled") || *cancel_rx.borrow() {
+                                    if let Some(b) = best.take() {
+                                        let _ = fs::remove_file(&b.path).await;
+                                    }
+                                    return Err(err);
+                                }
+                                fatal_error = Some(err);
+                                break;
+                            }
+                        };
+
+                        let summary = match measure_video_quality(
+                            ref_path,
+                            &out_path,
+                            &ref_probe,
+                            &opts,
+                            ptx.clone(),
+                            ltx.clone(),
+                            cancel_rx.clone(),
+                        )
+                        .await
+                        {
+                            Ok(s) => s,
+                            Err(err) => {
+                                let _ = fs::remove_file(&out_path).await;
+                                if err.to_string().contains("cancelled") || *cancel_rx.borrow() {
+                                    if let Some(b) = best.take() {
+                                        let _ = fs::remove_file(&b.path).await;
+                                    }
+                                    return Err(err);
+                                }
+                                fatal_error = Some(err);
+                                break;
+                            }
+                        };
+
+                        let (metric_ok, actual_opt, metric_desc) =
+                            match evaluate_quality_threshold(&summary, metric, stat, op, threshold) {
+                                Ok(res) => res,
+                                Err(err) => {
+                                    let _ = fs::remove_file(&out_path).await;
+                                    fatal_error = Some(err);
+                                    break;
+                                }
+                            };
+                        let size_pct = if orig_size > 0 {
+                            (verified.size_bytes as f64 / orig_size as f64) * 100.0
+                        } else {
+                            100.0
+                        };
+                        let size_ok = max_size_pct <= 0.0 || size_pct <= max_size_pct;
+                        let passed = metric_ok && size_ok;
+
+                        let _ = ltx.send(format!(
+                            "[helm:stepdown] Attempt {attempt_num}/{total_planned} (Q={q}): {metric_desc} | size={size_pct:.1}%{} -> {}",
+                            if max_size_pct > 0.0 {
+                                format!(" (max {max_size_pct:.0}%)")
+                            } else {
+                                String::new()
+                            },
+                            if passed { "PASS" } else { "RETRY" }
+                        ));
+
+                        attempt_history.push(json!({
+                            "attempt": attempt_num,
+                            "quality": q,
+                            "metric": metric,
+                            "stat": stat,
+                            "value": actual_opt,
+                            "metricPassed": metric_ok,
+                            "sizeBytes": verified.size_bytes,
+                            "sizePct": (size_pct * 10.0).round() / 10.0,
+                            "sizePassed": size_ok,
+                            "passed": passed,
+                        }));
+                        last_metrics = Some(summary.clone());
+
+                        let candidate = StepdownCandidate {
+                            path: out_path,
+                            ext,
+                            size_bytes: verified.size_bytes,
+                            probe: verified.probe,
+                            last_command: cmd_preview,
+                            quality_metrics: summary,
+                            metric_value: actual_opt.unwrap_or(f64::NAN),
+                            size_ok,
+                            quality: q,
+                            attempt: attempt_num,
+                        };
+
+                        if passed {
+                            if let Some(old_best) = best.take() {
+                                let _ = fs::remove_file(&old_best.path).await;
+                            }
+                            passed_candidate = Some(candidate);
+                            break;
+                        }
+
+                        if keep_best && candidate.metric_value.is_finite() {
+                            let replace_best = match &best {
+                                None => true,
+                                Some(b) => {
+                                    if candidate.size_ok && !b.size_ok {
+                                        true
+                                    } else if !candidate.size_ok && b.size_ok {
+                                        false
+                                    } else {
+                                        is_better_metric_score(
+                                            candidate.metric_value,
+                                            b.metric_value,
+                                            op,
+                                        )
+                                    }
+                                }
+                            };
+                            if replace_best {
+                                if let Some(old_best) = best.replace(candidate) {
+                                    let _ = fs::remove_file(&old_best.path).await;
+                                }
+                            } else {
+                                let _ = fs::remove_file(&candidate.path).await;
+                            }
+                        } else {
+                            let _ = fs::remove_file(&candidate.path).await;
+                        }
+                    }
+
+                    state
+                        .flow_variables
+                        .insert("stepdownAttempts".into(), json!(attempt_history));
+
+                    if let Some(err) = fatal_error {
+                        if let Some(old_best) = best.take() {
+                            let _ = fs::remove_file(&old_best.path).await;
+                        }
+                        if let Some(qm) = last_metrics {
+                            state.diagnostic_quality_metrics = Some(qm);
+                        }
+                        let _ = ltx.send(format!("[helm:stepdown] Error: {err}"));
+                        if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                            current_id = Some(err_next);
+                        } else {
+                            return Err(err);
+                        }
+                    } else if let Some(win) = passed_candidate {
+                        state.st.apply_verified(
+                            win.path,
+                            &win.ext,
+                            win.size_bytes,
+                            win.probe,
+                        );
+                        state.st.last_command = Some(win.last_command);
+                        state.diagnostic_quality_metrics = None;
+                        if let Ok(val) = serde_json::to_value(&win.quality_metrics) {
+                            state.flow_variables.insert("qualityMetrics".into(), val);
+                        }
+                        state.st.quality_metrics = Some(win.quality_metrics);
+                        let _ = ltx.send(format!(
+                            "[helm:stepdown] Succeeded on attempt {} (Q={}) -> branch 'pass'",
+                            win.attempt, win.quality
+                        ));
+                        current_id = next_node_id(&edges_by_src, nid, "pass");
+                    } else if keep_best {
+                        if let Some(b) = best.take() {
+                            state.st.apply_verified(
+                                b.path,
+                                &b.ext,
+                                b.size_bytes,
+                                b.probe,
+                            );
+                            state.st.last_command = Some(b.last_command);
+                            state.diagnostic_quality_metrics = None;
+                            if let Ok(val) = serde_json::to_value(&b.quality_metrics) {
+                                state.flow_variables.insert("qualityMetrics".into(), val);
+                            }
+                            state.st.quality_metrics = Some(b.quality_metrics);
+                            let _ = ltx.send(format!(
+                                "[helm:stepdown] Exhausted {total_planned} attempt(s); keeping best encode from attempt {} (Q={}) -> branch 'exhausted'",
+                                b.attempt, b.quality
+                            ));
+                        } else if let Some(qm) = last_metrics {
+                            state.diagnostic_quality_metrics = Some(qm);
+                        }
+                        current_id = next_node_id(&edges_by_src, nid, "exhausted");
+                    } else {
+                        if let Some(qm) = last_metrics {
+                            state.diagnostic_quality_metrics = Some(qm);
+                        }
+                        let _ = ltx.send(format!(
+                            "[helm:stepdown] Exhausted {total_planned} attempt(s) without meeting target -> branch 'exhausted'"
+                        ));
+                        current_id = next_node_id(&edges_by_src, nid, "exhausted");
+                    }
+                }
                 "handbrake_encode" => {
-                    let prof = build_handbrake_profile(node);
+                    let mut prof = build_handbrake_profile(node);
+                    if let Some(adj) = quality_adj {
+                        let base_q = prof.quality;
+                        prof.quality = adj.apply(base_q);
+                        if prof.quality != base_q {
+                            let _ = ltx.send(format!(
+                                "[helm:flow] {depth_prefix}  -> Retry quality adjustment applied to HandBrake: RF {base_q} -> RF {}",
+                                prof.quality
+                            ));
+                        }
+                    }
                     let ext = prof.target_container.trim().trim_start_matches('.');
                     let ext = if ext.is_empty() { "mkv" } else { ext };
-                    let out_path = cache_dir.join(format!("helm-{job_id}-s{steps}-{}.{ext}", Uuid::new_v4().simple()));
-                    created_cache_files.push(out_path.clone());
+                    let out_path = cache_dir.join(format!(
+                        "helm-{job_id}-s{steps}-{}.{ext}",
+                        Uuid::new_v4().simple()
+                    ));
+                    state.created_cache_files.push(out_path.clone());
 
-                    let built = build_transcode_command(&st.path, &out_path, &prof, caps)?;
-                    st.last_command = Some(built.preview.clone());
+                    let built = build_transcode_command(&state.st.path, &out_path, &prof, caps)?;
+                    state.st.last_command = Some(built.preview.clone());
                     let run_res = run_transcode(
                         &built,
                         MediaEngine::Handbrake,
-                        st.duration_secs,
+                        state.st.duration_secs,
                         ptx.clone(),
                         ltx.clone(),
                         cancel_rx.clone(),
@@ -1825,10 +3516,17 @@ pub async fn execute_flow_with_context(
                     .await;
 
                     match run_res {
-                        Ok(_) => match verify_output_file(&out_path, st.size_bytes, st.duration_secs, &prof).await {
+                        Ok(_) => match verify_output_file(
+                            &out_path,
+                            state.st.size_bytes,
+                            state.st.duration_secs,
+                            &prof,
+                        )
+                        .await
+                        {
                             Ok(v) => {
-                                st.apply_verified(out_path, ext, v.size_bytes, v.probe);
-                                flow_variables.remove("qualityMetrics");
+                                state.st.apply_verified(out_path, ext, v.size_bytes, v.probe);
+                                state.flow_variables.remove("qualityMetrics");
                                 current_id = next_node_id(&edges_by_src, nid, "success");
                             }
                             Err(err) => {
@@ -1855,15 +3553,18 @@ pub async fn execute_flow_with_context(
                 }
                 "mkvtoolnix_remux" => {
                     let prof = build_mkv_profile(node);
-                    let out_path = cache_dir.join(format!("helm-{job_id}-s{steps}-{}.mkv", Uuid::new_v4().simple()));
-                    created_cache_files.push(out_path.clone());
+                    let out_path = cache_dir.join(format!(
+                        "helm-{job_id}-s{steps}-{}.mkv",
+                        Uuid::new_v4().simple()
+                    ));
+                    state.created_cache_files.push(out_path.clone());
 
-                    let built = build_transcode_command(&st.path, &out_path, &prof, caps)?;
-                    st.last_command = Some(built.preview.clone());
+                    let built = build_transcode_command(&state.st.path, &out_path, &prof, caps)?;
+                    state.st.last_command = Some(built.preview.clone());
                     let run_res = run_transcode(
                         &built,
                         MediaEngine::Mkvtoolnix,
-                        st.duration_secs,
+                        state.st.duration_secs,
                         ptx.clone(),
                         ltx.clone(),
                         cancel_rx.clone(),
@@ -1871,10 +3572,17 @@ pub async fn execute_flow_with_context(
                     .await;
 
                     match run_res {
-                        Ok(_) => match verify_output_file(&out_path, st.size_bytes, st.duration_secs, &prof).await {
+                        Ok(_) => match verify_output_file(
+                            &out_path,
+                            state.st.size_bytes,
+                            state.st.duration_secs,
+                            &prof,
+                        )
+                        .await
+                        {
                             Ok(v) => {
-                                st.apply_verified(out_path, "mkv", v.size_bytes, v.probe);
-                                flow_variables.remove("qualityMetrics");
+                                state.st.apply_verified(out_path, "mkv", v.size_bytes, v.probe);
+                                state.flow_variables.remove("qualityMetrics");
                                 current_id = next_node_id(&edges_by_src, nid, "success");
                             }
                             Err(err) => {
@@ -1902,9 +3610,9 @@ pub async fn execute_flow_with_context(
                 "health_check" => {
                     let mode = HealthCheckMode::from_str_lossy(cfg_str(node, "mode", "quick"));
                     match run_health_check(
-                        &st.path,
+                        &state.st.path,
                         mode,
-                        st.duration_secs,
+                        state.st.duration_secs,
                         ptx.clone(),
                         ltx.clone(),
                         cancel_rx.clone(),
@@ -1930,8 +3638,8 @@ pub async fn execute_flow_with_context(
                 "measure_quality" => {
                     // Always invalidate any previous measurement before starting a new one so a
                     // failed remeasurement never leaves stale upstream scores active.
-                    st.quality_metrics = None;
-                    flow_variables.remove("qualityMetrics");
+                    state.st.quality_metrics = None;
+                    state.flow_variables.remove("qualityMetrics");
 
                     let opts = QualityMeasureOptions {
                         vmaf_neg: cfg_bool(node, "vmafNeg", true),
@@ -1949,7 +3657,7 @@ pub async fn execute_flow_with_context(
                         ssimulacra2_stride: cfg_f64(node, "ssimulacra2Stride", 5.0).clamp(1.0, 60.0)
                             as u32,
                         vmaf_model: cfg_str(node, "vmafModel", "auto").to_string(),
-                        scratch_dir: Some(cache_dir.clone()),
+                        scratch_dir: Some(cache_dir.to_path_buf()),
                         ..Default::default()
                     };
                     let ref_path = Path::new(&file.abs_path);
@@ -1958,7 +3666,7 @@ pub async fn execute_flow_with_context(
                         Ok(ref_probe) => {
                             measure_video_quality(
                                 ref_path,
-                                &st.path,
+                                &state.st.path,
                                 &ref_probe,
                                 &opts,
                                 ptx.clone(),
@@ -1972,9 +3680,9 @@ pub async fn execute_flow_with_context(
                     match measure_res {
                         Ok(summary) => {
                             if let Ok(val) = serde_json::to_value(&summary) {
-                                flow_variables.insert("qualityMetrics".to_string(), val);
+                                state.flow_variables.insert("qualityMetrics".to_string(), val);
                             }
-                            st.quality_metrics = Some(summary);
+                            state.st.quality_metrics = Some(summary);
                             current_id = next_node_id(&edges_by_src, nid, "done");
                         }
                         Err(err) => {
@@ -2002,7 +3710,7 @@ pub async fn execute_flow_with_context(
                     let url = cfg_str(node, "url", "").trim().to_string();
                     let event_name = cfg_str(node, "eventName", "helm.flow.completed").to_string();
                     if !url.is_empty() {
-                        post_webhooks.push(PendingWebhook { url, event_name });
+                        state.post_webhooks.push(PendingWebhook { url, event_name });
                     }
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
@@ -2010,7 +3718,9 @@ pub async fn execute_flow_with_context(
                     let target = cfg_str(node, "integrationName", "").trim().to_string();
                     let event_name = cfg_str(node, "eventName", "helm.flow.completed").to_string();
                     if !target.is_empty() {
-                        post_integrations.push(PendingIntegration { target, event_name });
+                        state
+                            .post_integrations
+                            .push(PendingIntegration { target, event_name });
                     }
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
@@ -2047,15 +3757,17 @@ pub async fn execute_flow_with_context(
                         plugin_slug: plugin.slug.clone(),
                         config: cfg_val,
                         file: PluginFileContext::from(file),
-                        working_path: st.path.to_string_lossy().to_string(),
+                        working_path: state.st.path.to_string_lossy().to_string(),
                         cache_dir: cache_dir.to_string_lossy().to_string(),
-                        variables: flow_variables.clone(),
+                        variables: state.flow_variables.clone(),
                     };
                     let _ = ltx.send(format!(
                         "[helm:plugin] Running plugin '{}' ({:?})",
                         plugin.slug, plugin.runtime
                     ));
-                    match run_external_plugin(plugin, plugins_root, &input, timeout_override, &cancel_rx).await {
+                    match run_external_plugin(plugin, plugins_root, &input, timeout_override, cancel_rx)
+                        .await
+                    {
                         Ok(res) => {
                             let _ = ltx.send(format!(
                                 "[helm:plugin] '{}' -> {} ({}ms): {}",
@@ -2077,34 +3789,34 @@ pub async fn execute_flow_with_context(
                             if res.ok && port != "fail" {
                                 if let Some(new_path) = res.new_working_path {
                                     let pb = PathBuf::from(&new_path);
-                                    created_cache_files.push(pb.clone());
+                                    state.created_cache_files.push(pb.clone());
                                     let ext = pb
                                         .extension()
                                         .and_then(|e| e.to_str())
-                                        .unwrap_or(&st.extension)
+                                        .unwrap_or(&state.st.extension)
                                         .to_lowercase();
                                     let mut verify_prof = lib.transcode_profile.clone();
                                     verify_prof.target_container = ext.clone();
                                     verify_prof.reject_if_larger = false;
                                     match verify_output_file(
                                         &pb,
-                                        st.size_bytes,
-                                        st.duration_secs,
+                                        state.st.size_bytes,
+                                        state.st.duration_secs,
                                         &verify_prof,
                                     )
                                     .await
                                     {
                                         Ok(verified) => {
-                                            st.apply_verified(
+                                            state.st.apply_verified(
                                                 pb,
                                                 &ext,
                                                 verified.size_bytes,
                                                 verified.probe,
                                             );
-                                            flow_variables.remove("qualityMetrics");
+                                            state.flow_variables.remove("qualityMetrics");
                                             for (k, v) in res.variables {
                                                 if k != "qualityMetrics" {
-                                                    flow_variables.insert(k, v);
+                                                    state.flow_variables.insert(k, v);
                                                 }
                                             }
                                         }
@@ -2122,7 +3834,7 @@ pub async fn execute_flow_with_context(
                                 } else {
                                     for (k, v) in res.variables {
                                         if k != "qualityMetrics" {
-                                            flow_variables.insert(k, v);
+                                            state.flow_variables.insert(k, v);
                                         }
                                     }
                                 }
@@ -2151,80 +3863,8 @@ pub async fn execute_flow_with_context(
             }
         }
 
-        // Terminal commit decision
-        match pending_commit {
-            Some("replace") => {
-                if !st.is_modified {
-                    return Ok(FlowExecutionOutcome::Skip {
-                        reason: "Flow reached Replace Original without modifying the file".into(),
-                        quality_metrics: st.quality_metrics.clone(),
-                        post_webhooks,
-                        post_integrations,
-                    });
-                }
-                let probe = match st.latest_probe {
-                    Some(p) => p,
-                    None => probe_file(&st.path).await?,
-                };
-                Ok(FlowExecutionOutcome::Replace {
-                    cache_file: st.path.clone(),
-                    target_container: st.extension.clone(),
-                    size_bytes: st.size_bytes,
-                    probe,
-                    last_command: st.last_command.clone(),
-                    quality_metrics: st.quality_metrics.clone(),
-                    post_webhooks,
-                    post_integrations,
-                })
-            }
-            Some("stage") => {
-                if !st.is_modified {
-                    return Ok(FlowExecutionOutcome::Skip {
-                        reason: "Flow reached Hold in Staging without modifying the file".into(),
-                        quality_metrics: st.quality_metrics.clone(),
-                        post_webhooks,
-                        post_integrations,
-                    });
-                }
-                let probe = match st.latest_probe {
-                    Some(p) => p,
-                    None => probe_file(&st.path).await?,
-                };
-                Ok(FlowExecutionOutcome::Stage {
-                    cache_file: st.path.clone(),
-                    target_container: st.extension.clone(),
-                    size_bytes: st.size_bytes,
-                    probe,
-                    last_command: st.last_command.clone(),
-                    quality_metrics: st.quality_metrics.clone(),
-                    post_webhooks,
-                    post_integrations,
-                })
-            }
-            _ => Ok(FlowExecutionOutcome::Skip {
-                reason: "Flow finished without a Replace or Stage action".into(),
-                quality_metrics: st.quality_metrics.clone(),
-                post_webhooks,
-                post_integrations,
-            }),
-        }
-    }
-    .await;
-
-    // Clean up ALL intermediate cache files, keeping only the winning final cache_file (if any)
-    let keep_path: Option<&Path> = match &result {
-        Ok(FlowExecutionOutcome::Replace { cache_file, .. })
-        | Ok(FlowExecutionOutcome::Stage { cache_file, .. }) => Some(cache_file.as_path()),
-        _ => None,
-    };
-    for p in created_cache_files {
-        if keep_path.is_some_and(|kp| kp == p.as_path()) {
-            continue;
-        }
-        let _ = fs::remove_file(&p).await;
-    }
-
-    result
+        Ok(SubFlowStatus::Completed { pending_commit })
+    })
 }
 
 /// Dispatch post-commit/post-stage webhooks safely with strict http(s) scheme check and timeout.
@@ -3458,6 +5098,879 @@ mod tests {
                 ));
             }
             other => panic!("Expected Stage outcome from track cleanup template, got {other:?}"),
+        }
+    }
+
+    fn mk_node(id: &str, block_type: &str, cfg: serde_json::Value) -> FlowNode {
+        FlowNode {
+            id: id.into(),
+            block_type: block_type.into(),
+            label: id.into(),
+            position: helm_core::FlowPosition { x: 0.0, y: 0.0 },
+            config: cfg.as_object().cloned().unwrap_or_default(),
+        }
+    }
+
+    fn mk_edge(id: &str, src: &str, src_handle: &str, dst: &str) -> helm_core::FlowEdge {
+        helm_core::FlowEdge {
+            id: id.into(),
+            source: src.into(),
+            source_handle: src_handle.into(),
+            target: dst.into(),
+            target_handle: "in".into(),
+        }
+    }
+
+    fn mk_flow_rec(id: &str, name: &str, graph: FlowGraph) -> FlowRecord {
+        FlowRecord {
+            id: id.into(),
+            name: name.into(),
+            description: String::new(),
+            version: 1,
+            graph,
+            is_template: false,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn sub_flow_validation_cycles_depth_and_static_analyzers() {
+        use crate::catalog::{
+            collect_sub_flow_snapshots, flow_node_has_required_tools_with_subflows,
+            flow_output_verification_spec_with_subflows, flow_requires_embedded_node_with_subflows,
+            flow_uses_gpu_with_subflows, validate_flow_references,
+        };
+
+        // 1. Single-graph validation rejects invalid stepdown/retry/sub_flow configs
+        let bad_stepdown = FlowGraph {
+            nodes: vec![
+                mk_node("in", "input_file", json!({})),
+                mk_node(
+                    "sd",
+                    "ffmpeg_quality_stepdown",
+                    json!({"qualityStep": 0, "minQuality": 18, "maxQuality": 30, "maxAttempts": 3}),
+                ),
+            ],
+            edges: vec![mk_edge("e1", "in", "out", "sd")],
+        };
+        assert!(validate_flow_graph(&bad_stepdown).is_err());
+
+        let bad_bounds = FlowGraph {
+            nodes: vec![
+                mk_node("in", "input_file", json!({})),
+                mk_node(
+                    "sd",
+                    "ffmpeg_quality_stepdown",
+                    json!({"qualityStep": -2, "minQuality": 32, "maxQuality": 20, "maxAttempts": 3}),
+                ),
+            ],
+            edges: vec![mk_edge("e1", "in", "out", "sd")],
+        };
+        assert!(validate_flow_graph(&bad_bounds).is_err());
+
+        let empty_sub = FlowGraph {
+            nodes: vec![
+                mk_node("in", "input_file", json!({})),
+                mk_node("sf", "sub_flow", json!({"flowId": ""})),
+            ],
+            edges: vec![mk_edge("e1", "in", "out", "sf")],
+        };
+        assert!(validate_flow_graph(&empty_sub).is_err());
+
+        // 2. Cross-flow validation: cycle, self-call, missing target, depth limit
+        let leaf_graph = FlowGraph {
+            nodes: vec![
+                mk_node("in", "input_file", json!({})),
+                mk_node("b", "ffmpeg_begin", json!({"container": "mp4", "hwAccel": "nvenc"})),
+                mk_node("v", "ffmpeg_video", json!({"codec": "hevc", "quality": 24})),
+                mk_node("ex", "ffmpeg_execute", json!({"durationTolerancePct": 9.0})),
+                mk_node("n", "notify_integration", json!({"integrationName": "Plex"})),
+                mk_node("st", "stage_for_approval", json!({})),
+            ],
+            edges: vec![
+                mk_edge("e1", "in", "out", "b"),
+                mk_edge("e2", "b", "out", "v"),
+                mk_edge("e3", "v", "out", "ex"),
+                mk_edge("e4", "ex", "success", "n"),
+                mk_edge("e5", "n", "out", "st"),
+            ],
+        };
+        let parent_graph = FlowGraph {
+            nodes: vec![
+                mk_node("in", "input_file", json!({})),
+                mk_node(
+                    "sf",
+                    "sub_flow",
+                    json!({"flowId": "leaf", "inputSource": "working", "propagateCommit": false}),
+                ),
+                mk_node("rep", "replace_original", json!({})),
+            ],
+            edges: vec![
+                mk_edge("e1", "in", "out", "sf"),
+                mk_edge("e2", "sf", "done", "rep"),
+            ],
+        };
+
+        let mut all_flows = HashMap::new();
+        all_flows.insert("leaf".into(), mk_flow_rec("leaf", "Leaf", leaf_graph.clone()));
+        all_flows.insert("parent".into(), mk_flow_rec("parent", "Parent", parent_graph.clone()));
+
+        // Valid parent -> leaf
+        assert!(validate_flow_references(Some("parent"), &parent_graph, &all_flows).is_ok());
+
+        // Self-call rejected
+        let self_call = FlowGraph {
+            nodes: vec![
+                mk_node("in", "input_file", json!({})),
+                mk_node("sf", "sub_flow", json!({"flowId": "parent"})),
+            ],
+            edges: vec![mk_edge("e1", "in", "out", "sf")],
+        };
+        assert!(validate_flow_references(Some("parent"), &self_call, &all_flows).is_err());
+
+        // Mutual cycle leaf -> parent rejected when updating leaf
+        let cyclic_leaf = FlowGraph {
+            nodes: vec![
+                mk_node("in", "input_file", json!({})),
+                mk_node("sf", "sub_flow", json!({"flowId": "parent"})),
+            ],
+            edges: vec![mk_edge("e1", "in", "out", "sf")],
+        };
+        assert!(validate_flow_references(Some("leaf"), &cyclic_leaf, &all_flows).is_err());
+
+        // Transitive snapshots and static analyzers
+        let snaps = collect_sub_flow_snapshots(&parent_graph, &all_flows);
+        assert!(snaps.contains_key("leaf"));
+
+        let nvenc_caps = NodeCapabilities {
+            ffmpeg_version: Some("6.1".into()),
+            ffprobe_version: Some("6.1".into()),
+            hw_encoders: vec!["hevc_nvenc".into()],
+            ..Default::default()
+        };
+        assert!(flow_uses_gpu_with_subflows(&parent_graph, &snaps, &nvenc_caps));
+        assert!(flow_node_has_required_tools_with_subflows(&parent_graph, &snaps, &nvenc_caps));
+        assert!(!flow_node_has_required_tools_with_subflows(
+            &parent_graph,
+            &snaps,
+            &NodeCapabilities::default()
+        ));
+        assert!(flow_requires_embedded_node_with_subflows(&parent_graph, &snaps));
+
+        // Verification spec: propagateCommit=false adopts container & tolerance from leaf,
+        // NOT leaf's stage_for_approval!
+        let spec = flow_output_verification_spec_with_subflows(&parent_graph, &snaps);
+        assert!(spec.allowed_containers.contains("mp4"));
+        assert!((spec.duration_tolerance_pct - 9.0).abs() < 1e-6);
+        assert!(spec.allows_replace);
+        assert!(!spec.allows_stage);
+    }
+
+    #[test]
+    fn simulator_traces_nested_subflow_and_stepdown_ladder() {
+        // 1. Starter template #7 (Adaptive HEVC Quality Step-Down) simulates cleanly
+        let tpl = default_flow_templates()
+            .into_iter()
+            .find(|t| t.name.contains("Adaptive HEVC Quality Step-Down"))
+            .expect("step-down template present");
+        let caps = NodeCapabilities {
+            ffmpeg_version: Some("6.1".into()),
+            ffprobe_version: Some("6.1".into()),
+            vmaf_version: Some("3.0".into()),
+            hw_encoders: vec!["hevc_nvenc".into()],
+            ..Default::default()
+        };
+        let sim = simulate_flow(&tpl.graph, &sample_file("h264", "/media/Sample.mp4"), "/cache", &caps)
+            .unwrap();
+        assert_eq!(sim.final_outcome, "stage");
+        assert!(sim.uses_gpu);
+        assert!(
+            sim.visited_steps
+                .iter()
+                .any(|s| s.block_type == "ffmpeg_quality_stepdown"
+                    && s.summary.contains("Q26 -> Q24 -> Q22 -> Q20")),
+            "expected step-down ladder in summary: {:?}",
+            sim.visited_steps
+        );
+
+        // 2. Parent -> Sub-Flow nested trace
+        let child_graph = FlowGraph {
+            nodes: vec![
+                mk_node("c1", "input_file", json!({})),
+                mk_node("c2", "ffmpeg_begin", json!({"container": "mkv", "hwAccel": "nvenc"})),
+                mk_node("c3", "ffmpeg_video", json!({"codec": "hevc", "quality": 24})),
+                mk_node("c4", "ffmpeg_execute", json!({"durationTolerancePct": 5})),
+            ],
+            edges: vec![
+                mk_edge("ce1", "c1", "out", "c2"),
+                mk_edge("ce2", "c2", "out", "c3"),
+                mk_edge("ce3", "c3", "out", "c4"),
+            ],
+        };
+        let parent_graph = FlowGraph {
+            nodes: vec![
+                mk_node("p1", "input_file", json!({})),
+                mk_node(
+                    "p2",
+                    "sub_flow",
+                    json!({"flowId": "child-1", "inputSource": "working", "propagateCommit": false}),
+                ),
+                mk_node("p3", "check_video_codec", json!({"codecs": "hevc"})),
+                mk_node("p4", "stage_for_approval", json!({})),
+                mk_node("p5", "fail_flow", json!({"message": "unexpected"})),
+            ],
+            edges: vec![
+                mk_edge("pe1", "p1", "out", "p2"),
+                mk_edge("pe2", "p2", "done", "p3"),
+                mk_edge("pe3", "p3", "match", "p4"),
+                mk_edge("pe4", "p3", "other", "p5"),
+            ],
+        };
+        let mut sub_flows = HashMap::new();
+        sub_flows.insert(
+            "child-1".into(),
+            mk_flow_rec("child-1", "Encode HEVC Stage", child_graph),
+        );
+        let sim2 = simulate_flow_with_subflows(
+            &parent_graph,
+            &sample_file("h264", "/media/Sample.mp4"),
+            "/cache",
+            &caps,
+            &sub_flows,
+        )
+        .unwrap();
+        assert_eq!(sim2.final_outcome, "stage");
+        assert!(sim2.uses_gpu);
+        assert!(sim2
+            .visited_steps
+            .iter()
+            .any(|s| s.sub_flow_name.as_deref() == Some("Encode HEVC Stage")));
+    }
+
+    #[tokio::test]
+    async fn end_to_end_subflow_chaining_stepdown_and_retry_loop() {
+        let caps = helm_media::detect_capabilities().await;
+        if caps.ffmpeg_version.is_none() || caps.ffprobe_version.is_none() {
+            return;
+        }
+
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("source.mp4");
+        let cache = dir.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+
+        // Generate a 2-second synthetic test video with rich texture so CRF changes affect SSIM clearly
+        let gen = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=duration=2:size=320x240:rate=24",
+                "-metadata",
+                "title=Noisy.Release.Tag",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "16",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&src)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            gen.status.success(),
+            "ffmpeg gen failed: {}",
+            String::from_utf8_lossy(&gen.stderr)
+        );
+        let src_size = std::fs::metadata(&src).unwrap().len() as i64;
+        let probed = probe_file(&src).await.unwrap();
+
+        let mut file = sample_file("h264", src.to_str().unwrap());
+        file.size_bytes = src_size;
+        file.original_size_bytes = src_size;
+        file.video_width = probed.video_width;
+        file.video_height = probed.video_height;
+        file.duration_secs = probed.duration_secs;
+        file.audio_codecs = vec![];
+        file.probe_json = Some(probed.raw_json.clone());
+
+        let lib = Library {
+            id: "l1".into(),
+            name: "Test".into(),
+            source_paths: vec![dir.path().to_string_lossy().into()],
+            cache_dir: cache.to_string_lossy().into(),
+            output_dir: None,
+            container_filter: default_container_filter(),
+            exclude_patterns: vec![],
+            folder_watch: false,
+            scan_interval_secs: 3600,
+            paused: false,
+            staging_mode: true,
+            schedule: default_schedule(),
+            health_check_mode: HealthCheckMode::Quick,
+            transcode_profile: TranscodeProfile::default(),
+            flow_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        // ── Test 1: Multi-stage Sub-Flow Chaining (Stage 1 encode -> Stage 2 metadata cleanup remux) ──
+        let stage2_graph = FlowGraph {
+            nodes: vec![
+                mk_node("s1", "input_file", json!({})),
+                mk_node("s2", "ffmpeg_begin", json!({"container": "mkv", "hwAccel": "cpu"})),
+                mk_node("s3", "ffmpeg_video", json!({"codec": "copy"})),
+                mk_node("s4", "ffmpeg_metadata", json!({"stripContainerTitle": true})),
+                mk_node("s5", "ffmpeg_execute", json!({"durationTolerancePct": 10})),
+            ],
+            edges: vec![
+                mk_edge("se1", "s1", "out", "s2"),
+                mk_edge("se2", "s2", "out", "s3"),
+                mk_edge("se3", "s3", "out", "s4"),
+                mk_edge("se4", "s4", "out", "s5"),
+            ],
+        };
+        let parent_chain = FlowGraph {
+            nodes: vec![
+                mk_node("p1", "input_file", json!({})),
+                mk_node("p2", "ffmpeg_begin", json!({"container": "mp4", "hwAccel": "cpu"})),
+                mk_node("p3", "ffmpeg_video", json!({"codec": "h264", "quality": 26, "preset": "ultrafast"})),
+                mk_node("p4", "ffmpeg_execute", json!({"durationTolerancePct": 10})),
+                mk_node(
+                    "p5",
+                    "sub_flow",
+                    json!({"flowId": "stage-2", "inputSource": "working", "propagateCommit": false}),
+                ),
+                mk_node("p6", "stage_for_approval", json!({})),
+            ],
+            edges: vec![
+                mk_edge("pe1", "p1", "out", "p2"),
+                mk_edge("pe2", "p2", "out", "p3"),
+                mk_edge("pe3", "p3", "out", "p4"),
+                mk_edge("pe4", "p4", "success", "p5"),
+                mk_edge("pe5", "p5", "done", "p6"),
+            ],
+        };
+        let mut sub_flows = HashMap::new();
+        sub_flows.insert(
+            "stage-2".into(),
+            mk_flow_rec("stage-2", "Stage 2 Cleanup", stage2_graph),
+        );
+        let ctx = FlowRuntimeContext {
+            plugins_dir: None,
+            plugins: HashMap::new(),
+            sub_flows: sub_flows.clone(),
+        };
+        let (ptx, _prx) = mpsc::unbounded_channel();
+        let (ltx, _lrx) = mpsc::unbounded_channel();
+        let (_ctx_tx, crx) = watch::channel(false);
+        let chain_out = execute_flow_with_context(
+            "job-chain",
+            &parent_chain,
+            &file,
+            &lib,
+            src_size,
+            &caps,
+            &ctx,
+            ptx,
+            ltx,
+            crx,
+        )
+        .await
+        .unwrap();
+        match chain_out {
+            FlowExecutionOutcome::Stage {
+                cache_file,
+                target_container,
+                probe,
+                ..
+            } => {
+                assert_eq!(target_container, "mkv");
+                assert!(cache_file.exists());
+                let inv = parse_track_inventory(&probe.raw_json);
+                assert!(!inv.has_container_title, "Stage 2 sub-flow should strip container title");
+                // Only the winning cache file should remain in cache dir!
+                let remaining: Vec<_> = std::fs::read_dir(&cache)
+                    .unwrap()
+                    .filter_map(|e| e.ok())
+                    .collect();
+                assert_eq!(remaining.len(), 1, "intermediate Stage 1 cache file should be cleaned up");
+                let _ = std::fs::remove_file(&cache_file);
+            }
+            other => panic!("Expected Stage from chained sub-flow, got {other:?}"),
+        }
+
+        // ── Test 2: FFmpeg Adaptive Quality Step-Down (starts coarse Q=48, steps -12 -> passes SSIM >= 0.94) ──
+        let stepdown_graph = FlowGraph {
+            nodes: vec![
+                mk_node("n1", "input_file", json!({})),
+                mk_node("n2", "ffmpeg_begin", json!({"container": "mkv", "hwAccel": "cpu"})),
+                mk_node("n3", "ffmpeg_video", json!({"codec": "h264", "quality": 48, "preset": "ultrafast"})),
+                mk_node(
+                    "n4",
+                    "ffmpeg_quality_stepdown",
+                    json!({
+                        "startQuality": 0,
+                        "qualityStep": -12,
+                        "minQuality": 16,
+                        "maxQuality": 50,
+                        "maxAttempts": 4,
+                        "metric": "ssim",
+                        "stat": "mean",
+                        "operator": "gte",
+                        "threshold": 0.94,
+                        "maxSizePct": 0,
+                        "samplingMode": "segments",
+                        "sampleSegments": 1,
+                        "segmentSecs": 1,
+                        "durationTolerancePct": 10,
+                        "keepBestOnExhaust": false
+                    }),
+                ),
+                mk_node("n5", "stage_for_approval", json!({})),
+                mk_node("n6", "fail_flow", json!({"message": "exhausted"})),
+            ],
+            edges: vec![
+                mk_edge("e1", "n1", "out", "n2"),
+                mk_edge("e2", "n2", "out", "n3"),
+                mk_edge("e3", "n3", "out", "n4"),
+                mk_edge("e4", "n4", "pass", "n5"),
+                mk_edge("e5", "n4", "exhausted", "n6"),
+            ],
+        };
+        let (ptx, _prx) = mpsc::unbounded_channel();
+        let (ltx, mut lrx) = mpsc::unbounded_channel();
+        let (_ctx_tx, crx) = watch::channel(false);
+        let sd_out = execute_flow_with_context(
+            "job-sd",
+            &stepdown_graph,
+            &file,
+            &lib,
+            src_size,
+            &caps,
+            &FlowRuntimeContext::default(),
+            ptx,
+            ltx,
+            crx,
+        )
+        .await
+        .unwrap();
+        let mut logs = Vec::new();
+        while let Ok(line) = lrx.try_recv() {
+            logs.push(line);
+        }
+        match sd_out {
+            FlowExecutionOutcome::Stage {
+                cache_file,
+                quality_metrics,
+                ..
+            } => {
+                assert!(cache_file.exists());
+                let qm = quality_metrics.expect("quality metrics attached");
+                let ssim = qm.ssim.expect("ssim computed");
+                assert!(ssim.mean >= 0.94, "expected SSIM >= 0.94, got {}", ssim.mean);
+                // Attempt 1 (Q=48) should have retried before passing at a lower CRF
+                assert!(
+                    logs.iter().any(|l| l.contains("Attempt 2/")),
+                    "expected multiple step-down attempts in logs: {logs:#?}"
+                );
+                let remaining: Vec<_> = std::fs::read_dir(&cache)
+                    .unwrap()
+                    .filter_map(|e| e.ok())
+                    .collect();
+                assert_eq!(remaining.len(), 1, "discarded step-down attempt files must be deleted");
+                let _ = std::fs::remove_file(&cache_file);
+            }
+            other => panic!("Expected Stage from step-down loop, got {other:?}\nLogs:\n{logs:#?}"),
+        }
+
+        // ── Test 3: Bounded Retry Sub-Flow Loop (`retry_sub_flow`) stepping quality across attempts ──
+        let gated_sub = FlowGraph {
+            nodes: vec![
+                mk_node("g1", "input_file", json!({})),
+                mk_node("g2", "ffmpeg_begin", json!({"container": "mkv", "hwAccel": "cpu"})),
+                mk_node("g3", "ffmpeg_video", json!({"codec": "h264", "quality": 48, "preset": "ultrafast"})),
+                mk_node("g4", "ffmpeg_execute", json!({"durationTolerancePct": 10})),
+                mk_node(
+                    "g5",
+                    "measure_quality",
+                    json!({
+                        "vmafNeg": false,
+                        "cambi": false,
+                        "ssim": true,
+                        "ssimulacra2": false,
+                        "samplingMode": "segments",
+                        "sampleSegments": 1,
+                        "segmentSecs": 1
+                    }),
+                ),
+                mk_node(
+                    "g6",
+                    "check_quality_metric",
+                    json!({"metric": "ssim", "stat": "mean", "operator": "gte", "threshold": 0.94}),
+                ),
+                mk_node("g7", "fail_flow", json!({"message": "SSIM below 0.94"})),
+            ],
+            edges: vec![
+                mk_edge("ge1", "g1", "out", "g2"),
+                mk_edge("ge2", "g2", "out", "g3"),
+                mk_edge("ge3", "g3", "out", "g4"),
+                mk_edge("ge4", "g4", "success", "g5"),
+                mk_edge("ge5", "g5", "done", "g6"),
+                mk_edge("ge6", "g6", "fail", "g7"),
+            ],
+        };
+        let retry_parent = FlowGraph {
+            nodes: vec![
+                mk_node("r1", "input_file", json!({})),
+                mk_node(
+                    "r2",
+                    "retry_sub_flow",
+                    json!({
+                        "flowId": "gated-sub",
+                        "maxAttempts": 4,
+                        "qualityStep": -12,
+                        "minQuality": 16,
+                        "maxQuality": 50,
+                        "retryOnSkip": false,
+                        "propagateCommit": false
+                    }),
+                ),
+                mk_node("r3", "stage_for_approval", json!({})),
+                mk_node("r4", "fail_flow", json!({"message": "retry exhausted"})),
+            ],
+            edges: vec![
+                mk_edge("re1", "r1", "out", "r2"),
+                mk_edge("re2", "r2", "pass", "r3"),
+                mk_edge("re3", "r2", "exhausted", "r4"),
+            ],
+        };
+        let mut retry_subs = HashMap::new();
+        retry_subs.insert(
+            "gated-sub".into(),
+            mk_flow_rec("gated-sub", "Gated Encode Sub-Flow", gated_sub),
+        );
+        let retry_ctx = FlowRuntimeContext {
+            plugins_dir: None,
+            plugins: HashMap::new(),
+            sub_flows: retry_subs,
+        };
+        let (ptx, _prx) = mpsc::unbounded_channel();
+        let (ltx, mut lrx2) = mpsc::unbounded_channel();
+        let (_ctx_tx, crx) = watch::channel(false);
+        let retry_out = execute_flow_with_context(
+            "job-retry",
+            &retry_parent,
+            &file,
+            &lib,
+            src_size,
+            &caps,
+            &retry_ctx,
+            ptx,
+            ltx,
+            crx,
+        )
+        .await
+        .unwrap();
+        let mut logs2 = Vec::new();
+        while let Ok(line) = lrx2.try_recv() {
+            logs2.push(line);
+        }
+        match retry_out {
+            FlowExecutionOutcome::Stage {
+                cache_file,
+                quality_metrics,
+                ..
+            } => {
+                assert!(cache_file.exists());
+                let ssim = quality_metrics.expect("metrics propagated").ssim.expect("ssim");
+                assert!(ssim.mean >= 0.94, "expected SSIM >= 0.94, got {}", ssim.mean);
+                assert!(
+                    logs2.iter().any(|l| l.contains("Attempt 2/4")),
+                    "expected retry loop to reach Attempt 2: {logs2:#?}"
+                );
+                let remaining: Vec<_> = std::fs::read_dir(&cache)
+                    .unwrap()
+                    .filter_map(|e| e.ok())
+                    .collect();
+                assert_eq!(remaining.len(), 1, "failed retry attempt cache files must be deleted");
+            }
+            other => panic!("Expected Stage from retry_sub_flow, got {other:?}\nLogs:\n{logs2:#?}"),
+        }
+    }
+
+    #[test]
+    fn astra_review_regressions_memoization_and_simulator_semantics() {
+        use crate::catalog::validate_flow_references;
+
+        // 1. Memoized O(V + E) reference validation on a dense 7-level diamond DAG (10^7 raw paths,
+        //    only ~71 nodes) must finish almost instantaneously.
+        let mut diamond: HashMap<String, FlowRecord> = HashMap::new();
+        for lvl in (0..7).rev() {
+            for idx in 0..8 {
+                let id = format!("f_{lvl}_{idx}");
+                let mut nodes = vec![mk_node("in", "input_file", json!({}))];
+                let mut edges = Vec::new();
+                if lvl < 6 {
+                    // Chain references to all 8 flows in next level
+                    let mut prev = "in".to_string();
+                    for next_idx in 0..8 {
+                        let nid = format!("sf_{next_idx}");
+                        nodes.push(mk_node(
+                            &nid,
+                            "sub_flow",
+                            json!({"flowId": format!("f_{}_{next_idx}", lvl + 1), "inputSource": "working"}),
+                        ));
+                        let prev_port = if prev == "in" { "out" } else { "done" };
+                        edges.push(mk_edge(&format!("e_{next_idx}"), &prev, prev_port, &nid));
+                        prev = nid;
+                    }
+                }
+                diamond.insert(
+                    id.clone(),
+                    mk_flow_rec(&id, &id, FlowGraph { nodes, edges }),
+                );
+            }
+        }
+        let root_diamond = diamond["f_0_0"].graph.clone();
+        let t0 = std::time::Instant::now();
+        validate_flow_references(Some("f_0_0"), &root_diamond, &diamond).unwrap();
+        assert!(
+            t0.elapsed().as_secs_f64() < 1.0,
+            "memoized reference validation should finish well under 1s"
+        );
+
+        // 2. Unhandled failing sub-flow after a pending stage_for_approval must simulate as `fail`
+        let failing_child = FlowGraph {
+            nodes: vec![
+                mk_node("c1", "input_file", json!({})),
+                mk_node("c2", "fail_flow", json!({"message": "boom"})),
+            ],
+            edges: vec![mk_edge("ce1", "c1", "out", "c2")],
+        };
+        let parent_unhandled = FlowGraph {
+            nodes: vec![
+                mk_node("p1", "input_file", json!({})),
+                mk_node("p2", "ffmpeg_begin", json!({"container": "mkv", "hwAccel": "cpu"})),
+                mk_node("p3", "ffmpeg_execute", json!({"durationTolerancePct": 5})),
+                mk_node("p4", "stage_for_approval", json!({})),
+                mk_node("p5", "sub_flow", json!({"flowId": "fail-child", "inputSource": "working"})),
+            ],
+            edges: vec![
+                mk_edge("pe1", "p1", "out", "p2"),
+                mk_edge("pe2", "p2", "out", "p3"),
+                mk_edge("pe3", "p3", "success", "p4"),
+                mk_edge("pe4", "p4", "done", "p5"),
+            ],
+        };
+        let mut subs = HashMap::new();
+        subs.insert("fail-child".into(), mk_flow_rec("fail-child", "Failing Child", failing_child));
+        let sim_fail = simulate_flow_with_subflows(
+            &parent_unhandled,
+            &sample_file("h264", "/media/Sample.mp4"),
+            "/cache",
+            &NodeCapabilities::default(),
+            &subs,
+        )
+        .unwrap();
+        assert_eq!(sim_fail.final_outcome, "fail");
+
+        // 3. No-op original-source child must preserve parent's simulated measurement availability
+        let noop_child = FlowGraph {
+            nodes: vec![mk_node("c1", "input_file", json!({}))],
+            edges: vec![],
+        };
+        let parent_preserve = FlowGraph {
+            nodes: vec![
+                mk_node("p1", "input_file", json!({})),
+                mk_node("p2", "ffmpeg_begin", json!({"container": "mkv", "hwAccel": "cpu"})),
+                mk_node("p3", "ffmpeg_execute", json!({"durationTolerancePct": 5})),
+                mk_node(
+                    "p4",
+                    "measure_quality",
+                    json!({"vmafNeg": false, "cambi": false, "ssim": true, "ssimulacra2": false}),
+                ),
+                mk_node("p5", "sub_flow", json!({"flowId": "noop", "inputSource": "original"})),
+                mk_node(
+                    "p6",
+                    "check_quality_metric",
+                    json!({"metric": "ssim", "stat": "mean", "operator": "gte", "threshold": 0.95}),
+                ),
+                mk_node("p7", "stage_for_approval", json!({})),
+                mk_node("p8", "fail_flow", json!({"message": "lost metrics"})),
+            ],
+            edges: vec![
+                mk_edge("pe1", "p1", "out", "p2"),
+                mk_edge("pe2", "p2", "out", "p3"),
+                mk_edge("pe3", "p3", "success", "p4"),
+                mk_edge("pe4", "p4", "done", "p5"),
+                mk_edge("pe5", "p5", "done", "p6"),
+                mk_edge("pe6", "p6", "pass", "p7"),
+                mk_edge("pe7", "p6", "fail", "p8"),
+            ],
+        };
+        subs.insert("noop".into(), mk_flow_rec("noop", "No-op Original Child", noop_child));
+        let sim_pres = simulate_flow_with_subflows(
+            &parent_preserve,
+            &sample_file("h264", "/media/Sample.mp4"),
+            "/cache",
+            &NodeCapabilities::default(),
+            &subs,
+        )
+        .unwrap();
+        assert_eq!(
+            sim_pres.final_outcome, "stage",
+            "no-op original-source child must not erase parent's measured SSIM availability"
+        );
+    }
+
+    #[tokio::test]
+    async fn astra_review_discarded_metrics_never_approve_retained_file() {
+        let caps = helm_media::detect_capabilities().await;
+        if caps.ffmpeg_version.is_none() || caps.ffprobe_version.is_none() {
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("src.mp4");
+        let cache = dir.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+
+        let gen = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=duration=1:size=160x120:rate=24",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "18",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&src)
+            .output()
+            .await
+            .unwrap();
+        assert!(gen.status.success());
+        let src_size = std::fs::metadata(&src).unwrap().len() as i64;
+        let probed = probe_file(&src).await.unwrap();
+        let mut file = sample_file("h264", src.to_str().unwrap());
+        file.size_bytes = src_size;
+        file.original_size_bytes = src_size;
+        file.video_width = probed.video_width;
+        file.video_height = probed.video_height;
+        file.duration_secs = probed.duration_secs;
+        file.audio_codecs = vec![];
+        file.probe_json = Some(probed.raw_json.clone());
+
+        let lib = Library {
+            id: "l1".into(),
+            name: "Test".into(),
+            source_paths: vec![dir.path().to_string_lossy().into()],
+            cache_dir: cache.to_string_lossy().into(),
+            output_dir: None,
+            container_filter: default_container_filter(),
+            exclude_patterns: vec![],
+            folder_watch: false,
+            scan_interval_secs: 3600,
+            paused: false,
+            staging_mode: true,
+            schedule: default_schedule(),
+            health_check_mode: HealthCheckMode::Quick,
+            transcode_profile: TranscodeProfile::default(),
+            flow_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        // Step-down exhausts (impossible SSIM >= 1.01, keepBestOnExhaust=false) -> routes to a
+        // downstream check_quality_metric (SSIM >= 0.50). Because the attempt was discarded,
+        // st.quality_metrics MUST be None so the gate MUST FAIL, while the top-level Fail outcome
+        // STILL reports diagnostic_quality_metrics!
+        let graph = FlowGraph {
+            nodes: vec![
+                mk_node("n1", "input_file", json!({})),
+                mk_node("n2", "ffmpeg_begin", json!({"container": "mkv", "hwAccel": "cpu"})),
+                mk_node("n3", "ffmpeg_video", json!({"codec": "h264", "quality": 24, "preset": "ultrafast"})),
+                mk_node(
+                    "n4",
+                    "ffmpeg_quality_stepdown",
+                    json!({
+                        "startQuality": 0,
+                        "qualityStep": -2,
+                        "minQuality": 20,
+                        "maxQuality": 30,
+                        "maxAttempts": 1,
+                        "metric": "ssim",
+                        "stat": "mean",
+                        "operator": "gte",
+                        "threshold": 1.01,
+                        "maxSizePct": 0,
+                        "samplingMode": "segments",
+                        "sampleSegments": 1,
+                        "segmentSecs": 1,
+                        "durationTolerancePct": 10,
+                        "keepBestOnExhaust": false
+                    }),
+                ),
+                mk_node(
+                    "n5",
+                    "check_quality_metric",
+                    json!({"metric": "ssim", "stat": "mean", "operator": "gte", "threshold": 0.5}),
+                ),
+                mk_node("n6", "stage_for_approval", json!({})),
+                mk_node("n7", "fail_flow", json!({"message": "gate properly rejected unmeasured retained file"})),
+            ],
+            edges: vec![
+                mk_edge("e1", "n1", "out", "n2"),
+                mk_edge("e2", "n2", "out", "n3"),
+                mk_edge("e3", "n3", "out", "n4"),
+                mk_edge("e4", "n4", "exhausted", "n5"),
+                mk_edge("e5", "n5", "pass", "n6"),
+                mk_edge("e6", "n5", "fail", "n7"),
+            ],
+        };
+
+        let (ptx, _prx) = mpsc::unbounded_channel();
+        let (ltx, _lrx) = mpsc::unbounded_channel();
+        let (_ctx_tx, crx) = watch::channel(false);
+        let out = execute_flow_with_context(
+            "job-diag",
+            &graph,
+            &file,
+            &lib,
+            src_size,
+            &caps,
+            &FlowRuntimeContext::default(),
+            ptx,
+            ltx,
+            crx,
+        )
+        .await
+        .unwrap();
+
+        match out {
+            FlowExecutionOutcome::Fail {
+                message,
+                quality_metrics,
+            } => {
+                assert!(message.contains("gate properly rejected"));
+                assert!(
+                    quality_metrics.and_then(|q| q.ssim).is_some(),
+                    "diagnostic metrics should still be reported on top-level Fail outcome"
+                );
+            }
+            other => panic!("Expected Fail (not Stage!), got {other:?}"),
         }
     }
 }
