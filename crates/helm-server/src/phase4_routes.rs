@@ -11,8 +11,9 @@ use axum::Json;
 use chrono::{DateTime, Utc};
 use helm_core::*;
 use helm_flow::{
-    dispatch_integration, redact_integration_url, run_external_plugin, sanitize_integration_error,
-    test_integration, PluginExecutionInput, PluginFileContext,
+    curated_plugin_registry, dispatch_integration, find_registry_plugin, redact_integration_url,
+    run_external_plugin, sanitize_integration_error, test_integration, PluginExecutionInput,
+    PluginFileContext,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -29,6 +30,94 @@ use crate::{ApiError, ApiResult, AppState};
 
 pub async fn list_plugins(State(state): State<AppState>) -> ApiResult<Vec<PluginRecord>> {
     Ok(Json(state.db.list_plugins().await?))
+}
+
+pub async fn list_plugin_registry(
+    State(state): State<AppState>,
+) -> ApiResult<Vec<RegistryPluginStatus>> {
+    let installed = state.db.list_plugins().await?;
+    let by_slug: HashMap<String, PluginRecord> = installed
+        .into_iter()
+        .map(|p| (p.slug.clone(), p))
+        .collect();
+
+    let list = curated_plugin_registry()
+        .into_iter()
+        .map(|entry| {
+            let existing = by_slug.get(&entry.slug);
+            let matches_registry_script = existing
+                .map(|p| p.runtime == entry.runtime && p.script_content == entry.script)
+                .unwrap_or(false);
+            RegistryPluginStatus {
+                installed: existing.is_some(),
+                installed_plugin_id: existing.map(|p| p.id.clone()),
+                installed_enabled: existing.map(|p| p.enabled),
+                matches_registry_script,
+                entry,
+            }
+        })
+        .collect();
+    Ok(Json(list))
+}
+
+pub async fn install_registry_plugin(
+    State(state): State<AppState>,
+    AxumPath(slug): AxumPath<String>,
+    body: Option<Json<InstallRegistryPluginRequest>>,
+) -> ApiResult<InstallRegistryPluginResponse> {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let entry = find_registry_plugin(&slug)
+        .ok_or_else(|| ApiError::not_found(format!("Curated registry plugin '{slug}' not found")))?;
+
+    if let Some(existing) = state.db.get_plugin_by_slug(&entry.slug).await? {
+        if !req.overwrite {
+            return Err(ApiError::conflict(format!(
+                "Plugin '{}' is already installed; pass overwrite=true to update it from the registry",
+                entry.slug
+            )));
+        }
+        let updated = state
+            .db
+            .update_plugin(
+                &existing.id,
+                UpdatePluginRequest {
+                    name: Some(entry.name),
+                    description: Some(entry.description),
+                    runtime: Some(entry.runtime),
+                    script_content: Some(entry.script),
+                    entrypoint: Some(None),
+                    timeout_secs: Some(entry.timeout_secs),
+                    enabled: req.enabled,
+                },
+            )
+            .await
+            .map_err(|e| ApiError::bad_request(e.to_string()))?
+            .ok_or_else(|| ApiError::not_found("Plugin not found"))?;
+        return Ok(Json(InstallRegistryPluginResponse {
+            action: "updated".into(),
+            plugin: updated,
+        }));
+    }
+
+    let created = state
+        .db
+        .create_plugin(CreatePluginRequest {
+            slug: entry.slug,
+            name: entry.name,
+            description: entry.description,
+            runtime: entry.runtime,
+            script_content: entry.script,
+            entrypoint: None,
+            timeout_secs: entry.timeout_secs,
+            enabled: req.enabled.unwrap_or(true),
+        })
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+
+    Ok(Json(InstallRegistryPluginResponse {
+        action: "installed".into(),
+        plugin: created,
+    }))
 }
 
 pub async fn create_plugin(

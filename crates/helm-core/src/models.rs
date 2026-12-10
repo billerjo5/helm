@@ -285,15 +285,73 @@ pub struct TranscodeProfile {
 }
 
 impl TranscodeProfile {
+    pub fn normalize(&mut self) {
+        self.target_codec = match self.target_codec.trim().to_ascii_lowercase().as_str() {
+            "h265" | "x265" => "hevc".to_string(),
+            "avc" | "x264" => "h264".to_string(),
+            other => other.to_string(),
+        };
+        self.target_container = self
+            .target_container
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        self.audio_mode = self.audio_mode.trim().to_ascii_lowercase();
+        self.preset = self.preset.trim().to_string();
+    }
+
     pub fn validate(&self) -> Result<(), String> {
-        if self.engine == MediaEngine::Mkvtoolnix
-            && !self.target_container.eq_ignore_ascii_case("mkv")
+        let codec = self.target_codec.trim().to_ascii_lowercase();
+        if !matches!(
+            codec.as_str(),
+            "hevc" | "h265" | "x265" | "h264" | "avc" | "x264" | "av1" | "copy"
+        ) {
+            return Err(format!(
+                "Unsupported targetCodec '{}' (expected hevc, h264, av1, or copy).",
+                self.target_codec
+            ));
+        }
+        let container = self
+            .target_container
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        if !matches!(container.as_str(), "mkv" | "mp4" | "webm" | "mov" | "m4v") {
+            return Err(format!(
+                "Unsupported targetContainer '{}' (expected mkv, mp4, webm, mov, or m4v).",
+                self.target_container
+            ));
+        }
+        let max_quality = if matches!(codec.as_str(), "av1" | "copy")
+            || self.engine == MediaEngine::Mkvtoolnix
         {
+            63
+        } else {
+            51
+        };
+        if self.quality > max_quality {
+            return Err(format!(
+                "Quality ({}) must be between 0 and {} for {}.",
+                self.quality, max_quality, self.target_codec
+            ));
+        }
+        let audio_mode = self.audio_mode.trim().to_ascii_lowercase();
+        if !matches!(audio_mode.as_str(), "copy" | "aac_stereo" | "aac_51" | "opus") {
+            return Err(format!(
+                "Unsupported audioMode '{}' (expected copy, aac_stereo, aac_51, or opus).",
+                self.audio_mode
+            ));
+        }
+        if !self.duration_tolerance_pct.is_finite()
+            || self.duration_tolerance_pct < 0.0
+            || self.duration_tolerance_pct > 100.0
+        {
+            return Err("durationTolerancePct must be a finite number between 0 and 100.".to_string());
+        }
+        if self.engine == MediaEngine::Mkvtoolnix && container != "mkv" {
             return Err("MKVToolNix only produces Matroska (.mkv) outputs; set targetContainer to \"mkv\".".to_string());
         }
-        if self.engine == MediaEngine::Handbrake
-            && self.target_codec.eq_ignore_ascii_case("copy")
-        {
+        if self.engine == MediaEngine::Handbrake && codec == "copy" {
             return Err("HandBrakeCLI does not support video stream copy; choose a video codec or use FFmpeg/MKVToolNix.".to_string());
         }
         Ok(())
@@ -1353,6 +1411,122 @@ pub struct BackupRecord {
     pub created_at: String,
 }
 
+// ─── Curated Plugin Registry & Portable Bundles ──────────────────────────────
+
+pub const FLOW_BUNDLE_KIND: &str = "helm.flow_bundle";
+pub const PROFILE_BUNDLE_KIND: &str = "helm.profile";
+pub const PLUGIN_BUNDLE_KIND: &str = "helm.plugin";
+pub const BUNDLE_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegistryPluginEntry {
+    pub slug: String,
+    pub name: String,
+    pub version: String,
+    pub category: String,
+    pub tags: Vec<String>,
+    pub description: String,
+    pub author: String,
+    pub runtime: PluginRuntime,
+    pub timeout_secs: u64,
+    pub sample_config: serde_json::Value,
+    pub script: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegistryPluginStatus {
+    #[serde(flatten)]
+    pub entry: RegistryPluginEntry,
+    pub installed: bool,
+    pub installed_plugin_id: Option<String>,
+    pub installed_enabled: Option<bool>,
+    pub matches_registry_script: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallRegistryPluginRequest {
+    #[serde(default)]
+    pub overwrite: bool,
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallRegistryPluginResponse {
+    pub action: String,
+    pub plugin: PluginRecord,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportedFlow {
+    pub export_key: String,
+    pub name: String,
+    pub description: String,
+    pub graph: FlowGraph,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowBundle {
+    pub schema_version: u32,
+    pub kind: String,
+    pub exported_at: String,
+    pub primary_flow: ExportedFlow,
+    #[serde(default)]
+    pub sub_flows: Vec<ExportedFlow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportFlowBundleRequest {
+    pub bundle: FlowBundle,
+    pub name_override: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportFlowBundleResponse {
+    pub primary_flow: FlowRecord,
+    pub imported_sub_flows: Vec<FlowRecord>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileBundle {
+    pub schema_version: u32,
+    pub kind: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub exported_at: String,
+    pub profile: TranscodeProfile,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ValidateProfileResponse {
+    pub profile: TranscodeProfile,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CuratedProfilePreset {
+    pub id: String,
+    pub name: String,
+    pub category: String,
+    pub description: String,
+    pub profile: TranscodeProfile,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1385,5 +1559,19 @@ mod tests {
         hb_copy.engine = MediaEngine::Handbrake;
         hb_copy.target_codec = "copy".into();
         assert!(hb_copy.validate().is_err());
+
+        let mut av1_high = TranscodeProfile::default();
+        av1_high.target_codec = "av1".into();
+        av1_high.quality = 55;
+        assert!(av1_high.validate().is_ok());
+        av1_high.quality = 64;
+        assert!(av1_high.validate().is_err());
+
+        let mut hevc_high = TranscodeProfile::default();
+        hevc_high.target_codec = "hevc".into();
+        hevc_high.quality = 51;
+        assert!(hevc_high.validate().is_ok());
+        hevc_high.quality = 52;
+        assert!(hevc_high.validate().is_err());
     }
 }
