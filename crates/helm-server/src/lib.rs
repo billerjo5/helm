@@ -4,7 +4,7 @@ pub mod nodes_ws;
 pub mod phase4_routes;
 pub mod scanner;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
@@ -24,8 +24,9 @@ use futures_util::stream::Stream;
 use helm_core::*;
 use helm_db::{Database, FileQuery};
 use helm_flow::{
-    builtin_blocks, default_flow_templates, referenced_sub_flow_ids, simulate_flow_with_subflows,
-    validate_flow_graph, validate_flow_references,
+    builtin_blocks, curated_profile_presets, default_flow_templates, find_registry_plugin,
+    referenced_plugin_slugs, referenced_sub_flow_ids, remap_sub_flow_ids,
+    simulate_flow_with_subflows, validate_flow_graph, validate_flow_references,
 };
 use helm_media::probe_file;
 use helm_worker::WorkerManager;
@@ -182,11 +183,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/jobs/{id}/cancel", post(cancel_job))
         .route("/blocks", get(list_blocks))
         .route("/flows", get(list_flows).post(create_flow))
+        .route("/flows/import", post(import_flow_bundle))
         .route(
             "/flows/{id}",
             get(get_flow).patch(update_flow).delete(delete_flow),
         )
+        .route("/flows/{id}/export", get(export_flow_bundle))
         .route("/flows/{id}/simulate", post(simulate_flow_handler))
+        .route("/profiles/presets", get(list_profile_presets))
+        .route("/profiles/validate", post(validate_profile_bundle))
         .route("/automations", get(list_automations).post(create_automation))
         .route(
             "/automations/{id}",
@@ -237,6 +242,11 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/plugins",
             get(phase4_routes::list_plugins).post(phase4_routes::create_plugin),
+        )
+        .route("/plugins/registry", get(phase4_routes::list_plugin_registry))
+        .route(
+            "/plugins/registry/{slug}/install",
+            post(phase4_routes::install_registry_plugin),
         )
         .route(
             "/plugins/{id}",
@@ -1057,6 +1067,347 @@ async fn simulate_flow_handler(
     let sim = simulate_flow_with_subflows(&graph, &file, &cache_dir, &caps, &all_flows)
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     Ok(Json(sim))
+}
+
+fn collect_transitive_subflows(
+    flow_id: &str,
+    root_id: &str,
+    all_flows: &HashMap<String, FlowRecord>,
+    visited: &mut HashSet<String>,
+    out: &mut Vec<ExportedFlow>,
+) {
+    let Some(flow) = all_flows.get(flow_id) else {
+        return;
+    };
+    for child_id in referenced_sub_flow_ids(&flow.graph) {
+        if child_id == root_id || !visited.insert(child_id.clone()) {
+            continue;
+        }
+        collect_transitive_subflows(&child_id, root_id, all_flows, visited, out);
+        if let Some(child) = all_flows.get(&child_id) {
+            out.push(ExportedFlow {
+                export_key: child.id.clone(),
+                name: child.name.clone(),
+                description: child.description.clone(),
+                graph: child.graph.clone(),
+            });
+        }
+    }
+}
+
+async fn export_flow_bundle(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<FlowBundle> {
+    let all_flows: HashMap<String, FlowRecord> = state
+        .db
+        .list_flows()
+        .await?
+        .into_iter()
+        .map(|f| (f.id.clone(), f))
+        .collect();
+    let primary = all_flows
+        .get(&id)
+        .ok_or_else(|| ApiError::not_found("Flow not found"))?;
+
+    let mut visited = HashSet::new();
+    visited.insert(primary.id.clone());
+    let mut sub_flows = Vec::new();
+    collect_transitive_subflows(&primary.id, &primary.id, &all_flows, &mut visited, &mut sub_flows);
+
+    Ok(Json(FlowBundle {
+        schema_version: BUNDLE_SCHEMA_VERSION,
+        kind: FLOW_BUNDLE_KIND.to_string(),
+        exported_at: Utc::now().to_rfc3339(),
+        primary_flow: ExportedFlow {
+            export_key: primary.id.clone(),
+            name: primary.name.clone(),
+            description: primary.description.clone(),
+            graph: primary.graph.clone(),
+        },
+        sub_flows,
+    }))
+}
+
+fn pick_unique_flow_name(base: &str, used_lower: &mut HashSet<String>) -> String {
+    let trimmed = base.trim();
+    if used_lower.insert(trimmed.to_ascii_lowercase()) {
+        return trimmed.to_string();
+    }
+    let first = format!("{trimmed} (Imported)");
+    if used_lower.insert(first.to_ascii_lowercase()) {
+        return first;
+    }
+    for n in 2..=1000 {
+        let cand = format!("{trimmed} (Imported {n})");
+        if used_lower.insert(cand.to_ascii_lowercase()) {
+            return cand;
+        }
+    }
+    format!(
+        "{trimmed} ({})",
+        &Uuid::new_v4().simple().to_string()[..6]
+    )
+}
+
+async fn import_flow_bundle(
+    State(state): State<AppState>,
+    Json(req): Json<ImportFlowBundleRequest>,
+) -> ApiResult<ImportFlowBundleResponse> {
+    let bundle = req.bundle;
+    if bundle.schema_version != BUNDLE_SCHEMA_VERSION {
+        return Err(ApiError::bad_request(format!(
+            "Unsupported flow bundle schemaVersion '{}' (expected {})",
+            bundle.schema_version, BUNDLE_SCHEMA_VERSION
+        )));
+    }
+    if bundle.kind.trim() != FLOW_BUNDLE_KIND {
+        return Err(ApiError::bad_request(format!(
+            "Invalid bundle kind '{}' (expected '{}')",
+            bundle.kind, FLOW_BUNDLE_KIND
+        )));
+    }
+
+    // Check unique non-empty export keys and allocate fresh UUIDs for every bundled flow.
+    let mut key_to_new_id: HashMap<String, String> = HashMap::new();
+    let primary_key = bundle.primary_flow.export_key.trim().to_string();
+    if primary_key.is_empty() {
+        return Err(ApiError::bad_request(
+            "primaryFlow.exportKey must be non-empty",
+        ));
+    }
+    let primary_raw_name = req
+        .name_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| bundle.primary_flow.name.trim())
+        .to_string();
+    if primary_raw_name.is_empty() {
+        return Err(ApiError::bad_request("primaryFlow.name is required"));
+    }
+    let primary_new_id = Uuid::new_v4().to_string();
+    key_to_new_id.insert(primary_key.clone(), primary_new_id.clone());
+
+    let mut sub_entries: Vec<(String, ExportedFlow)> = Vec::with_capacity(bundle.sub_flows.len());
+    for sf in bundle.sub_flows {
+        let key = sf.export_key.trim().to_string();
+        if key.is_empty() {
+            return Err(ApiError::bad_request(
+                "Every bundled sub-flow requires a non-empty exportKey",
+            ));
+        }
+        if sf.name.trim().is_empty() {
+            return Err(ApiError::bad_request(format!(
+                "Bundled sub-flow '{key}' requires a non-empty name"
+            )));
+        }
+        if key_to_new_id.contains_key(&key) {
+            return Err(ApiError::bad_request(format!(
+                "Duplicate exportKey '{key}' in flow bundle"
+            )));
+        }
+        let new_id = Uuid::new_v4().to_string();
+        key_to_new_id.insert(key, new_id.clone());
+        sub_entries.push((new_id, sf));
+    }
+
+    // Rewrite sub_flow/retry_sub_flow references to newly allocated UUIDs and validate every graph.
+    let mut primary_graph = bundle.primary_flow.graph;
+    remap_sub_flow_ids(&mut primary_graph, &key_to_new_id);
+    if let Err(msg) = validate_flow_graph(&primary_graph) {
+        return Err(ApiError::bad_request(format!(
+            "Invalid primary flow graph: {msg}"
+        )));
+    }
+    for (_, sf) in &mut sub_entries {
+        remap_sub_flow_ids(&mut sf.graph, &key_to_new_id);
+        if let Err(msg) = validate_flow_graph(&sf.graph) {
+            return Err(ApiError::bad_request(format!(
+                "Invalid sub-flow '{}' graph: {msg}",
+                sf.name
+            )));
+        }
+    }
+
+    let _guard = state.workers.lock_state().await;
+    let existing_flows = state.db.list_flows().await?;
+    let mut used_names_lower: HashSet<String> = existing_flows
+        .iter()
+        .map(|f| f.name.trim().to_ascii_lowercase())
+        .collect();
+    let mut combined_flows: HashMap<String, FlowRecord> = existing_flows
+        .into_iter()
+        .map(|f| (f.id.clone(), f))
+        .collect();
+
+    let now = Utc::now().to_rfc3339();
+    let mut ordered_inserts: Vec<(String, CreateFlowRequest)> =
+        Vec::with_capacity(sub_entries.len() + 1);
+
+    for (new_id, sf) in sub_entries {
+        let final_name = pick_unique_flow_name(&sf.name, &mut used_names_lower);
+        let rec = FlowRecord {
+            id: new_id.clone(),
+            name: final_name.clone(),
+            description: sf.description.clone(),
+            version: 1,
+            graph: sf.graph.clone(),
+            is_template: false,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        combined_flows.insert(new_id.clone(), rec);
+        ordered_inserts.push((
+            new_id,
+            CreateFlowRequest {
+                name: final_name,
+                description: sf.description,
+                graph: sf.graph,
+                is_template: false,
+            },
+        ));
+    }
+
+    let primary_final_name = pick_unique_flow_name(&primary_raw_name, &mut used_names_lower);
+    let primary_candidate = FlowRecord {
+        id: primary_new_id.clone(),
+        name: primary_final_name.clone(),
+        description: bundle.primary_flow.description.clone(),
+        version: 1,
+        graph: primary_graph.clone(),
+        is_template: false,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    combined_flows.insert(primary_new_id.clone(), primary_candidate);
+    ordered_inserts.push((
+        primary_new_id.clone(),
+        CreateFlowRequest {
+            name: primary_final_name,
+            description: bundle.primary_flow.description,
+            graph: primary_graph,
+            is_template: false,
+        },
+    ));
+
+    // Validate cross-flow references, cycle freedom, and depth bounds across the entire bundle
+    // against existing DB flows BEFORE persisting anything.
+    for (id, req_item) in &ordered_inserts {
+        if !referenced_sub_flow_ids(&req_item.graph).is_empty() {
+            if let Err(msg) = validate_flow_references(Some(id), &req_item.graph, &combined_flows) {
+                return Err(ApiError::bad_request(format!(
+                    "Invalid sub-flow reference in '{}': {msg}",
+                    req_item.name
+                )));
+            }
+        }
+    }
+
+    // Check referenced external plugins and surface helpful warnings if any are not installed yet.
+    let installed_plugins: HashSet<String> = state
+        .db
+        .list_plugins()
+        .await?
+        .into_iter()
+        .map(|p| p.slug)
+        .collect();
+    let mut warned_slugs: HashSet<String> = HashSet::new();
+    let mut warnings: Vec<String> = Vec::new();
+    for (_, req_item) in &ordered_inserts {
+        for slug in referenced_plugin_slugs(&req_item.graph) {
+            if !installed_plugins.contains(&slug) && warned_slugs.insert(slug.clone()) {
+                if find_registry_plugin(&slug).is_some() {
+                    warnings.push(format!(
+                        "Plugin '{slug}' is not installed yet (available in the Curated Plugin Registry)."
+                    ));
+                } else {
+                    warnings.push(format!(
+                        "Plugin '{slug}' is not installed on this Helm server yet."
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut created = state.db.create_flows_transactional(ordered_inserts).await?;
+    let primary_flow = created.pop().ok_or_else(|| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Transactional flow import returned no primary flow".to_string(),
+        )
+    })?;
+
+    Ok(Json(ImportFlowBundleResponse {
+        primary_flow,
+        imported_sub_flows: created,
+        warnings,
+    }))
+}
+
+async fn list_profile_presets() -> ApiResult<Vec<CuratedProfilePreset>> {
+    Ok(Json(curated_profile_presets()))
+}
+
+async fn validate_profile_bundle(
+    Json(raw): Json<serde_json::Value>,
+) -> ApiResult<ValidateProfileResponse> {
+    let Some(obj) = raw.as_object() else {
+        return Err(ApiError::bad_request(
+            "Expected a JSON object containing a Helm profile bundle or TranscodeProfile",
+        ));
+    };
+
+    let (mut profile, name, description) = if obj.contains_key("kind")
+        || obj.contains_key("schemaVersion")
+        || obj.contains_key("profile")
+    {
+        let bundle: ProfileBundle = serde_json::from_value(raw)
+            .map_err(|e| ApiError::bad_request(format!("Invalid profile bundle JSON: {e}")))?;
+        if bundle.schema_version != BUNDLE_SCHEMA_VERSION {
+            return Err(ApiError::bad_request(format!(
+                "Unsupported profile bundle schemaVersion '{}' (expected {})",
+                bundle.schema_version, BUNDLE_SCHEMA_VERSION
+            )));
+        }
+        if bundle.kind.trim() != PROFILE_BUNDLE_KIND {
+            return Err(ApiError::bad_request(format!(
+                "Invalid profile bundle kind '{}' (expected '{}')",
+                bundle.kind, PROFILE_BUNDLE_KIND
+            )));
+        }
+        (bundle.profile, bundle.name, bundle.description)
+    } else {
+        let profile: TranscodeProfile = serde_json::from_value(raw)
+            .map_err(|e| ApiError::bad_request(format!("Invalid transcode profile JSON: {e}")))?;
+        (profile, None, None)
+    };
+
+    if let Err(msg) = profile.validate() {
+        return Err(ApiError::bad_request(msg));
+    }
+    profile.normalize();
+
+    let mut warnings = Vec::new();
+    if !profile.extra_args.is_empty() {
+        warnings.push(
+            "Profile includes custom extraArgs; review them before enabling on production libraries."
+                .to_string(),
+        );
+    }
+    if profile.engine == MediaEngine::Mkvtoolnix && profile.target_codec != "copy" {
+        warnings.push(
+            "MKVToolNix always copies video streams; targetCodec is ignored for remuxing."
+                .to_string(),
+        );
+    }
+
+    Ok(Json(ValidateProfileResponse {
+        profile,
+        name,
+        description,
+        warnings,
+    }))
 }
 
 // Automations
@@ -2773,6 +3124,305 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(del_a.status(), StatusCode::OK);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn plugin_registry_flow_bundle_and_profile_validation_end_to_end() {
+        let dir = TempDir::new().unwrap();
+        let db = Database::connect(&dir.path().join("helm.db")).await.unwrap();
+        let (events, _) = broadcast::channel(64);
+        let workers = WorkerManager::new(db.clone(), events.clone(), dir.path().to_path_buf(), "test".into())
+            .await
+            .unwrap();
+        let watchers = FolderWatchManager::new(db.clone(), events.clone(), Arc::new(|| {}));
+        let state = AppState {
+            db: db.clone(),
+            workers,
+            watchers,
+            events,
+            data_dir: dir.path().to_path_buf(),
+            web_dir: None,
+            started_at: Instant::now(),
+            version: "test".into(),
+            login_limiter: auth::LoginRateLimiter::default(),
+        };
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::new();
+
+        // 1. Curated plugin registry listing + 1-click install / conflict / overwrite
+        let reg: Vec<RegistryPluginStatus> = client
+            .get(format!("{base}/api/v1/plugins/registry"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(reg.len(), 8);
+        assert!(reg.iter().all(|r| !r.installed));
+
+        let inst_resp = client
+            .post(format!("{base}/api/v1/plugins/registry/size-codec-gate/install"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(inst_resp.status(), StatusCode::OK);
+        let inst: InstallRegistryPluginResponse = inst_resp.json().await.unwrap();
+        assert_eq!(inst.action, "installed");
+        assert_eq!(inst.plugin.slug, "size-codec-gate");
+
+        // Installing again without overwrite returns 409 Conflict
+        let dup = client
+            .post(format!("{base}/api/v1/plugins/registry/size-codec-gate/install"))
+            .json(&json!({ "overwrite": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dup.status(), StatusCode::CONFLICT);
+
+        // Overwrite updates cleanly
+        let upd: InstallRegistryPluginResponse = client
+            .post(format!("{base}/api/v1/plugins/registry/size-codec-gate/install"))
+            .json(&json!({ "overwrite": true }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(upd.action, "updated");
+
+        // Unknown registry slug returns 404
+        let missing = client
+            .post(format!("{base}/api/v1/plugins/registry/does-not-exist/install"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        // Registry status now reflects installed + matchesRegistryScript=true
+        let reg_after: Vec<RegistryPluginStatus> = client
+            .get(format!("{base}/api/v1/plugins/registry"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let scg = reg_after
+            .iter()
+            .find(|r| r.entry.slug == "size-codec-gate")
+            .unwrap();
+        assert!(scg.installed);
+        assert!(scg.matches_registry_script);
+
+        // 2. Flow bundle export & atomic import with nested sub-flow + missing-plugin warning
+        let child_flow: FlowRecord = client
+            .post(format!("{base}/api/v1/flows"))
+            .json(&json!({
+                "name": "Nested Leaf Stage",
+                "description": "Runs lossless-audio-audit plugin",
+                "graph": {
+                    "nodes": [
+                        {"id": "n1", "blockType": "input_file", "label": "In", "position": {"x": 0, "y": 0}, "config": {}},
+                        {"id": "n2", "blockType": "external_plugin", "label": "Audit", "position": {"x": 200, "y": 0}, "config": {"pluginSlug": "lossless-audio-audit", "configJson": "{}"}}
+                    ],
+                    "edges": [{"id": "e1", "source": "n1", "sourceHandle": "out", "target": "n2", "targetHandle": "in"}]
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let parent_flow: FlowRecord = client
+            .post(format!("{base}/api/v1/flows"))
+            .json(&json!({
+                "name": "Parent Pipeline",
+                "description": "Calls nested leaf",
+                "graph": {
+                    "nodes": [
+                        {"id": "n1", "blockType": "input_file", "label": "In", "position": {"x": 0, "y": 0}, "config": {}},
+                        {"id": "n2", "blockType": "sub_flow", "label": "Run Leaf", "position": {"x": 200, "y": 0}, "config": {"flowId": child_flow.id, "inputSource": "working"}}
+                    ],
+                    "edges": [{"id": "e1", "source": "n1", "sourceHandle": "out", "target": "n2", "targetHandle": "in"}]
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let exported: FlowBundle = client
+            .get(format!("{base}/api/v1/flows/{}/export", parent_flow.id))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(exported.schema_version, 1);
+        assert_eq!(exported.kind, FLOW_BUNDLE_KIND);
+        assert_eq!(exported.sub_flows.len(), 1);
+        assert_eq!(exported.sub_flows[0].export_key, child_flow.id);
+
+        // Import bundle back into the same server -> fresh UUIDs, remapped sub_flow reference, deduplicated names, missing-plugin warning
+        let imported: ImportFlowBundleResponse = client
+            .post(format!("{base}/api/v1/flows/import"))
+            .json(&json!({ "bundle": exported }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_ne!(imported.primary_flow.id, parent_flow.id);
+        assert_eq!(imported.primary_flow.name, "Parent Pipeline (Imported)");
+        assert_eq!(imported.imported_sub_flows.len(), 1);
+        let new_child_id = &imported.imported_sub_flows[0].id;
+        assert_ne!(new_child_id, &child_flow.id);
+        let remapped_refs = referenced_sub_flow_ids(&imported.primary_flow.graph);
+        assert_eq!(remapped_refs, vec![new_child_id.clone()]);
+        assert!(
+            imported
+                .warnings
+                .iter()
+                .any(|w| w.contains("lossless-audio-audit")),
+            "expected missing plugin warning, got: {:?}",
+            imported.warnings
+        );
+
+        // Invalid cyclic bundle is rejected atomically (0 flows added)
+        let flows_before = db.list_flows().await.unwrap().len();
+        let bad_bundle = json!({
+            "bundle": {
+                "schemaVersion": 1,
+                "kind": "helm.flow_bundle",
+                "exportedAt": "2026-12-10T00:00:00Z",
+                "primaryFlow": {
+                    "exportKey": "a",
+                    "name": "Cyclic A",
+                    "description": "",
+                    "graph": {
+                        "nodes": [
+                            {"id": "n1", "blockType": "input_file", "label": "In", "position": {"x": 0, "y": 0}, "config": {}},
+                            {"id": "n2", "blockType": "sub_flow", "label": "Call B", "position": {"x": 200, "y": 0}, "config": {"flowId": "b", "inputSource": "working"}}
+                        ],
+                        "edges": [{"id": "e1", "source": "n1", "sourceHandle": "out", "target": "n2", "targetHandle": "in"}]
+                    }
+                },
+                "subFlows": [{
+                    "exportKey": "b",
+                    "name": "Cyclic B",
+                    "description": "",
+                    "graph": {
+                        "nodes": [
+                            {"id": "n1", "blockType": "input_file", "label": "In", "position": {"x": 0, "y": 0}, "config": {}},
+                            {"id": "n2", "blockType": "sub_flow", "label": "Call A", "position": {"x": 200, "y": 0}, "config": {"flowId": "a", "inputSource": "working"}}
+                        ],
+                        "edges": [{"id": "e1", "source": "n1", "sourceHandle": "out", "target": "n2", "targetHandle": "in"}]
+                    }
+                }]
+            }
+        });
+        let bad_imp = client
+            .post(format!("{base}/api/v1/flows/import"))
+            .json(&bad_bundle)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_imp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(db.list_flows().await.unwrap().len(), flows_before);
+
+        // 3. Profile presets & validation endpoint
+        let presets: Vec<CuratedProfilePreset> = client
+            .get(format!("{base}/api/v1/profiles/presets"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(presets.len(), 4);
+
+        let val_ok: ValidateProfileResponse = client
+            .post(format!("{base}/api/v1/profiles/validate"))
+            .json(&json!({
+                "schemaVersion": 1,
+                "kind": "helm.profile",
+                "name": "Custom HEVC",
+                "exportedAt": "2026-12-10T00:00:00Z",
+                "profile": {
+                    "enabled": true,
+                    "engine": "ffmpeg",
+                    "targetCodec": "H265",
+                    "targetContainer": ".MKV",
+                    "hwAccel": "auto",
+                    "quality": 23,
+                    "preset": "medium",
+                    "audioMode": "COPY",
+                    "stripSubtitles": false,
+                    "skipIfAlreadyTargetCodec": true,
+                    "rejectIfLarger": true,
+                    "durationTolerancePct": 2.0,
+                    "extraArgs": [],
+                    "handbrakePreset": null,
+                    "mkvKeepLanguages": []
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(val_ok.profile.target_codec, "hevc");
+        assert_eq!(val_ok.profile.target_container, "mkv");
+        assert_eq!(val_ok.profile.audio_mode, "copy");
+
+        // Invalid MKVToolNix + mp4 bundle rejected with 400
+        let bad_prof = client
+            .post(format!("{base}/api/v1/profiles/validate"))
+            .json(&json!({
+                "schemaVersion": 1,
+                "kind": "helm.profile",
+                "exportedAt": "2026-12-10T00:00:00Z",
+                "profile": {
+                    "enabled": true,
+                    "engine": "mkvtoolnix",
+                    "targetCodec": "copy",
+                    "targetContainer": "mp4",
+                    "hwAccel": "cpu",
+                    "quality": 24,
+                    "preset": "medium",
+                    "audioMode": "copy",
+                    "stripSubtitles": false,
+                    "skipIfAlreadyTargetCodec": true,
+                    "rejectIfLarger": false,
+                    "durationTolerancePct": 2.0,
+                    "extraArgs": [],
+                    "handbrakePreset": null,
+                    "mkvKeepLanguages": []
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_prof.status(), StatusCode::BAD_REQUEST);
 
         server_task.abort();
     }

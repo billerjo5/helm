@@ -542,3 +542,71 @@ export interface BackupRecord {
   sizeBytes: number;
   createdAt: string;
 }
+
+export interface RegistryPluginStatus {
+  slug: string;
+  name: string;
+  version: string;
+  category: string;
+  tags: string[];
+  description: string;
+  author: string;
+  runtime: PluginRuntime;
+  timeoutSecs: number;
+  sampleConfig: Record<string, unknown>;
+  script: string;
+  installed: boolean;
+  installedPluginId: string | null;
+  installedEnabled: boolean | null;
+  matchesRegistryScript: boolean;
+}
+
+export interface InstallRegistryPluginResponse {
+  action: 'installed' | 'updated';
+  plugin: PluginRecord;
+}
+
+export interface ExportedFlow {
+  exportKey: string;
+  name: string;
+  description: string;
+  graph: FlowGraph;
+}
+
+export interface FlowBundle {
+  schemaVersion: number;
+  kind: 'helm.flow_bundle';
+  exportedAt: string;
+  primaryFlow: ExportedFlow;
+  subFlows: ExportedFlow[];
+}
+
+export interface ImportFlowBundleResponse {
+  primaryFlow: FlowRecord;
+  importedSubFlows: FlowRecord[];
+  warnings: string[];
+}
+
+export interface ProfileBundle {
+  schemaVersion: number;
+  kind: 'helm.profile';
+  name?: string | null;
+  description?: string | null;
+  exportedAt: string;
+  profile: TranscodeProfile;
+}
+
+export interface ValidateProfileResponse {
+  profile: TranscodeProfile;
+  name: string | null;
+  description: string | null;
+  warnings: string[];
+}
+
+export interface CuratedProfilePreset {
+  id: string;
+  name: string;
+  category: string;
+  description: string;
+  profile: TranscodeProfile;
+}

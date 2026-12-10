@@ -9,12 +9,16 @@ import type {
   CreateApiKeyResponse,
   CreateEnrollmentTokenResponse,
   CreateLibraryRequest,
+  CuratedProfilePreset,
   DashboardSummary,
   DirectoryListing,
   EnrollmentTokenRecord,
+  FlowBundle,
   FlowGraph,
   FlowRecord,
   FlowSimulationResult,
+  ImportFlowBundleResponse,
+  InstallRegistryPluginResponse,
   IntegrationKind,
   IntegrationRecord,
   IntegrationTestResult,
@@ -28,11 +32,13 @@ import type {
   PluginRecord,
   PluginRuntime,
   PluginTestResult,
+  RegistryPluginStatus,
   ScanResult,
   StorageMode,
   TestPathMappingsResponse,
   UserRecord,
   UserRole,
+  ValidateProfileResponse,
   WorkerLimits,
 } from '../types/helm';
 
@@ -243,6 +249,18 @@ export const helmApi = {
 
   // Plugins
   listPlugins: () => apiFetch<PluginRecord[]>('/api/v1/plugins'),
+  listPluginRegistry: () => apiFetch<RegistryPluginStatus[]>('/api/v1/plugins/registry'),
+  installRegistryPlugin: (
+    slug: string,
+    body: { overwrite?: boolean; enabled?: boolean } = {},
+  ) =>
+    apiFetch<InstallRegistryPluginResponse>(
+      `/api/v1/plugins/registry/${encodeURIComponent(slug)}/install`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    ),
   createPlugin: (body: {
     slug: string;
     name: string;
@@ -396,6 +414,24 @@ export const helmApi = {
     apiFetch<FlowSimulationResult>(`/api/v1/flows/${encodeURIComponent(id)}/simulate`, {
       method: 'POST',
       body: JSON.stringify({ fileId, graph }),
+    }),
+  exportFlowBundle: (id: string) =>
+    apiFetch<FlowBundle>(`/api/v1/flows/${encodeURIComponent(id)}/export`),
+  importFlowBundle: (bundle: FlowBundle, nameOverride?: string) =>
+    apiFetch<ImportFlowBundleResponse>('/api/v1/flows/import', {
+      method: 'POST',
+      body: JSON.stringify({
+        bundle,
+        nameOverride: nameOverride?.trim() ? nameOverride.trim() : null,
+      }),
+    }),
+
+  // Profiles
+  listProfilePresets: () => apiFetch<CuratedProfilePreset[]>('/api/v1/profiles/presets'),
+  validateProfileBundle: (payload: unknown) =>
+    apiFetch<ValidateProfileResponse>('/api/v1/profiles/validate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 
   // Automations

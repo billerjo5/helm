@@ -125,6 +125,14 @@ Fresh Helm installations seed 7 starter templates:
 
 ---
 
+## Portable Flow Bundles & Quick Profile Import / Export
+
+- **Flow Bundles (`.helm-flow.json`):** Export any Flow from **Flows** or the **Flow Studio** toolbar via `GET /api/v1/flows/{id}/export` (download or 1-click Copy JSON). Helm packages `primaryFlow` together with all transitively referenced `sub_flow` / `retry_sub_flow` dependencies using `schemaVersion: 1`, `kind: "helm.flow_bundle"`.
+- **Atomic Import & Remapping:** Import a `.helm-flow.json` bundle (or legacy bare flow JSON) by uploading a file or pasting JSON (`POST /api/v1/flows/import`). Helm validates every graph, checks cycle freedom and nesting depth, remaps bundled `exportKey` references to fresh UUIDs, deduplicates names automatically, surfaces warnings if any `external_plugin` slug is not yet installed, and persists the full bundle inside a single SQLite transaction.
+- **Quick Transcode Profiles (`.helm-profile.json`):** In **Libraries → Quick Transcode Profile**, apply curated presets (`GET /api/v1/profiles/presets`), export the current profile as `helm.profile` v1 JSON (download or Copy JSON), or import & server-validate (`POST /api/v1/profiles/validate`) a shared profile directly into your library draft.
+
+---
+
 ## Automations
 
 Under **Automations**, create automated rules triggered by:

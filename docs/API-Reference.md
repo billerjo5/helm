@@ -53,13 +53,17 @@ When local authentication is enabled, authenticate using either a session cookie
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/api/v1/blocks` | List all 31 built-in Flow block definitions, input schemas, and ports. |
+| `GET` | `/api/v1/blocks` | List all 37 built-in Flow block definitions, input schemas, and ports. |
 | `GET` | `/api/v1/flows` | List all Flows and starter templates. |
 | `POST` | `/api/v1/flows` | Create and validate a new Flow. |
+| `POST` | `/api/v1/flows/import` | Atomically import a portable `helm.flow_bundle` v1 JSON bundle (including nested sub-flows with UUID remapping and missing-plugin warnings). |
 | `GET` | `/api/v1/flows/{id}` | Get a single Flow. |
 | `PATCH` | `/api/v1/flows/{id}` | Update and validate a Flow graph or metadata. |
 | `DELETE` | `/api/v1/flows/{id}` | Delete a Flow. |
+| `GET` | `/api/v1/flows/{id}/export` | Export a Flow and all transitively referenced sub-flows as a portable `helm.flow_bundle` v1 JSON bundle. |
 | `POST` | `/api/v1/flows/{id}/simulate` | Dry-run a Flow against `{ fileId, graph? }` without touching disk. |
+| `GET` | `/api/v1/profiles/presets` | List curated Quick Transcode Profile presets for 1-click library configuration. |
+| `POST` | `/api/v1/profiles/validate` | Validate and normalize a `helm.profile` v1 bundle or raw `TranscodeProfile` JSON object. |
 | `GET` | `/api/v1/automations` | List all automation rules. |
 | `POST` | `/api/v1/automations` | Create an automation rule. |
 | `PATCH` | `/api/v1/automations/{id}` | Update an automation rule. |
@@ -88,6 +92,8 @@ When local authentication is enabled, authenticate using either a session cookie
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/api/v1/plugins` | List external plugins. |
+| `GET` | `/api/v1/plugins/registry` | List curated official plugins with installation status and script-match flags. |
+| `POST` | `/api/v1/plugins/registry/{slug}/install` | Install or update (`overwrite: true`) a curated plugin from the registry (admin only). |
 | `POST` | `/api/v1/plugins` | Create an external plugin. |
 | `PATCH` | `/api/v1/plugins/{id}` | Update plugin script, runtime, timeout, or enabled state. |
 | `DELETE` | `/api/v1/plugins/{id}` | Delete an external plugin. |

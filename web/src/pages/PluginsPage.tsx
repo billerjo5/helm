@@ -1,17 +1,31 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  Check,
   CheckCircle2,
   Code2,
+  Copy,
+  Download,
+  Eye,
   FlaskConical,
+  PackageCheck,
   Pencil,
   Plus,
   Puzzle,
+  RefreshCw,
+  Search,
+  Sparkles,
   Trash2,
+  Upload,
   XCircle,
 } from 'lucide-react';
 import { helmApi } from '../api/helm';
-import type { PluginRecord, PluginRuntime, PluginTestResult } from '../types/helm';
+import type {
+  PluginRecord,
+  PluginRuntime,
+  PluginTestResult,
+  RegistryPluginStatus,
+} from '../types/helm';
 import {
   Badge,
   Button,
@@ -121,10 +135,27 @@ export function PluginsPage() {
     queryFn: helmApi.listPlugins,
   });
 
+  const { data: registry = [] } = useQuery({
+    queryKey: ['plugin-registry'],
+    queryFn: helmApi.listPluginRegistry,
+  });
+
   const { data: filesPage } = useQuery({
     queryKey: ['files-plugin-picker'],
     queryFn: () => helmApi.listFiles({ limit: 50, offset: 0 }),
   });
+
+  const [activeTab, setActiveTab] = useState<'installed' | 'registry'>('installed');
+  const [registrySearch, setRegistrySearch] = useState('');
+  const [registryCategory, setRegistryCategory] = useState('all');
+  const [installingSlug, setInstallingSlug] = useState<string | null>(null);
+  const [inspectEntry, setInspectEntry] = useState<RegistryPluginStatus | null>(null);
+  const [copiedInspect, setCopiedInspect] = useState(false);
+
+  const [importOpen, setImportOpen] = useState(false);
+  const [importText, setImportText] = useState('');
+  const [importError, setImportError] = useState<string | null>(null);
+  const [importingPlugin, setImportingPlugin] = useState(false);
 
   const [editorOpen, setEditorOpen] = useState(false);
   const [editing, setEditing] = useState<PluginRecord | null>(null);
@@ -200,6 +231,7 @@ export function PluginsPage() {
       }
       setEditorOpen(false);
       qc.invalidateQueries({ queryKey: ['plugins'] });
+      qc.invalidateQueries({ queryKey: ['plugin-registry'] });
     } catch (e) {
       notify('error', 'Save failed', e instanceof Error ? e.message : undefined);
     } finally {
@@ -207,10 +239,159 @@ export function PluginsPage() {
     }
   };
 
+  const handleInstallFromRegistry = async (entry: RegistryPluginStatus, overwrite = false) => {
+    if (
+      overwrite &&
+      !window.confirm(
+        `Overwrite installed plugin "${entry.slug}" with the official registry v${entry.version} script? Any local script edits will be replaced.`,
+      )
+    ) {
+      return;
+    }
+    setInstallingSlug(entry.slug);
+    try {
+      const res = await helmApi.installRegistryPlugin(entry.slug, { overwrite });
+      notify(
+        'success',
+        res.action === 'updated' ? 'Plugin updated from registry' : 'Plugin installed from registry',
+        `${res.plugin.name} (${res.plugin.slug})`,
+      );
+      qc.invalidateQueries({ queryKey: ['plugins'] });
+      qc.invalidateQueries({ queryKey: ['plugin-registry'] });
+      if (inspectEntry?.slug === entry.slug) {
+        setInspectEntry(null);
+      }
+    } catch (e) {
+      notify('error', 'Registry install failed', e instanceof Error ? e.message : undefined);
+    } finally {
+      setInstallingSlug(null);
+    }
+  };
+
+  const handleExportPlugin = (p: PluginRecord) => {
+    const bundle = {
+      schemaVersion: 1,
+      kind: 'helm.plugin',
+      exportedAt: new Date().toISOString(),
+      plugin: {
+        slug: p.slug,
+        name: p.name,
+        description: p.description,
+        runtime: p.runtime,
+        scriptContent: p.scriptContent,
+        entrypoint: p.entrypoint,
+        timeoutSecs: p.timeoutSecs,
+      },
+    };
+    const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${p.slug}.helm-plugin.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    notify('success', 'Plugin exported', `${p.slug}.helm-plugin.json`);
+  };
+
+  const handleImportPluginSubmit = async () => {
+    setImportError(null);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(importText);
+    } catch (e) {
+      setImportError(`Invalid JSON: ${e instanceof Error ? e.message : 'parse error'}`);
+      return;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      setImportError('Expected a JSON object containing a Helm plugin bundle.');
+      return;
+    }
+    const obj = parsed as Record<string, unknown>;
+    let rawPlugin: Record<string, unknown>;
+    if (obj.kind === 'helm.plugin' || obj.plugin) {
+      if (obj.schemaVersion !== undefined && obj.schemaVersion !== 1) {
+        setImportError(`Unsupported plugin bundle schemaVersion '${String(obj.schemaVersion)}' (expected 1).`);
+        return;
+      }
+      if (!obj.plugin || typeof obj.plugin !== 'object' || Array.isArray(obj.plugin)) {
+        setImportError('Plugin bundle is missing the "plugin" object.');
+        return;
+      }
+      rawPlugin = obj.plugin as Record<string, unknown>;
+    } else {
+      rawPlugin = obj;
+    }
+
+    const pSlug = String(rawPlugin.slug ?? '').trim().toLowerCase();
+    const pName = String(rawPlugin.name ?? '').trim();
+    const pRuntime = String(rawPlugin.runtime ?? 'python3').trim().toLowerCase() as PluginRuntime;
+    const pScript = String(rawPlugin.scriptContent ?? rawPlugin.script ?? '');
+    const pDesc = String(rawPlugin.description ?? '').trim();
+    const pEntrypoint =
+      rawPlugin.entrypoint !== undefined && rawPlugin.entrypoint !== null
+        ? String(rawPlugin.entrypoint).trim() || null
+        : null;
+    const pTimeout = Number(rawPlugin.timeoutSecs ?? 60);
+
+    if (!pSlug || !pName) {
+      setImportError('Plugin JSON must include non-empty "slug" and "name" fields.');
+      return;
+    }
+    if (!['python3', 'bash', 'node', 'executable'].includes(pRuntime)) {
+      setImportError(`Unsupported runtime "${pRuntime}" (expected python3, bash, node, or executable).`);
+      return;
+    }
+
+    setImportingPlugin(true);
+    try {
+      const created = await helmApi.createPlugin({
+        slug: pSlug,
+        name: pName,
+        description: pDesc,
+        runtime: pRuntime,
+        scriptContent: pScript,
+        entrypoint: pRuntime === 'executable' ? pEntrypoint : null,
+        timeoutSecs: Number.isFinite(pTimeout) ? Math.max(1, Math.min(600, Math.trunc(pTimeout))) : 60,
+        enabled: true,
+      });
+      notify('success', 'Plugin imported', `${created.name} (${created.slug})`);
+      setImportOpen(false);
+      setImportText('');
+      setActiveTab('installed');
+      qc.invalidateQueries({ queryKey: ['plugins'] });
+      qc.invalidateQueries({ queryKey: ['plugin-registry'] });
+    } catch (e) {
+      setImportError(e instanceof Error ? e.message : 'Failed to import plugin');
+    } finally {
+      setImportingPlugin(false);
+    }
+  };
+
+  const registryCategories = useMemo(() => {
+    const cats = Array.from(new Set(registry.map((r) => r.category))).sort();
+    return ['all', ...cats];
+  }, [registry]);
+
+  const filteredRegistry = useMemo(() => {
+    const q = registrySearch.trim().toLowerCase();
+    return registry.filter((r) => {
+      if (registryCategory !== 'all' && r.category !== registryCategory) return false;
+      if (!q) return true;
+      return (
+        r.name.toLowerCase().includes(q) ||
+        r.slug.toLowerCase().includes(q) ||
+        r.description.toLowerCase().includes(q) ||
+        r.tags.some((t) => t.toLowerCase().includes(q)) ||
+        r.runtime.toLowerCase().includes(q)
+      );
+    });
+  }, [registry, registrySearch, registryCategory]);
+
   const handleToggle = async (p: PluginRecord) => {
     try {
       await helmApi.updatePlugin(p.id, { enabled: !p.enabled });
       qc.invalidateQueries({ queryKey: ['plugins'] });
+      qc.invalidateQueries({ queryKey: ['plugin-registry'] });
     } catch (e) {
       notify('error', 'Update failed', e instanceof Error ? e.message : undefined);
     }
@@ -222,6 +403,7 @@ export function PluginsPage() {
       await helmApi.deletePlugin(p.id);
       notify('info', 'Plugin deleted', p.slug);
       qc.invalidateQueries({ queryKey: ['plugins'] });
+      qc.invalidateQueries({ queryKey: ['plugin-registry'] });
     } catch (e) {
       notify('error', 'Delete failed', e instanceof Error ? e.message : undefined);
     }
@@ -269,36 +451,54 @@ export function PluginsPage() {
           icon={<Puzzle className="h-4 w-4 text-fuchsia-400" />}
           action={
             isAdmin ? (
-              <Button variant="primary" size="xs" onClick={() => openCreate(0)}>
-                <Plus className="h-3.5 w-3.5" /> New Plugin
-              </Button>
+              <div className="flex items-center gap-1.5">
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  onClick={() => {
+                    setImportError(null);
+                    setImportText('');
+                    setImportOpen(true);
+                  }}
+                >
+                  <Upload className="h-3.5 w-3.5" /> Import JSON
+                </Button>
+                <Button variant="primary" size="xs" onClick={() => openCreate(0)}>
+                  <Plus className="h-3.5 w-3.5" /> New Plugin
+                </Button>
+              </div>
             ) : (
               <Badge variant="neutral">Read-only (admin required)</Badge>
             )
           }
         />
         <div className="p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
-          {isAdmin ? (
-            <div className="text-slate-400">
-              Quick-start templates:
-              <span className="ml-2 inline-flex flex-wrap gap-1.5">
-                {PLUGIN_TEMPLATES.map((tpl, idx) => (
-                  <Button
-                    key={tpl.id}
-                    variant="secondary"
-                    size="xs"
-                    onClick={() => openCreate(idx)}
-                  >
-                    <Code2 className="h-3 w-3 text-fuchsia-300" /> {tpl.label}
-                  </Button>
-                ))}
-              </span>
-            </div>
-          ) : (
-            <div className="text-slate-400">
-              Admin permissions are required to install, edit, or test external plugins.
-            </div>
-          )}
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setActiveTab('installed')}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                activeTab === 'installed'
+                  ? 'border-fuchsia-500/50 bg-fuchsia-500/15 text-fuchsia-200'
+                  : 'border-slate-800 bg-[#090d14] text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Puzzle className="h-3.5 w-3.5" />
+              Installed Plugins ({plugins.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('registry')}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                activeTab === 'registry'
+                  ? 'border-cyan-500/50 bg-cyan-500/15 text-cyan-200'
+                  : 'border-slate-800 bg-[#090d14] text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              Curated Registry ({registry.length})
+            </button>
+          </div>
           <div className="font-mono text-[11px] text-slate-400">
             Protocol v1 · stdin JSON → stdout{' '}
             <span className="text-cyan-300">
@@ -308,24 +508,193 @@ export function PluginsPage() {
         </div>
       </Panel>
 
+      {/* Curated Plugin Registry */}
+      {activeTab === 'registry' && (
+        <Panel>
+          <PanelHeader
+            title={`Curated Plugin Registry (${filteredRegistry.length})`}
+            subtitle="Official offline-ready v1 plugins verified by Helm — inspect full source code and install in 1 click"
+            icon={<Sparkles className="h-4 w-4 text-cyan-400" />}
+          />
+          <div className="p-4 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="relative w-full sm:w-80">
+                <Search className="h-3.5 w-3.5 text-slate-500 absolute left-2.5 top-2.5" />
+                <Input
+                  className="!pl-8"
+                  placeholder="Search registry by name, slug, tag, or runtime…"
+                  value={registrySearch}
+                  onChange={(e) => setRegistrySearch(e.target.value)}
+                />
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {registryCategories.map((cat) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => setRegistryCategory(cat)}
+                    className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium capitalize transition-colors cursor-pointer ${
+                      registryCategory === cat
+                        ? 'border-cyan-500/40 bg-cyan-500/15 text-cyan-200'
+                        : 'border-slate-800 bg-[#090d14] text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {cat}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {filteredRegistry.length === 0 ? (
+              <EmptyState
+                icon={<Sparkles className="h-7 w-7 text-slate-500" />}
+                title="No matching curated plugins"
+                description="Try clearing your search query or switching to the All category."
+              />
+            ) : (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                {filteredRegistry.map((entry) => {
+                  const busy = installingSlug === entry.slug;
+                  return (
+                    <div
+                      key={entry.slug}
+                      className="rounded-xl border border-slate-800 bg-[#090d14] p-4 flex flex-col justify-between gap-3"
+                    >
+                      <div className="space-y-2">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-sm font-semibold text-slate-100">
+                                {entry.name}
+                              </span>
+                              <Badge variant="violet">{entry.runtime}</Badge>
+                              <Badge variant="cyan" className="capitalize">
+                                {entry.category}
+                              </Badge>
+                              <Badge variant="neutral" className="font-mono">
+                                v{entry.version}
+                              </Badge>
+                            </div>
+                            <div className="text-[11px] font-mono text-slate-500 mt-0.5">
+                              slug: {entry.slug} · {entry.author} · timeout {entry.timeoutSecs}s
+                            </div>
+                          </div>
+                          {entry.installed && (
+                            <Badge variant={entry.matchesRegistryScript ? 'emerald' : 'amber'}>
+                              <PackageCheck className="h-3 w-3" />
+                              {entry.matchesRegistryScript ? 'Installed' : 'Modified'}
+                            </Badge>
+                          )}
+                        </div>
+
+                        <p className="text-xs text-slate-400 leading-relaxed">
+                          {entry.description}
+                        </p>
+
+                        <div className="flex flex-wrap gap-1">
+                          {entry.tags.map((tag) => (
+                            <span
+                              key={tag}
+                              className="rounded bg-slate-900 border border-slate-800 px-1.5 py-0.5 text-[10px] font-mono text-slate-400"
+                            >
+                              #{tag}
+                            </span>
+                          ))}
+                        </div>
+
+                        <div className="rounded-lg border border-slate-800/80 bg-[#06090f] px-2.5 py-1.5 text-[10.5px] font-mono text-slate-400 overflow-x-auto">
+                          <span className="text-slate-500">config: </span>
+                          <span className="text-cyan-300/90">
+                            {JSON.stringify(entry.sampleConfig)}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-end gap-1.5 border-t border-slate-800/80 pt-2.5">
+                        <Button
+                          variant="secondary"
+                          size="xs"
+                          onClick={() => {
+                            setInspectEntry(entry);
+                            setCopiedInspect(false);
+                          }}
+                        >
+                          <Eye className="h-3.5 w-3.5" /> Inspect Script
+                        </Button>
+                        {isAdmin &&
+                          (!entry.installed ? (
+                            <Button
+                              variant="primary"
+                              size="xs"
+                              disabled={busy}
+                              onClick={() => handleInstallFromRegistry(entry, false)}
+                            >
+                              <Download className="h-3.5 w-3.5" />
+                              {busy ? 'Installing…' : 'Install'}
+                            </Button>
+                          ) : !entry.matchesRegistryScript ? (
+                            <Button
+                              variant="secondary"
+                              size="xs"
+                              disabled={busy}
+                              onClick={() => handleInstallFromRegistry(entry, true)}
+                            >
+                              <RefreshCw className="h-3.5 w-3.5" />
+                              {busy ? 'Updating…' : 'Reset to Registry'}
+                            </Button>
+                          ) : (
+                            <Badge variant="emerald">Up to date</Badge>
+                          ))}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </Panel>
+      )}
+
       {/* Installed Plugins */}
+      {activeTab === 'installed' && (
       <Panel>
         <PanelHeader
           title={`Installed Plugins (${plugins.length})`}
           subtitle="Scripts execute on the Helm server host with strict timeout, cancellation, and cache-directory containment"
+          action={
+            isAdmin ? (
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {PLUGIN_TEMPLATES.map((tpl, idx) => (
+                  <Button
+                    key={tpl.id}
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => openCreate(idx)}
+                  >
+                    <Code2 className="h-3 w-3 text-fuchsia-300" /> {tpl.label}
+                  </Button>
+                ))}
+              </div>
+            ) : undefined
+          }
         />
         <div className="p-4">
           {plugins.length === 0 ? (
             <EmptyState
               icon={<Puzzle className="h-7 w-7 text-slate-500" />}
               title="No external plugins installed"
-              description="Create a Python, Bash, Node.js, or custom executable plugin to add custom decision logic or media transforms to Flow Studio."
+              description="Install an official plugin in 1 click from the Curated Registry, import a .helm-plugin.json file, or write a custom Python/Bash/Node script."
               action={
-                isAdmin ? (
-                  <Button variant="primary" size="sm" onClick={() => openCreate(0)}>
-                    <Plus className="h-3.5 w-3.5" /> Install Starter Plugin
+                <div className="flex items-center gap-2">
+                  <Button variant="primary" size="sm" onClick={() => setActiveTab('registry')}>
+                    <Sparkles className="h-3.5 w-3.5" /> Browse Curated Registry ({registry.length})
                   </Button>
-                ) : undefined
+                  {isAdmin && (
+                    <Button variant="secondary" size="sm" onClick={() => openCreate(0)}>
+                      <Plus className="h-3.5 w-3.5" /> Write Custom Plugin
+                    </Button>
+                  )}
+                </div>
               }
             />
           ) : (
@@ -381,32 +750,43 @@ export function PluginsPage() {
                     )}
                   </div>
 
-                  {isAdmin && (
-                    <div className="flex items-center justify-end gap-1.5 border-t border-slate-800/80 pt-2.5">
-                      <Button
-                        variant="emerald"
-                        size="xs"
-                        onClick={() => {
-                          setTestingPlugin(p);
-                          setTestResult(null);
-                        }}
-                      >
-                        <FlaskConical className="h-3.5 w-3.5" /> Test
-                      </Button>
-                      <Button variant="secondary" size="xs" onClick={() => openEdit(p)}>
-                        <Pencil className="h-3.5 w-3.5" /> Edit
-                      </Button>
-                      <Button variant="danger" size="xs" onClick={() => handleDelete(p)}>
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </Button>
-                    </div>
-                  )}
+                  <div className="flex items-center justify-end gap-1.5 border-t border-slate-800/80 pt-2.5">
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      onClick={() => handleExportPlugin(p)}
+                      title="Export plugin bundle JSON"
+                    >
+                      <Download className="h-3.5 w-3.5" /> Export
+                    </Button>
+                    {isAdmin && (
+                      <>
+                        <Button
+                          variant="emerald"
+                          size="xs"
+                          onClick={() => {
+                            setTestingPlugin(p);
+                            setTestResult(null);
+                          }}
+                        >
+                          <FlaskConical className="h-3.5 w-3.5" /> Test
+                        </Button>
+                        <Button variant="secondary" size="xs" onClick={() => openEdit(p)}>
+                          <Pencil className="h-3.5 w-3.5" /> Edit
+                        </Button>
+                        <Button variant="danger" size="xs" onClick={() => handleDelete(p)}>
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </Button>
+                      </>
+                    )}
+                  </div>
                 </div>
               ))}
             </div>
           )}
         </div>
       </Panel>
+      )}
 
       {/* Create / Edit Modal */}
       <Modal
@@ -594,6 +974,150 @@ export function PluginsPage() {
               )}
             </div>
           )}
+        </div>
+      </Modal>
+
+      {/* Registry Script Inspector Modal */}
+      <Modal
+        open={Boolean(inspectEntry)}
+        onClose={() => setInspectEntry(null)}
+        title={inspectEntry ? `${inspectEntry.name} (${inspectEntry.slug})` : 'Plugin Script'}
+        maxWidth="max-w-3xl"
+      >
+        {inspectEntry && (
+          <div className="space-y-3.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <Badge variant="violet">{inspectEntry.runtime}</Badge>
+                <Badge variant="cyan" className="capitalize">
+                  {inspectEntry.category}
+                </Badge>
+                <Badge variant="neutral" className="font-mono">
+                  v{inspectEntry.version}
+                </Badge>
+                <span className="text-slate-400">timeout {inspectEntry.timeoutSecs}s</span>
+              </div>
+              <Button
+                variant="secondary"
+                size="xs"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(inspectEntry.script);
+                    setCopiedInspect(true);
+                    setTimeout(() => setCopiedInspect(false), 1800);
+                  } catch {
+                    notify('error', 'Clipboard unavailable');
+                  }
+                }}
+              >
+                {copiedInspect ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                {copiedInspect ? 'Copied' : 'Copy Script'}
+              </Button>
+            </div>
+
+            <p className="text-slate-300">{inspectEntry.description}</p>
+
+            <div>
+              <div className="text-[11px] text-slate-400 mb-1">Sample Config JSON (for Flow Studio)</div>
+              <pre className="rounded-lg border border-slate-800 bg-[#06090f] p-2.5 font-mono text-[11px] text-cyan-300 overflow-x-auto">
+                {JSON.stringify(inspectEntry.sampleConfig, null, 2)}
+              </pre>
+            </div>
+
+            <div>
+              <div className="text-[11px] text-slate-400 mb-1">Plugin Source Code</div>
+              <pre className="rounded-lg border border-slate-800 bg-[#06090f] p-3 font-mono text-[11px] text-slate-200 overflow-x-auto max-h-80 leading-relaxed">
+                {inspectEntry.script}
+              </pre>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+              <Button variant="ghost" onClick={() => setInspectEntry(null)}>
+                Close
+              </Button>
+              {isAdmin &&
+                (!inspectEntry.installed ? (
+                  <Button
+                    variant="primary"
+                    disabled={installingSlug === inspectEntry.slug}
+                    onClick={() => handleInstallFromRegistry(inspectEntry, false)}
+                  >
+                    <Download className="h-3.5 w-3.5" /> Install Plugin
+                  </Button>
+                ) : !inspectEntry.matchesRegistryScript ? (
+                  <Button
+                    variant="secondary"
+                    disabled={installingSlug === inspectEntry.slug}
+                    onClick={() => handleInstallFromRegistry(inspectEntry, true)}
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" /> Reset to Registry Script
+                  </Button>
+                ) : null)}
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* Import Plugin JSON Modal */}
+      <Modal
+        open={importOpen}
+        onClose={() => setImportOpen(false)}
+        title="Import Plugin Bundle (.helm-plugin.json)"
+        maxWidth="max-w-2xl"
+      >
+        <div className="space-y-3.5 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-slate-400">
+              Upload a <span className="font-mono text-slate-200">.helm-plugin.json</span> file or paste JSON below.
+            </span>
+            <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/90 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700 cursor-pointer">
+              <Upload className="h-3.5 w-3.5" /> Choose File
+              <input
+                type="file"
+                accept=".json"
+                className="hidden"
+                onChange={async (e) => {
+                  const f = e.target.files?.[0];
+                  if (f) {
+                    setImportText(await f.text());
+                    setImportError(null);
+                  }
+                  e.target.value = '';
+                }}
+              />
+            </label>
+          </div>
+
+          <Textarea
+            rows={12}
+            value={importText}
+            onChange={(e) => {
+              setImportText(e.target.value);
+              setImportError(null);
+            }}
+            placeholder='{"schemaVersion":1,"kind":"helm.plugin","plugin":{"slug":"my-plugin","name":"My Plugin","runtime":"python3","scriptContent":"..."}}'
+            className="font-mono text-[11px] leading-relaxed"
+          />
+
+          {importError && (
+            <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-2.5 text-rose-200">
+              {importError}
+            </div>
+          )}
+
+          <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+            <Button variant="ghost" onClick={() => setImportOpen(false)}>
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              disabled={!importText.trim() || importingPlugin}
+              onClick={handleImportPluginSubmit}
+            >
+              <Upload className="h-3.5 w-3.5" />
+              {importingPlugin ? 'Importing…' : 'Import & Install Plugin'}
+            </Button>
+          </div>
         </div>
       </Modal>
     </div>

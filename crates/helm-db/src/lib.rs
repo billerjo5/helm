@@ -1388,6 +1388,48 @@ impl Database {
         Ok(flow)
     }
 
+    /// Atomically insert multiple flows (with pre-assigned IDs, e.g. for portable bundle imports
+    /// containing nested sub-flows) inside a single SQLite transaction.
+    pub async fn create_flows_transactional(
+        &self,
+        entries: Vec<(String, CreateFlowRequest)>,
+    ) -> Result<Vec<FlowRecord>> {
+        let mut tx = self.pool.begin().await?;
+        let now = Utc::now().to_rfc3339();
+        let mut created = Vec::with_capacity(entries.len());
+        for (id, req) in entries {
+            let flow = FlowRecord {
+                id,
+                name: req.name,
+                description: req.description,
+                version: 1,
+                graph: req.graph,
+                is_template: req.is_template,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            };
+            sqlx::query(
+                r#"
+                INSERT INTO flows (id, name, description, version, graph_json, is_template, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                "#,
+            )
+            .bind(&flow.id)
+            .bind(&flow.name)
+            .bind(&flow.description)
+            .bind(flow.version)
+            .bind(serde_json::to_string(&flow.graph)?)
+            .bind(if flow.is_template { 1i64 } else { 0i64 })
+            .bind(&flow.created_at)
+            .bind(&flow.updated_at)
+            .execute(&mut *tx)
+            .await?;
+            created.push(flow);
+        }
+        tx.commit().await?;
+        Ok(created)
+    }
+
     pub async fn update_flow(&self, id: &str, req: UpdateFlowRequest) -> Result<Option<FlowRecord>> {
         let Some(mut flow) = self.get_flow(id).await? else {
             return Ok(None);
