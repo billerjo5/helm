@@ -224,7 +224,7 @@ print(json.dumps({
             version: "1.0.0".into(),
             category: "quality".into(),
             tags: vec!["quality".into(), "bitrate".into(), "bpp".into(), "efficiency".into()],
-            description: "Calculates video bitrate relative to resolution (assuming 24 fps default) and skips already-efficient files below minBpp to avoid quality loss.".into(),
+            description: "Calculates video-stream bits-per-pixel efficiency (preferring FFprobe video stream bitrate, then container bitrate minus audio tracks, with container-total fallback) and skips files below minBpp.".into(),
             author: "Helm Official".into(),
             runtime: PluginRuntime::Python3,
             timeout_secs: 15,
@@ -242,25 +242,40 @@ fps = max(1.0, float(cfg.get("assumedFps", 23.976)))
 
 w = int(f.get("videoWidth") or 0)
 h = int(f.get("videoHeight") or 0)
-bps = int(f.get("bitrateBps") or 0)
-if bps <= 0 and f.get("durationSecs") and f.get("sizeBytes"):
-    dur = float(f["durationSecs"])
-    if dur > 0:
-        bps = int((float(f["sizeBytes"]) * 8.0) / dur)
+
+bps = int(f.get("videoBitrateBps") or 0)
+source = "video_stream"
+if bps <= 0:
+    container_bps = int(f.get("bitrateBps") or 0)
+    if container_bps <= 0 and f.get("durationSecs") and f.get("sizeBytes"):
+        dur = float(f["durationSecs"])
+        if dur > 0:
+            container_bps = int((float(f["sizeBytes"]) * 8.0) / dur)
+    audio_bps = sum(
+        int((t or {}).get("bitrateBps") or 0)
+        for t in (f.get("audioTracks") or [])
+        if isinstance(t, dict)
+    )
+    if container_bps > 0 and audio_bps > 0 and container_bps > audio_bps:
+        bps = container_bps - audio_bps
+        source = "container_minus_audio"
+    else:
+        bps = container_bps
+        source = "container_total"
 
 if w <= 0 or h <= 0 or bps <= 0:
     print(json.dumps({
         "branch": "alt",
         "message": "Insufficient probe metadata to compute BPP",
-        "variables": {"bpp": None},
+        "variables": {"bpp": None, "bitrateSource": source},
     }))
 else:
     bpp = bps / (w * h * fps)
     high = bpp >= min_bpp
     print(json.dumps({
         "branch": "pass" if high else "alt",
-        "message": f"BPP {bpp:.4f} ({'>=' if high else '<'} {min_bpp:.4f} at {w}x{h})",
-        "variables": {"bpp": round(bpp, 5)},
+        "message": f"BPP {bpp:.4f} ({'>=' if high else '<'} {min_bpp:.4f} at {w}x{h}, {source})",
+        "variables": {"bpp": round(bpp, 5), "videoBitrateBps": bps, "bitrateSource": source},
     }))
 "#.into(),
         },
@@ -487,7 +502,7 @@ pub fn curated_profile_presets() -> Vec<CuratedProfilePreset> {
             id: "direct-play-mp4".into(),
             name: "Direct-Play Universal H.264 MP4".into(),
             category: "compatibility".into(),
-            description: "Broadest client compatibility across browsers, mobile devices, and older smart TVs with H.264 + AAC Stereo in MP4.".into(),
+            description: "Broadest client compatibility across browsers, mobile devices, and older smart TVs with H.264 + AAC Stereo in MP4 (strips subtitles to prevent bitmap subtitle MP4 failures and always normalizes audio).".into(),
             profile: TranscodeProfile {
                 enabled: true,
                 engine: MediaEngine::Ffmpeg,
@@ -497,8 +512,8 @@ pub fn curated_profile_presets() -> Vec<CuratedProfilePreset> {
                 quality: 22,
                 preset: "medium".into(),
                 audio_mode: "aac_stereo".into(),
-                strip_subtitles: false,
-                skip_if_already_target_codec: true,
+                strip_subtitles: true,
+                skip_if_already_target_codec: false,
                 reject_if_larger: true,
                 duration_tolerance_pct: 2.0,
                 extra_args: vec![],
@@ -589,6 +604,7 @@ mod tests {
             video_width: Some(3840),
             video_height: Some(2160),
             video_bit_depth: Some(10),
+            video_bitrate_bps: Some(36_000_000),
             hdr_format: Some("Dolby Vision".into()),
             audio_codecs: vec!["truehd".into(), "aac".into()],
             subtitle_codecs: vec!["hdmv_pgs_subtitle".into(), "subrip".into()],
@@ -597,6 +613,7 @@ mod tests {
                     codec_name: "truehd".into(),
                     profile: None,
                     channels: Some(8),
+                    bitrate_bps: Some(3_800_000),
                     language: Some("eng".into()),
                     title: None,
                 },
@@ -604,6 +621,7 @@ mod tests {
                     codec_name: "aac".into(),
                     profile: Some("LC".into()),
                     channels: Some(2),
+                    bitrate_bps: Some(192_000),
                     language: Some("eng".into()),
                     title: None,
                 },
@@ -613,6 +631,7 @@ mod tests {
                     codec_name: "hdmv_pgs_subtitle".into(),
                     profile: None,
                     channels: None,
+                    bitrate_bps: None,
                     language: Some("eng".into()),
                     title: None,
                 },
@@ -620,6 +639,7 @@ mod tests {
                     codec_name: "subrip".into(),
                     profile: None,
                     channels: None,
+                    bitrate_bps: None,
                     language: Some("eng".into()),
                     title: None,
                 },
@@ -698,6 +718,7 @@ mod tests {
                 codec_name: "subrip".into(),
                 profile: None,
                 channels: None,
+                bitrate_bps: None,
                 language: Some("eng".into()),
                 title: None,
             })
@@ -750,6 +771,7 @@ mod tests {
             codec_name: "dts".into(),
             profile: Some("DTS".into()),
             channels: Some(6),
+            bitrate_bps: Some(1_509_000),
             language: Some("eng".into()),
             title: None,
         }];
@@ -783,6 +805,7 @@ mod tests {
             codec_name: "dts".into(),
             profile: Some("DTS-HD MA".into()),
             channels: Some(8),
+            bitrate_bps: Some(4_200_000),
             language: Some("eng".into()),
             title: None,
         }];
@@ -850,5 +873,52 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(tag_res.branch, "alt");
+
+        // Regression 4: bitrate-per-pixel-gate uses videoBitrateBps (not container bitrate inflated by lossless audio)
+        let bpp_entry = find_registry_plugin("bitrate-per-pixel-gate").unwrap();
+        let bpp_rec = PluginRecord {
+            id: "reg-bpp-test".into(),
+            slug: bpp_entry.slug.clone(),
+            name: bpp_entry.name.clone(),
+            description: bpp_entry.description.clone(),
+            runtime: bpp_entry.runtime,
+            script_content: bpp_entry.script.clone(),
+            entrypoint: None,
+            timeout_secs: bpp_entry.timeout_secs,
+            enabled: true,
+            last_run_at: None,
+            last_status: None,
+            last_message: None,
+            created_at: Utc::now().to_rfc3339(),
+            updated_at: Utc::now().to_rfc3339(),
+        };
+        let mut audio_heavy_1080p = sample_file.clone();
+        audio_heavy_1080p.video_width = Some(1920);
+        audio_heavy_1080p.video_height = Some(1080);
+        audio_heavy_1080p.bitrate_bps = Some(6_000_000); // 2 Mbps video + 4 Mbps lossless audio
+        audio_heavy_1080p.video_bitrate_bps = Some(2_000_000);
+        let bpp_res = run_external_plugin(
+            &bpp_rec,
+            &plugins_root,
+            &PluginExecutionInput {
+                protocol_version: 1,
+                plugin_id: bpp_rec.id.clone(),
+                plugin_slug: bpp_rec.slug.clone(),
+                config: json!({ "minBpp": 0.08, "assumedFps": 23.976 }),
+                file: audio_heavy_1080p,
+                working_path: sample_file.abs_path.clone(),
+                cache_dir: cache_dir.to_string_lossy().to_string(),
+                variables: serde_json::Map::new(),
+            },
+            None,
+            &cancel_rx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(bpp_res.branch, "alt");
+        assert_eq!(
+            bpp_res.variables.get("bitrateSource").and_then(|v| v.as_str()),
+            Some("video_stream")
+        );
     }
 }

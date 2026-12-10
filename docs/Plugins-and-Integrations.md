@@ -45,9 +45,10 @@ Helm writes one JSON object to the plugin's `stdin` and expects one JSON object 
     "videoCodec": "h264",
     "videoWidth": 1920,
     "videoHeight": 1080,
+    "videoBitrateBps": 3500000,
     "audioCodecs": ["aac"],
     "subtitleCodecs": ["subrip"],
-    "audioTracks": [{ "codecName": "aac", "profile": "LC", "channels": 2, "language": "eng" }],
+    "audioTracks": [{ "codecName": "aac", "profile": "LC", "channels": 2, "bitrateBps": 192000, "language": "eng" }],
     "subtitleTracks": [{ "codecName": "subrip", "language": "eng" }],
     "durationSecs": 5400.0
   },

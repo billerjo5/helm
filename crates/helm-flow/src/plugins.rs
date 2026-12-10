@@ -23,6 +23,8 @@ pub struct PluginStreamInfo {
     #[serde(default)]
     pub channels: Option<i64>,
     #[serde(default)]
+    pub bitrate_bps: Option<i64>,
+    #[serde(default)]
     pub language: Option<String>,
     #[serde(default)]
     pub title: Option<String>,
@@ -42,6 +44,8 @@ pub struct PluginFileContext {
     pub video_width: Option<i64>,
     pub video_height: Option<i64>,
     pub video_bit_depth: Option<i64>,
+    #[serde(default)]
+    pub video_bitrate_bps: Option<i64>,
     pub hdr_format: Option<String>,
     pub audio_codecs: Vec<String>,
     pub subtitle_codecs: Vec<String>,
@@ -51,6 +55,50 @@ pub struct PluginFileContext {
     pub subtitle_tracks: Vec<PluginStreamInfo>,
     pub duration_secs: Option<f64>,
     pub bitrate_bps: Option<i64>,
+}
+
+fn parse_stream_bitrate(s: &serde_json::Value) -> Option<i64> {
+    let parse_val = |v: &serde_json::Value| -> Option<i64> {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|raw| raw.trim().parse::<i64>().ok()))
+            .filter(|&n| n > 0)
+    };
+    if let Some(br) = s.get("bit_rate").and_then(parse_val) {
+        return Some(br);
+    }
+    if let Some(tags) = s.get("tags").and_then(|v| v.as_object()) {
+        for (k, v) in tags {
+            if k.eq_ignore_ascii_case("bps") || k.to_ascii_lowercase().starts_with("bps-") {
+                if let Some(br) = parse_val(v) {
+                    return Some(br);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_video_bitrate(probe_json: Option<&serde_json::Value>) -> Option<i64> {
+    let streams = probe_json
+        .and_then(|v| v.get("streams"))
+        .and_then(|v| v.as_array())?;
+    for s in streams {
+        if s.get("codec_type").and_then(|v| v.as_str()) != Some("video") {
+            continue;
+        }
+        let attached = s
+            .get("disposition")
+            .and_then(|d| d.get("attached_pic"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        if attached == 1 {
+            continue;
+        }
+        if let Some(br) = parse_stream_bitrate(s) {
+            return Some(br);
+        }
+    }
+    None
 }
 
 fn extract_plugin_streams(
@@ -84,6 +132,7 @@ fn extract_plugin_streams(
             .filter(|v| !v.is_empty())
             .map(str::to_string);
         let channels = s.get("channels").and_then(|v| v.as_i64());
+        let bitrate_bps = parse_stream_bitrate(s);
         let tags = s.get("tags").and_then(|v| v.as_object());
         let language = tags
             .and_then(|t| t.get("language").or_else(|| t.get("LANGUAGE")))
@@ -101,6 +150,7 @@ fn extract_plugin_streams(
             codec_name,
             profile,
             channels,
+            bitrate_bps,
             language,
             title,
         });
@@ -110,6 +160,7 @@ fn extract_plugin_streams(
 
 impl From<&MediaFile> for PluginFileContext {
     fn from(f: &MediaFile) -> Self {
+        let video_bitrate_bps = extract_video_bitrate(f.probe_json.as_ref());
         let audio_tracks = extract_plugin_streams(f.probe_json.as_ref(), "audio");
         let subtitle_tracks = extract_plugin_streams(f.probe_json.as_ref(), "subtitle");
         Self {
@@ -124,6 +175,7 @@ impl From<&MediaFile> for PluginFileContext {
             video_width: f.video_width,
             video_height: f.video_height,
             video_bit_depth: f.video_bit_depth,
+            video_bitrate_bps,
             hdr_format: f.hdr_format.clone(),
             audio_codecs: f.audio_codecs.clone(),
             subtitle_codecs: f.subtitle_codecs.clone(),

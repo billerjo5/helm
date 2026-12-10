@@ -136,6 +136,7 @@ export function LibrariesPage() {
 
   const [draft, setDraft] = useState<LibraryDraft | null>(null);
   const draftSessionRef = useRef(0);
+  const profileImportReqRef = useRef(0);
   const [saving, setSaving] = useState(false);
   const [profileExportOpen, setProfileExportOpen] = useState(false);
   const [copiedProfile, setCopiedProfile] = useState(false);
@@ -144,8 +145,15 @@ export function LibrariesPage() {
   const [profileImportError, setProfileImportError] = useState<string | null>(null);
   const [validatingProfile, setValidatingProfile] = useState(false);
 
+  const closeProfileImportModal = () => {
+    profileImportReqRef.current += 1;
+    setProfileImportOpen(false);
+    setValidatingProfile(false);
+  };
+
   const selectDraft = (next: LibraryDraft | null) => {
     draftSessionRef.current += 1;
+    profileImportReqRef.current += 1;
     setProfileExportOpen(false);
     setProfileImportOpen(false);
     setValidatingProfile(false);
@@ -921,7 +929,7 @@ export function LibrariesPage() {
       {/* Import Quick Transcode Profile Modal */}
       <Modal
         open={profileImportOpen && Boolean(draft)}
-        onClose={() => setProfileImportOpen(false)}
+        onClose={closeProfileImportModal}
         title="Import Quick Transcode Profile (.helm-profile.json)"
         maxWidth="max-w-xl"
       >
@@ -966,7 +974,7 @@ export function LibrariesPage() {
           )}
 
           <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
-            <Button variant="ghost" onClick={() => setProfileImportOpen(false)}>
+            <Button variant="ghost" onClick={closeProfileImportModal}>
               Cancel
             </Button>
             <Button
@@ -984,10 +992,14 @@ export function LibrariesPage() {
                   return;
                 }
                 const capturedSession = draftSessionRef.current;
+                const capturedReq = ++profileImportReqRef.current;
                 setValidatingProfile(true);
                 try {
                   const res = await helmApi.validateProfileBundle(parsed);
-                  if (draftSessionRef.current !== capturedSession) {
+                  if (
+                    draftSessionRef.current !== capturedSession ||
+                    profileImportReqRef.current !== capturedReq
+                  ) {
                     return;
                   }
                   setProfile({ ...res.profile });
@@ -1001,14 +1013,20 @@ export function LibrariesPage() {
                     notify('warn', 'Profile import warnings', res.warnings.join(' '));
                   }
                 } catch (e) {
-                  if (draftSessionRef.current !== capturedSession) {
+                  if (
+                    draftSessionRef.current !== capturedSession ||
+                    profileImportReqRef.current !== capturedReq
+                  ) {
                     return;
                   }
                   setProfileImportError(
                     e instanceof Error ? e.message : 'Profile validation failed',
                   );
                 } finally {
-                  if (draftSessionRef.current === capturedSession) {
+                  if (
+                    draftSessionRef.current === capturedSession &&
+                    profileImportReqRef.current === capturedReq
+                  ) {
                     setValidatingProfile(false);
                   }
                 }
