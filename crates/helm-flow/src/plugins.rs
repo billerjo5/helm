@@ -94,9 +94,7 @@ fn extract_video_bitrate(probe_json: Option<&serde_json::Value>) -> Option<i64> 
         if attached == 1 {
             continue;
         }
-        if let Some(br) = parse_stream_bitrate(s) {
-            return Some(br);
-        }
+        return parse_stream_bitrate(s);
     }
     None
 }
