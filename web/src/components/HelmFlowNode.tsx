@@ -6,6 +6,7 @@ export interface HelmCanvasNodeData extends Record<string, unknown> {
   label: string;
   config: Record<string, unknown>;
   schema?: BlockDefinition;
+  flowNames?: Record<string, string>;
   simOrder?: number;
   simBranch?: string | null;
 }
@@ -36,11 +37,18 @@ const PORT_TEXT: Record<string, string> = {
   slate: 'text-slate-400',
 };
 
-function summarizeConfig(config: Record<string, unknown>): string {
+function summarizeConfig(
+  config: Record<string, unknown>,
+  flowNames?: Record<string, string>,
+): string {
   const parts: string[] = [];
   for (const [k, v] of Object.entries(config)) {
     if (v === '' || v === null || v === undefined || v === 0 || v === false) continue;
-    parts.push(`${k}: ${String(v)}`);
+    if (k === 'flowId' && typeof v === 'string' && flowNames?.[v]) {
+      parts.push(`flow: ${flowNames[v]}`);
+    } else {
+      parts.push(`${k}: ${String(v)}`);
+    }
     if (parts.length >= 2) break;
   }
   return parts.join(' · ');
@@ -53,7 +61,7 @@ export function HelmFlowNode({ data, selected }: NodeProps) {
   const accent = CAT_ACCENT[cat] ?? CAT_ACCENT.control;
   const outputs = schema?.outputs ?? [];
   const hasInput = schema?.hasInput ?? nd.blockType !== 'input_file';
-  const summary = summarizeConfig(nd.config ?? {});
+  const summary = summarizeConfig(nd.config ?? {}, nd.flowNames);
   const isSimVisited = typeof nd.simOrder === 'number';
 
   return (

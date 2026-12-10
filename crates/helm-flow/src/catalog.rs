@@ -1,12 +1,14 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use helm_core::{
     BlockDefinition, BlockInputField, BlockPort, BlockSelectOption, FlowGraph, FlowNode,
-    HwAccelPreference, MediaEngine, NodeCapabilities, TranscodeProfile,
+    FlowRecord, HwAccelPreference, MediaEngine, NodeCapabilities, TranscodeProfile,
 };
 use helm_media::profile_uses_gpu;
 use regex::RegexBuilder;
 use serde_json::json;
+
+pub const MAX_SUBFLOW_DEPTH: usize = 8;
 
 fn opt(value: &str, label: &str) -> BlockSelectOption {
     BlockSelectOption {
@@ -77,6 +79,18 @@ fn select_field(
     }
 }
 
+fn flow_select_field(key: &str, label: &str, help: Option<&str>) -> BlockInputField {
+    BlockInputField {
+        key: key.to_string(),
+        label: label.to_string(),
+        input_type: "flow_select".to_string(),
+        default_value: json!(""),
+        placeholder: Some("Select a saved Flow...".to_string()),
+        help: help.map(str::to_string),
+        options: vec![],
+    }
+}
+
 pub fn builtin_blocks() -> Vec<BlockDefinition> {
     vec![
         // ── Entry & Control ─────────────────────────────────────────────────
@@ -135,6 +149,96 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
                 options: vec![],
             }],
             outputs: vec![port("out", "Next", "slate")],
+        },
+        BlockDefinition {
+            block_type: "sub_flow".into(),
+            name: "Call Sub-Flow".into(),
+            category: "control".into(),
+            description: "Invoke another saved Flow as a reusable stage. Chains the current working file (or resets to the original source) and branches on Completed, Skipped, or Error.".into(),
+            has_input: true,
+            inputs: vec![
+                flow_select_field(
+                    "flowId",
+                    "Target Sub-Flow",
+                    Some("Select another saved Flow to invoke. Self-calls and recursive cycles are blocked."),
+                ),
+                select_field(
+                    "inputSource",
+                    "Input File Passed to Sub-Flow",
+                    "working",
+                    vec![
+                        opt("working", "Current Working File (Chain Stages)"),
+                        opt("original", "Original Library Source (Fresh Start)"),
+                    ],
+                    Some("Chain stages by passing the current working file, or start fresh from the original source."),
+                ),
+                switch_field(
+                    "propagateCommit",
+                    "Propagate Replace / Stage action to parent",
+                    false,
+                    Some("When off (default), sub-flow commits return to the parent so you can chain further stages."),
+                ),
+            ],
+            outputs: vec![
+                port("done", "Completed", "emerald"),
+                port("skipped", "Skipped", "amber"),
+                port("error", "Error", "rose"),
+            ],
+        },
+        BlockDefinition {
+            block_type: "retry_sub_flow".into(),
+            name: "Bounded Retry / Step-Down Loop".into(),
+            category: "control".into(),
+            description: "Run a Sub-Flow up to N times from the pre-loop file snapshot (zero generational loss), optionally stepping CRF/CQ quality on each retry until it passes.".into(),
+            has_input: true,
+            inputs: vec![
+                flow_select_field(
+                    "flowId",
+                    "Target Sub-Flow",
+                    Some("Sub-Flow to attempt repeatedly. Succeeds when the sub-flow completes without Fail Flow or unhandled error."),
+                ),
+                number_field(
+                    "maxAttempts",
+                    "Max Attempts (1–10)",
+                    3.0,
+                    Some("Hard upper bound on loop iterations."),
+                ),
+                number_field(
+                    "qualityStep",
+                    "Quality Step per Retry (CRF/CQ delta)",
+                    -2.0,
+                    Some("Added to FFmpeg/HandBrake quality on each retry (e.g. -2 lowers CRF/CQ for higher quality; 0 = plain retry)."),
+                ),
+                number_field(
+                    "minQuality",
+                    "Min Quality Floor (0–51)",
+                    14.0,
+                    Some("Lower bound clamp for adjusted CRF/CQ."),
+                ),
+                number_field(
+                    "maxQuality",
+                    "Max Quality Ceiling (0–51)",
+                    36.0,
+                    Some("Upper bound clamp for adjusted CRF/CQ."),
+                ),
+                switch_field(
+                    "retryOnSkip",
+                    "Retry when Sub-Flow hits Stop / Skip",
+                    false,
+                    Some("When off, Stop / Skip exits the loop immediately via the Skipped port."),
+                ),
+                switch_field(
+                    "propagateCommit",
+                    "Propagate Replace / Stage action to parent",
+                    false,
+                    Some("When on, a winning attempt's Replace/Stage action is carried into the parent flow."),
+                ),
+            ],
+            outputs: vec![
+                port("pass", "Passed", "emerald"),
+                port("skipped", "Skipped", "amber"),
+                port("exhausted", "Exhausted / Failed", "rose"),
+            ],
         },
         // ── Conditions ──────────────────────────────────────────────────────
         BlockDefinition {
@@ -697,6 +801,132 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
                 port("error", "Error", "rose"),
             ],
         },
+        BlockDefinition {
+            block_type: "ffmpeg_quality_stepdown".into(),
+            name: "FFmpeg Adaptive Quality Step-Down".into(),
+            category: "ffmpeg".into(),
+            description: "Execute the active FFmpeg builder in a bounded retry loop (always encoding from the pre-loop input with zero generational loss), measuring perceptual quality and stepping CRF/CQ until the target metric passes.".into(),
+            has_input: true,
+            inputs: vec![
+                number_field(
+                    "startQuality",
+                    "Start Quality (0 = use FFmpeg Set Video)",
+                    0.0,
+                    Some("Leave 0 to start from the upstream FFmpeg Set Video quality, or set 1–51 explicitly."),
+                ),
+                number_field(
+                    "qualityStep",
+                    "Quality Step per Attempt (non-zero)",
+                    -2.0,
+                    Some("Negative lowers CRF/CQ (higher quality, e.g. 26 -> 24 -> 22); positive raises CRF/CQ (smaller files)."),
+                ),
+                number_field(
+                    "minQuality",
+                    "Min Quality Floor (0–51)",
+                    16.0,
+                    Some("Stops stepping lower once this CRF/CQ floor is reached."),
+                ),
+                number_field(
+                    "maxQuality",
+                    "Max Quality Ceiling (0–51)",
+                    34.0,
+                    Some("Stops stepping higher once this CRF/CQ ceiling is reached."),
+                ),
+                number_field(
+                    "maxAttempts",
+                    "Max Attempts (1–10)",
+                    4.0,
+                    Some("Hard upper bound on encode + quality measurement iterations."),
+                ),
+                select_field(
+                    "metric",
+                    "Target Quality Metric",
+                    "vmaf_neg",
+                    vec![
+                        opt("vmaf_neg", "VMAF NEG (0–100, higher better)"),
+                        opt("ssimulacra2", "SSIMULACRA2 (Built-in Rust, 0–100)"),
+                        opt("ssim", "SSIM (0–1, higher better)"),
+                        opt("cambi", "CAMBI Banding (0–24, lower better)"),
+                    ],
+                    None,
+                ),
+                select_field(
+                    "stat",
+                    "Statistic",
+                    "mean",
+                    vec![
+                        opt("mean", "Mean (Average)"),
+                        opt("p5", "5th Percentile (Low tail)"),
+                        opt("min", "Minimum (Worst frame)"),
+                        opt("p95", "95th Percentile (High tail / CAMBI)"),
+                        opt("max", "Maximum (Peak / CAMBI)"),
+                    ],
+                    None,
+                ),
+                select_field(
+                    "operator",
+                    "Operator",
+                    "gte",
+                    vec![
+                        opt("gte", ">= (At least)"),
+                        opt("gt", "> (Greater than)"),
+                        opt("lte", "<= (At most)"),
+                        opt("lt", "< (Less than)"),
+                    ],
+                    None,
+                ),
+                number_field(
+                    "threshold",
+                    "Quality Threshold",
+                    93.0,
+                    Some("Typical: VMAF NEG >= 93, SSIMULACRA2 >= 75, SSIM >= 0.98, CAMBI <= 5."),
+                ),
+                number_field(
+                    "maxSizePct",
+                    "Max Output Size (% of Original, 0 = off)",
+                    99.0,
+                    Some("Require output to also stay at or below this percentage of original file size (0 disables)."),
+                ),
+                select_field(
+                    "samplingMode",
+                    "Quality Sampling Mode",
+                    "segments",
+                    vec![
+                        opt("segments", "Representative Segments (Fastest)"),
+                        opt("subsample", "Every Nth Frame"),
+                        opt("full", "Full Video (Slowest)"),
+                    ],
+                    None,
+                ),
+                number_field("sampleSegments", "Segments Count", 5.0, Some("Evenly spaced clips (1–20).")),
+                number_field("segmentSecs", "Seconds per Segment", 5.0, Some("Clip duration in seconds (1–60).")),
+                number_field("subsampleN", "Frame Step N (Subsample)", 10.0, None),
+                number_field("ssimulacra2Stride", "SSIMULACRA2 Stride", 5.0, None),
+                select_field(
+                    "vmafModel",
+                    "VMAF NEG Model",
+                    "auto",
+                    vec![
+                        opt("auto", "Auto (4K if >= 2160p, else 1080p)"),
+                        opt("1080p", "1080p (vmaf_v0.6.1neg)"),
+                        opt("4k", "4K (vmaf_4k_v0.6.1neg)"),
+                    ],
+                    None,
+                ),
+                number_field("durationTolerancePct", "Duration Tolerance (%)", 5.0, None),
+                switch_field(
+                    "keepBestOnExhaust",
+                    "Keep best-scoring encode when exhausted",
+                    false,
+                    Some("When on, keeps the closest-scoring attempt on the Exhausted branch (e.g. to route to Staging)."),
+                ),
+            ],
+            outputs: vec![
+                port("pass", "Quality Passed", "emerald"),
+                port("exhausted", "Exhausted", "amber"),
+                port("error", "Error", "rose"),
+            ],
+        },
         // ── Other Media Runners & Health ────────────────────────────────────
         BlockDefinition {
             block_type: "handbrake_encode".into(),
@@ -1254,6 +1484,201 @@ pub fn validate_flow_graph(graph: &FlowGraph) -> Result<(), String> {
                 }
             }
         }
+        if node.block_type == "sub_flow" {
+            let fid = node
+                .config
+                .get("flowId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if fid.is_empty() {
+                return Err(format!(
+                    "Node '{}' (Call Sub-Flow) requires a target flowId",
+                    node.label
+                ));
+            }
+            if let Some(raw_src) = node.config.get("inputSource") {
+                let valid = raw_src
+                    .as_str()
+                    .is_some_and(|s| matches!(s, "working" | "original"));
+                if !valid {
+                    return Err(format!(
+                        "Node '{}' has invalid inputSource (expected 'working' or 'original')",
+                        node.label
+                    ));
+                }
+            }
+        }
+        if node.block_type == "retry_sub_flow" {
+            let fid = node
+                .config
+                .get("flowId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if fid.is_empty() {
+                return Err(format!(
+                    "Node '{}' (Bounded Retry Loop) requires a target flowId",
+                    node.label
+                ));
+            }
+            let max_attempts = parse_cfg_num(node, "maxAttempts", 3.0);
+            if !max_attempts.is_finite()
+                || max_attempts.fract() != 0.0
+                || !(1.0..=10.0).contains(&max_attempts)
+            {
+                return Err(format!(
+                    "Node '{}' requires integer maxAttempts between 1 and 10",
+                    node.label
+                ));
+            }
+            let step = parse_cfg_num(node, "qualityStep", -2.0);
+            if !step.is_finite() || step.fract() != 0.0 || !(-20.0..=20.0).contains(&step) {
+                return Err(format!(
+                    "Node '{}' requires integer qualityStep between -20 and 20",
+                    node.label
+                ));
+            }
+            let min_q = parse_cfg_num(node, "minQuality", 14.0);
+            let max_q = parse_cfg_num(node, "maxQuality", 36.0);
+            if !min_q.is_finite()
+                || !max_q.is_finite()
+                || min_q.fract() != 0.0
+                || max_q.fract() != 0.0
+                || !(0.0..=51.0).contains(&min_q)
+                || !(0.0..=51.0).contains(&max_q)
+                || min_q > max_q
+            {
+                return Err(format!(
+                    "Node '{}' requires integer minQuality <= maxQuality within 0..=51",
+                    node.label
+                ));
+            }
+        }
+        if node.block_type == "ffmpeg_quality_stepdown" {
+            let start_q = parse_cfg_num(node, "startQuality", 0.0);
+            if !start_q.is_finite()
+                || start_q.fract() != 0.0
+                || !(0.0..=51.0).contains(&start_q)
+            {
+                return Err(format!(
+                    "Node '{}' requires integer startQuality within 0..=51",
+                    node.label
+                ));
+            }
+            let step = parse_cfg_num(node, "qualityStep", -2.0);
+            if !step.is_finite()
+                || step.fract() != 0.0
+                || step == 0.0
+                || !(-20.0..=20.0).contains(&step)
+            {
+                return Err(format!(
+                    "Node '{}' requires non-zero integer qualityStep between -20 and 20",
+                    node.label
+                ));
+            }
+            let min_q = parse_cfg_num(node, "minQuality", 16.0);
+            let max_q = parse_cfg_num(node, "maxQuality", 34.0);
+            if !min_q.is_finite()
+                || !max_q.is_finite()
+                || min_q.fract() != 0.0
+                || max_q.fract() != 0.0
+                || !(0.0..=51.0).contains(&min_q)
+                || !(0.0..=51.0).contains(&max_q)
+                || min_q > max_q
+            {
+                return Err(format!(
+                    "Node '{}' requires integer minQuality <= maxQuality within 0..=51",
+                    node.label
+                ));
+            }
+            let max_attempts = parse_cfg_num(node, "maxAttempts", 4.0);
+            if !max_attempts.is_finite()
+                || max_attempts.fract() != 0.0
+                || !(1.0..=10.0).contains(&max_attempts)
+            {
+                return Err(format!(
+                    "Node '{}' requires integer maxAttempts between 1 and 10",
+                    node.label
+                ));
+            }
+            if let Some(raw_metric) = node.config.get("metric") {
+                let valid = raw_metric
+                    .as_str()
+                    .is_some_and(|s| matches!(s, "vmaf_neg" | "ssimulacra2" | "ssim" | "cambi"));
+                if !valid {
+                    return Err(format!(
+                        "Node '{}' has invalid metric (expected 'vmaf_neg', 'ssimulacra2', 'ssim', or 'cambi')",
+                        node.label
+                    ));
+                }
+            }
+            if let Some(raw_stat) = node.config.get("stat") {
+                let valid = raw_stat
+                    .as_str()
+                    .is_some_and(|s| matches!(s, "mean" | "min" | "p5" | "p95" | "max"));
+                if !valid {
+                    return Err(format!(
+                        "Node '{}' has invalid stat (expected 'mean', 'min', 'p5', 'p95', or 'max')",
+                        node.label
+                    ));
+                }
+            }
+            if let Some(raw_op) = node.config.get("operator") {
+                let valid = raw_op
+                    .as_str()
+                    .is_some_and(|s| matches!(s, "gte" | "gt" | "lte" | "lt"));
+                if !valid {
+                    return Err(format!(
+                        "Node '{}' has invalid operator (expected 'gte', 'gt', 'lte', or 'lt')",
+                        node.label
+                    ));
+                }
+            }
+            let threshold = parse_cfg_num(node, "threshold", 93.0);
+            if !threshold.is_finite() {
+                return Err(format!(
+                    "Node '{}' requires a finite numeric threshold",
+                    node.label
+                ));
+            }
+            let max_size_pct = parse_cfg_num(node, "maxSizePct", 99.0);
+            if !max_size_pct.is_finite() || max_size_pct < 0.0 {
+                return Err(format!(
+                    "Node '{}' requires a non-negative finite maxSizePct",
+                    node.label
+                ));
+            }
+            let tol = parse_cfg_num(node, "durationTolerancePct", 5.0);
+            if !tol.is_finite() || tol <= 0.0 {
+                return Err(format!(
+                    "Node '{}' requires a positive finite durationTolerancePct",
+                    node.label
+                ));
+            }
+            if let Some(raw_mode) = node.config.get("samplingMode") {
+                let valid = raw_mode
+                    .as_str()
+                    .is_some_and(|s| matches!(s, "segments" | "subsample" | "full"));
+                if !valid {
+                    return Err(format!(
+                        "Node '{}' has invalid samplingMode (expected 'segments', 'subsample', or 'full')",
+                        node.label
+                    ));
+                }
+            }
+            if let Some(raw_model) = node.config.get("vmafModel") {
+                let valid = raw_model
+                    .as_str()
+                    .is_some_and(|s| matches!(s, "auto" | "1080p" | "4k"));
+                if !valid {
+                    return Err(format!(
+                        "Node '{}' has invalid vmafModel (expected 'auto', '1080p', or '4k')",
+                        node.label
+                    ));
+                }
+            }
+        }
     }
 
     if input_nodes != 1 {
@@ -1334,11 +1759,211 @@ fn has_cycle<'a>(
     false
 }
 
+fn parse_cfg_num(node: &FlowNode, key: &str, default: f64) -> f64 {
+    match node.config.get(key) {
+        None => default,
+        Some(v) => v
+            .as_f64()
+            .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+            .unwrap_or(f64::NAN),
+    }
+}
+
+/// Return all distinct target Flow IDs referenced by `sub_flow` or `retry_sub_flow` blocks in `graph`.
+pub fn referenced_sub_flow_ids(graph: &FlowGraph) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for node in &graph.nodes {
+        if matches!(node.block_type.as_str(), "sub_flow" | "retry_sub_flow") {
+            if let Some(fid) = node
+                .config
+                .get("flowId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if seen.insert(fid.to_string()) {
+                    out.push(fid.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Validate cross-flow references for a flow being created (`self_flow_id = None`) or updated
+/// (`self_flow_id = Some(id)`):
+/// - Every referenced `flowId` exists in `all_flows`
+/// - No self-invocation or multi-flow recursion cycle (`A -> B -> A`)
+/// - Maximum sub-flow nesting depth does not exceed `MAX_SUBFLOW_DEPTH`
+pub fn validate_flow_references(
+    self_flow_id: Option<&str>,
+    graph: &FlowGraph,
+    all_flows: &HashMap<String, FlowRecord>,
+) -> Result<(), String> {
+    // Check direct references first for clear error messages.
+    for node in &graph.nodes {
+        if matches!(node.block_type.as_str(), "sub_flow" | "retry_sub_flow") {
+            let fid = node
+                .config
+                .get("flowId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if fid.is_empty() {
+                return Err(format!("Node '{}' requires a target Sub-Flow", node.label));
+            }
+            if self_flow_id.is_some_and(|sid| sid == fid) {
+                return Err(format!(
+                    "Node '{}' cannot call its own flow recursively",
+                    node.label
+                ));
+            }
+            if !all_flows.contains_key(fid) {
+                return Err(format!(
+                    "Node '{}' references unknown sub-flow '{fid}'",
+                    node.label
+                ));
+            }
+        }
+    }
+
+    // Linear O(V + E) memoized 3-color DFS over the flow call graph to detect any cycle and
+    // compute the maximum nesting depth from every flow (including callers of an updated flow).
+    const NEW_SENTINEL: &str = "__candidate_new_flow__";
+    let root_key = self_flow_id.unwrap_or(NEW_SENTINEL);
+
+    #[derive(Clone, Copy)]
+    enum VisitState {
+        Visiting,
+        Done(usize), // max sub-flow chain depth rooted at this node
+    }
+
+    fn dfs_memo(
+        curr: &str,
+        root_key: &str,
+        root_graph: &FlowGraph,
+        all_flows: &HashMap<String, FlowRecord>,
+        memo: &mut HashMap<String, VisitState>,
+    ) -> Result<usize, String> {
+        if let Some(&state) = memo.get(curr) {
+            return match state {
+                VisitState::Visiting => {
+                    let name = all_flows
+                        .get(curr)
+                        .map(|f| f.name.as_str())
+                        .unwrap_or(curr);
+                    Err(format!("Recursive sub-flow cycle detected involving '{name}'"))
+                }
+                VisitState::Done(d) => Ok(d),
+            };
+        }
+
+        memo.insert(curr.to_string(), VisitState::Visiting);
+
+        let g = if curr == root_key {
+            root_graph
+        } else if let Some(rec) = all_flows.get(curr) {
+            &rec.graph
+        } else {
+            memo.insert(curr.to_string(), VisitState::Done(0));
+            return Ok(0);
+        };
+
+        let mut max_child_depth = 0usize;
+        for target in referenced_sub_flow_ids(g) {
+            let child_depth = dfs_memo(&target, root_key, root_graph, all_flows, memo)?;
+            let candidate_depth = child_depth + 1;
+            if candidate_depth > MAX_SUBFLOW_DEPTH {
+                return Err(format!(
+                    "Sub-flow nesting depth exceeds maximum of {MAX_SUBFLOW_DEPTH}"
+                ));
+            }
+            if candidate_depth > max_child_depth {
+                max_child_depth = candidate_depth;
+            }
+        }
+
+        memo.insert(curr.to_string(), VisitState::Done(max_child_depth));
+        Ok(max_child_depth)
+    }
+
+    let mut memo: HashMap<String, VisitState> = HashMap::new();
+    // 1. Validate outgoing sub-flow call chains from the candidate flow.
+    dfs_memo(root_key, root_key, graph, all_flows, &mut memo)?;
+
+    // 2. If updating an existing flow, ensure no existing caller now forms a cycle or exceeds
+    //    MAX_SUBFLOW_DEPTH through this updated flow. Shared subgraphs are memoized in O(V + E).
+    if self_flow_id.is_some() {
+        for fid in all_flows.keys() {
+            if fid == root_key {
+                continue;
+            }
+            dfs_memo(fid, root_key, graph, all_flows, &mut memo)?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Transitively collect all `FlowRecord`s referenced by `sub_flow` / `retry_sub_flow` nodes in
+/// `root_graph` via BFS (shortest depth first), up to `MAX_SUBFLOW_DEPTH`.
+pub fn collect_sub_flow_snapshots(
+    root_graph: &FlowGraph,
+    all_flows: &HashMap<String, FlowRecord>,
+) -> HashMap<String, FlowRecord> {
+    let mut collected: HashMap<String, FlowRecord> = HashMap::new();
+    let mut queue: VecDeque<(&FlowGraph, usize)> = VecDeque::new();
+    queue.push_back((root_graph, 0));
+
+    while let Some((g, depth)) = queue.pop_front() {
+        if depth >= MAX_SUBFLOW_DEPTH {
+            continue;
+        }
+        for fid in referenced_sub_flow_ids(g) {
+            if collected.contains_key(&fid) {
+                continue;
+            }
+            if let Some(rec) = all_flows.get(&fid) {
+                collected.insert(fid.clone(), rec.clone());
+                queue.push_back((&rec.graph, depth + 1));
+            }
+        }
+    }
+    collected
+}
+
 /// Walk all reachable paths from `input_file` with exact execution builder defaults to predict
 /// whether any reachable FFmpeg or HandBrake encode in this flow can invoke a GPU encoder.
 pub fn flow_uses_gpu(graph: &FlowGraph, caps: &NodeCapabilities) -> bool {
+    flow_uses_gpu_with_subflows(graph, &HashMap::new(), caps)
+}
+
+pub fn flow_uses_gpu_with_subflows(
+    graph: &FlowGraph,
+    sub_flows: &HashMap<String, FlowRecord>,
+    caps: &NodeCapabilities,
+) -> bool {
+    let mut active_stack = HashSet::new();
+    let mut memo: HashMap<(String, usize), bool> = HashMap::new();
+    let (uses_gpu, _) =
+        flow_uses_gpu_inner(graph, sub_flows, caps, &mut active_stack, &mut memo, 0);
+    uses_gpu
+}
+
+fn flow_uses_gpu_inner(
+    graph: &FlowGraph,
+    sub_flows: &HashMap<String, FlowRecord>,
+    caps: &NodeCapabilities,
+    active_stack: &mut HashSet<String>,
+    memo: &mut HashMap<(String, usize), bool>,
+    depth: usize,
+) -> (bool, bool) {
+    if depth > MAX_SUBFLOW_DEPTH {
+        return (false, false);
+    }
     let Some(entry) = graph.nodes.iter().find(|n| n.block_type == "input_file") else {
-        return false;
+        return (false, false);
     };
 
     let node_map: HashMap<&str, &helm_core::FlowNode> =
@@ -1357,6 +1982,7 @@ pub fn flow_uses_gpu(graph: &FlowGraph, caps: &NodeCapabilities) -> bool {
     let mut visited: HashSet<(&str, &'static str, String)> = HashSet::new();
     let mut stack: Vec<(&str, HwAccelPreference, String)> =
         vec![(entry.id.as_str(), HwAccelPreference::Auto, "hevc".to_string())];
+    let mut hit_cycle = false;
 
     while let Some((nid, mut ff_hw, mut ff_codec)) = stack.pop() {
         let hw_key = hw_pref_key(ff_hw);
@@ -1386,7 +2012,7 @@ pub fn flow_uses_gpu(graph: &FlowGraph, caps: &NodeCapabilities) -> bool {
                     .unwrap_or("hevc")
                     .to_string();
             }
-            "ffmpeg_execute" => {
+            "ffmpeg_execute" | "ffmpeg_quality_stepdown" => {
                 let profile = TranscodeProfile {
                     engine: MediaEngine::Ffmpeg,
                     target_codec: ff_codec.clone(),
@@ -1394,7 +2020,7 @@ pub fn flow_uses_gpu(graph: &FlowGraph, caps: &NodeCapabilities) -> bool {
                     ..Default::default()
                 };
                 if profile_uses_gpu(&profile, caps) {
-                    return true;
+                    return (true, hit_cycle);
                 }
             }
             "handbrake_encode" => {
@@ -1416,7 +2042,44 @@ pub fn flow_uses_gpu(graph: &FlowGraph, caps: &NodeCapabilities) -> bool {
                     ..Default::default()
                 };
                 if profile_uses_gpu(&profile, caps) {
-                    return true;
+                    return (true, hit_cycle);
+                }
+            }
+            "sub_flow" | "retry_sub_flow" => {
+                if let Some(fid) = node
+                    .config
+                    .get("flowId")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                {
+                    if let Some(sub) = sub_flows.get(fid) {
+                        let key = (fid.to_string(), depth + 1);
+                        if let Some(&cached) = memo.get(&key) {
+                            if cached {
+                                return (true, hit_cycle);
+                            }
+                        } else if active_stack.insert(fid.to_string()) {
+                            let (child_gpu, child_cycle) = flow_uses_gpu_inner(
+                                &sub.graph,
+                                sub_flows,
+                                caps,
+                                active_stack,
+                                memo,
+                                depth + 1,
+                            );
+                            active_stack.remove(fid);
+                            if child_cycle {
+                                hit_cycle = true;
+                            } else {
+                                memo.insert(key, child_gpu);
+                            }
+                            if child_gpu {
+                                return (true, hit_cycle);
+                            }
+                        } else {
+                            hit_cycle = true;
+                        }
+                    }
                 }
             }
             "stop_skip" | "fail_flow" => continue,
@@ -1429,7 +2092,7 @@ pub fn flow_uses_gpu(graph: &FlowGraph, caps: &NodeCapabilities) -> bool {
             }
         }
     }
-    false
+    (false, hit_cycle)
 }
 
 fn hw_pref_key(pref: HwAccelPreference) -> &'static str {
@@ -1457,12 +2120,44 @@ pub fn parse_hw_pref(s: &str) -> HwAccelPreference {
 }
 
 /// Returns `true` when `caps` has every external binary required by reachable media blocks
-/// in `graph` (`ffmpeg`, `ffprobe`, `HandBrakeCLI`, `mkvmerge`).
+/// in `graph` (`ffmpeg`, `ffprobe`, `HandBrakeCLI`, `mkvmerge`, `vmaf`).
 pub fn flow_node_has_required_tools(graph: &FlowGraph, caps: &NodeCapabilities) -> bool {
+    flow_node_has_required_tools_with_subflows(graph, &HashMap::new(), caps)
+}
+
+pub fn flow_node_has_required_tools_with_subflows(
+    graph: &FlowGraph,
+    sub_flows: &HashMap<String, FlowRecord>,
+    caps: &NodeCapabilities,
+) -> bool {
+    let mut active_stack = HashSet::new();
+    let mut memo: HashMap<(String, usize), bool> = HashMap::new();
+    let (ok, _) = flow_node_has_required_tools_inner(
+        graph,
+        sub_flows,
+        caps,
+        &mut active_stack,
+        &mut memo,
+        0,
+    );
+    ok
+}
+
+fn flow_node_has_required_tools_inner(
+    graph: &FlowGraph,
+    sub_flows: &HashMap<String, FlowRecord>,
+    caps: &NodeCapabilities,
+    active_stack: &mut HashSet<String>,
+    memo: &mut HashMap<(String, usize), bool>,
+    depth: usize,
+) -> (bool, bool) {
+    if depth > MAX_SUBFLOW_DEPTH {
+        return (true, false);
+    }
     let node_map: HashMap<&str, &FlowNode> =
         graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let Some(entry) = graph.nodes.iter().find(|n| n.block_type == "input_file") else {
-        return false;
+        return (false, false);
     };
 
     let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -1478,6 +2173,7 @@ pub fn flow_node_has_required_tools(graph: &FlowGraph, caps: &NodeCapabilities) 
 
     let mut visited: HashSet<&str> = HashSet::new();
     let mut stack: Vec<&str> = vec![entry.id.as_str()];
+    let mut hit_cycle = false;
 
     while let Some(nid) = stack.pop() {
         if !visited.insert(nid) {
@@ -1490,27 +2186,77 @@ pub fn flow_node_has_required_tools(graph: &FlowGraph, caps: &NodeCapabilities) 
         match node.block_type.as_str() {
             "ffmpeg_execute" | "health_check" => {
                 if caps.ffmpeg_version.is_none() || caps.ffprobe_version.is_none() {
-                    return false;
+                    return (false, hit_cycle);
+                }
+            }
+            "ffmpeg_quality_stepdown" => {
+                if caps.ffmpeg_version.is_none() || caps.ffprobe_version.is_none() {
+                    return (false, hit_cycle);
+                }
+                let metric = node
+                    .config
+                    .get("metric")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("vmaf_neg");
+                if matches!(metric, "vmaf_neg" | "cambi") && caps.vmaf_version.is_none() {
+                    return (false, hit_cycle);
                 }
             }
             "handbrake_encode" => {
                 if caps.handbrake_version.is_none() || caps.ffprobe_version.is_none() {
-                    return false;
+                    return (false, hit_cycle);
                 }
             }
             "mkvtoolnix_remux" => {
                 if caps.mkvmerge_version.is_none() || caps.ffprobe_version.is_none() {
-                    return false;
+                    return (false, hit_cycle);
                 }
             }
             "measure_quality" => {
                 if caps.ffmpeg_version.is_none() || caps.ffprobe_version.is_none() {
-                    return false;
+                    return (false, hit_cycle);
                 }
                 let vmaf_neg = node.config.get("vmafNeg").and_then(|v| v.as_bool()).unwrap_or(true);
                 let cambi = node.config.get("cambi").and_then(|v| v.as_bool()).unwrap_or(true);
                 if (vmaf_neg || cambi) && caps.vmaf_version.is_none() {
-                    return false;
+                    return (false, hit_cycle);
+                }
+            }
+            "sub_flow" | "retry_sub_flow" => {
+                if let Some(fid) = node
+                    .config
+                    .get("flowId")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                {
+                    if let Some(sub) = sub_flows.get(fid) {
+                        let key = (fid.to_string(), depth + 1);
+                        if let Some(&cached) = memo.get(&key) {
+                            if !cached {
+                                return (false, hit_cycle);
+                            }
+                        } else if active_stack.insert(fid.to_string()) {
+                            let (ok, child_cycle) = flow_node_has_required_tools_inner(
+                                &sub.graph,
+                                sub_flows,
+                                caps,
+                                active_stack,
+                                memo,
+                                depth + 1,
+                            );
+                            active_stack.remove(fid);
+                            if child_cycle {
+                                hit_cycle = true;
+                            } else {
+                                memo.insert(key, ok);
+                            }
+                            if !ok {
+                                return (false, hit_cycle);
+                            }
+                        } else {
+                            hit_cycle = true;
+                        }
+                    }
                 }
             }
             "stop_skip" | "fail_flow" => continue,
@@ -1524,7 +2270,7 @@ pub fn flow_node_has_required_tools(graph: &FlowGraph, caps: &NodeCapabilities) 
         }
     }
 
-    true
+    (true, hit_cycle)
 }
 
 #[derive(Debug, Clone)]
@@ -1539,20 +2285,56 @@ pub struct FlowOutputVerificationSpec {
 /// configured across reachable blocks in `graph` so server-side remote verification validates
 /// against the Flow's actual output expectations rather than the library's unused quick profile.
 pub fn flow_output_verification_spec(graph: &FlowGraph) -> FlowOutputVerificationSpec {
+    flow_output_verification_spec_with_subflows(graph, &HashMap::new())
+}
+
+pub fn flow_output_verification_spec_with_subflows(
+    graph: &FlowGraph,
+    sub_flows: &HashMap<String, FlowRecord>,
+) -> FlowOutputVerificationSpec {
+    let mut active_stack = HashSet::new();
+    let mut memo: HashMap<(String, usize), FlowOutputVerificationSpec> = HashMap::new();
+    let (spec, _) =
+        flow_output_verification_spec_inner(graph, sub_flows, &mut active_stack, &mut memo, 0);
+    spec
+}
+
+fn flow_output_verification_spec_inner(
+    graph: &FlowGraph,
+    sub_flows: &HashMap<String, FlowRecord>,
+    active_stack: &mut HashSet<String>,
+    memo: &mut HashMap<(String, usize), FlowOutputVerificationSpec>,
+    depth: usize,
+) -> (FlowOutputVerificationSpec, bool) {
     let mut allowed_containers = HashSet::new();
     let mut max_tol = 5.0_f64;
     let mut allows_replace = false;
     let mut allows_stage = false;
 
+    if depth > MAX_SUBFLOW_DEPTH {
+        return (
+            FlowOutputVerificationSpec {
+                allowed_containers,
+                duration_tolerance_pct: max_tol,
+                allows_replace,
+                allows_stage,
+            },
+            false,
+        );
+    }
+
     let node_map: HashMap<&str, &FlowNode> =
         graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let Some(entry) = graph.nodes.iter().find(|n| n.block_type == "input_file") else {
-        return FlowOutputVerificationSpec {
-            allowed_containers,
-            duration_tolerance_pct: max_tol,
-            allows_replace,
-            allows_stage,
-        };
+        return (
+            FlowOutputVerificationSpec {
+                allowed_containers,
+                duration_tolerance_pct: max_tol,
+                allows_replace,
+                allows_stage,
+            },
+            false,
+        );
     };
 
     let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -1568,6 +2350,7 @@ pub fn flow_output_verification_spec(graph: &FlowGraph) -> FlowOutputVerificatio
 
     let mut visited: HashSet<(&str, String)> = HashSet::new();
     let mut stack: Vec<(&str, String)> = vec![(entry.id.as_str(), "mkv".to_string())];
+    let mut hit_cycle = false;
 
     while let Some((nid, mut ff_container)) = stack.pop() {
         if !visited.insert((nid, ff_container.clone())) {
@@ -1587,7 +2370,7 @@ pub fn flow_output_verification_spec(graph: &FlowGraph) -> FlowOutputVerificatio
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "mkv".to_string());
             }
-            "ffmpeg_execute" => {
+            "ffmpeg_execute" | "ffmpeg_quality_stepdown" => {
                 allowed_containers.insert(ff_container.clone());
                 if let Some(tol) = node
                     .config
@@ -1618,6 +2401,52 @@ pub fn flow_output_verification_spec(graph: &FlowGraph) -> FlowOutputVerificatio
             "stage_for_approval" => {
                 allows_stage = true;
             }
+            "sub_flow" | "retry_sub_flow" => {
+                let propagate = node
+                    .config
+                    .get("propagateCommit")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if let Some(fid) = node
+                    .config
+                    .get("flowId")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                {
+                    if let Some(sub) = sub_flows.get(fid) {
+                        let key = (fid.to_string(), depth + 1);
+                        let child_spec_opt = if let Some(cached) = memo.get(&key) {
+                            Some(cached.clone())
+                        } else if active_stack.insert(fid.to_string()) {
+                            let (spec, child_cycle) = flow_output_verification_spec_inner(
+                                &sub.graph,
+                                sub_flows,
+                                active_stack,
+                                memo,
+                                depth + 1,
+                            );
+                            active_stack.remove(fid);
+                            if child_cycle {
+                                hit_cycle = true;
+                            } else {
+                                memo.insert(key, spec.clone());
+                            }
+                            Some(spec)
+                        } else {
+                            hit_cycle = true;
+                            None
+                        };
+                        if let Some(child_spec) = child_spec_opt {
+                            allowed_containers.extend(child_spec.allowed_containers);
+                            max_tol = max_tol.max(child_spec.duration_tolerance_pct);
+                            if propagate {
+                                allows_replace |= child_spec.allows_replace;
+                                allows_stage |= child_spec.allows_stage;
+                            }
+                        }
+                    }
+                }
+            }
             "stop_skip" | "fail_flow" => continue,
             _ => {}
         }
@@ -1629,22 +2458,49 @@ pub fn flow_output_verification_spec(graph: &FlowGraph) -> FlowOutputVerificatio
         }
     }
 
-    FlowOutputVerificationSpec {
-        allowed_containers,
-        duration_tolerance_pct: max_tol,
-        allows_replace,
-        allows_stage,
-    }
+    (
+        FlowOutputVerificationSpec {
+            allowed_containers,
+            duration_tolerance_pct: max_tol,
+            allows_replace,
+            allows_stage,
+        },
+        hit_cycle,
+    )
 }
 
 /// Returns `true` if any reachable block in `graph` requires server-local resources (external
 /// plugins or integration credentials) and therefore must execute on the embedded node rather
 /// than a remote worker node.
 pub fn flow_requires_embedded_node(graph: &FlowGraph) -> bool {
+    flow_requires_embedded_node_with_subflows(graph, &HashMap::new())
+}
+
+pub fn flow_requires_embedded_node_with_subflows(
+    graph: &FlowGraph,
+    sub_flows: &HashMap<String, FlowRecord>,
+) -> bool {
+    let mut active_stack = HashSet::new();
+    let mut memo: HashMap<(String, usize), bool> = HashMap::new();
+    let (req, _) =
+        flow_requires_embedded_node_inner(graph, sub_flows, &mut active_stack, &mut memo, 0);
+    req
+}
+
+fn flow_requires_embedded_node_inner(
+    graph: &FlowGraph,
+    sub_flows: &HashMap<String, FlowRecord>,
+    active_stack: &mut HashSet<String>,
+    memo: &mut HashMap<(String, usize), bool>,
+    depth: usize,
+) -> (bool, bool) {
+    if depth > MAX_SUBFLOW_DEPTH {
+        return (false, false);
+    }
     let node_map: HashMap<&str, &FlowNode> =
         graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let Some(entry) = graph.nodes.iter().find(|n| n.block_type == "input_file") else {
-        return false;
+        return (false, false);
     };
     let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
     for edge in &graph.edges {
@@ -1658,21 +2514,57 @@ pub fn flow_requires_embedded_node(graph: &FlowGraph) -> bool {
     }
     let mut visited: HashSet<&str> = HashSet::new();
     let mut stack: Vec<&str> = vec![entry.id.as_str()];
+    let mut hit_cycle = false;
     while let Some(nid) = stack.pop() {
         if !visited.insert(nid) {
             continue;
         }
         if let Some(node) = node_map.get(nid) {
-            if matches!(
-                node.block_type.as_str(),
-                "external_plugin" | "notify_integration"
-            ) {
-                return true;
+            match node.block_type.as_str() {
+                "external_plugin" | "notify_integration" => return (true, hit_cycle),
+                "sub_flow" | "retry_sub_flow" => {
+                    if let Some(fid) = node
+                        .config
+                        .get("flowId")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                    {
+                        if let Some(sub) = sub_flows.get(fid) {
+                            let key = (fid.to_string(), depth + 1);
+                            if let Some(&cached) = memo.get(&key) {
+                                if cached {
+                                    return (true, hit_cycle);
+                                }
+                            } else if active_stack.insert(fid.to_string()) {
+                                let (child_req, child_cycle) = flow_requires_embedded_node_inner(
+                                    &sub.graph,
+                                    sub_flows,
+                                    active_stack,
+                                    memo,
+                                    depth + 1,
+                                );
+                                active_stack.remove(fid);
+                                if child_cycle {
+                                    hit_cycle = true;
+                                } else {
+                                    memo.insert(key, child_req);
+                                }
+                                if child_req {
+                                    return (true, hit_cycle);
+                                }
+                            } else {
+                                hit_cycle = true;
+                            }
+                        }
+                    }
+                }
+                "stop_skip" | "fail_flow" => continue,
+                _ => {}
             }
         }
         if let Some(nexts) = adj.get(nid) {
             stack.extend(nexts.iter().copied());
         }
     }
-    false
+    (false, hit_cycle)
 }
