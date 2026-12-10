@@ -14,6 +14,8 @@ Each library in **Libraries** defines an independent processing policy:
 | **Folder Watch** | Real-time filesystem watcher (`notify`) that detects new or modified files without waiting for a full scan. |
 | **Scan Interval** | Periodic background rescan interval in seconds (`0` disables periodic rescans). |
 | **7×24 Weekly Schedule** | 168-slot hourly schedule grid controlling exactly when workers may dispatch jobs for this library. |
+| **Queue Priority** | Integer weight from `-1000` to `1000` (default `0`). Workers always drain queued transcode and health-check jobs from higher-priority libraries before lower-priority libraries. |
+| **Queue Dispatch Order** | Optional per-library ordering strategy (`oldest_first`, `newest_first`, `largest_first`, `smallest_first`, `path_asc`, `path_desc`, `bitrate_desc`, `modified_newest`). When unset (`null`), the library inherits the global default from **Settings → Queue & Scheduling Defaults**. |
 | **Staging Mode** | Holds completed outputs in cache (`status = staged`) for manual inspection and Approve/Reject before replacing the original. |
 | **Assigned Flow vs Quick Profile** | Assign a visual DAG Flow from **Flows**, or fall back to the library's built-in Quick Transcode Profile. |
 
@@ -46,6 +48,29 @@ When **Staging Mode** is enabled (or a Flow terminates at **Hold in Staging Queu
    - Clears `staged_cache_path` and `staged_quality_metrics_json` and updates the indexed metadata from the new file's `ffprobe` summary.
 4. **Reject:**
    - Deletes the staged cache file, clears staged metadata, and moves the file to `hold` (leaving the original untouched).
+
+---
+
+## Queue Ordering & Advanced File Filtering
+
+### Dispatch Priority & Queue Order
+
+Workers dispatch both transcode and health-check jobs using a two-level deterministic policy:
+
+1. **Library Priority Tiers:** Enabled libraries within their active 7×24 schedule are grouped by `priority` (descending, `-1000..=1000`). A library with priority `+50` always drains ahead of a priority `0` library.
+2. **Per-Library or Global Queue Order:** Within a priority tier, each library orders its queued files using its `queueOrder` override, or falls back to the **Global Default Queue Order** configured in **Settings → Queue & Scheduling Defaults** (and directly inline on **Files → Queued** for administrators):
+   - `oldest_first` — Earliest indexed files first (FIFO, default).
+   - `newest_first` — Most recently indexed files first.
+   - `largest_first` — Largest file size first (reclaim disk space fastest).
+   - `smallest_first` — Smallest file size first (clear quick wins fastest).
+   - `path_asc` / `path_desc` — Alphabetical A → Z or Z → A by file path (ideal for processing TV episodes in order).
+   - `bitrate_desc` — Highest bitrate files first (unknown bitrates sort last).
+   - `modified_newest` — Most recently modified files on disk first.
+
+### Sorting & Filtering in **Files**
+
+- **Sort selector:** Sort by `Recently Updated`, `Dispatch Order (Queue)` (mirrors the exact priority + queue-order sequence workers will pick next, auto-selected when clicking the **Queued** tab), `File Size`, `Bitrate`, `Path`, `Indexed Date`, or `File Modified`.
+- **Advanced Media Filters:** Expand the **Filters** drawer to combine server-side filters by **Video Codec** (including aliases like `hevc`/`h265`, `h264`/`avc`, `av1`), **Resolution** (`4K`, `1080p`, `720p`, `SD`), **HDR** (`HDR Only`, `SDR Only`), **Container** (`mkv`, `mp4`, etc.), **Min/Max Size (MB)**, and **Folder / Path Contains**, alongside the existing status, health, library, and search filters.
 
 ---
 

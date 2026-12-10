@@ -535,6 +535,8 @@ mod tests {
                 health_check_mode: HealthCheckMode::Quick,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
+                priority: 0,
+                queue_order: None,
             })
             .await
             .unwrap();
@@ -636,6 +638,8 @@ mod tests {
                 health_check_mode: HealthCheckMode::Quick,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
+                priority: 0,
+                queue_order: None,
             })
             .await
             .unwrap();
@@ -657,6 +661,8 @@ mod tests {
                 health_check_mode: HealthCheckMode::Quick,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
+                priority: 0,
+                queue_order: None,
             })
             .await
             .unwrap();

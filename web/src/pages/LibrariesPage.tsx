@@ -16,6 +16,7 @@ import type {
   HwAccelPreference,
   Library,
   MediaEngine,
+  QueueOrder,
   TranscodeProfile,
 } from '../types/helm';
 import {
@@ -51,6 +52,17 @@ const DEFAULT_PROFILE: TranscodeProfile = {
   mkvKeepLanguages: [],
 };
 
+const QUEUE_ORDER_LABELS: Record<QueueOrder, string> = {
+  oldest_first: 'Oldest Added (FIFO)',
+  newest_first: 'Newest Added',
+  largest_first: 'Largest First',
+  smallest_first: 'Smallest First',
+  bitrate_desc: 'Highest Bitrate',
+  path_asc: 'Path A → Z',
+  path_desc: 'Path Z → A',
+  modified_newest: 'Recently Modified',
+};
+
 interface LibraryDraft {
   id?: string;
   name: string;
@@ -67,6 +79,12 @@ interface LibraryDraft {
   healthCheckMode: HealthCheckMode;
   transcodeProfile: TranscodeProfile;
   flowId: string;
+  priorityText: string;
+  queueOrder: '' | QueueOrder;
+}
+
+function clampPriority(n: number): number {
+  return Math.max(-1000, Math.min(1000, Math.trunc(n)));
 }
 
 function toDraft(lib?: Library): LibraryDraft {
@@ -86,6 +104,8 @@ function toDraft(lib?: Library): LibraryDraft {
       healthCheckMode: 'quick',
       transcodeProfile: { ...DEFAULT_PROFILE },
       flowId: '',
+      priorityText: '0',
+      queueOrder: '',
     };
   }
   return {
@@ -104,6 +124,8 @@ function toDraft(lib?: Library): LibraryDraft {
     healthCheckMode: lib.healthCheckMode,
     transcodeProfile: { ...DEFAULT_PROFILE, ...lib.transcodeProfile },
     flowId: lib.flowId ?? '',
+    priorityText: String(lib.priority ?? 0),
+    queueOrder: lib.queueOrder ?? '',
   };
 }
 
@@ -140,6 +162,12 @@ export function LibrariesPage() {
       notify('error', 'Name, at least one source path, and cache directory are required');
       return;
     }
+    const rawPriority = draft.priorityText.trim();
+    if (rawPriority !== '' && !/^-?\d+$/.test(rawPriority)) {
+      notify('error', 'Queue priority must be a whole number between -1000 and 1000');
+      return;
+    }
+    const parsedPriority = rawPriority === '' ? 0 : clampPriority(Number.parseInt(rawPriority, 10));
     setSaving(true);
     try {
       const payload = {
@@ -163,6 +191,8 @@ export function LibrariesPage() {
         healthCheckMode: draft.healthCheckMode,
         transcodeProfile: draft.transcodeProfile,
         flowId: draft.flowId.trim() || null,
+        priority: parsedPriority,
+        queueOrder: draft.queueOrder ? draft.queueOrder : null,
       };
       const saved = draft.id
         ? await helmApi.updateLibrary(draft.id, payload)
@@ -253,7 +283,15 @@ export function LibrariesPage() {
                     <span className="text-xs font-semibold text-slate-100 truncate">
                       {lib.name}
                     </span>
-                    <div className="flex items-center gap-1">
+                    <div className="flex items-center gap-1 flex-wrap justify-end">
+                      {lib.priority !== 0 && (
+                        <Badge variant={lib.priority > 0 ? 'emerald' : 'neutral'} className="font-mono">
+                          P{lib.priority > 0 ? `+${lib.priority}` : lib.priority}
+                        </Badge>
+                      )}
+                      {lib.queueOrder && (
+                        <Badge variant="violet">{QUEUE_ORDER_LABELS[lib.queueOrder]}</Badge>
+                      )}
                       <Badge variant="cyan">{lib.transcodeProfile.engine}</Badge>
                       {lib.paused && <Badge variant="amber">Paused</Badge>}
                     </div>
@@ -352,6 +390,60 @@ export function LibrariesPage() {
                     <option value="thorough">Thorough (Full FFmpeg frame decode)</option>
                     <option value="off">Off</option>
                   </Select>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-400 mb-1">
+                    Queue Priority Weight (-1000 to 1000)
+                  </label>
+                  <Input
+                    type="number"
+                    min={-1000}
+                    max={1000}
+                    value={draft.priorityText}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        priorityText: e.target.value,
+                      })
+                    }
+                    onBlur={() => {
+                      const raw = draft.priorityText.trim();
+                      if (raw === '' || raw === '-') {
+                        setDraft({ ...draft, priorityText: '0' });
+                        return;
+                      }
+                      const parsed = Number.parseInt(raw, 10);
+                      if (Number.isFinite(parsed)) {
+                        setDraft({ ...draft, priorityText: String(clampPriority(parsed)) });
+                      }
+                    }}
+                  />
+                  <div className="mt-1 text-[10.5px] text-slate-500">
+                    Higher priority libraries are drained by workers before lower priority ones (default 0).
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-400 mb-1">
+                    Queue Dispatch Order
+                  </label>
+                  <Select
+                    value={draft.queueOrder}
+                    onChange={(e) =>
+                      setDraft({ ...draft, queueOrder: e.target.value as '' | QueueOrder })
+                    }
+                  >
+                    <option value="">Inherit Global Default (Settings)</option>
+                    {(Object.entries(QUEUE_ORDER_LABELS) as [QueueOrder, string][]).map(
+                      ([value, label]) => (
+                        <option key={value} value={value}>
+                          {label}
+                        </option>
+                      ),
+                    )}
+                  </Select>
+                  <div className="mt-1 text-[10.5px] text-slate-500">
+                    Controls the order in which queued files from this library are claimed by workers.
+                  </div>
                 </div>
               </div>
 

@@ -6,6 +6,15 @@ export type HealthStatus = 'unscanned' | 'queued' | 'healthy' | 'corrupted' | 'e
 export type JobType = 'transcode' | 'health_check';
 export type JobStatus = 'queued' | 'running' | 'completed' | 'staged' | 'failed' | 'cancelled';
 export type StorageMode = 'direct' | 'relay';
+export type QueueOrder =
+  | 'oldest_first'
+  | 'newest_first'
+  | 'largest_first'
+  | 'smallest_first'
+  | 'path_asc'
+  | 'path_desc'
+  | 'bitrate_desc'
+  | 'modified_newest';
 
 export interface TranscodeProfile {
   enabled: boolean;
@@ -41,6 +50,8 @@ export interface Library {
   healthCheckMode: HealthCheckMode;
   transcodeProfile: TranscodeProfile;
   flowId: string | null;
+  priority: number;
+  queueOrder: QueueOrder | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -60,6 +71,8 @@ export interface CreateLibraryRequest {
   healthCheckMode?: HealthCheckMode;
   transcodeProfile?: TranscodeProfile;
   flowId?: string | null;
+  priority?: number;
+  queueOrder?: QueueOrder | null;
 }
 
 export interface QualityMetricStats {
