@@ -8,6 +8,10 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 
 use crate::probe::probe_file;
+use crate::tracks::{
+    append_track_and_metadata_ffmpeg_args, resolve_track_mapping, TrackInventory,
+    TrackProcessingPlan,
+};
 
 #[derive(Debug, Clone)]
 pub struct RunProgress {
@@ -169,6 +173,19 @@ pub fn build_ffmpeg_command(
     profile: &TranscodeProfile,
     caps: &NodeCapabilities,
 ) -> BuiltCommand {
+    build_ffmpeg_command_with_tracks(input, output, profile, caps, None, None).0
+}
+
+/// Build an FFmpeg command with optional track-level audio/subtitle filtering, reordering,
+/// compatibility track synthesis, and metadata cleanup. Returns `(BuiltCommand, notes)`.
+pub fn build_ffmpeg_command_with_tracks(
+    input: &Path,
+    output: &Path,
+    profile: &TranscodeProfile,
+    caps: &NodeCapabilities,
+    inventory: Option<&TrackInventory>,
+    track_plan: Option<&TrackProcessingPlan>,
+) -> (BuiltCommand, Vec<String>) {
     let (vcodec, uses_gpu) =
         resolve_ffmpeg_video_encoder(&profile.target_codec, profile.hw_accel, caps);
 
@@ -188,10 +205,37 @@ pub fn build_ffmpeg_command(
 
     args.extend(["-i".to_string(), input.to_string_lossy().to_string()]);
 
-    // Map all video + audio (+ optional subtitles) cleanly
-    args.extend(["-map".to_string(), "0:v:0".to_string(), "-map".to_string(), "0:a?".to_string()]);
-    if !profile.strip_subtitles {
-        args.extend(["-map".to_string(), "0:s?".to_string()]);
+    let use_track_plan = track_plan.is_some_and(TrackProcessingPlan::is_active) && inventory.is_some();
+    let mut notes = Vec::new();
+
+    if use_track_plan {
+        let plan = track_plan.unwrap();
+        let inv = inventory.unwrap();
+        let resolved = resolve_track_mapping(
+            inv,
+            plan,
+            &profile.target_container,
+            profile.strip_subtitles,
+        );
+        notes = resolved.notes.clone();
+        append_track_and_metadata_ffmpeg_args(
+            &mut args,
+            &resolved,
+            plan,
+            &profile.audio_mode,
+            &profile.target_container,
+        );
+    } else {
+        // Default: map primary video + all audio (+ optional subtitles) cleanly
+        args.extend([
+            "-map".to_string(),
+            "0:v:0".to_string(),
+            "-map".to_string(),
+            "0:a?".to_string(),
+        ]);
+        if !profile.strip_subtitles {
+            args.extend(["-map".to_string(), "0:s?".to_string()]);
+        }
     }
 
     if vcodec.ends_with("_vaapi") {
@@ -244,45 +288,47 @@ pub fn build_ffmpeg_command(
         }
     }
 
-    match profile.audio_mode.as_str() {
-        "aac_stereo" => {
-            args.extend([
-                "-c:a".to_string(),
-                "aac".to_string(),
-                "-ac".to_string(),
-                "2".to_string(),
-                "-b:a".to_string(),
-                "192k".to_string(),
-            ]);
+    if !use_track_plan {
+        match profile.audio_mode.as_str() {
+            "aac_stereo" => {
+                args.extend([
+                    "-c:a".to_string(),
+                    "aac".to_string(),
+                    "-ac".to_string(),
+                    "2".to_string(),
+                    "-b:a".to_string(),
+                    "192k".to_string(),
+                ]);
+            }
+            "aac_51" => {
+                args.extend([
+                    "-c:a".to_string(),
+                    "aac".to_string(),
+                    "-ac".to_string(),
+                    "6".to_string(),
+                    "-b:a".to_string(),
+                    "384k".to_string(),
+                ]);
+            }
+            "opus" => {
+                args.extend([
+                    "-c:a".to_string(),
+                    "libopus".to_string(),
+                    "-b:a".to_string(),
+                    "160k".to_string(),
+                ]);
+            }
+            _ => {
+                args.extend(["-c:a".to_string(), "copy".to_string()]);
+            }
         }
-        "aac_51" => {
-            args.extend([
-                "-c:a".to_string(),
-                "aac".to_string(),
-                "-ac".to_string(),
-                "6".to_string(),
-                "-b:a".to_string(),
-                "384k".to_string(),
-            ]);
-        }
-        "opus" => {
-            args.extend([
-                "-c:a".to_string(),
-                "libopus".to_string(),
-                "-b:a".to_string(),
-                "160k".to_string(),
-            ]);
-        }
-        _ => {
-            args.extend(["-c:a".to_string(), "copy".to_string()]);
-        }
-    }
 
-    if !profile.strip_subtitles {
-        if profile.target_container.eq_ignore_ascii_case("mp4") {
-            args.extend(["-c:s".to_string(), "mov_text".to_string()]);
-        } else {
-            args.extend(["-c:s".to_string(), "copy".to_string()]);
+        if !profile.strip_subtitles {
+            if profile.target_container.eq_ignore_ascii_case("mp4") {
+                args.extend(["-c:s".to_string(), "mov_text".to_string()]);
+            } else {
+                args.extend(["-c:s".to_string(), "copy".to_string()]);
+            }
         }
     }
 
@@ -299,12 +345,15 @@ pub fn build_ffmpeg_command(
     args.push(output.to_string_lossy().to_string());
 
     let preview = format!("ffmpeg {}", shell_join(&args));
-    BuiltCommand {
-        binary: "ffmpeg".to_string(),
-        args,
-        preview,
-        uses_gpu,
-    }
+    (
+        BuiltCommand {
+            binary: "ffmpeg".to_string(),
+            args,
+            preview,
+            uses_gpu,
+        },
+        notes,
+    )
 }
 
 pub fn build_handbrake_command(

@@ -227,6 +227,81 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
             outputs: vec![port("match", "Has Codec", "emerald"), port("other", "None", "amber")],
         },
         BlockDefinition {
+            block_type: "check_audio_tracks".into(),
+            name: "Check Audio Tracks".into(),
+            category: "condition".into(),
+            description: "Inspect audio stream channels, commentary/descriptive tracks, unwanted languages, track count, or missing compatibility tracks.".into(),
+            has_input: true,
+            inputs: vec![
+                select_field(
+                    "mode",
+                    "Check Mode",
+                    "missing_compat_stereo",
+                    vec![
+                        opt("missing_compat_stereo", "Missing Stereo Compat Track (for >2ch / lossless)"),
+                        opt("missing_compat_51", "Missing AC3/EAC3 5.1 Compat Track"),
+                        opt("max_channels_gt", "Max Audio Channels > Threshold"),
+                        opt("has_commentary", "Has Commentary / Descriptive Audio"),
+                        opt("has_unwanted_language", "Has Audio Outside Keep Languages"),
+                        opt("track_count_gt", "Audio Track Count > Threshold"),
+                    ],
+                    None,
+                ),
+                number_field(
+                    "threshold",
+                    "Threshold (Channels / Tracks)",
+                    2.0,
+                    Some("Used for Max Audio Channels (e.g. 2 or 6) or Track Count."),
+                ),
+                text_field(
+                    "keepLanguages",
+                    "Preferred / Keep Languages (ISO 639)",
+                    "eng, und",
+                    "eng, jpn, und",
+                    Some("Accepts 2- or 3-letter codes (en/eng, fr/fre/fra, ja/jpn)."),
+                ),
+            ],
+            outputs: vec![port("match", "Match", "emerald"), port("other", "Other", "amber")],
+        },
+        BlockDefinition {
+            block_type: "check_subtitle_codec".into(),
+            name: "Check Subtitle Tracks".into(),
+            category: "condition".into(),
+            description: "Branch based on bitmap/image subtitles (PGS/VobSub), SDH/commentary tracks, unwanted languages, or specific subtitle codecs.".into(),
+            has_input: true,
+            inputs: vec![
+                select_field(
+                    "mode",
+                    "Check Mode",
+                    "has_image_subs",
+                    vec![
+                        opt("has_image_subs", "Has Image/Bitmap Subs (PGS / VobSub / DVB)"),
+                        opt("has_sdh", "Has SDH / Hearing-Impaired Subs"),
+                        opt("has_commentary", "Has Commentary Subs"),
+                        opt("has_unwanted_language", "Has Subs Outside Keep Languages"),
+                        opt("has_codec", "Has Specific Subtitle Codec"),
+                        opt("has_any", "Has Any Subtitle Track"),
+                    ],
+                    None,
+                ),
+                text_field(
+                    "codecs",
+                    "Subtitle Codecs (for Has Codec mode)",
+                    "pgs, vobsub",
+                    "pgs, vobsub, subrip, ass, mov_text",
+                    None,
+                ),
+                text_field(
+                    "keepLanguages",
+                    "Keep Languages (for Unwanted Language mode)",
+                    "eng, und",
+                    "eng, jpn, und",
+                    None,
+                ),
+            ],
+            outputs: vec![port("match", "Match", "emerald"), port("other", "Other", "amber")],
+        },
+        BlockDefinition {
             block_type: "check_file_size".into(),
             name: "Check File Size".into(),
             category: "condition".into(),
@@ -439,6 +514,155 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
             description: "Keep or strip subtitle tracks on the active FFmpeg command.".into(),
             has_input: true,
             inputs: vec![switch_field("stripSubtitles", "Strip all subtitle streams", false, None)],
+            outputs: vec![port("out", "Next", "cyan")],
+        },
+        BlockDefinition {
+            block_type: "ffmpeg_audio_tracks".into(),
+            name: "FFmpeg Filter / Reorder Audio".into(),
+            category: "ffmpeg".into(),
+            description: "Filter audio tracks by language/commentary/codec, reorder by language priority, set default flag, and optionally synthesize a Stereo or 5.1 compatibility track alongside lossless audio.".into(),
+            has_input: true,
+            inputs: vec![
+                text_field(
+                    "keepLanguages",
+                    "Keep Languages (blank = keep all)",
+                    "eng, und",
+                    "eng, jpn, und",
+                    Some("ISO 639-1/639-2 codes in priority order (e.g. en, ja, und)."),
+                ),
+                switch_field(
+                    "fallbackKeepOriginal",
+                    "Fallback to original audio if filter matches none",
+                    true,
+                    Some("Prevents silent output when none of the tracks match Keep Languages."),
+                ),
+                switch_field("removeCommentary", "Remove commentary audio tracks", false, None),
+                switch_field("removeDescriptive", "Remove audio description (AD) tracks", false, None),
+                text_field(
+                    "removeCodecs",
+                    "Drop Audio Codecs (optional)",
+                    "",
+                    "truehd, dts",
+                    Some("Comma-separated audio codecs to drop if other tracks remain."),
+                ),
+                switch_field(
+                    "reorderByLanguage",
+                    "Reorder tracks by language & channels",
+                    true,
+                    Some("Orders kept tracks in Keep Languages order with highest-channel main tracks first."),
+                ),
+                switch_field(
+                    "setDefaultFirst",
+                    "Set first output audio track as Default",
+                    true,
+                    Some("Marks track 0 default and clears default flag on remaining audio tracks."),
+                ),
+                select_field(
+                    "addCompatTrack",
+                    "Add Compatibility Audio Track",
+                    "none",
+                    vec![
+                        opt("none", "None"),
+                        opt("aac_stereo", "AAC Stereo 2.0 (192k) if missing"),
+                        opt("aac_51", "AAC 5.1 (384k) if missing"),
+                        opt("ac3_51", "AC3 5.1 (640k) if missing"),
+                        opt("eac3_51", "EAC3 5.1 (768k) if missing"),
+                    ],
+                    Some("Synthesizes a compatibility track from the primary audio alongside the original (idempotent if one already exists)."),
+                ),
+                select_field(
+                    "compatPlacement",
+                    "Compatibility Track Position",
+                    "after_primary",
+                    vec![
+                        opt("after_primary", "After Primary Track (Track 2)"),
+                        opt("first_default", "First / Default Track (Track 1)"),
+                    ],
+                    None,
+                ),
+            ],
+            outputs: vec![port("out", "Next", "cyan")],
+        },
+        BlockDefinition {
+            block_type: "ffmpeg_subtitle_tracks".into(),
+            name: "FFmpeg Filter / Clean Subtitles".into(),
+            category: "ffmpeg".into(),
+            description: "Filter subtitle tracks by language, strip bitmap/PGS/VobSub, SDH, or commentary tracks, preserve Forced flags, and normalize Default dispositions.".into(),
+            has_input: true,
+            inputs: vec![
+                text_field(
+                    "keepLanguages",
+                    "Keep Languages (blank = keep all)",
+                    "eng, und",
+                    "eng, jpn, und",
+                    Some("ISO 639-1/639-2 codes in priority order."),
+                ),
+                switch_field(
+                    "removeImageSubs",
+                    "Remove image/bitmap subs (PGS / VobSub / DVB)",
+                    false,
+                    Some("Prevents burn-in video transcoding on web/streaming clients."),
+                ),
+                switch_field("removeSdh", "Remove SDH / Hearing-Impaired subs", false, None),
+                switch_field("removeCommentary", "Remove commentary subs", false, None),
+                switch_field("keepForced", "Keep Forced / Signs & Songs tracks", true, None),
+                switch_field("reorderByLanguage", "Reorder by language (Forced first)", true, None),
+                select_field(
+                    "defaultMode",
+                    "Default Subtitle Flag",
+                    "clear_all",
+                    vec![
+                        opt("preserve", "Preserve Existing Default Flags"),
+                        opt("clear_all", "Clear Default on All Subtitles (keeps Forced)"),
+                        opt("first_forced", "Set Default Only on First Forced Track"),
+                        opt("first", "Set Default on First Kept Subtitle"),
+                    ],
+                    Some("Always preserves the Forced disposition flag on forced subtitle tracks."),
+                ),
+                select_field(
+                    "convertTextTo",
+                    "Text Subtitle Output Codec",
+                    "copy",
+                    vec![
+                        opt("copy", "Copy Original Codec"),
+                        opt("srt", "Convert Text Subs to SRT (SubRip)"),
+                        opt("mov_text", "Convert Text Subs to mov_text (MP4)"),
+                    ],
+                    Some("MP4 targets automatically use mov_text and drop incompatible bitmap subs."),
+                ),
+            ],
+            outputs: vec![port("out", "Next", "cyan")],
+        },
+        BlockDefinition {
+            block_type: "ffmpeg_metadata".into(),
+            name: "FFmpeg Clean Metadata / Titles".into(),
+            category: "ffmpeg".into(),
+            description: "Strip noisy release-group container/stream titles, chapters, or container tags, and optionally generate clean Plex/Jellyfin audio track titles.".into(),
+            has_input: true,
+            inputs: vec![
+                switch_field(
+                    "stripContainerTitle",
+                    "Clear container Title tag",
+                    true,
+                    Some("Removes scene/release title tags while preserving language & chapter metadata."),
+                ),
+                switch_field(
+                    "stripAllContainerMeta",
+                    "Strip all container-level metadata (-map_metadata -1)",
+                    false,
+                    None,
+                ),
+                switch_field("stripVideoTitles", "Clear video stream title", false, None),
+                switch_field("stripAudioTitles", "Clear audio stream titles", false, None),
+                switch_field("stripSubtitleTitles", "Clear subtitle stream titles", false, None),
+                switch_field("stripChapters", "Strip chapter markers (-map_chapters -1)", false, None),
+                switch_field(
+                    "normalizeAudioTitles",
+                    "Normalize audio titles (e.g. 'English 5.1 (EAC3)')",
+                    false,
+                    Some("Overrides Strip Audio Titles with clean language/channel/codec labels."),
+                ),
+            ],
             outputs: vec![port("out", "Next", "cyan")],
         },
         BlockDefinition {
@@ -923,6 +1147,108 @@ pub fn validate_flow_graph(graph: &FlowGraph) -> Result<(), String> {
                 if !valid {
                     return Err(format!(
                         "Node '{}' requires a finite numeric threshold",
+                        node.label
+                    ));
+                }
+            }
+        }
+        if node.block_type == "check_audio_tracks" {
+            if let Some(raw_mode) = node.config.get("mode") {
+                let valid = raw_mode.as_str().is_some_and(|s| {
+                    matches!(
+                        s,
+                        "missing_compat_stereo"
+                            | "missing_compat_51"
+                            | "max_channels_gt"
+                            | "has_commentary"
+                            | "has_unwanted_language"
+                            | "track_count_gt"
+                    )
+                });
+                if !valid {
+                    return Err(format!(
+                        "Node '{}' has invalid check_audio_tracks mode",
+                        node.label
+                    ));
+                }
+            }
+            if let Some(raw) = node.config.get("threshold") {
+                let valid = raw
+                    .as_f64()
+                    .or_else(|| raw.as_str().and_then(|s| s.parse::<f64>().ok()))
+                    .is_some_and(|v| v.is_finite() && v >= 0.0);
+                if !valid {
+                    return Err(format!(
+                        "Node '{}' requires a non-negative finite numeric threshold",
+                        node.label
+                    ));
+                }
+            }
+        }
+        if node.block_type == "check_subtitle_codec" {
+            if let Some(raw_mode) = node.config.get("mode") {
+                let valid = raw_mode.as_str().is_some_and(|s| {
+                    matches!(
+                        s,
+                        "has_image_subs"
+                            | "has_sdh"
+                            | "has_commentary"
+                            | "has_unwanted_language"
+                            | "has_codec"
+                            | "has_any"
+                    )
+                });
+                if !valid {
+                    return Err(format!(
+                        "Node '{}' has invalid check_subtitle_codec mode",
+                        node.label
+                    ));
+                }
+            }
+        }
+        if node.block_type == "ffmpeg_audio_tracks" {
+            if let Some(raw) = node.config.get("addCompatTrack") {
+                let valid = raw
+                    .as_str()
+                    .is_some_and(|s| helm_media::CompatTrackMode::from_str_strict(s).is_ok());
+                if !valid {
+                    return Err(format!(
+                        "Node '{}' has invalid addCompatTrack mode",
+                        node.label
+                    ));
+                }
+            }
+            if let Some(raw) = node.config.get("compatPlacement") {
+                let valid = raw
+                    .as_str()
+                    .is_some_and(|s| helm_media::CompatPlacement::from_str_strict(s).is_ok());
+                if !valid {
+                    return Err(format!(
+                        "Node '{}' has invalid compatPlacement mode",
+                        node.label
+                    ));
+                }
+            }
+        }
+        if node.block_type == "ffmpeg_subtitle_tracks" {
+            if let Some(raw) = node.config.get("defaultMode") {
+                let valid = raw
+                    .as_str()
+                    .is_some_and(|s| helm_media::SubtitleDefaultMode::from_str_strict(s).is_ok());
+                if !valid {
+                    return Err(format!(
+                        "Node '{}' has invalid defaultMode",
+                        node.label
+                    ));
+                }
+            }
+            if let Some(raw) = node.config.get("convertTextTo") {
+                let valid = raw
+                    .as_str()
+                    .is_some_and(|s| matches!(s, "copy" | "srt" | "mov_text"));
+                if !valid {
+                    return Err(format!(
+                        "Node '{}' has invalid convertTextTo (expected 'copy', 'srt', or 'mov_text')",
                         node.label
                     ));
                 }

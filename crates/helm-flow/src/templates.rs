@@ -163,5 +163,33 @@ pub fn default_flow_templates() -> Vec<CreateFlowRequest> {
                 ],
             },
         },
+        CreateFlowRequest {
+            name: "Plex / Jellyfin Track Cleanup & Stereo Compat (Lossless Remux)".into(),
+            description: "Losslessly remuxes video while keeping English/undefined audio, removing commentary & unwanted languages, adding an AAC Stereo compatibility track alongside surround/lossless audio, cleaning SDH/image subtitles, and stripping noisy container titles.".into(),
+            is_template: true,
+            graph: FlowGraph {
+                nodes: vec![
+                    node("n1", "input_file", "Input File", 60.0, 180.0, json!({})),
+                    node("n2", "ffmpeg_begin", "FFmpeg Begin (MKV)", 320.0, 180.0, json!({"container": "mkv", "hwAccel": "cpu"})),
+                    node("n3", "ffmpeg_video", "Copy Video (Lossless)", 580.0, 180.0, json!({"codec": "copy", "quality": 24, "preset": "medium", "maxHeight": 0})),
+                    node("n4", "ffmpeg_audio_tracks", "Audio: Eng + AAC Stereo Compat", 860.0, 180.0, json!({"keepLanguages": "eng, und", "fallbackKeepOriginal": true, "removeCommentary": true, "removeDescriptive": true, "removeCodecs": "", "reorderByLanguage": true, "setDefaultFirst": true, "addCompatTrack": "aac_stereo", "compatPlacement": "after_primary"})),
+                    node("n5", "ffmpeg_subtitle_tracks", "Subs: Eng Clean (Clear Default)", 1160.0, 180.0, json!({"keepLanguages": "eng, und", "removeImageSubs": false, "removeSdh": true, "removeCommentary": true, "keepForced": true, "reorderByLanguage": true, "defaultMode": "clear_all", "convertTextTo": "copy"})),
+                    node("n6", "ffmpeg_metadata", "Clean Titles & Metadata", 1460.0, 180.0, json!({"stripContainerTitle": true, "stripAllContainerMeta": false, "stripVideoTitles": false, "stripAudioTitles": false, "stripSubtitleTitles": false, "stripChapters": false, "normalizeAudioTitles": true})),
+                    node("n7", "ffmpeg_execute", "Execute FFmpeg Remux", 1740.0, 180.0, json!({"durationTolerancePct": 5})),
+                    node("n8", "stage_for_approval", "Hold in Staging Queue", 2020.0, 120.0, json!({})),
+                    node("n9", "fail_flow", "Remux Failed", 2020.0, 280.0, json!({"message": "FFmpeg track cleanup remux failed"})),
+                ],
+                edges: vec![
+                    edge("e1", "n1", "out", "n2"),
+                    edge("e2", "n2", "out", "n3"),
+                    edge("e3", "n3", "out", "n4"),
+                    edge("e4", "n4", "out", "n5"),
+                    edge("e5", "n5", "out", "n6"),
+                    edge("e6", "n6", "out", "n7"),
+                    edge("e7", "n7", "success", "n8"),
+                    edge("e8", "n7", "error", "n9"),
+                ],
+            },
+        },
     ]
 }

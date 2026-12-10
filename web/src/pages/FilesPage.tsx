@@ -17,6 +17,7 @@ import { helmApi } from '../api/helm';
 import type { Job, MediaFile } from '../types/helm';
 import { Badge, Button, EmptyState, Input, Panel, Select } from '../components/ui';
 import { QualityMetricBadges, QualityMetricsCard } from '../components/QualityMetricsCard';
+import { TrackInventoryPanel } from '../components/TrackInventoryPanel';
 import { useToast } from '../components/Toast';
 import { formatBytes, formatUptime } from '../lib/format';
 
@@ -538,6 +539,8 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                   </div>
                 </div>
               </div>
+
+              <TrackInventoryPanel probeJson={inspectFile.probeJson} />
 
               {/* Job History for file */}
               <div className="space-y-2">

@@ -78,6 +78,15 @@ function summarizeFlowHighlights(
   if (types.has('measure_quality') || types.has('check_quality_metric')) {
     tags.push({ label: 'Quality Metrics', variant: 'cyan' });
   }
+  if (
+    types.has('ffmpeg_audio_tracks') ||
+    types.has('ffmpeg_subtitle_tracks') ||
+    types.has('ffmpeg_metadata') ||
+    types.has('check_audio_tracks') ||
+    types.has('check_subtitle_codec')
+  ) {
+    tags.push({ label: 'Track Cleanup', variant: 'emerald' });
+  }
   if (types.has('external_plugin')) {
     tags.push({ label: 'Plugin', variant: 'violet' });
   }

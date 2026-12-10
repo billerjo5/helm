@@ -9,8 +9,12 @@ use helm_core::{
     TranscodeProfile,
 };
 use helm_media::{
-    build_transcode_command, measure_video_quality, probe_file, run_health_check, run_transcode,
-    verify_output_file, MediaProbeSummary, QualityMeasureOptions, RunProgress, SamplingMode,
+    build_ffmpeg_command_with_tracks, build_transcode_command, is_missing_compat_track,
+    measure_video_quality, normalize_subtitle_codec, parse_language_list, parse_track_inventory,
+    probe_file, run_health_check, run_transcode, verify_output_file, AudioTrackFilterConfig,
+    CompatPlacement, CompatTrackMode, MediaProbeSummary, MetadataCleanupConfig,
+    QualityMeasureOptions, RunProgress, SamplingMode, SubtitleDefaultMode,
+    SubtitleTrackFilterConfig, TrackInventory, TrackProcessingPlan,
 };
 use regex::RegexBuilder;
 use serde_json::json;
@@ -34,6 +38,7 @@ struct FfmpegBuilderState {
     audio_mode: String,
     strip_subtitles: bool,
     extra_args: Vec<String>,
+    track_plan: TrackProcessingPlan,
 }
 
 impl Default for FfmpegBuilderState {
@@ -48,6 +53,7 @@ impl Default for FfmpegBuilderState {
             audio_mode: "copy".to_string(),
             strip_subtitles: false,
             extra_args: Vec::new(),
+            track_plan: TrackProcessingPlan::default(),
         }
     }
 }
@@ -234,6 +240,11 @@ impl FfmpegBuilderState {
         source_height: Option<i64>,
         duration_tol_pct: f64,
     ) -> Result<TranscodeProfile> {
+        if self.track_plan.is_active() && self.extra_args.iter().any(|a| a == "-map") {
+            return Err(anyhow!(
+                "Cannot combine FFmpeg Track Filter blocks with custom -map arguments in FFmpeg Extra Output Args"
+            ));
+        }
         let mut extra = self.extra_args.clone();
         if !self.codec.eq_ignore_ascii_case("copy") && self.max_height > 0 {
             if self.filter_complex_kind() == FilterComplexKind::VideoOrUnknown {
@@ -287,6 +298,7 @@ struct WorkingState {
     subtitle_codecs: Vec<String>,
     duration_secs: Option<f64>,
     bitrate_bps: Option<i64>,
+    current_probe_json: Option<serde_json::Value>,
     latest_probe: Option<MediaProbeSummary>,
     last_command: Option<String>,
     quality_metrics: Option<QualityMetricsSummary>,
@@ -309,6 +321,7 @@ impl WorkingState {
             subtitle_codecs: file.subtitle_codecs.clone(),
             duration_secs: file.duration_secs,
             bitrate_bps: file.bitrate_bps,
+            current_probe_json: file.probe_json.clone(),
             latest_probe: None,
             last_command: None,
             quality_metrics: None,
@@ -329,9 +342,17 @@ impl WorkingState {
         self.subtitle_codecs = probe.subtitle_codecs.clone();
         self.duration_secs = probe.duration_secs;
         self.bitrate_bps = probe.bitrate_bps;
+        self.current_probe_json = Some(probe.raw_json.clone());
         self.latest_probe = Some(probe);
         // Any subsequent encode/remux invalidates previously measured quality metrics.
         self.quality_metrics = None;
+    }
+
+    fn track_inventory(&self) -> Option<TrackInventory> {
+        self.latest_probe
+            .as_ref()
+            .map(|p| parse_track_inventory(&p.raw_json))
+            .or_else(|| self.current_probe_json.as_ref().map(parse_track_inventory))
     }
 }
 
@@ -618,6 +639,125 @@ fn evaluate_condition(node: &FlowNode, file: &MediaFile, st: &WorkingState) -> R
                 format!("{label} ({stat}) = {fmt_val} {op} {threshold} -> {ok}"),
             ))
         }
+        "check_audio_tracks" => {
+            let mode = cfg_str(node, "mode", "missing_compat_stereo");
+            let threshold = cfg_f64(node, "threshold", 2.0).max(0.0);
+            let langs = parse_language_list(cfg_str(node, "keepLanguages", "eng, und"));
+            let inv = st.track_inventory().unwrap_or_default();
+
+            let (matched, desc) = match mode {
+                "missing_compat_stereo" => {
+                    let m = is_missing_compat_track(&inv, CompatTrackMode::AacStereo, &langs);
+                    (
+                        m,
+                        format!(
+                            "Audio tracks ({}) {} stereo compatibility track",
+                            inv.audio.len(),
+                            if m { "missing" } else { "already have / do not need" }
+                        ),
+                    )
+                }
+                "missing_compat_51" => {
+                    let m = is_missing_compat_track(&inv, CompatTrackMode::Eac351, &langs);
+                    (
+                        m,
+                        format!(
+                            "Audio tracks ({}) {} AC3/EAC3 5.1 compatibility track",
+                            inv.audio.len(),
+                            if m { "missing" } else { "already have / do not need" }
+                        ),
+                    )
+                }
+                "max_channels_gt" => {
+                    let max_ch = inv.audio.iter().map(|a| a.channels).max().unwrap_or(0);
+                    let m = (max_ch as f64) > threshold;
+                    (m, format!("Max audio channels {max_ch} > {threshold:.0} -> {m}"))
+                }
+                "has_commentary" => {
+                    let m = inv.audio.iter().any(|a| a.is_commentary || a.is_descriptive);
+                    (m, format!("Audio commentary/descriptive track present -> {m}"))
+                }
+                "has_unwanted_language" => {
+                    let m = !langs.is_empty()
+                        && inv
+                            .audio
+                            .iter()
+                            .any(|a| !langs.contains(&a.normalized_language()));
+                    (
+                        m,
+                        format!("Audio outside keep languages [{}] -> {m}", langs.join(", ")),
+                    )
+                }
+                "track_count_gt" => {
+                    let n = inv.audio.len();
+                    let m = (n as f64) > threshold;
+                    (m, format!("Audio track count {n} > {threshold:.0} -> {m}"))
+                }
+                other => return Err(anyhow!("Unsupported check_audio_tracks mode '{other}'")),
+            };
+            Ok((if matched { "match" } else { "other" }, desc))
+        }
+        "check_subtitle_codec" => {
+            let mode = cfg_str(node, "mode", "has_image_subs");
+            let inv = st.track_inventory().unwrap_or_default();
+
+            let (matched, desc) = match mode {
+                "has_image_subs" => {
+                    let m = inv.subtitles.iter().any(|s| s.is_image_based);
+                    (m, format!("Image/bitmap subtitles (PGS/VobSub/DVB) present -> {m}"))
+                }
+                "has_sdh" => {
+                    let m = inv.subtitles.iter().any(|s| s.is_sdh);
+                    (m, format!("SDH / hearing-impaired subtitles present -> {m}"))
+                }
+                "has_commentary" => {
+                    let m = inv.subtitles.iter().any(|s| s.is_commentary);
+                    (m, format!("Commentary subtitles present -> {m}"))
+                }
+                "has_unwanted_language" => {
+                    let langs = parse_language_list(cfg_str(node, "keepLanguages", "eng, und"));
+                    let m = !langs.is_empty()
+                        && inv
+                            .subtitles
+                            .iter()
+                            .any(|s| !langs.contains(&s.normalized_language()));
+                    (
+                        m,
+                        format!("Subtitles outside keep languages [{}] -> {m}", langs.join(", ")),
+                    )
+                }
+                "has_codec" => {
+                    let wanted: Vec<String> = cfg_str(node, "codecs", "pgs, vobsub")
+                        .split(',')
+                        .map(normalize_subtitle_codec)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let m = inv.subtitles.iter().any(|s| {
+                        let norm = normalize_subtitle_codec(&s.codec);
+                        wanted.iter().any(|w| w == &norm)
+                    }) || st.subtitle_codecs.iter().any(|c| {
+                        let norm = normalize_subtitle_codec(c);
+                        wanted.iter().any(|w| w == &norm)
+                    });
+                    (
+                        m,
+                        format!("Subtitle codecs match [{}] -> {m}", wanted.join(", ")),
+                    )
+                }
+                "has_any" => {
+                    let m = !inv.subtitles.is_empty() || !st.subtitle_codecs.is_empty();
+                    (
+                        m,
+                        format!(
+                            "Subtitle tracks present ({}) -> {m}",
+                            inv.subtitles.len().max(st.subtitle_codecs.len())
+                        ),
+                    )
+                }
+                other => return Err(anyhow!("Unsupported check_subtitle_codec mode '{other}'")),
+            };
+            Ok((if matched { "match" } else { "other" }, desc))
+        }
         other => Err(anyhow!("Not a condition block: {other}")),
     }
 }
@@ -628,6 +768,65 @@ fn next_node_id<'a>(
     port: &'a str,
 ) -> Option<&'a str> {
     edges_by_src.get(&(node_id, port)).copied()
+}
+
+fn parse_audio_track_filter_node(node: &FlowNode) -> Result<AudioTrackFilterConfig> {
+    let add_compat_track =
+        CompatTrackMode::from_str_strict(cfg_str(node, "addCompatTrack", "none"))
+            .map_err(|e| anyhow!(e))?;
+    let compat_placement =
+        CompatPlacement::from_str_strict(cfg_str(node, "compatPlacement", "after_primary"))
+            .map_err(|e| anyhow!(e))?;
+    let remove_codecs: Vec<String> = cfg_str(node, "removeCodecs", "")
+        .split(',')
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    Ok(AudioTrackFilterConfig {
+        keep_languages: parse_language_list(cfg_str(node, "keepLanguages", "eng, und")),
+        fallback_keep_original: cfg_bool(node, "fallbackKeepOriginal", true),
+        remove_commentary: cfg_bool(node, "removeCommentary", false),
+        remove_descriptive: cfg_bool(node, "removeDescriptive", false),
+        remove_codecs,
+        reorder_by_language: cfg_bool(node, "reorderByLanguage", true),
+        set_default_first: cfg_bool(node, "setDefaultFirst", true),
+        add_compat_track,
+        compat_placement,
+    })
+}
+
+fn parse_subtitle_track_filter_node(node: &FlowNode) -> Result<SubtitleTrackFilterConfig> {
+    let default_mode =
+        SubtitleDefaultMode::from_str_strict(cfg_str(node, "defaultMode", "clear_all"))
+            .map_err(|e| anyhow!(e))?;
+    let convert_text_to = cfg_str(node, "convertTextTo", "copy").trim().to_lowercase();
+    if !matches!(convert_text_to.as_str(), "copy" | "srt" | "mov_text") {
+        return Err(anyhow!(
+            "Invalid convertTextTo '{convert_text_to}' (expected 'copy', 'srt', or 'mov_text')"
+        ));
+    }
+    Ok(SubtitleTrackFilterConfig {
+        keep_languages: parse_language_list(cfg_str(node, "keepLanguages", "eng, und")),
+        remove_image_subs: cfg_bool(node, "removeImageSubs", false),
+        remove_sdh: cfg_bool(node, "removeSdh", false),
+        remove_commentary: cfg_bool(node, "removeCommentary", false),
+        keep_forced: cfg_bool(node, "keepForced", true),
+        reorder_by_language: cfg_bool(node, "reorderByLanguage", true),
+        default_mode,
+        convert_text_to,
+    })
+}
+
+fn parse_metadata_cleanup_node(node: &FlowNode) -> MetadataCleanupConfig {
+    MetadataCleanupConfig {
+        strip_container_title: cfg_bool(node, "stripContainerTitle", true),
+        strip_all_container_meta: cfg_bool(node, "stripAllContainerMeta", false),
+        strip_video_titles: cfg_bool(node, "stripVideoTitles", false),
+        strip_audio_titles: cfg_bool(node, "stripAudioTitles", false),
+        strip_subtitle_titles: cfg_bool(node, "stripSubtitleTitles", false),
+        strip_chapters: cfg_bool(node, "stripChapters", false),
+        normalize_audio_titles: cfg_bool(node, "normalizeAudioTitles", false),
+    }
 }
 
 fn build_handbrake_profile(node: &FlowNode) -> TranscodeProfile {
@@ -681,6 +880,7 @@ struct SimUncertainty {
     resolution: bool,
     hdr: bool,
     audio_codecs: bool,
+    track_inventory: bool,
     size: bool,
     bitrate: bool,
 }
@@ -702,6 +902,10 @@ impl SimUncertainty {
             )),
             "check_audio_codec" if self.audio_codecs => Some(format!(
                 "Node '{}' checks audio codecs after a step whose output audio tracks cannot be fully predicted (e.g., language filtering, HandBrake copy fallback, or custom FFmpeg args); actual tracks are only known after real execution.",
+                node.label
+            )),
+            "check_audio_tracks" | "check_subtitle_codec" if self.track_inventory => Some(format!(
+                "Node '{}' inspects detailed stream tracks after a simulated encode/remux; actual output stream inventory is only known after real execution.",
                 node.label
             )),
             "check_file_size" if self.size => Some(format!(
@@ -803,6 +1007,8 @@ pub fn simulate_flow(
             | "check_hdr"
             | "check_container"
             | "check_audio_codec"
+            | "check_audio_tracks"
+            | "check_subtitle_codec"
             | "check_file_size"
             | "check_bitrate"
             | "check_path_regex"
@@ -909,6 +1115,51 @@ pub fn simulate_flow(
                 branch_taken = Some("out".into());
                 current_id = next_node_id(&edges_by_src, nid, "out");
             }
+            "ffmpeg_audio_tracks" => {
+                let acfg = parse_audio_track_filter_node(node)?;
+                let lang_desc = if acfg.keep_languages.is_empty() {
+                    "all".to_string()
+                } else {
+                    acfg.keep_languages.join(",")
+                };
+                summary = format!(
+                    "Audio tracks: langs=[{lang_desc}], commentary={}, compat={:?}",
+                    if acfg.remove_commentary { "strip" } else { "keep" },
+                    acfg.add_compat_track
+                );
+                ff.track_plan.audio = Some(acfg);
+                branch_taken = Some("out".into());
+                current_id = next_node_id(&edges_by_src, nid, "out");
+            }
+            "ffmpeg_subtitle_tracks" => {
+                let scfg = parse_subtitle_track_filter_node(node)?;
+                let lang_desc = if scfg.keep_languages.is_empty() {
+                    "all".to_string()
+                } else {
+                    scfg.keep_languages.join(",")
+                };
+                summary = format!(
+                    "Subtitles: langs=[{lang_desc}], image={}, sdh={}, default={:?}",
+                    if scfg.remove_image_subs { "strip" } else { "keep" },
+                    if scfg.remove_sdh { "strip" } else { "keep" },
+                    scfg.default_mode
+                );
+                ff.track_plan.subtitles = Some(scfg);
+                branch_taken = Some("out".into());
+                current_id = next_node_id(&edges_by_src, nid, "out");
+            }
+            "ffmpeg_metadata" => {
+                let mcfg = parse_metadata_cleanup_node(node);
+                summary = format!(
+                    "Metadata: containerTitle={}, allMeta={}, normAudioTitles={}",
+                    if mcfg.strip_container_title { "strip" } else { "keep" },
+                    if mcfg.strip_all_container_meta { "strip" } else { "keep" },
+                    mcfg.normalize_audio_titles
+                );
+                ff.track_plan.metadata = Some(mcfg);
+                branch_taken = Some("out".into());
+                current_id = next_node_id(&edges_by_src, nid, "out");
+            }
             "ffmpeg_custom_args" => {
                 let raw = cfg_str(node, "args", "");
                 let tokens: Vec<String> = raw.split_whitespace().map(str::to_string).collect();
@@ -923,11 +1174,34 @@ pub fn simulate_flow(
                     let ext = prof.target_container.trim().trim_start_matches('.');
                     let ext = if ext.is_empty() { "mkv" } else { ext }.to_string();
                     let sim_out = PathBuf::from(cache_dir).join(format!("helm-sim.{ext}"));
-                    let built = build_transcode_command(&st.path, &sim_out, &prof, caps)?;
-                    Ok((prof, ext, sim_out, built))
+                    if ff.track_plan.is_active() {
+                        prof.validate().map_err(|msg| anyhow!(msg))?;
+                        let inv = st.track_inventory();
+                        if inv.is_none() {
+                            warnings.push(
+                                "File has no stored ffprobe stream data; track-level FFmpeg preview fell back to default stream mapping"
+                                    .to_string(),
+                            );
+                        }
+                        let (built, notes) = build_ffmpeg_command_with_tracks(
+                            &st.path,
+                            &sim_out,
+                            &prof,
+                            caps,
+                            inv.as_ref(),
+                            Some(&ff.track_plan),
+                        );
+                        Ok((prof, ext, sim_out, built, notes))
+                    } else {
+                        let built = build_transcode_command(&st.path, &sim_out, &prof, caps)?;
+                        Ok((prof, ext, sim_out, built, vec![]))
+                    }
                 });
                 match built_res {
-                    Ok((prof, ext, sim_out, built)) => {
+                    Ok((prof, ext, sim_out, built, notes)) => {
+                        for note in notes {
+                            warnings.push(note);
+                        }
                         if built.uses_gpu {
                             uses_gpu = true;
                         }
@@ -941,6 +1215,10 @@ pub fn simulate_flow(
                         sim_metrics_plugin_uncertain = false;
                         uncertainty.size = true;
                         uncertainty.bitrate = true;
+                        uncertainty.track_inventory = true;
+                        if ff.track_plan.audio.is_some() {
+                            uncertainty.audio_codecs = true;
+                        }
 
                         let custom_vcodec = ff.has_custom_video_codec();
                         let custom_vscale = ff.has_custom_video_scale();
@@ -1050,6 +1328,7 @@ pub fn simulate_flow(
                         uncertainty.hdr = true;
                         uncertainty.size = true;
                         uncertainty.bitrate = true;
+                        uncertainty.track_inventory = true;
                         match prof.audio_mode.as_str() {
                             "aac_stereo" | "aac_51" => {
                                 if !uncertainty.audio_codecs && !st.audio_codecs.is_empty() {
@@ -1102,6 +1381,7 @@ pub fn simulate_flow(
                         sim_metrics_plugin_uncertain = false;
                         uncertainty.size = true;
                         uncertainty.bitrate = true;
+                        uncertainty.track_inventory = true;
                         if !prof.mkv_keep_languages.is_empty() && !st.audio_codecs.is_empty() {
                             uncertainty.audio_codecs = true;
                         }
@@ -1375,11 +1655,24 @@ pub async fn execute_flow_with_context(
                 | "check_hdr"
                 | "check_container"
                 | "check_audio_codec"
+                | "check_audio_tracks"
+                | "check_subtitle_codec"
                 | "check_file_size"
                 | "check_bitrate"
                 | "check_path_regex"
                 | "compare_output_size"
                 | "check_quality_metric" => {
+                    if matches!(
+                        node.block_type.as_str(),
+                        "check_audio_tracks" | "check_subtitle_codec"
+                    ) && st.latest_probe.is_none()
+                        && st.current_probe_json.is_none()
+                    {
+                        if let Ok(live_probe) = probe_file(&st.path).await {
+                            st.current_probe_json = Some(live_probe.raw_json.clone());
+                            st.latest_probe = Some(live_probe);
+                        }
+                    }
                     let (port, desc) = evaluate_condition(node, file, &st)?;
                     let _ = ltx.send(format!("[helm:flow]   -> {desc} (branch: {port})"));
                     current_id = next_node_id(&edges_by_src, nid, port);
@@ -1407,6 +1700,18 @@ pub async fn execute_flow_with_context(
                     ff.strip_subtitles = cfg_bool(node, "stripSubtitles", false);
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
+                "ffmpeg_audio_tracks" => {
+                    ff.track_plan.audio = Some(parse_audio_track_filter_node(node)?);
+                    current_id = next_node_id(&edges_by_src, nid, "out");
+                }
+                "ffmpeg_subtitle_tracks" => {
+                    ff.track_plan.subtitles = Some(parse_subtitle_track_filter_node(node)?);
+                    current_id = next_node_id(&edges_by_src, nid, "out");
+                }
+                "ffmpeg_metadata" => {
+                    ff.track_plan.metadata = Some(parse_metadata_cleanup_node(node));
+                    current_id = next_node_id(&edges_by_src, nid, "out");
+                }
                 "ffmpeg_custom_args" => {
                     let raw = cfg_str(node, "args", "");
                     ff.extra_args
@@ -1432,7 +1737,34 @@ pub async fn execute_flow_with_context(
                     let out_path = cache_dir.join(format!("helm-{job_id}-s{steps}-{}.{ext}", Uuid::new_v4().simple()));
                     created_cache_files.push(out_path.clone());
 
-                    let built = build_transcode_command(&st.path, &out_path, &prof, caps)?;
+                    let built = if ff.track_plan.is_active() {
+                        prof.validate().map_err(|msg| anyhow!(msg))?;
+                        // Always probe live working file if latest_probe isn't populated yet so
+                        // explicit stream indices match the exact file on disk.
+                        let live_probe = if let Some(p) = &st.latest_probe {
+                            p.clone()
+                        } else {
+                            let p = probe_file(&st.path).await?;
+                            st.current_probe_json = Some(p.raw_json.clone());
+                            st.latest_probe = Some(p.clone());
+                            p
+                        };
+                        let inv = parse_track_inventory(&live_probe.raw_json);
+                        let (cmd, notes) = build_ffmpeg_command_with_tracks(
+                            &st.path,
+                            &out_path,
+                            &prof,
+                            caps,
+                            Some(&inv),
+                            Some(&ff.track_plan),
+                        );
+                        for note in notes {
+                            let _ = ltx.send(format!("[helm:tracks] {note}"));
+                        }
+                        cmd
+                    } else {
+                        build_transcode_command(&st.path, &out_path, &prof, caps)?
+                    };
                     st.last_command = Some(built.preview.clone());
                     let run_res = run_transcode(
                         &built,
@@ -1480,7 +1812,34 @@ pub async fn execute_flow_with_context(
                     let out_path = cache_dir.join(format!("helm-{job_id}-s{steps}-{}.{ext}", Uuid::new_v4().simple()));
                     created_cache_files.push(out_path.clone());
 
-                    let built = build_transcode_command(&st.path, &out_path, &prof, caps)?;
+                    let built = if ff.track_plan.is_active() {
+                        prof.validate().map_err(|msg| anyhow!(msg))?;
+                        // Always probe live working file if latest_probe isn't populated yet so
+                        // explicit stream indices match the exact file on disk.
+                        let live_probe = if let Some(p) = &st.latest_probe {
+                            p.clone()
+                        } else {
+                            let p = probe_file(&st.path).await?;
+                            st.current_probe_json = Some(p.raw_json.clone());
+                            st.latest_probe = Some(p.clone());
+                            p
+                        };
+                        let inv = parse_track_inventory(&live_probe.raw_json);
+                        let (cmd, notes) = build_ffmpeg_command_with_tracks(
+                            &st.path,
+                            &out_path,
+                            &prof,
+                            caps,
+                            Some(&inv),
+                            Some(&ff.track_plan),
+                        );
+                        for note in notes {
+                            let _ = ltx.send(format!("[helm:tracks] {note}"));
+                        }
+                        cmd
+                    } else {
+                        build_transcode_command(&st.path, &out_path, &prof, caps)?
+                    };
                     st.last_command = Some(built.preview.clone());
                     let run_res = run_transcode(
                         &built,
@@ -1526,7 +1885,34 @@ pub async fn execute_flow_with_context(
                     let out_path = cache_dir.join(format!("helm-{job_id}-s{steps}-{}.mkv", Uuid::new_v4().simple()));
                     created_cache_files.push(out_path.clone());
 
-                    let built = build_transcode_command(&st.path, &out_path, &prof, caps)?;
+                    let built = if ff.track_plan.is_active() {
+                        prof.validate().map_err(|msg| anyhow!(msg))?;
+                        // Always probe live working file if latest_probe isn't populated yet so
+                        // explicit stream indices match the exact file on disk.
+                        let live_probe = if let Some(p) = &st.latest_probe {
+                            p.clone()
+                        } else {
+                            let p = probe_file(&st.path).await?;
+                            st.current_probe_json = Some(p.raw_json.clone());
+                            st.latest_probe = Some(p.clone());
+                            p
+                        };
+                        let inv = parse_track_inventory(&live_probe.raw_json);
+                        let (cmd, notes) = build_ffmpeg_command_with_tracks(
+                            &st.path,
+                            &out_path,
+                            &prof,
+                            caps,
+                            Some(&inv),
+                            Some(&ff.track_plan),
+                        );
+                        for note in notes {
+                            let _ = ltx.send(format!("[helm:tracks] {note}"));
+                        }
+                        cmd
+                    } else {
+                        build_transcode_command(&st.path, &out_path, &prof, caps)?
+                    };
                     st.last_command = Some(built.preview.clone());
                     let run_res = run_transcode(
                         &built,
@@ -2954,6 +3340,178 @@ mod tests {
                 );
             }
             other => panic!("Expected Fail outcome when threshold unmet, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn end_to_end_track_cleanup_filters_reorders_synthesizes_compat_and_cleans_metadata() {
+        if Command::new("ffmpeg").arg("-version").output().await.is_err() {
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        let src_path = dir.path().join("multi_track.mkv");
+        let cache_dir = dir.path().join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        // Create a 1-second MKV with:
+        // - Video (h264)
+        // - Audio 0: Spanish commentary stereo (ac3)
+        // - Audio 1: English 5.1 surround (ac3)
+        // - Container title: "Movie.2026.2160p.REMUX-GRP"
+        let status = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x120:rate=24:duration=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=channel_layout=5.1:sample_rate=48000:duration=1",
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-map",
+                "2:a:0",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a:0",
+                "ac3",
+                "-ac:a:0",
+                "2",
+                "-c:a:1",
+                "ac3",
+                "-ac:a:1",
+                "6",
+                "-metadata",
+                "title=Movie.2026.2160p.REMUX-GRP",
+                "-metadata:s:a:0",
+                "language=spa",
+                "-metadata:s:a:0",
+                "title=Spanish Commentary",
+                "-disposition:a:0",
+                "default+comment",
+                "-metadata:s:a:1",
+                "language=eng",
+                "-metadata:s:a:1",
+                "title=English 5.1",
+                "-disposition:a:1",
+                "0",
+            ])
+            .arg(&src_path)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+
+        let src_probe = probe_file(&src_path).await.unwrap();
+        let src_inv = parse_track_inventory(&src_probe.raw_json);
+        assert!(src_inv.has_container_title);
+        assert_eq!(src_inv.audio.len(), 2);
+        assert!(is_missing_compat_track(
+            &src_inv,
+            CompatTrackMode::AacStereo,
+            &["eng".into()]
+        ));
+
+        let orig_size = std::fs::metadata(&src_path).unwrap().len() as i64;
+        let mut mf = sample_file("h264", src_path.to_str().unwrap());
+        mf.extension = "mkv".into();
+        mf.duration_secs = Some(1.0);
+        mf.video_width = Some(160);
+        mf.video_height = Some(120);
+        mf.probe_json = Some(src_probe.raw_json.clone());
+
+        let lib = Library {
+            id: "l1".into(),
+            name: "Test".into(),
+            source_paths: vec![dir.path().to_string_lossy().into()],
+            cache_dir: cache_dir.to_string_lossy().into(),
+            output_dir: None,
+            container_filter: vec!["mkv".into()],
+            exclude_patterns: vec![],
+            folder_watch: false,
+            scan_interval_secs: 0,
+            paused: false,
+            staging_mode: true,
+            schedule: vec![true; 168],
+            health_check_mode: HealthCheckMode::Quick,
+            transcode_profile: TranscodeProfile::default(),
+            flow_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        let tpl = default_flow_templates()
+            .into_iter()
+            .find(|t| t.name.contains("Track Cleanup"))
+            .expect("track cleanup template should exist");
+
+        let (ptx, _prx) = mpsc::unbounded_channel();
+        let (ltx, _lrx) = mpsc::unbounded_channel();
+        let (_ctx, crx) = watch::channel(false);
+
+        let outcome = execute_flow(
+            "track-cleanup-job",
+            &tpl.graph,
+            &mf,
+            &lib,
+            orig_size,
+            &NodeCapabilities::default(),
+            ptx,
+            ltx,
+            crx,
+        )
+        .await
+        .unwrap();
+
+        match outcome {
+            FlowExecutionOutcome::Stage {
+                cache_file, probe, ..
+            } => {
+                assert!(cache_file.exists());
+                let out_inv = parse_track_inventory(&probe.raw_json);
+                assert!(
+                    !out_inv.has_container_title,
+                    "noisy container title should be cleared"
+                );
+                // Track 0: original English 5.1 AC3 copied & set default
+                // Track 1: synthesized English 2.0 AAC Stereo compat track (Spanish commentary dropped!)
+                assert_eq!(out_inv.audio.len(), 2, "expected 2 English tracks: {:?}", out_inv.audio);
+                assert_eq!(out_inv.audio[0].normalized_language(), "eng");
+                assert_eq!(out_inv.audio[0].channels, 6);
+                assert_eq!(out_inv.audio[0].codec, "ac3");
+                assert!(out_inv.audio[0].is_default);
+                assert_eq!(
+                    out_inv.audio[0].title.as_deref(),
+                    Some("English 5.1 (AC3)")
+                );
+
+                assert_eq!(out_inv.audio[1].normalized_language(), "eng");
+                assert_eq!(out_inv.audio[1].channels, 2);
+                assert_eq!(out_inv.audio[1].codec, "aac");
+                assert!(!out_inv.audio[1].is_default);
+                assert_eq!(
+                    out_inv.audio[1].title.as_deref(),
+                    Some("English Stereo (AAC)")
+                );
+                assert!(!is_missing_compat_track(
+                    &out_inv,
+                    CompatTrackMode::AacStereo,
+                    &["eng".into()]
+                ));
+            }
+            other => panic!("Expected Stage outcome from track cleanup template, got {other:?}"),
         }
     }
 }
