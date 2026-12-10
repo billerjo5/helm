@@ -1,0 +1,542 @@
+export type MediaEngine = 'ffmpeg' | 'handbrake' | 'mkvtoolnix';
+export type HwAccelPreference = 'auto' | 'nvenc' | 'vaapi' | 'qsv' | 'amf' | 'videotoolbox' | 'cpu';
+export type HealthCheckMode = 'off' | 'quick' | 'thorough';
+export type FileStatus = 'queued' | 'processing' | 'staged' | 'completed' | 'skipped' | 'error' | 'hold';
+export type HealthStatus = 'unscanned' | 'queued' | 'healthy' | 'corrupted' | 'error';
+export type JobType = 'transcode' | 'health_check';
+export type JobStatus = 'queued' | 'running' | 'completed' | 'staged' | 'failed' | 'cancelled';
+export type StorageMode = 'direct' | 'relay';
+
+export interface TranscodeProfile {
+  enabled: boolean;
+  engine: MediaEngine;
+  targetCodec: string;
+  targetContainer: string;
+  hwAccel: HwAccelPreference;
+  quality: number;
+  preset: string;
+  audioMode: string;
+  stripSubtitles: boolean;
+  skipIfAlreadyTargetCodec: boolean;
+  rejectIfLarger: boolean;
+  durationTolerancePct: number;
+  extraArgs: string[];
+  handbrakePreset: string | null;
+  mkvKeepLanguages: string[];
+}
+
+export interface Library {
+  id: string;
+  name: string;
+  sourcePaths: string[];
+  cacheDir: string;
+  outputDir: string | null;
+  containerFilter: string[];
+  excludePatterns: string[];
+  folderWatch: boolean;
+  scanIntervalSecs: number;
+  paused: boolean;
+  stagingMode: boolean;
+  schedule: boolean[];
+  healthCheckMode: HealthCheckMode;
+  transcodeProfile: TranscodeProfile;
+  flowId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateLibraryRequest {
+  name: string;
+  sourcePaths: string[];
+  cacheDir: string;
+  outputDir?: string | null;
+  containerFilter?: string[];
+  excludePatterns?: string[];
+  folderWatch?: boolean;
+  scanIntervalSecs?: number;
+  paused?: boolean;
+  stagingMode?: boolean;
+  schedule?: boolean[];
+  healthCheckMode?: HealthCheckMode;
+  transcodeProfile?: TranscodeProfile;
+  flowId?: string | null;
+}
+
+export interface QualityMetricStats {
+  mean: number;
+  min: number;
+  p5: number;
+  p95: number;
+  max: number;
+  frames: number;
+}
+
+export interface QualityMetricsSummary {
+  vmafNeg?: QualityMetricStats | null;
+  cambi?: QualityMetricStats | null;
+  ssim?: QualityMetricStats | null;
+  ssimulacra2?: QualityMetricStats | null;
+  samplingMode: string;
+  framesEvaluated: number;
+  durationMs: number;
+  vmafModel?: string | null;
+}
+
+export interface MediaFile {
+  id: string;
+  libraryId: string;
+  absPath: string;
+  relativePath: string;
+  fileName: string;
+  extension: string;
+  sizeBytes: number;
+  originalSizeBytes: number;
+  mtimeMs: number;
+  status: FileStatus;
+  healthStatus: HealthStatus;
+  container: string | null;
+  videoCodec: string | null;
+  videoWidth: number | null;
+  videoHeight: number | null;
+  videoBitDepth: number | null;
+  hdrFormat: string | null;
+  audioCodecs: string[];
+  subtitleCodecs: string[];
+  durationSecs: number | null;
+  bitrateBps: number | null;
+  probeJson: Record<string, unknown> | null;
+  stagedCachePath: string | null;
+  stagedSizeBytes: number | null;
+  stagedQualityMetrics?: QualityMetricsSummary | null;
+  outputPath?: string | null;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface Job {
+  id: string;
+  fileId: string;
+  libraryId: string;
+  fileName: string;
+  jobType: JobType;
+  engine: MediaEngine;
+  nodeId: string;
+  workerSlot: string;
+  status: JobStatus;
+  priority: number;
+  progressPct: number;
+  fps: number;
+  speed: number;
+  etaSecs: number | null;
+  currentStep: string;
+  inputSizeBytes: number;
+  outputSizeBytes: number | null;
+  commandPreview: string | null;
+  startedAt: string;
+  finishedAt: string | null;
+  reportPath: string | null;
+  errorSummary: string | null;
+  qualityMetrics?: QualityMetricsSummary | null;
+}
+
+export interface NodeCapabilities {
+  ffmpegVersion: string | null;
+  ffprobeVersion: string | null;
+  handbrakeVersion: string | null;
+  mkvpropeditVersion: string | null;
+  mkvmergeVersion: string | null;
+  vmafVersion?: string | null;
+  hwEncoders: string[];
+  gpus: string[];
+  cpuCores: number;
+  totalMemoryBytes: number;
+}
+
+export interface WorkerLimits {
+  transcodeCpu: number;
+  transcodeGpu: number;
+  healthCheck: number;
+}
+
+export interface PathMapping {
+  serverPrefix: string;
+  nodePrefix: string;
+}
+
+export interface NodeMetrics {
+  cpuUsagePct: number;
+  memoryUsedBytes: number;
+  memoryTotalBytes: number;
+  gpuUsagePct: number | null;
+  gpuVramUsedMb: number | null;
+  gpuVramTotalMb: number | null;
+  activeWorkers: number;
+}
+
+export interface NodeRecord {
+  id: string;
+  name: string;
+  isEmbedded: boolean;
+  status: string;
+  os: string;
+  arch: string;
+  version: string;
+  storageMode: StorageMode;
+  capabilities: NodeCapabilities;
+  workerLimits: WorkerLimits;
+  pathMappings: PathMapping[];
+  allowedLibraryIds: string[];
+  paused: boolean;
+  priority: number;
+  lastSeenAt: string;
+  metrics: NodeMetrics;
+}
+
+export interface EnrollmentTokenRecord {
+  id: string;
+  label: string;
+  maxUses: number | null;
+  usedCount: number;
+  expiresAt: string | null;
+  revoked: boolean;
+  createdAt: string;
+}
+
+export interface CreateEnrollmentTokenResponse {
+  token: string;
+  record: EnrollmentTokenRecord;
+}
+
+export interface PathMappingCheckItem {
+  serverPath: string;
+  mappedPath: string | null;
+  exists: boolean;
+  readable: boolean;
+  writable: boolean;
+  error: string | null;
+}
+
+export interface TestPathMappingsResponse {
+  nodeId: string;
+  storageMode: StorageMode;
+  checks: PathMappingCheckItem[];
+}
+
+export interface DashboardSummary {
+  totalFiles: number;
+  queuedTranscode: number;
+  processing: number;
+  staged: number;
+  completed: number;
+  skipped: number;
+  transcodeErrors: number;
+  hold: number;
+  healthQueued: number;
+  healthy: number;
+  healthErrors: number;
+  totalSizeBytes: number;
+  originalSizeBytes: number;
+  spaceSavedBytes: number;
+  activeJobs: Job[];
+  librariesCount: number;
+  pausedLibraries: number;
+  onlineNodes: number;
+  serverVersion: string;
+  uptimeSecs: number;
+}
+
+export interface BucketCount {
+  name: string;
+  count: number;
+  sizeBytes: number;
+}
+
+export interface AnalyticsSummary {
+  byCodec: BucketCount[];
+  byContainer: BucketCount[];
+  byResolution: BucketCount[];
+  byStatus: BucketCount[];
+  totalFiles: number;
+  totalSizeBytes: number;
+  spaceSavedBytes: number;
+}
+
+export interface PagedResult<T> {
+  items: T[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface DirectoryEntry {
+  name: string;
+  path: string;
+  isDir: boolean;
+}
+
+export interface DirectoryListing {
+  path: string;
+  parent: string | null;
+  entries: DirectoryEntry[];
+}
+
+export interface ScanResult {
+  libraryId: string;
+  scanned: number;
+  added: number;
+  updated: number;
+  removed: number;
+  errors: number;
+}
+
+export interface FlowPosition {
+  x: number;
+  y: number;
+}
+
+export interface FlowNodeData {
+  id: string;
+  blockType: string;
+  label: string;
+  position: FlowPosition;
+  config: Record<string, unknown>;
+}
+
+export interface FlowEdgeData {
+  id: string;
+  source: string;
+  sourceHandle: string;
+  target: string;
+  targetHandle: string;
+}
+
+export interface FlowGraph {
+  nodes: FlowNodeData[];
+  edges: FlowEdgeData[];
+}
+
+export interface FlowRecord {
+  id: string;
+  name: string;
+  description: string;
+  version: number;
+  graph: FlowGraph;
+  isTemplate: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BlockSelectOption {
+  value: string;
+  label: string;
+}
+
+export interface BlockInputField {
+  key: string;
+  label: string;
+  inputType: 'text' | 'number' | 'select' | 'switch' | 'textarea';
+  defaultValue: unknown;
+  placeholder?: string | null;
+  help?: string | null;
+  options: BlockSelectOption[];
+}
+
+export interface BlockPort {
+  id: string;
+  label: string;
+  tone: 'cyan' | 'emerald' | 'amber' | 'rose' | 'slate';
+}
+
+export interface BlockDefinition {
+  blockType: string;
+  name: string;
+  category: 'entry' | 'condition' | 'ffmpeg' | 'media' | 'plugin' | 'output' | 'control';
+  description: string;
+  hasInput: boolean;
+  inputs: BlockInputField[];
+  outputs: BlockPort[];
+}
+
+export interface SimulatedStep {
+  nodeId: string;
+  blockType: string;
+  label: string;
+  branchTaken: string | null;
+  summary: string;
+  commandPreview: string | null;
+}
+
+export interface FlowSimulationResult {
+  fileId: string;
+  fileName: string;
+  visitedSteps: SimulatedStep[];
+  finalOutcome: string;
+  usesGpu: boolean;
+  warnings: string[];
+}
+
+export interface AutomationRecord {
+  id: string;
+  name: string;
+  enabled: boolean;
+  triggerType: 'manual' | 'interval' | 'event';
+  triggerConfig: Record<string, unknown>;
+  actionType:
+    | 'scan_library'
+    | 'requeue_errors'
+    | 'queue_health_checks'
+    | 'http_webhook'
+    | 'notify_integration';
+  targetLibraryId: string | null;
+  flowId: string | null;
+  actionConfig: Record<string, unknown>;
+  lastRunAt: string | null;
+  lastStatus: string | null;
+  lastMessage: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type LiveEvent =
+  | { type: 'job_started'; job: Job }
+  | {
+      type: 'job_progress';
+      job_id: string;
+      file_id: string;
+      progress_pct: number;
+      fps: number;
+      speed: number;
+      eta_secs: number | null;
+      current_step: string;
+    }
+  | { type: 'job_log'; job_id: string; line: string }
+  | {
+      type: 'job_finished';
+      job_id: string;
+      file_id: string;
+      status: JobStatus;
+      output_size_bytes: number | null;
+      error_summary: string | null;
+    }
+  | { type: 'file_updated'; file_id: string; library_id: string }
+  | {
+      type: 'scan_status';
+      library_id: string;
+      running: boolean;
+      scanned: number;
+      added: number;
+      message: string;
+    }
+  | { type: 'node_metrics'; node_id: string; metrics: NodeMetrics }
+  | { type: 'node_status_changed'; node_id: string; status: string }
+  | { type: 'server_notice'; level: string; message: string };
+
+// ─── Phase 4: Plugins, Integrations, Auth & Backups ──────────────────────────
+
+export type PluginRuntime = 'python3' | 'bash' | 'node' | 'executable';
+
+export interface PluginRecord {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  runtime: PluginRuntime;
+  scriptContent: string;
+  entrypoint: string | null;
+  timeoutSecs: number;
+  enabled: boolean;
+  lastRunAt: string | null;
+  lastStatus: string | null;
+  lastMessage: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PluginTestResult {
+  ok: boolean;
+  branch: string;
+  message: string;
+  newWorkingPath: string | null;
+  variables: Record<string, unknown>;
+  stdout: string;
+  stderr: string;
+  exitCode: number | null;
+  durationMs: number;
+}
+
+export type IntegrationKind =
+  | 'sonarr'
+  | 'radarr'
+  | 'plex'
+  | 'jellyfin'
+  | 'discord'
+  | 'slack'
+  | 'webhook';
+
+export interface IntegrationRecord {
+  id: string;
+  name: string;
+  kind: IntegrationKind;
+  enabled: boolean;
+  url: string;
+  hasApiKey: boolean;
+  apiKeyHint: string | null;
+  events: string[];
+  config: Record<string, unknown>;
+  lastTriggeredAt: string | null;
+  lastStatus: string | null;
+  lastMessage: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface IntegrationTestResult {
+  ok: boolean;
+  statusCode: number | null;
+  message: string;
+  durationMs: number;
+}
+
+export type UserRole = 'admin' | 'operator' | 'viewer';
+
+export interface UserRecord {
+  id: string;
+  username: string;
+  role: UserRole;
+  createdAt: string;
+  updatedAt: string;
+  lastLoginAt: string | null;
+}
+
+export type ApiKeyScope = 'read' | 'write' | 'admin';
+
+export interface ApiKeyRecord {
+  id: string;
+  name: string;
+  keyPrefix: string;
+  scope: ApiKeyScope;
+  createdBy: string | null;
+  expiresAt: string | null;
+  lastUsedAt: string | null;
+  revoked: boolean;
+  createdAt: string;
+}
+
+export interface CreateApiKeyResponse {
+  apiKey: string;
+  record: ApiKeyRecord;
+}
+
+export interface AuthStatusResponse {
+  authEnabled: boolean;
+  hasUsers: boolean;
+  authenticated: boolean;
+  user: UserRecord | null;
+}
+
+export interface BackupRecord {
+  name: string;
+  sizeBytes: number;
+  createdAt: string;
+}

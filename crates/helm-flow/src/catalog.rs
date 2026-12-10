@@ -1,0 +1,1678 @@
+use std::collections::{HashMap, HashSet};
+
+use helm_core::{
+    BlockDefinition, BlockInputField, BlockPort, BlockSelectOption, FlowGraph, FlowNode,
+    HwAccelPreference, MediaEngine, NodeCapabilities, TranscodeProfile,
+};
+use helm_media::profile_uses_gpu;
+use regex::RegexBuilder;
+use serde_json::json;
+
+fn opt(value: &str, label: &str) -> BlockSelectOption {
+    BlockSelectOption {
+        value: value.to_string(),
+        label: label.to_string(),
+    }
+}
+
+fn port(id: &str, label: &str, tone: &str) -> BlockPort {
+    BlockPort {
+        id: id.to_string(),
+        label: label.to_string(),
+        tone: tone.to_string(),
+    }
+}
+
+fn text_field(key: &str, label: &str, default: &str, placeholder: &str, help: Option<&str>) -> BlockInputField {
+    BlockInputField {
+        key: key.to_string(),
+        label: label.to_string(),
+        input_type: "text".to_string(),
+        default_value: json!(default),
+        placeholder: Some(placeholder.to_string()),
+        help: help.map(str::to_string),
+        options: vec![],
+    }
+}
+
+fn number_field(key: &str, label: &str, default: f64, help: Option<&str>) -> BlockInputField {
+    BlockInputField {
+        key: key.to_string(),
+        label: label.to_string(),
+        input_type: "number".to_string(),
+        default_value: json!(default),
+        placeholder: None,
+        help: help.map(str::to_string),
+        options: vec![],
+    }
+}
+
+fn switch_field(key: &str, label: &str, default: bool, help: Option<&str>) -> BlockInputField {
+    BlockInputField {
+        key: key.to_string(),
+        label: label.to_string(),
+        input_type: "switch".to_string(),
+        default_value: json!(default),
+        placeholder: None,
+        help: help.map(str::to_string),
+        options: vec![],
+    }
+}
+
+fn select_field(
+    key: &str,
+    label: &str,
+    default: &str,
+    options: Vec<BlockSelectOption>,
+    help: Option<&str>,
+) -> BlockInputField {
+    BlockInputField {
+        key: key.to_string(),
+        label: label.to_string(),
+        input_type: "select".to_string(),
+        default_value: json!(default),
+        placeholder: None,
+        help: help.map(str::to_string),
+        options,
+    }
+}
+
+pub fn builtin_blocks() -> Vec<BlockDefinition> {
+    vec![
+        // ── Entry & Control ─────────────────────────────────────────────────
+        BlockDefinition {
+            block_type: "input_file".into(),
+            name: "Input File".into(),
+            category: "entry".into(),
+            description: "Flow entry point receiving the queued media file and its ffprobe metadata.".into(),
+            has_input: false,
+            inputs: vec![],
+            outputs: vec![port("out", "Next", "cyan")],
+        },
+        BlockDefinition {
+            block_type: "stop_skip".into(),
+            name: "Stop / Skip File".into(),
+            category: "control".into(),
+            description: "End the flow cleanly without modifying the original file (marks file Skipped).".into(),
+            has_input: true,
+            inputs: vec![text_field(
+                "reason",
+                "Reason Note",
+                "Already matches target criteria",
+                "Why this branch skipped the file",
+                None,
+            )],
+            outputs: vec![],
+        },
+        BlockDefinition {
+            block_type: "fail_flow".into(),
+            name: "Fail Flow".into(),
+            category: "control".into(),
+            description: "Abort the flow with an error message (marks file Error).".into(),
+            has_input: true,
+            inputs: vec![text_field(
+                "message",
+                "Error Message",
+                "Flow condition failed",
+                "Error summary recorded on the job",
+                None,
+            )],
+            outputs: vec![],
+        },
+        BlockDefinition {
+            block_type: "comment".into(),
+            name: "Comment / Passthrough".into(),
+            category: "control".into(),
+            description: "Annotate a flow section and pass execution straight through.".into(),
+            has_input: true,
+            inputs: vec![BlockInputField {
+                key: "note".into(),
+                label: "Note".into(),
+                input_type: "textarea".into(),
+                default_value: json!(""),
+                placeholder: Some("Document this branch...".to_string()),
+                help: None,
+                options: vec![],
+            }],
+            outputs: vec![port("out", "Next", "slate")],
+        },
+        // ── Conditions ──────────────────────────────────────────────────────
+        BlockDefinition {
+            block_type: "check_video_codec".into(),
+            name: "Check Video Codec".into(),
+            category: "condition".into(),
+            description: "Branch based on whether the current working file's video codec matches any listed codec.".into(),
+            has_input: true,
+            inputs: vec![text_field(
+                "codecs",
+                "Codecs (comma-separated)",
+                "hevc, av1",
+                "hevc, h264, av1, vp9, mpeg2video",
+                Some("Aliases like h265/hevc and h264/avc are normalized automatically."),
+            )],
+            outputs: vec![port("match", "Match", "emerald"), port("other", "Other", "amber")],
+        },
+        BlockDefinition {
+            block_type: "check_resolution".into(),
+            name: "Check Resolution".into(),
+            category: "condition".into(),
+            description: "Compare video height (pixels) against a threshold (e.g. 2160 for 4K, 1080 for 1080p).".into(),
+            has_input: true,
+            inputs: vec![
+                select_field(
+                    "operator",
+                    "Operator",
+                    "gte",
+                    vec![
+                        opt("gte", ">= (At least)"),
+                        opt("gt", "> (Greater than)"),
+                        opt("lte", "<= (At most)"),
+                        opt("lt", "< (Less than)"),
+                    ],
+                    None,
+                ),
+                number_field("height", "Height (px)", 1080.0, Some("Common heights: 2160, 1440, 1080, 720")),
+            ],
+            outputs: vec![port("true", "True", "emerald"), port("false", "False", "amber")],
+        },
+        BlockDefinition {
+            block_type: "check_hdr".into(),
+            name: "Check HDR / Bit Depth".into(),
+            category: "condition".into(),
+            description: "Branch on HDR format (Dolby Vision, HDR10, HLG) or 10-bit+ video.".into(),
+            has_input: true,
+            inputs: vec![select_field(
+                "mode",
+                "Match Mode",
+                "any_hdr",
+                vec![
+                    opt("any_hdr", "Any HDR (DV / HDR10 / HLG)"),
+                    opt("dolby_vision", "Dolby Vision"),
+                    opt("hdr10", "HDR10 / HDR10+"),
+                    opt("10bit_plus", "10-bit or higher"),
+                    opt("sdr", "SDR only"),
+                ],
+                None,
+            )],
+            outputs: vec![port("true", "True", "emerald"), port("false", "False", "amber")],
+        },
+        BlockDefinition {
+            block_type: "check_container".into(),
+            name: "Check Container".into(),
+            category: "condition".into(),
+            description: "Branch based on the current file extension / container.".into(),
+            has_input: true,
+            inputs: vec![text_field(
+                "containers",
+                "Extensions (comma-separated)",
+                "mkv",
+                "mkv, mp4, mov",
+                None,
+            )],
+            outputs: vec![port("match", "Match", "emerald"), port("other", "Other", "amber")],
+        },
+        BlockDefinition {
+            block_type: "check_audio_codec".into(),
+            name: "Check Audio Codec".into(),
+            category: "condition".into(),
+            description: "Branch if any audio stream uses one of the listed codecs.".into(),
+            has_input: true,
+            inputs: vec![text_field(
+                "codecs",
+                "Audio Codecs (comma-separated)",
+                "dts, truehd, dca",
+                "aac, ac3, eac3, dts, truehd, opus, flac",
+                None,
+            )],
+            outputs: vec![port("match", "Has Codec", "emerald"), port("other", "None", "amber")],
+        },
+        BlockDefinition {
+            block_type: "check_audio_tracks".into(),
+            name: "Check Audio Tracks".into(),
+            category: "condition".into(),
+            description: "Inspect audio stream channels, commentary/descriptive tracks, unwanted languages, track count, or missing compatibility tracks.".into(),
+            has_input: true,
+            inputs: vec![
+                select_field(
+                    "mode",
+                    "Check Mode",
+                    "missing_compat_stereo",
+                    vec![
+                        opt("missing_compat_stereo", "Missing Stereo Compat Track (for >2ch / lossless)"),
+                        opt("missing_compat_51", "Missing AC3/EAC3 5.1 Compat Track"),
+                        opt("max_channels_gt", "Max Audio Channels > Threshold"),
+                        opt("has_commentary", "Has Commentary / Descriptive Audio"),
+                        opt("has_unwanted_language", "Has Audio Outside Keep Languages"),
+                        opt("track_count_gt", "Audio Track Count > Threshold"),
+                    ],
+                    None,
+                ),
+                number_field(
+                    "threshold",
+                    "Threshold (Channels / Tracks)",
+                    2.0,
+                    Some("Used for Max Audio Channels (e.g. 2 or 6) or Track Count."),
+                ),
+                text_field(
+                    "keepLanguages",
+                    "Preferred / Keep Languages (ISO 639)",
+                    "eng, und",
+                    "eng, jpn, und",
+                    Some("Accepts 2- or 3-letter codes (en/eng, fr/fre/fra, ja/jpn)."),
+                ),
+            ],
+            outputs: vec![port("match", "Match", "emerald"), port("other", "Other", "amber")],
+        },
+        BlockDefinition {
+            block_type: "check_subtitle_codec".into(),
+            name: "Check Subtitle Tracks".into(),
+            category: "condition".into(),
+            description: "Branch based on bitmap/image subtitles (PGS/VobSub), SDH/commentary tracks, unwanted languages, or specific subtitle codecs.".into(),
+            has_input: true,
+            inputs: vec![
+                select_field(
+                    "mode",
+                    "Check Mode",
+                    "has_image_subs",
+                    vec![
+                        opt("has_image_subs", "Has Image/Bitmap Subs (PGS / VobSub / DVB)"),
+                        opt("has_sdh", "Has SDH / Hearing-Impaired Subs"),
+                        opt("has_commentary", "Has Commentary Subs"),
+                        opt("has_unwanted_language", "Has Subs Outside Keep Languages"),
+                        opt("has_codec", "Has Specific Subtitle Codec"),
+                        opt("has_any", "Has Any Subtitle Track"),
+                    ],
+                    None,
+                ),
+                text_field(
+                    "codecs",
+                    "Subtitle Codecs (for Has Codec mode)",
+                    "pgs, vobsub",
+                    "pgs, vobsub, subrip, ass, mov_text",
+                    None,
+                ),
+                text_field(
+                    "keepLanguages",
+                    "Keep Languages (for Unwanted Language mode)",
+                    "eng, und",
+                    "eng, jpn, und",
+                    None,
+                ),
+            ],
+            outputs: vec![port("match", "Match", "emerald"), port("other", "Other", "amber")],
+        },
+        BlockDefinition {
+            block_type: "check_file_size".into(),
+            name: "Check File Size".into(),
+            category: "condition".into(),
+            description: "Compare current working file size (MB) against a threshold.".into(),
+            has_input: true,
+            inputs: vec![
+                select_field(
+                    "operator",
+                    "Operator",
+                    "gt",
+                    vec![opt("gt", "> Greater than"), opt("lt", "< Less than")],
+                    None,
+                ),
+                number_field("sizeMb", "Size (MB)", 500.0, None),
+            ],
+            outputs: vec![port("true", "True", "emerald"), port("false", "False", "amber")],
+        },
+        BlockDefinition {
+            block_type: "check_bitrate".into(),
+            name: "Check Bitrate".into(),
+            category: "condition".into(),
+            description: "Compare total media bitrate (kbps) against a threshold.".into(),
+            has_input: true,
+            inputs: vec![
+                select_field(
+                    "operator",
+                    "Operator",
+                    "gt",
+                    vec![opt("gt", "> Greater than"), opt("lt", "< Less than")],
+                    None,
+                ),
+                number_field("bitrateKbps", "Bitrate (kbps)", 8000.0, None),
+            ],
+            outputs: vec![port("true", "True", "emerald"), port("false", "False", "amber")],
+        },
+        BlockDefinition {
+            block_type: "check_path_regex".into(),
+            name: "Check Path / Filename Regex".into(),
+            category: "condition".into(),
+            description: "Match a regular expression against the file's relative path or name.".into(),
+            has_input: true,
+            inputs: vec![
+                text_field("pattern", "Regex Pattern", "(?i)remux|bluray", "(?i)2160p|4k", None),
+                switch_field("filenameOnly", "Match filename only", false, None),
+            ],
+            outputs: vec![port("match", "Match", "emerald"), port("other", "No Match", "amber")],
+        },
+        BlockDefinition {
+            block_type: "compare_output_size".into(),
+            name: "Compare New vs Original Size".into(),
+            category: "condition".into(),
+            description: "Verify the transcoded working file achieved the desired size reduction vs. the original.".into(),
+            has_input: true,
+            inputs: vec![
+                number_field(
+                    "maxSizePct",
+                    "Max Allowed Output Size (% of Original)",
+                    99.0,
+                    Some("99 = must be smaller than original; 90 = must save at least 10%."),
+                ),
+                number_field(
+                    "minSizePct",
+                    "Min Allowed Output Size (% of Original)",
+                    5.0,
+                    Some("Guardrail against truncated or overly-compressed encodes."),
+                ),
+            ],
+            outputs: vec![port("pass", "Within Range", "emerald"), port("fail", "Out of Range", "rose")],
+        },
+        BlockDefinition {
+            block_type: "check_quality_metric".into(),
+            name: "Check Quality Metric".into(),
+            category: "condition".into(),
+            description: "Branch based on a measured perceptual quality metric (VMAF NEG, SSIMULACRA2, SSIM, or CAMBI) from an upstream Measure Video Quality block.".into(),
+            has_input: true,
+            inputs: vec![
+                select_field(
+                    "metric",
+                    "Metric",
+                    "vmaf_neg",
+                    vec![
+                        opt("vmaf_neg", "VMAF NEG (0–100, higher better)"),
+                        opt("ssimulacra2", "SSIMULACRA2 (0–100, higher better)"),
+                        opt("ssim", "SSIM (0–1, higher better)"),
+                        opt("cambi", "CAMBI Banding (0–24, lower better)"),
+                    ],
+                    None,
+                ),
+                select_field(
+                    "stat",
+                    "Statistic",
+                    "mean",
+                    vec![
+                        opt("mean", "Mean (Average)"),
+                        opt("p5", "5th Percentile (Low tail)"),
+                        opt("min", "Minimum (Worst frame)"),
+                        opt("p95", "95th Percentile (High tail / CAMBI)"),
+                        opt("max", "Maximum (Peak / CAMBI)"),
+                    ],
+                    Some("Use mean/p5/min with >= for VMAF/SSIM/SSIMULACRA2; use mean/p95/max with <= for CAMBI."),
+                ),
+                select_field(
+                    "operator",
+                    "Operator",
+                    "gte",
+                    vec![
+                        opt("gte", ">= (At least)"),
+                        opt("gt", "> (Greater than)"),
+                        opt("lte", "<= (At most)"),
+                        opt("lt", "< (Less than)"),
+                    ],
+                    None,
+                ),
+                number_field(
+                    "threshold",
+                    "Threshold",
+                    93.0,
+                    Some("Typical targets: VMAF NEG >= 93, SSIMULACRA2 >= 75, SSIM >= 0.98, CAMBI <= 5."),
+                ),
+            ],
+            outputs: vec![port("pass", "Pass", "emerald"), port("fail", "Fail", "rose")],
+        },
+        // ── Composable FFmpeg Pipeline ──────────────────────────────────────
+        BlockDefinition {
+            block_type: "ffmpeg_begin".into(),
+            name: "FFmpeg Command Begin".into(),
+            category: "ffmpeg".into(),
+            description: "Start a composable FFmpeg command with container & hardware acceleration preference.".into(),
+            has_input: true,
+            inputs: vec![
+                select_field(
+                    "container",
+                    "Target Container",
+                    "mkv",
+                    vec![opt("mkv", "MKV"), opt("mp4", "MP4")],
+                    None,
+                ),
+                select_field(
+                    "hwAccel",
+                    "Hardware Acceleration",
+                    "auto",
+                    vec![
+                        opt("auto", "Auto (NVENC -> VAAPI -> QSV -> CPU)"),
+                        opt("nvenc", "NVIDIA NVENC"),
+                        opt("vaapi", "Linux VAAPI"),
+                        opt("qsv", "Intel QSV"),
+                        opt("amf", "AMD AMF"),
+                        opt("videotoolbox", "Apple VideoToolbox"),
+                        opt("cpu", "CPU Software Only"),
+                    ],
+                    None,
+                ),
+            ],
+            outputs: vec![port("out", "Next", "cyan")],
+        },
+        BlockDefinition {
+            block_type: "ffmpeg_video".into(),
+            name: "FFmpeg Set Video".into(),
+            category: "ffmpeg".into(),
+            description: "Configure video codec, quality (CRF/CQ), preset, and optional max-height downscale.".into(),
+            has_input: true,
+            inputs: vec![
+                select_field(
+                    "codec",
+                    "Video Codec",
+                    "hevc",
+                    vec![
+                        opt("hevc", "HEVC (H.265)"),
+                        opt("av1", "AV1"),
+                        opt("h264", "H.264 (AVC)"),
+                        opt("copy", "Copy (Stream Remux)"),
+                    ],
+                    None,
+                ),
+                number_field("quality", "Quality (CRF / CQ)", 24.0, Some("Lower = higher quality (typical 18–28).")),
+                text_field("preset", "Encoder Preset", "medium", "medium / p5 / slow", None),
+                number_field(
+                    "maxHeight",
+                    "Max Height Scale (0 = keep original)",
+                    0.0,
+                    Some("Downscales only if source exceeds this height (e.g. 1080)."),
+                ),
+            ],
+            outputs: vec![port("out", "Next", "cyan")],
+        },
+        BlockDefinition {
+            block_type: "ffmpeg_audio".into(),
+            name: "FFmpeg Set Audio".into(),
+            category: "ffmpeg".into(),
+            description: "Configure audio copy or transcode mode on the active FFmpeg command.".into(),
+            has_input: true,
+            inputs: vec![select_field(
+                "audioMode",
+                "Audio Mode",
+                "copy",
+                vec![
+                    opt("copy", "Copy Original Audio"),
+                    opt("aac_stereo", "AAC Stereo (192k)"),
+                    opt("aac_51", "AAC 5.1 (384k)"),
+                    opt("opus", "Opus (160k)"),
+                ],
+                None,
+            )],
+            outputs: vec![port("out", "Next", "cyan")],
+        },
+        BlockDefinition {
+            block_type: "ffmpeg_subtitles".into(),
+            name: "FFmpeg Set Subtitles".into(),
+            category: "ffmpeg".into(),
+            description: "Keep or strip subtitle tracks on the active FFmpeg command.".into(),
+            has_input: true,
+            inputs: vec![switch_field("stripSubtitles", "Strip all subtitle streams", false, None)],
+            outputs: vec![port("out", "Next", "cyan")],
+        },
+        BlockDefinition {
+            block_type: "ffmpeg_audio_tracks".into(),
+            name: "FFmpeg Filter / Reorder Audio".into(),
+            category: "ffmpeg".into(),
+            description: "Filter audio tracks by language/commentary/codec, reorder by language priority, set default flag, and optionally synthesize a Stereo or 5.1 compatibility track alongside lossless audio.".into(),
+            has_input: true,
+            inputs: vec![
+                text_field(
+                    "keepLanguages",
+                    "Keep Languages (blank = keep all)",
+                    "eng, und",
+                    "eng, jpn, und",
+                    Some("ISO 639-1/639-2 codes in priority order (e.g. en, ja, und)."),
+                ),
+                switch_field(
+                    "fallbackKeepOriginal",
+                    "Fallback to original audio if filter matches none",
+                    true,
+                    Some("Prevents silent output when none of the tracks match Keep Languages."),
+                ),
+                switch_field("removeCommentary", "Remove commentary audio tracks", false, None),
+                switch_field("removeDescriptive", "Remove audio description (AD) tracks", false, None),
+                text_field(
+                    "removeCodecs",
+                    "Drop Audio Codecs (optional)",
+                    "",
+                    "truehd, dts",
+                    Some("Comma-separated audio codecs to drop if other tracks remain."),
+                ),
+                switch_field(
+                    "reorderByLanguage",
+                    "Reorder tracks by language & channels",
+                    true,
+                    Some("Orders kept tracks in Keep Languages order with highest-channel main tracks first."),
+                ),
+                switch_field(
+                    "setDefaultFirst",
+                    "Set first output audio track as Default",
+                    true,
+                    Some("Marks track 0 default and clears default flag on remaining audio tracks."),
+                ),
+                select_field(
+                    "addCompatTrack",
+                    "Add Compatibility Audio Track",
+                    "none",
+                    vec![
+                        opt("none", "None"),
+                        opt("aac_stereo", "AAC Stereo 2.0 (192k) if missing"),
+                        opt("aac_51", "AAC 5.1 (384k) if missing"),
+                        opt("ac3_51", "AC3 5.1 (640k) if missing"),
+                        opt("eac3_51", "EAC3 5.1 (768k) if missing"),
+                    ],
+                    Some("Synthesizes a compatibility track from the primary audio alongside the original (idempotent if one already exists)."),
+                ),
+                select_field(
+                    "compatPlacement",
+                    "Compatibility Track Position",
+                    "after_primary",
+                    vec![
+                        opt("after_primary", "After Primary Track (Track 2)"),
+                        opt("first_default", "First / Default Track (Track 1)"),
+                    ],
+                    None,
+                ),
+            ],
+            outputs: vec![port("out", "Next", "cyan")],
+        },
+        BlockDefinition {
+            block_type: "ffmpeg_subtitle_tracks".into(),
+            name: "FFmpeg Filter / Clean Subtitles".into(),
+            category: "ffmpeg".into(),
+            description: "Filter subtitle tracks by language, strip bitmap/PGS/VobSub, SDH, or commentary tracks, preserve Forced flags, and normalize Default dispositions.".into(),
+            has_input: true,
+            inputs: vec![
+                text_field(
+                    "keepLanguages",
+                    "Keep Languages (blank = keep all)",
+                    "eng, und",
+                    "eng, jpn, und",
+                    Some("ISO 639-1/639-2 codes in priority order."),
+                ),
+                switch_field(
+                    "removeImageSubs",
+                    "Remove image/bitmap subs (PGS / VobSub / DVB)",
+                    false,
+                    Some("Prevents burn-in video transcoding on web/streaming clients."),
+                ),
+                switch_field("removeSdh", "Remove SDH / Hearing-Impaired subs", false, None),
+                switch_field("removeCommentary", "Remove commentary subs", false, None),
+                switch_field("keepForced", "Keep Forced / Signs & Songs tracks", true, None),
+                switch_field("reorderByLanguage", "Reorder by language (Forced first)", true, None),
+                select_field(
+                    "defaultMode",
+                    "Default Subtitle Flag",
+                    "clear_all",
+                    vec![
+                        opt("preserve", "Preserve Existing Default Flags"),
+                        opt("clear_all", "Clear Default on All Subtitles (keeps Forced)"),
+                        opt("first_forced", "Set Default Only on First Forced Track"),
+                        opt("first", "Set Default on First Kept Subtitle"),
+                    ],
+                    Some("Always preserves the Forced disposition flag on forced subtitle tracks."),
+                ),
+                select_field(
+                    "convertTextTo",
+                    "Text Subtitle Output Codec",
+                    "copy",
+                    vec![
+                        opt("copy", "Copy Original Codec"),
+                        opt("srt", "Convert Text Subs to SRT (SubRip)"),
+                        opt("mov_text", "Convert Text Subs to mov_text (MP4)"),
+                    ],
+                    Some("MP4 targets automatically use mov_text and drop incompatible bitmap subs."),
+                ),
+            ],
+            outputs: vec![port("out", "Next", "cyan")],
+        },
+        BlockDefinition {
+            block_type: "ffmpeg_metadata".into(),
+            name: "FFmpeg Clean Metadata / Titles".into(),
+            category: "ffmpeg".into(),
+            description: "Strip noisy release-group container/stream titles, chapters, or container tags, and optionally generate clean Plex/Jellyfin audio track titles.".into(),
+            has_input: true,
+            inputs: vec![
+                switch_field(
+                    "stripContainerTitle",
+                    "Clear container Title tag",
+                    true,
+                    Some("Removes scene/release title tags while preserving language & chapter metadata."),
+                ),
+                switch_field(
+                    "stripAllContainerMeta",
+                    "Strip all container-level metadata (-map_metadata -1)",
+                    false,
+                    None,
+                ),
+                switch_field("stripVideoTitles", "Clear video stream title", false, None),
+                switch_field("stripAudioTitles", "Clear audio stream titles", false, None),
+                switch_field("stripSubtitleTitles", "Clear subtitle stream titles", false, None),
+                switch_field("stripChapters", "Strip chapter markers (-map_chapters -1)", false, None),
+                switch_field(
+                    "normalizeAudioTitles",
+                    "Normalize audio titles (e.g. 'English 5.1 (EAC3)')",
+                    false,
+                    Some("Overrides Strip Audio Titles with clean language/channel/codec labels."),
+                ),
+            ],
+            outputs: vec![port("out", "Next", "cyan")],
+        },
+        BlockDefinition {
+            block_type: "ffmpeg_custom_args".into(),
+            name: "FFmpeg Extra Output Args".into(),
+            category: "ffmpeg".into(),
+            description: "Append extra FFmpeg output arguments (space-separated tokens).".into(),
+            has_input: true,
+            inputs: vec![text_field(
+                "args",
+                "Extra Args",
+                "",
+                "-pix_fmt yuv420p10le -g 240",
+                Some("Split on whitespace; no shell expansion is performed."),
+            )],
+            outputs: vec![port("out", "Next", "cyan")],
+        },
+        BlockDefinition {
+            block_type: "ffmpeg_execute".into(),
+            name: "FFmpeg Execute".into(),
+            category: "ffmpeg".into(),
+            description: "Run the built FFmpeg command into cache and verify the output with ffprobe.".into(),
+            has_input: true,
+            inputs: vec![number_field(
+                "durationTolerancePct",
+                "Duration Tolerance (%)",
+                5.0,
+                Some("Rejects encode if output duration diverges beyond this percentage."),
+            )],
+            outputs: vec![
+                port("success", "Success", "emerald"),
+                port("error", "Error", "rose"),
+            ],
+        },
+        // ── Other Media Runners & Health ────────────────────────────────────
+        BlockDefinition {
+            block_type: "handbrake_encode".into(),
+            name: "HandBrakeCLI Encode".into(),
+            category: "media".into(),
+            description: "Transcode the working file with HandBrakeCLI using preset, codec, quality, audio & subtitle settings.".into(),
+            has_input: true,
+            inputs: vec![
+                text_field("preset", "HandBrake Preset", "Fast 1080p30", "Fast 1080p30", None),
+                select_field(
+                    "codec",
+                    "Video Codec",
+                    "hevc",
+                    vec![opt("hevc", "HEVC (H.265)"), opt("av1", "AV1"), opt("h264", "H.264")],
+                    None,
+                ),
+                select_field(
+                    "container",
+                    "Container",
+                    "mkv",
+                    vec![opt("mkv", "MKV"), opt("mp4", "MP4")],
+                    None,
+                ),
+                select_field(
+                    "hwAccel",
+                    "Hardware Acceleration",
+                    "auto",
+                    vec![
+                        opt("auto", "Auto"),
+                        opt("nvenc", "NVIDIA NVENC"),
+                        opt("qsv", "Intel QSV"),
+                        opt("amf", "AMD AMF"),
+                        opt("videotoolbox", "Apple VideoToolbox"),
+                        opt("cpu", "CPU Software Only"),
+                    ],
+                    None,
+                ),
+                number_field("quality", "Quality (RF)", 24.0, None),
+                select_field(
+                    "audioMode",
+                    "Audio Mode",
+                    "copy",
+                    vec![
+                        opt("copy", "Copy Original Audio"),
+                        opt("aac_stereo", "AAC Stereo (192k)"),
+                        opt("aac_51", "AAC 5.1 (384k)"),
+                        opt("opus", "Opus (160k)"),
+                    ],
+                    None,
+                ),
+                switch_field("stripSubtitles", "Strip all subtitle tracks", false, None),
+            ],
+            outputs: vec![
+                port("success", "Success", "emerald"),
+                port("error", "Error", "rose"),
+            ],
+        },
+        BlockDefinition {
+            block_type: "mkvtoolnix_remux".into(),
+            name: "MKVToolNix Remux / Filter".into(),
+            category: "media".into(),
+            description: "Lossless remux to MKV via mkvmerge with optional language filtering and subtitle stripping.".into(),
+            has_input: true,
+            inputs: vec![
+                text_field(
+                    "keepLanguages",
+                    "Keep Languages (ISO 639-2, comma-separated)",
+                    "",
+                    "eng, jpn, und",
+                    Some("Leave blank to keep all languages."),
+                ),
+                switch_field("stripSubtitles", "Strip all subtitle tracks", false, None),
+            ],
+            outputs: vec![
+                port("success", "Success", "emerald"),
+                port("error", "Error", "rose"),
+            ],
+        },
+        BlockDefinition {
+            block_type: "health_check".into(),
+            name: "Health Check".into(),
+            category: "media".into(),
+            description: "Validate the working file via quick ffprobe inspection or thorough full-frame FFmpeg decode.".into(),
+            has_input: true,
+            inputs: vec![select_field(
+                "mode",
+                "Check Mode",
+                "quick",
+                vec![
+                    opt("quick", "Quick (ffprobe streams & container)"),
+                    opt("thorough", "Thorough (Full FFmpeg decode)"),
+                ],
+                None,
+            )],
+            outputs: vec![
+                port("healthy", "Healthy", "emerald"),
+                port("corrupted", "Corrupted", "rose"),
+            ],
+        },
+        BlockDefinition {
+            block_type: "measure_quality".into(),
+            name: "Measure Video Quality".into(),
+            category: "media".into(),
+            description: "Compute perceptual quality metrics (VMAF NEG, SSIMULACRA2, CAMBI, SSIM) comparing the current working file against the original source.".into(),
+            has_input: true,
+            inputs: vec![
+                switch_field(
+                    "vmafNeg",
+                    "VMAF NEG (0–100, higher better)",
+                    true,
+                    Some("Uses standalone vmaf CLI with vmaf_v0.6.1neg / vmaf_4k_v0.6.1neg."),
+                ),
+                switch_field(
+                    "cambi",
+                    "CAMBI Banding (0–24, lower better)",
+                    true,
+                    Some("Netflix banding artifact detector via vmaf CLI."),
+                ),
+                switch_field(
+                    "ssim",
+                    "SSIM (0–1, higher better)",
+                    true,
+                    Some("Structural Similarity via vmaf float_ssim (or FFmpeg fallback)."),
+                ),
+                switch_field(
+                    "ssimulacra2",
+                    "SSIMULACRA2 (Built-in Rust, 0–100)",
+                    false,
+                    Some("Pure-Rust perceptual metric (XYB color space); stride-sampled for speed."),
+                ),
+                select_field(
+                    "samplingMode",
+                    "Sampling Mode",
+                    "segments",
+                    vec![
+                        opt("segments", "Representative Segments (Fastest)"),
+                        opt("subsample", "Every Nth Frame"),
+                        opt("full", "Full Video (Slowest)"),
+                    ],
+                    Some("Segments scores K evenly spaced clips across 10%–90% of duration."),
+                ),
+                number_field(
+                    "sampleSegments",
+                    "Segments Count (Segments mode)",
+                    5.0,
+                    Some("Number of evenly spaced clips (1–20)."),
+                ),
+                number_field(
+                    "segmentSecs",
+                    "Seconds per Segment",
+                    5.0,
+                    Some("Clip duration in seconds (1–60)."),
+                ),
+                number_field(
+                    "subsampleN",
+                    "Frame Step N (Subsample mode)",
+                    10.0,
+                    Some("Score every Nth frame (e.g. 10 = 10% of frames)."),
+                ),
+                number_field(
+                    "ssimulacra2Stride",
+                    "SSIMULACRA2 Frame Stride",
+                    5.0,
+                    Some("Within segments/full, score every Kth frame with SSIMULACRA2 (1 = all frames)."),
+                ),
+                select_field(
+                    "vmafModel",
+                    "VMAF NEG Model",
+                    "auto",
+                    vec![
+                        opt("auto", "Auto (4K if >= 2160p, else 1080p)"),
+                        opt("1080p", "1080p (vmaf_v0.6.1neg)"),
+                        opt("4k", "4K (vmaf_4k_v0.6.1neg)"),
+                    ],
+                    None,
+                ),
+            ],
+            outputs: vec![
+                port("done", "Measured", "emerald"),
+                port("error", "Error", "rose"),
+            ],
+        },
+        // ── Outputs & Notifications ─────────────────────────────────────────
+        BlockDefinition {
+            block_type: "replace_original".into(),
+            name: "Replace Original / Commit Output".into(),
+            category: "output".into(),
+            description: "Verify source unchanged and atomically commit the working file (or write to library Output Directory).".into(),
+            has_input: true,
+            inputs: vec![],
+            outputs: vec![port("done", "After Commit", "emerald")],
+        },
+        BlockDefinition {
+            block_type: "stage_for_approval".into(),
+            name: "Hold in Staging Queue".into(),
+            category: "output".into(),
+            description: "Hold the verified working file in cache for manual Approve / Reject in the Staging Queue.".into(),
+            has_input: true,
+            inputs: vec![],
+            outputs: vec![port("done", "After Stage", "amber")],
+        },
+        BlockDefinition {
+            block_type: "http_webhook".into(),
+            name: "HTTP Webhook Notify".into(),
+            category: "output".into(),
+            description: "POST a JSON event summary (file name, status, sizes, codec) to an http(s) webhook endpoint.".into(),
+            has_input: true,
+            inputs: vec![
+                text_field("url", "Webhook URL", "", "https://hooks.example.com/helm", Some("Must start with http:// or https://.")),
+                text_field("eventName", "Event Label", "helm.flow.completed", "helm.flow.completed", None),
+            ],
+            outputs: vec![port("out", "Next", "cyan")],
+        },
+        BlockDefinition {
+            block_type: "notify_integration".into(),
+            name: "Notify Integration".into(),
+            category: "output".into(),
+            description: "Trigger a configured Helm Integration (Sonarr, Radarr, Plex, Jellyfin, Discord, Slack, or signed Webhook) after commit/stage.".into(),
+            has_input: true,
+            inputs: vec![
+                text_field("integrationName", "Integration Name or ID", "", "Plex Main", Some("Matches an enabled Integration configured under Integrations.")),
+                text_field("eventName", "Event Label", "helm.flow.completed", "helm.flow.completed", None),
+            ],
+            outputs: vec![port("out", "Next", "cyan")],
+        },
+        // ── External Plugins ────────────────────────────────────────────────
+        BlockDefinition {
+            block_type: "external_plugin".into(),
+            name: "Run External Plugin".into(),
+            category: "plugin".into(),
+            description: "Invoke an installed process-isolated plugin (Python/Bash/Node/Executable) via JSON stdin/stdout and branch on pass/alt/fail.".into(),
+            has_input: true,
+            inputs: vec![
+                text_field("pluginSlug", "Plugin Slug", "", "size-gate", Some("Slug of an enabled plugin configured in the Plugins tab.")),
+                text_field("configJson", "Plugin Config JSON", "{}", "{\"minMb\": 100}", Some("Optional JSON object passed under input.config.")),
+                number_field("timeoutSecs", "Timeout (secs)", 60.0, Some("Maximum execution time (1-600s) before killing the plugin process.")),
+            ],
+            outputs: vec![
+                port("pass", "Pass", "emerald"),
+                port("alt", "Alt / False", "amber"),
+                port("fail", "Error", "rose"),
+            ],
+        },
+    ]
+}
+
+pub fn find_block(block_type: &str) -> Option<BlockDefinition> {
+    builtin_blocks()
+        .into_iter()
+        .find(|b| b.block_type == block_type)
+}
+
+/// Validate a FlowGraph before saving or executing:
+/// - Exactly one `input_file` entry node
+/// - Unique node IDs, all block types registered in catalog
+/// - All edges reference valid node IDs and valid output port IDs
+/// - Acyclic DAG (no loops)
+/// - Valid regex patterns & webhook URLs
+pub fn validate_flow_graph(graph: &FlowGraph) -> Result<(), String> {
+    let catalog: HashMap<String, BlockDefinition> = builtin_blocks()
+        .into_iter()
+        .map(|b| (b.block_type.clone(), b))
+        .collect();
+
+    if graph.nodes.is_empty() {
+        return Err("Flow must contain at least an Input File node".to_string());
+    }
+
+    let mut node_map: HashMap<&str, &helm_core::FlowNode> = HashMap::new();
+    let mut input_nodes = 0usize;
+
+    for node in &graph.nodes {
+        if node.id.trim().is_empty() {
+            return Err("Flow node has empty id".to_string());
+        }
+        if node_map.insert(node.id.as_str(), node).is_some() {
+            return Err(format!("Duplicate node id '{}'", node.id));
+        }
+        if !catalog.contains_key(&node.block_type) {
+            return Err(format!("Unknown block type '{}'", node.block_type));
+        }
+        if node.block_type == "input_file" {
+            input_nodes += 1;
+        }
+
+        // Validate block-specific inputs
+        if node.block_type == "check_path_regex" {
+            let pat = node
+                .config
+                .get("pattern")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if pat.is_empty() {
+                return Err(format!("Node '{}' requires a non-empty regex pattern", node.label));
+            }
+            RegexBuilder::new(pat)
+                .size_limit(1 << 20)
+                .build()
+                .map_err(|e| format!("Invalid regex in node '{}': {e}", node.label))?;
+        }
+        if node.block_type == "http_webhook" {
+            let url = node
+                .config
+                .get("url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if !url.is_empty() && !url.starts_with("http://") && !url.starts_with("https://") {
+                return Err(format!(
+                    "Webhook URL in node '{}' must start with http:// or https://",
+                    node.label
+                ));
+            }
+        }
+        if node.block_type == "handbrake_encode" {
+            let codec = node
+                .config
+                .get("codec")
+                .and_then(|v| v.as_str())
+                .unwrap_or("hevc");
+            if codec.eq_ignore_ascii_case("copy") {
+                return Err(format!(
+                    "Node '{}' (HandBrakeCLI) does not support video stream copy",
+                    node.label
+                ));
+            }
+        }
+        if node.block_type == "external_plugin" {
+            let slug = node
+                .config
+                .get("pluginSlug")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if slug.is_empty() {
+                return Err(format!("Node '{}' requires a non-empty pluginSlug", node.label));
+            }
+            helm_core::validate_plugin_slug(slug)
+                .map_err(|e| format!("Invalid pluginSlug in node '{}': {e}", node.label))?;
+            let cfg_raw = node
+                .config
+                .get("configJson")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if !cfg_raw.is_empty() {
+                let parsed: serde_json::Value = serde_json::from_str(cfg_raw)
+                    .map_err(|e| format!("Invalid configJson in node '{}': {e}", node.label))?;
+                if !parsed.is_object() {
+                    return Err(format!(
+                        "configJson in node '{}' must be a JSON object",
+                        node.label
+                    ));
+                }
+            }
+        }
+        if node.block_type == "notify_integration" {
+            let target = node
+                .config
+                .get("integrationName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if target.is_empty() {
+                return Err(format!(
+                    "Node '{}' requires an integrationName (or integration ID)",
+                    node.label
+                ));
+            }
+        }
+        if node.block_type == "measure_quality" {
+            let vmaf_neg = node.config.get("vmafNeg").and_then(|v| v.as_bool()).unwrap_or(true);
+            let cambi = node.config.get("cambi").and_then(|v| v.as_bool()).unwrap_or(true);
+            let ssim = node.config.get("ssim").and_then(|v| v.as_bool()).unwrap_or(true);
+            let ssim2 = node
+                .config
+                .get("ssimulacra2")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if !vmaf_neg && !cambi && !ssim && !ssim2 {
+                return Err(format!(
+                    "Node '{}' must enable at least one quality metric (VMAF NEG, CAMBI, SSIM, or SSIMULACRA2)",
+                    node.label
+                ));
+            }
+            if let Some(raw_mode) = node.config.get("samplingMode") {
+                let valid = raw_mode
+                    .as_str()
+                    .is_some_and(|s| matches!(s, "segments" | "subsample" | "full"));
+                if !valid {
+                    return Err(format!(
+                        "Node '{}' has invalid samplingMode (expected 'segments', 'subsample', or 'full')",
+                        node.label
+                    ));
+                }
+            }
+            if let Some(raw_model) = node.config.get("vmafModel") {
+                let valid = raw_model
+                    .as_str()
+                    .is_some_and(|s| matches!(s, "auto" | "1080p" | "4k"));
+                if !valid {
+                    return Err(format!(
+                        "Node '{}' has invalid vmafModel (expected 'auto', '1080p', or '4k')",
+                        node.label
+                    ));
+                }
+            }
+        }
+        if node.block_type == "check_quality_metric" {
+            if let Some(raw_metric) = node.config.get("metric") {
+                let valid = raw_metric
+                    .as_str()
+                    .is_some_and(|s| matches!(s, "vmaf_neg" | "ssimulacra2" | "ssim" | "cambi"));
+                if !valid {
+                    return Err(format!(
+                        "Node '{}' has invalid metric (expected 'vmaf_neg', 'ssimulacra2', 'ssim', or 'cambi')",
+                        node.label
+                    ));
+                }
+            }
+            if let Some(raw_stat) = node.config.get("stat") {
+                let valid = raw_stat
+                    .as_str()
+                    .is_some_and(|s| matches!(s, "mean" | "min" | "p5" | "p95" | "max"));
+                if !valid {
+                    return Err(format!(
+                        "Node '{}' has invalid stat (expected 'mean', 'min', 'p5', 'p95', or 'max')",
+                        node.label
+                    ));
+                }
+            }
+            if let Some(raw_op) = node.config.get("operator") {
+                let valid = raw_op
+                    .as_str()
+                    .is_some_and(|s| matches!(s, "gte" | "gt" | "lte" | "lt"));
+                if !valid {
+                    return Err(format!(
+                        "Node '{}' has invalid operator (expected 'gte', 'gt', 'lte', or 'lt')",
+                        node.label
+                    ));
+                }
+            }
+            if let Some(raw) = node.config.get("threshold") {
+                let valid = raw
+                    .as_f64()
+                    .or_else(|| raw.as_str().and_then(|s| s.parse::<f64>().ok()))
+                    .is_some_and(|v| v.is_finite());
+                if !valid {
+                    return Err(format!(
+                        "Node '{}' requires a finite numeric threshold",
+                        node.label
+                    ));
+                }
+            }
+        }
+        if node.block_type == "check_audio_tracks" {
+            if let Some(raw_mode) = node.config.get("mode") {
+                let valid = raw_mode.as_str().is_some_and(|s| {
+                    matches!(
+                        s,
+                        "missing_compat_stereo"
+                            | "missing_compat_51"
+                            | "max_channels_gt"
+                            | "has_commentary"
+                            | "has_unwanted_language"
+                            | "track_count_gt"
+                    )
+                });
+                if !valid {
+                    return Err(format!(
+                        "Node '{}' has invalid check_audio_tracks mode",
+                        node.label
+                    ));
+                }
+            }
+            if let Some(raw) = node.config.get("threshold") {
+                let valid = raw
+                    .as_f64()
+                    .or_else(|| raw.as_str().and_then(|s| s.parse::<f64>().ok()))
+                    .is_some_and(|v| v.is_finite() && v >= 0.0);
+                if !valid {
+                    return Err(format!(
+                        "Node '{}' requires a non-negative finite numeric threshold",
+                        node.label
+                    ));
+                }
+            }
+        }
+        if node.block_type == "check_subtitle_codec" {
+            if let Some(raw_mode) = node.config.get("mode") {
+                let valid = raw_mode.as_str().is_some_and(|s| {
+                    matches!(
+                        s,
+                        "has_image_subs"
+                            | "has_sdh"
+                            | "has_commentary"
+                            | "has_unwanted_language"
+                            | "has_codec"
+                            | "has_any"
+                    )
+                });
+                if !valid {
+                    return Err(format!(
+                        "Node '{}' has invalid check_subtitle_codec mode",
+                        node.label
+                    ));
+                }
+            }
+        }
+        if node.block_type == "ffmpeg_audio_tracks" {
+            if let Some(raw) = node.config.get("addCompatTrack") {
+                let valid = raw
+                    .as_str()
+                    .is_some_and(|s| helm_media::CompatTrackMode::from_str_strict(s).is_ok());
+                if !valid {
+                    return Err(format!(
+                        "Node '{}' has invalid addCompatTrack mode",
+                        node.label
+                    ));
+                }
+            }
+            if let Some(raw) = node.config.get("compatPlacement") {
+                let valid = raw
+                    .as_str()
+                    .is_some_and(|s| helm_media::CompatPlacement::from_str_strict(s).is_ok());
+                if !valid {
+                    return Err(format!(
+                        "Node '{}' has invalid compatPlacement mode",
+                        node.label
+                    ));
+                }
+            }
+        }
+        if node.block_type == "ffmpeg_subtitle_tracks" {
+            if let Some(raw) = node.config.get("defaultMode") {
+                let valid = raw
+                    .as_str()
+                    .is_some_and(|s| helm_media::SubtitleDefaultMode::from_str_strict(s).is_ok());
+                if !valid {
+                    return Err(format!(
+                        "Node '{}' has invalid defaultMode",
+                        node.label
+                    ));
+                }
+            }
+            if let Some(raw) = node.config.get("convertTextTo") {
+                let valid = raw
+                    .as_str()
+                    .is_some_and(|s| matches!(s, "copy" | "srt" | "mov_text"));
+                if !valid {
+                    return Err(format!(
+                        "Node '{}' has invalid convertTextTo (expected 'copy', 'srt', or 'mov_text')",
+                        node.label
+                    ));
+                }
+            }
+        }
+    }
+
+    if input_nodes != 1 {
+        return Err(format!(
+            "Flow must contain exactly 1 Input File node (found {input_nodes})"
+        ));
+    }
+
+    let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut seen_source_ports: HashSet<(&str, &str)> = HashSet::new();
+
+    for edge in &graph.edges {
+        let Some(src_node) = node_map.get(edge.source.as_str()) else {
+            return Err(format!("Edge '{}' references missing source '{}'", edge.id, edge.source));
+        };
+        let Some(dst_node) = node_map.get(edge.target.as_str()) else {
+            return Err(format!("Edge '{}' references missing target '{}'", edge.id, edge.target));
+        };
+        if edge.source == edge.target {
+            return Err(format!("Self-loop detected on node '{}'", src_node.label));
+        }
+        let src_def = &catalog[&src_node.block_type];
+        if !src_def.outputs.iter().any(|p| p.id == edge.source_handle) {
+            return Err(format!(
+                "Edge '{}' references invalid output port '{}' on node '{}'",
+                edge.id, edge.source_handle, src_node.label
+            ));
+        }
+        let dst_def = &catalog[&dst_node.block_type];
+        if !dst_def.has_input {
+            return Err(format!(
+                "Edge '{}' cannot connect into entry node '{}'",
+                edge.id, dst_node.label
+            ));
+        }
+        if !seen_source_ports.insert((edge.source.as_str(), edge.source_handle.as_str())) {
+            return Err(format!(
+                "Output port '{}' on node '{}' can only have one outgoing edge",
+                edge.source_handle, src_node.label
+            ));
+        }
+        adj.entry(edge.source.as_str())
+            .or_default()
+            .push(edge.target.as_str());
+    }
+
+    // Cycle detection via 3-color DFS (0 = unvisited, 1 = visiting, 2 = done)
+    let mut color: HashMap<&str, u8> = HashMap::new();
+    for id in node_map.keys() {
+        if color.get(id).copied().unwrap_or(0) == 0 && has_cycle(id, &adj, &mut color) {
+            return Err("Flow contains a cycle; flows must be directed acyclic graphs (DAGs)".to_string());
+        }
+    }
+
+    Ok(())
+}
+
+fn has_cycle<'a>(
+    u: &'a str,
+    adj: &HashMap<&'a str, Vec<&'a str>>,
+    color: &mut HashMap<&'a str, u8>,
+) -> bool {
+    color.insert(u, 1);
+    if let Some(neighbors) = adj.get(u) {
+        for &v in neighbors {
+            match color.get(v).copied().unwrap_or(0) {
+                1 => return true,
+                0 => {
+                    if has_cycle(v, adj, color) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    color.insert(u, 2);
+    false
+}
+
+/// Walk all reachable paths from `input_file` with exact execution builder defaults to predict
+/// whether any reachable FFmpeg or HandBrake encode in this flow can invoke a GPU encoder.
+pub fn flow_uses_gpu(graph: &FlowGraph, caps: &NodeCapabilities) -> bool {
+    let Some(entry) = graph.nodes.iter().find(|n| n.block_type == "input_file") else {
+        return false;
+    };
+
+    let node_map: HashMap<&str, &helm_core::FlowNode> =
+        graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
+    for edge in &graph.edges {
+        if node_map.contains_key(edge.source.as_str()) && node_map.contains_key(edge.target.as_str())
+        {
+            adj.entry(edge.source.as_str())
+                .or_default()
+                .push(edge.target.as_str());
+        }
+    }
+
+    // Track (node_id, active_ff_hw_accel, active_ff_codec) along each reachable branch
+    let mut visited: HashSet<(&str, &'static str, String)> = HashSet::new();
+    let mut stack: Vec<(&str, HwAccelPreference, String)> =
+        vec![(entry.id.as_str(), HwAccelPreference::Auto, "hevc".to_string())];
+
+    while let Some((nid, mut ff_hw, mut ff_codec)) = stack.pop() {
+        let hw_key = hw_pref_key(ff_hw);
+        if !visited.insert((nid, hw_key, ff_codec.clone())) {
+            continue;
+        }
+        let Some(node) = node_map.get(nid) else {
+            continue;
+        };
+
+        match node.block_type.as_str() {
+            "ffmpeg_begin" => {
+                ff_hw = node
+                    .config
+                    .get("hwAccel")
+                    .and_then(|v| v.as_str())
+                    .map(parse_hw_pref)
+                    .unwrap_or(HwAccelPreference::Auto);
+                // Match engine.rs FfmpegBuilderState::default() reset on ffmpeg_begin
+                ff_codec = "hevc".to_string();
+            }
+            "ffmpeg_video" => {
+                ff_codec = node
+                    .config
+                    .get("codec")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("hevc")
+                    .to_string();
+            }
+            "ffmpeg_execute" => {
+                let profile = TranscodeProfile {
+                    engine: MediaEngine::Ffmpeg,
+                    target_codec: ff_codec.clone(),
+                    hw_accel: ff_hw,
+                    ..Default::default()
+                };
+                if profile_uses_gpu(&profile, caps) {
+                    return true;
+                }
+            }
+            "handbrake_encode" => {
+                let codec = node
+                    .config
+                    .get("codec")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("hevc");
+                let hw = node
+                    .config
+                    .get("hwAccel")
+                    .and_then(|v| v.as_str())
+                    .map(parse_hw_pref)
+                    .unwrap_or(HwAccelPreference::Auto);
+                let profile = TranscodeProfile {
+                    engine: MediaEngine::Handbrake,
+                    target_codec: codec.to_string(),
+                    hw_accel: hw,
+                    ..Default::default()
+                };
+                if profile_uses_gpu(&profile, caps) {
+                    return true;
+                }
+            }
+            "stop_skip" | "fail_flow" => continue,
+            _ => {}
+        }
+
+        if let Some(nexts) = adj.get(nid) {
+            for &nxt in nexts {
+                stack.push((nxt, ff_hw, ff_codec.clone()));
+            }
+        }
+    }
+    false
+}
+
+fn hw_pref_key(pref: HwAccelPreference) -> &'static str {
+    match pref {
+        HwAccelPreference::Auto => "auto",
+        HwAccelPreference::Nvenc => "nvenc",
+        HwAccelPreference::Vaapi => "vaapi",
+        HwAccelPreference::Qsv => "qsv",
+        HwAccelPreference::Amf => "amf",
+        HwAccelPreference::Videotoolbox => "videotoolbox",
+        HwAccelPreference::Cpu => "cpu",
+    }
+}
+
+pub fn parse_hw_pref(s: &str) -> HwAccelPreference {
+    match s.to_lowercase().as_str() {
+        "nvenc" => HwAccelPreference::Nvenc,
+        "vaapi" => HwAccelPreference::Vaapi,
+        "qsv" => HwAccelPreference::Qsv,
+        "amf" => HwAccelPreference::Amf,
+        "videotoolbox" => HwAccelPreference::Videotoolbox,
+        "cpu" => HwAccelPreference::Cpu,
+        _ => HwAccelPreference::Auto,
+    }
+}
+
+/// Returns `true` when `caps` has every external binary required by reachable media blocks
+/// in `graph` (`ffmpeg`, `ffprobe`, `HandBrakeCLI`, `mkvmerge`).
+pub fn flow_node_has_required_tools(graph: &FlowGraph, caps: &NodeCapabilities) -> bool {
+    let node_map: HashMap<&str, &FlowNode> =
+        graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let Some(entry) = graph.nodes.iter().find(|n| n.block_type == "input_file") else {
+        return false;
+    };
+
+    let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
+    for edge in &graph.edges {
+        if node_map.contains_key(edge.source.as_str())
+            && node_map.contains_key(edge.target.as_str())
+        {
+            adj.entry(edge.source.as_str())
+                .or_default()
+                .push(edge.target.as_str());
+        }
+    }
+
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut stack: Vec<&str> = vec![entry.id.as_str()];
+
+    while let Some(nid) = stack.pop() {
+        if !visited.insert(nid) {
+            continue;
+        }
+        let Some(node) = node_map.get(nid) else {
+            continue;
+        };
+
+        match node.block_type.as_str() {
+            "ffmpeg_execute" | "health_check" => {
+                if caps.ffmpeg_version.is_none() || caps.ffprobe_version.is_none() {
+                    return false;
+                }
+            }
+            "handbrake_encode" => {
+                if caps.handbrake_version.is_none() || caps.ffprobe_version.is_none() {
+                    return false;
+                }
+            }
+            "mkvtoolnix_remux" => {
+                if caps.mkvmerge_version.is_none() || caps.ffprobe_version.is_none() {
+                    return false;
+                }
+            }
+            "measure_quality" => {
+                if caps.ffmpeg_version.is_none() || caps.ffprobe_version.is_none() {
+                    return false;
+                }
+                let vmaf_neg = node.config.get("vmafNeg").and_then(|v| v.as_bool()).unwrap_or(true);
+                let cambi = node.config.get("cambi").and_then(|v| v.as_bool()).unwrap_or(true);
+                if (vmaf_neg || cambi) && caps.vmaf_version.is_none() {
+                    return false;
+                }
+            }
+            "stop_skip" | "fail_flow" => continue,
+            _ => {}
+        }
+
+        if let Some(nexts) = adj.get(nid) {
+            for &nxt in nexts {
+                stack.push(nxt);
+            }
+        }
+    }
+
+    true
+}
+
+#[derive(Debug, Clone)]
+pub struct FlowOutputVerificationSpec {
+    pub allowed_containers: HashSet<String>,
+    pub duration_tolerance_pct: f64,
+    pub allows_replace: bool,
+    pub allows_stage: bool,
+}
+
+/// Extract all output containers, permitted terminal actions, and the maximum duration tolerance
+/// configured across reachable blocks in `graph` so server-side remote verification validates
+/// against the Flow's actual output expectations rather than the library's unused quick profile.
+pub fn flow_output_verification_spec(graph: &FlowGraph) -> FlowOutputVerificationSpec {
+    let mut allowed_containers = HashSet::new();
+    let mut max_tol = 5.0_f64;
+    let mut allows_replace = false;
+    let mut allows_stage = false;
+
+    let node_map: HashMap<&str, &FlowNode> =
+        graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let Some(entry) = graph.nodes.iter().find(|n| n.block_type == "input_file") else {
+        return FlowOutputVerificationSpec {
+            allowed_containers,
+            duration_tolerance_pct: max_tol,
+            allows_replace,
+            allows_stage,
+        };
+    };
+
+    let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
+    for edge in &graph.edges {
+        if node_map.contains_key(edge.source.as_str())
+            && node_map.contains_key(edge.target.as_str())
+        {
+            adj.entry(edge.source.as_str())
+                .or_default()
+                .push(edge.target.as_str());
+        }
+    }
+
+    let mut visited: HashSet<(&str, String)> = HashSet::new();
+    let mut stack: Vec<(&str, String)> = vec![(entry.id.as_str(), "mkv".to_string())];
+
+    while let Some((nid, mut ff_container)) = stack.pop() {
+        if !visited.insert((nid, ff_container.clone())) {
+            continue;
+        }
+        let Some(node) = node_map.get(nid) else {
+            continue;
+        };
+
+        match node.block_type.as_str() {
+            "ffmpeg_begin" => {
+                ff_container = node
+                    .config
+                    .get("container")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().trim_start_matches('.').to_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "mkv".to_string());
+            }
+            "ffmpeg_execute" => {
+                allowed_containers.insert(ff_container.clone());
+                if let Some(tol) = node
+                    .config
+                    .get("durationTolerancePct")
+                    .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                {
+                    if tol.is_finite() && tol > 0.0 {
+                        max_tol = max_tol.max(tol);
+                    }
+                }
+            }
+            "handbrake_encode" => {
+                let c = node
+                    .config
+                    .get("container")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().trim_start_matches('.').to_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "mkv".to_string());
+                allowed_containers.insert(c);
+            }
+            "mkvtoolnix_remux" => {
+                allowed_containers.insert("mkv".to_string());
+            }
+            "replace_original" => {
+                allows_replace = true;
+            }
+            "stage_for_approval" => {
+                allows_stage = true;
+            }
+            "stop_skip" | "fail_flow" => continue,
+            _ => {}
+        }
+
+        if let Some(nexts) = adj.get(nid) {
+            for &nxt in nexts {
+                stack.push((nxt, ff_container.clone()));
+            }
+        }
+    }
+
+    FlowOutputVerificationSpec {
+        allowed_containers,
+        duration_tolerance_pct: max_tol,
+        allows_replace,
+        allows_stage,
+    }
+}
+
+/// Returns `true` if any reachable block in `graph` requires server-local resources (external
+/// plugins or integration credentials) and therefore must execute on the embedded node rather
+/// than a remote worker node.
+pub fn flow_requires_embedded_node(graph: &FlowGraph) -> bool {
+    let node_map: HashMap<&str, &FlowNode> =
+        graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let Some(entry) = graph.nodes.iter().find(|n| n.block_type == "input_file") else {
+        return false;
+    };
+    let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
+    for edge in &graph.edges {
+        if node_map.contains_key(edge.source.as_str())
+            && node_map.contains_key(edge.target.as_str())
+        {
+            adj.entry(edge.source.as_str())
+                .or_default()
+                .push(edge.target.as_str());
+        }
+    }
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut stack: Vec<&str> = vec![entry.id.as_str()];
+    while let Some(nid) = stack.pop() {
+        if !visited.insert(nid) {
+            continue;
+        }
+        if let Some(node) = node_map.get(nid) {
+            if matches!(
+                node.block_type.as_str(),
+                "external_plugin" | "notify_integration"
+            ) {
+                return true;
+            }
+        }
+        if let Some(nexts) = adj.get(nid) {
+            stack.extend(nexts.iter().copied());
+        }
+    }
+    false
+}

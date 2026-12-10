@@ -1,0 +1,1325 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaEngine {
+    Ffmpeg,
+    Handbrake,
+    Mkvtoolnix,
+}
+
+impl MediaEngine {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ffmpeg => "ffmpeg",
+            Self::Handbrake => "handbrake",
+            Self::Mkvtoolnix => "mkvtoolnix",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "handbrake" => Self::Handbrake,
+            "mkvtoolnix" => Self::Mkvtoolnix,
+            _ => Self::Ffmpeg,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HwAccelPreference {
+    Auto,
+    Nvenc,
+    Vaapi,
+    Qsv,
+    Amf,
+    Videotoolbox,
+    Cpu,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthCheckMode {
+    Off,
+    Quick,
+    Thorough,
+}
+
+impl HealthCheckMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Quick => "quick",
+            Self::Thorough => "thorough",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "off" => Self::Off,
+            "thorough" => Self::Thorough,
+            _ => Self::Quick,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileStatus {
+    Queued,
+    Processing,
+    Staged,
+    Completed,
+    Skipped,
+    Error,
+    Hold,
+}
+
+impl FileStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Processing => "processing",
+            Self::Staged => "staged",
+            Self::Completed => "completed",
+            Self::Skipped => "skipped",
+            Self::Error => "error",
+            Self::Hold => "hold",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "processing" => Self::Processing,
+            "staged" => Self::Staged,
+            "completed" => Self::Completed,
+            "skipped" => Self::Skipped,
+            "error" => Self::Error,
+            "hold" => Self::Hold,
+            _ => Self::Queued,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthStatus {
+    Unscanned,
+    Queued,
+    Healthy,
+    Corrupted,
+    Error,
+}
+
+impl HealthStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unscanned => "unscanned",
+            Self::Queued => "queued",
+            Self::Healthy => "healthy",
+            Self::Corrupted => "corrupted",
+            Self::Error => "error",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "queued" => Self::Queued,
+            "healthy" => Self::Healthy,
+            "corrupted" => Self::Corrupted,
+            "error" => Self::Error,
+            _ => Self::Unscanned,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobType {
+    Transcode,
+    HealthCheck,
+}
+
+impl JobType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Transcode => "transcode",
+            Self::HealthCheck => "health_check",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "health_check" => Self::HealthCheck,
+            _ => Self::Transcode,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStatus {
+    Queued,
+    Running,
+    Completed,
+    Staged,
+    Failed,
+    Cancelled,
+}
+
+impl JobStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Staged => "staged",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "running" => Self::Running,
+            "completed" => Self::Completed,
+            "staged" => Self::Staged,
+            "failed" => Self::Failed,
+            "cancelled" => Self::Cancelled,
+            _ => Self::Queued,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageMode {
+    Direct,
+    Relay,
+}
+
+impl StorageMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Relay => "relay",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "relay" => Self::Relay,
+            _ => Self::Direct,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscodeProfile {
+    pub enabled: bool,
+    pub engine: MediaEngine,
+    pub target_codec: String,
+    pub target_container: String,
+    pub hw_accel: HwAccelPreference,
+    pub quality: u8,
+    pub preset: String,
+    pub audio_mode: String,
+    pub strip_subtitles: bool,
+    pub skip_if_already_target_codec: bool,
+    pub reject_if_larger: bool,
+    pub duration_tolerance_pct: f64,
+    pub extra_args: Vec<String>,
+    pub handbrake_preset: Option<String>,
+    pub mkv_keep_languages: Vec<String>,
+}
+
+impl TranscodeProfile {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.engine == MediaEngine::Mkvtoolnix
+            && !self.target_container.eq_ignore_ascii_case("mkv")
+        {
+            return Err("MKVToolNix only produces Matroska (.mkv) outputs; set targetContainer to \"mkv\".".to_string());
+        }
+        if self.engine == MediaEngine::Handbrake
+            && self.target_codec.eq_ignore_ascii_case("copy")
+        {
+            return Err("HandBrakeCLI does not support video stream copy; choose a video codec or use FFmpeg/MKVToolNix.".to_string());
+        }
+        Ok(())
+    }
+}
+
+impl Default for TranscodeProfile {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            engine: MediaEngine::Ffmpeg,
+            target_codec: "hevc".to_string(),
+            target_container: "mkv".to_string(),
+            hw_accel: HwAccelPreference::Auto,
+            quality: 24,
+            preset: "medium".to_string(),
+            audio_mode: "copy".to_string(),
+            strip_subtitles: false,
+            skip_if_already_target_codec: true,
+            reject_if_larger: true,
+            duration_tolerance_pct: 5.0,
+            extra_args: Vec::new(),
+            handbrake_preset: Some("Fast 1080p30".to_string()),
+            mkv_keep_languages: Vec::new(),
+        }
+    }
+}
+
+pub fn default_container_filter() -> Vec<String> {
+    [
+        "mkv", "mp4", "mov", "m4v", "avi", "ts", "m2ts", "webm", "wmv", "flv", "mpg", "mpeg",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+pub fn default_schedule() -> Vec<bool> {
+    vec![true; 168]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Library {
+    pub id: String,
+    pub name: String,
+    pub source_paths: Vec<String>,
+    pub cache_dir: String,
+    pub output_dir: Option<String>,
+    pub container_filter: Vec<String>,
+    pub exclude_patterns: Vec<String>,
+    pub folder_watch: bool,
+    pub scan_interval_secs: u64,
+    pub paused: bool,
+    pub staging_mode: bool,
+    pub schedule: Vec<bool>,
+    pub health_check_mode: HealthCheckMode,
+    pub transcode_profile: TranscodeProfile,
+    pub flow_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateLibraryRequest {
+    pub name: String,
+    pub source_paths: Vec<String>,
+    pub cache_dir: String,
+    pub output_dir: Option<String>,
+    #[serde(default = "default_container_filter")]
+    pub container_filter: Vec<String>,
+    #[serde(default)]
+    pub exclude_patterns: Vec<String>,
+    #[serde(default = "default_true")]
+    pub folder_watch: bool,
+    #[serde(default = "default_scan_interval")]
+    pub scan_interval_secs: u64,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default = "default_true")]
+    pub staging_mode: bool,
+    #[serde(default = "default_schedule")]
+    pub schedule: Vec<bool>,
+    #[serde(default = "default_health_mode")]
+    pub health_check_mode: HealthCheckMode,
+    #[serde(default)]
+    pub transcode_profile: TranscodeProfile,
+    pub flow_id: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_scan_interval() -> u64 {
+    3600
+}
+
+fn default_health_mode() -> HealthCheckMode {
+    HealthCheckMode::Quick
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateLibraryRequest {
+    pub name: Option<String>,
+    pub source_paths: Option<Vec<String>>,
+    pub cache_dir: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub output_dir: Option<Option<String>>,
+    pub container_filter: Option<Vec<String>>,
+    pub exclude_patterns: Option<Vec<String>>,
+    pub folder_watch: Option<bool>,
+    pub scan_interval_secs: Option<u64>,
+    pub paused: Option<bool>,
+    pub staging_mode: Option<bool>,
+    pub schedule: Option<Vec<bool>>,
+    pub health_check_mode: Option<HealthCheckMode>,
+    pub transcode_profile: Option<TranscodeProfile>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub flow_id: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaFile {
+    pub id: String,
+    pub library_id: String,
+    pub abs_path: String,
+    pub relative_path: String,
+    pub file_name: String,
+    pub extension: String,
+    pub size_bytes: i64,
+    pub original_size_bytes: i64,
+    pub mtime_ms: i64,
+    pub status: FileStatus,
+    pub health_status: HealthStatus,
+    pub container: Option<String>,
+    pub video_codec: Option<String>,
+    pub video_width: Option<i64>,
+    pub video_height: Option<i64>,
+    pub video_bit_depth: Option<i64>,
+    pub hdr_format: Option<String>,
+    pub audio_codecs: Vec<String>,
+    pub subtitle_codecs: Vec<String>,
+    pub duration_secs: Option<f64>,
+    pub bitrate_bps: Option<i64>,
+    pub probe_json: Option<serde_json::Value>,
+    pub staged_cache_path: Option<String>,
+    pub staged_size_bytes: Option<i64>,
+    pub staged_source_size_bytes: Option<i64>,
+    pub staged_source_mtime_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_quality_metrics: Option<QualityMetricsSummary>,
+    pub output_path: Option<String>,
+    pub last_error: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Job {
+    pub id: String,
+    pub file_id: String,
+    pub library_id: String,
+    pub file_name: String,
+    pub job_type: JobType,
+    pub engine: MediaEngine,
+    pub node_id: String,
+    pub worker_slot: String,
+    pub status: JobStatus,
+    pub priority: i32,
+    pub progress_pct: f64,
+    pub fps: f64,
+    pub speed: f64,
+    pub eta_secs: Option<f64>,
+    pub current_step: String,
+    pub input_size_bytes: i64,
+    pub output_size_bytes: Option<i64>,
+    pub command_preview: Option<String>,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    pub report_path: Option<String>,
+    pub error_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_metrics: Option<QualityMetricsSummary>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct QualityMetricStats {
+    pub mean: f64,
+    pub min: f64,
+    pub p5: f64,
+    pub p95: f64,
+    pub max: f64,
+    pub frames: usize,
+}
+
+impl QualityMetricStats {
+    pub fn is_valid(&self) -> bool {
+        self.frames > 0
+            && self.mean.is_finite()
+            && self.min.is_finite()
+            && self.p5.is_finite()
+            && self.p95.is_finite()
+            && self.max.is_finite()
+            && self.min <= self.max + 1e-6
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct QualityMetricsSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vmaf_neg: Option<QualityMetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cambi: Option<QualityMetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssim: Option<QualityMetricStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssimulacra2: Option<QualityMetricStats>,
+    pub sampling_mode: String,
+    pub frames_evaluated: usize,
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vmaf_model: Option<String>,
+}
+
+impl QualityMetricsSummary {
+    /// Return a sanitized copy if at least one valid metric with finite statistics is present.
+    pub fn sanitized(&self) -> Option<Self> {
+        let vmaf_neg = self.vmaf_neg.clone().filter(QualityMetricStats::is_valid);
+        let cambi = self.cambi.clone().filter(QualityMetricStats::is_valid);
+        let ssim = self.ssim.clone().filter(QualityMetricStats::is_valid);
+        let ssimulacra2 = self
+            .ssimulacra2
+            .clone()
+            .filter(QualityMetricStats::is_valid);
+        if vmaf_neg.is_none() && cambi.is_none() && ssim.is_none() && ssimulacra2.is_none() {
+            return None;
+        }
+        let sampling_mode = match self.sampling_mode.as_str() {
+            "segments" | "subsample" | "full" => self.sampling_mode.clone(),
+            _ => "segments".to_string(),
+        };
+        let frames_evaluated = [
+            vmaf_neg.as_ref().map(|s| s.frames).unwrap_or(0),
+            cambi.as_ref().map(|s| s.frames).unwrap_or(0),
+            ssim.as_ref().map(|s| s.frames).unwrap_or(0),
+            ssimulacra2.as_ref().map(|s| s.frames).unwrap_or(0),
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+        Some(Self {
+            vmaf_neg,
+            cambi,
+            ssim,
+            ssimulacra2,
+            sampling_mode,
+            frames_evaluated,
+            duration_ms: self.duration_ms,
+            vmaf_model: self
+                .vmaf_model
+                .clone()
+                .filter(|m| matches!(m.as_str(), "vmaf_v0.6.1neg" | "vmaf_4k_v0.6.1neg")),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeCapabilities {
+    pub ffmpeg_version: Option<String>,
+    pub ffprobe_version: Option<String>,
+    pub handbrake_version: Option<String>,
+    pub mkvpropedit_version: Option<String>,
+    pub mkvmerge_version: Option<String>,
+    #[serde(default)]
+    pub vmaf_version: Option<String>,
+    pub hw_encoders: Vec<String>,
+    pub gpus: Vec<String>,
+    pub cpu_cores: usize,
+    pub total_memory_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerLimits {
+    pub transcode_cpu: u32,
+    pub transcode_gpu: u32,
+    pub health_check: u32,
+}
+
+impl Default for WorkerLimits {
+    fn default() -> Self {
+        Self {
+            transcode_cpu: 1,
+            transcode_gpu: 1,
+            health_check: 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PathMapping {
+    pub server_prefix: String,
+    pub node_prefix: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeMetrics {
+    pub cpu_usage_pct: f32,
+    pub memory_used_bytes: u64,
+    pub memory_total_bytes: u64,
+    pub gpu_usage_pct: Option<f32>,
+    pub gpu_vram_used_mb: Option<u64>,
+    pub gpu_vram_total_mb: Option<u64>,
+    pub active_workers: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeRecord {
+    pub id: String,
+    pub name: String,
+    pub is_embedded: bool,
+    pub status: String,
+    pub os: String,
+    pub arch: String,
+    pub version: String,
+    pub storage_mode: StorageMode,
+    pub capabilities: NodeCapabilities,
+    pub worker_limits: WorkerLimits,
+    pub path_mappings: Vec<PathMapping>,
+    #[serde(default)]
+    pub allowed_library_ids: Vec<String>,
+    pub paused: bool,
+    pub priority: i32,
+    pub last_seen_at: String,
+    pub metrics: NodeMetrics,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateNodeRequest {
+    pub name: Option<String>,
+    pub worker_limits: Option<WorkerLimits>,
+    pub path_mappings: Option<Vec<PathMapping>>,
+    pub allowed_library_ids: Option<Vec<String>>,
+    pub storage_mode: Option<StorageMode>,
+    pub paused: Option<bool>,
+    pub priority: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowPosition {
+    pub x: f64,
+    pub y: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowNode {
+    pub id: String,
+    pub block_type: String,
+    pub label: String,
+    pub position: FlowPosition,
+    #[serde(default)]
+    pub config: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowEdge {
+    pub id: String,
+    pub source: String,
+    pub source_handle: String,
+    pub target: String,
+    #[serde(default = "default_target_handle")]
+    pub target_handle: String,
+}
+
+fn default_target_handle() -> String {
+    "in".to_string()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowGraph {
+    #[serde(default)]
+    pub nodes: Vec<FlowNode>,
+    #[serde(default)]
+    pub edges: Vec<FlowEdge>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowRecord {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub version: i32,
+    pub graph: FlowGraph,
+    pub is_template: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateFlowRequest {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub graph: FlowGraph,
+    #[serde(default)]
+    pub is_template: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateFlowRequest {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub graph: Option<FlowGraph>,
+    pub is_template: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockSelectOption {
+    pub value: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockInputField {
+    pub key: String,
+    pub label: String,
+    pub input_type: String, // "text" | "number" | "select" | "switch" | "textarea"
+    pub default_value: serde_json::Value,
+    #[serde(default)]
+    pub placeholder: Option<String>,
+    #[serde(default)]
+    pub help: Option<String>,
+    #[serde(default)]
+    pub options: Vec<BlockSelectOption>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockPort {
+    pub id: String,
+    pub label: String,
+    pub tone: String, // "cyan" | "emerald" | "amber" | "rose" | "slate"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockDefinition {
+    pub block_type: String,
+    pub name: String,
+    pub category: String, // "entry" | "condition" | "ffmpeg" | "media" | "output" | "control"
+    pub description: String,
+    pub has_input: bool,
+    pub inputs: Vec<BlockInputField>,
+    pub outputs: Vec<BlockPort>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SimulatedStep {
+    pub node_id: String,
+    pub block_type: String,
+    pub label: String,
+    pub branch_taken: Option<String>,
+    pub summary: String,
+    pub command_preview: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowSimulationResult {
+    pub file_id: String,
+    pub file_name: String,
+    pub visited_steps: Vec<SimulatedStep>,
+    pub final_outcome: String, // "replace" | "stage" | "skip" | "fail" | "no_terminal_action"
+    pub uses_gpu: bool,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SimulateFlowRequest {
+    pub file_id: String,
+    /// Optional unsaved graph from the Flow Studio canvas to simulate before saving.
+    pub graph: Option<FlowGraph>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationRecord {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub trigger_type: String, // "manual" | "interval" | "event"
+    pub trigger_config: serde_json::Value,
+    pub action_type: String, // "scan_library" | "requeue_errors" | "queue_health_checks" | "http_webhook"
+    pub target_library_id: Option<String>,
+    pub flow_id: Option<String>,
+    pub action_config: serde_json::Value,
+    pub last_run_at: Option<String>,
+    pub last_status: Option<String>,
+    pub last_message: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateAutomationRequest {
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub trigger_type: String,
+    #[serde(default)]
+    pub trigger_config: serde_json::Value,
+    pub action_type: String,
+    pub target_library_id: Option<String>,
+    pub flow_id: Option<String>,
+    #[serde(default)]
+    pub action_config: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateAutomationRequest {
+    pub name: Option<String>,
+    pub enabled: Option<bool>,
+    pub trigger_type: Option<String>,
+    pub trigger_config: Option<serde_json::Value>,
+    pub action_type: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub target_library_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub flow_id: Option<Option<String>>,
+    pub action_config: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardSummary {
+    pub total_files: i64,
+    pub queued_transcode: i64,
+    pub processing: i64,
+    pub staged: i64,
+    pub completed: i64,
+    pub skipped: i64,
+    pub transcode_errors: i64,
+    pub hold: i64,
+    pub health_queued: i64,
+    pub healthy: i64,
+    pub health_errors: i64,
+    pub total_size_bytes: i64,
+    pub original_size_bytes: i64,
+    pub space_saved_bytes: i64,
+    pub active_jobs: Vec<Job>,
+    pub libraries_count: i64,
+    pub paused_libraries: i64,
+    pub online_nodes: i64,
+    pub server_version: String,
+    pub uptime_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BucketCount {
+    pub name: String,
+    pub count: i64,
+    pub size_bytes: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnalyticsSummary {
+    pub by_codec: Vec<BucketCount>,
+    pub by_container: Vec<BucketCount>,
+    pub by_resolution: Vec<BucketCount>,
+    pub by_status: Vec<BucketCount>,
+    pub total_files: i64,
+    pub total_size_bytes: i64,
+    pub space_saved_bytes: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PagedResult<T> {
+    pub items: Vec<T>,
+    pub total: i64,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectoryEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectoryListing {
+    pub path: String,
+    pub parent: Option<String>,
+    pub entries: Vec<DirectoryEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkFileActionRequest {
+    pub file_ids: Vec<String>,
+    pub action: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StagingVerdictRequest {
+    pub approve: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanResult {
+    pub library_id: String,
+    pub scanned: usize,
+    pub added: usize,
+    pub updated: usize,
+    pub removed: usize,
+    pub errors: usize,
+}
+
+// ─── Phase 4: External Plugins ───────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PluginRuntime {
+    Python3,
+    Bash,
+    Node,
+    Executable,
+}
+
+impl PluginRuntime {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Python3 => "python3",
+            Self::Bash => "bash",
+            Self::Node => "node",
+            Self::Executable => "executable",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "python" | "python3" => Self::Python3,
+            "sh" | "bash" => Self::Bash,
+            "node" | "nodejs" | "javascript" => Self::Node,
+            "executable" | "binary" => Self::Executable,
+            _ => Self::Python3,
+        }
+    }
+
+    pub fn script_extension(&self) -> &'static str {
+        match self {
+            Self::Python3 => "py",
+            Self::Bash => "sh",
+            Self::Node => "mjs",
+            Self::Executable => "bin",
+        }
+    }
+}
+
+pub fn validate_plugin_slug(slug: &str) -> Result<(), String> {
+    let s = slug.trim();
+    if s.is_empty() || s.len() > 48 {
+        return Err("Plugin slug must be 1..=48 characters".into());
+    }
+    let bytes = s.as_bytes();
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        return Err("Plugin slug must start with a lowercase letter or digit".into());
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
+    {
+        return Err(
+            "Plugin slug may only contain lowercase letters, digits, hyphens, and underscores"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginRecord {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub runtime: PluginRuntime,
+    pub script_content: String,
+    pub entrypoint: Option<String>,
+    pub timeout_secs: u64,
+    pub enabled: bool,
+    pub last_run_at: Option<String>,
+    pub last_status: Option<String>,
+    pub last_message: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatePluginRequest {
+    pub slug: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_plugin_runtime")]
+    pub runtime: PluginRuntime,
+    #[serde(default)]
+    pub script_content: String,
+    pub entrypoint: Option<String>,
+    #[serde(default = "default_plugin_timeout")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_plugin_runtime() -> PluginRuntime {
+    PluginRuntime::Python3
+}
+
+fn default_plugin_timeout() -> u64 {
+    60
+}
+
+fn default_empty_obj() -> serde_json::Value {
+    serde_json::json!({})
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdatePluginRequest {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub runtime: Option<PluginRuntime>,
+    pub script_content: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub entrypoint: Option<Option<String>>,
+    pub timeout_secs: Option<u64>,
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginTestRequest {
+    pub file_id: Option<String>,
+    #[serde(default = "default_empty_obj")]
+    pub config: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginTestResult {
+    pub ok: bool,
+    pub branch: String,
+    pub message: String,
+    pub new_working_path: Option<String>,
+    pub variables: serde_json::Map<String, serde_json::Value>,
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: Option<i32>,
+    pub duration_ms: u64,
+}
+
+// ─── Phase 4: Integrations ───────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IntegrationKind {
+    Sonarr,
+    Radarr,
+    Plex,
+    Jellyfin,
+    Discord,
+    Slack,
+    Webhook,
+}
+
+impl IntegrationKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Sonarr => "sonarr",
+            Self::Radarr => "radarr",
+            Self::Plex => "plex",
+            Self::Jellyfin => "jellyfin",
+            Self::Discord => "discord",
+            Self::Slack => "slack",
+            Self::Webhook => "webhook",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "sonarr" => Self::Sonarr,
+            "radarr" => Self::Radarr,
+            "plex" => Self::Plex,
+            "jellyfin" => Self::Jellyfin,
+            "discord" => Self::Discord,
+            "slack" => Self::Slack,
+            _ => Self::Webhook,
+        }
+    }
+}
+
+pub fn mask_secret_hint(secret: &str) -> Option<String> {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 4 {
+        Some("••••".to_string())
+    } else {
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        Some(format!("••••{tail}"))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntegrationRecord {
+    pub id: String,
+    pub name: String,
+    pub kind: IntegrationKind,
+    pub enabled: bool,
+    pub url: String,
+    pub has_api_key: bool,
+    pub api_key_hint: Option<String>,
+    pub events: Vec<String>,
+    pub config: serde_json::Value,
+    pub last_triggered_at: Option<String>,
+    pub last_status: Option<String>,
+    pub last_message: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct IntegrationWithSecret {
+    pub record: IntegrationRecord,
+    pub api_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateIntegrationRequest {
+    pub name: String,
+    pub kind: IntegrationKind,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub url: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub events: Vec<String>,
+    #[serde(default = "default_empty_obj")]
+    pub config: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateIntegrationRequest {
+    pub name: Option<String>,
+    pub kind: Option<IntegrationKind>,
+    pub enabled: Option<bool>,
+    pub url: Option<String>,
+    pub api_key: Option<String>,
+    pub clear_api_key: Option<bool>,
+    pub events: Option<Vec<String>>,
+    pub config: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntegrationTestResult {
+    pub ok: bool,
+    pub status_code: Option<u16>,
+    pub message: String,
+    pub duration_ms: u64,
+}
+
+// ─── Phase 4: Local Auth, API Keys & Backups ─────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UserRole {
+    Admin,
+    Operator,
+    Viewer,
+}
+
+impl UserRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Admin => "admin",
+            Self::Operator => "operator",
+            Self::Viewer => "viewer",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "admin" => Self::Admin,
+            "operator" => Self::Operator,
+            _ => Self::Viewer,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserRecord {
+    pub id: String,
+    pub username: String,
+    pub role: UserRole,
+    pub created_at: String,
+    pub updated_at: String,
+    pub last_login_at: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UserWithPassword {
+    pub user: UserRecord,
+    pub password_hash: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ApiKeyScope {
+    Read,
+    Write,
+    Admin,
+}
+
+impl ApiKeyScope {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Admin => "admin",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "admin" => Self::Admin,
+            "write" => Self::Write,
+            _ => Self::Read,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiKeyRecord {
+    pub id: String,
+    pub name: String,
+    pub key_prefix: String,
+    pub scope: ApiKeyScope,
+    pub created_by: Option<String>,
+    pub expires_at: Option<String>,
+    pub last_used_at: Option<String>,
+    pub revoked: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateApiKeyRequest {
+    pub name: String,
+    #[serde(default = "default_api_key_scope")]
+    pub scope: ApiKeyScope,
+    pub expires_in_days: Option<i64>,
+}
+
+fn default_api_key_scope() -> ApiKeyScope {
+    ApiKeyScope::Read
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateApiKeyResponse {
+    pub api_key: String,
+    pub record: ApiKeyRecord,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthStatusResponse {
+    pub auth_enabled: bool,
+    pub has_users: bool,
+    pub authenticated: bool,
+    pub user: Option<UserRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupRecord {
+    pub name: String,
+    pub size_bytes: u64,
+    pub created_at: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_library_distinguishes_omitted_and_null_output_dir() {
+        let omitted: UpdateLibraryRequest = serde_json::from_str(r#"{"name":"A"}"#).unwrap();
+        assert_eq!(omitted.output_dir, None);
+
+        let cleared: UpdateLibraryRequest =
+            serde_json::from_str(r#"{"outputDir":null}"#).unwrap();
+        assert_eq!(cleared.output_dir, Some(None));
+
+        let set: UpdateLibraryRequest =
+            serde_json::from_str(r#"{"outputDir":"/out"}"#).unwrap();
+        assert_eq!(set.output_dir, Some(Some("/out".to_string())));
+    }
+
+    #[test]
+    fn transcode_profile_validates_engine_constraints() {
+        let mut mkv_mp4 = TranscodeProfile::default();
+        mkv_mp4.engine = MediaEngine::Mkvtoolnix;
+        mkv_mp4.target_container = "mp4".into();
+        assert!(mkv_mp4.validate().is_err());
+
+        mkv_mp4.target_container = "mkv".into();
+        assert!(mkv_mp4.validate().is_ok());
+
+        let mut hb_copy = TranscodeProfile::default();
+        hb_copy.engine = MediaEngine::Handbrake;
+        hb_copy.target_codec = "copy".into();
+        assert!(hb_copy.validate().is_err());
+    }
+}

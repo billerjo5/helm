@@ -1,0 +1,17 @@
+### Helm Knowledgebase
+
+- **[Home](Home)**
+- **[Getting Started](Getting-Started)**
+- **[Architecture](Architecture)**
+
+#### Core Workflows
+- **[Libraries & Staging](Libraries-and-Staging)**
+- **[Flow Studio](Flow-Studio)**
+- **[Perceptual Quality Metrics](Perceptual-Quality-Metrics)**
+- **[Audio, Subtitles & Metadata](Audio-Subtitle-and-Metadata)**
+
+#### Scaling & Operations
+- **[Distributed Nodes](Distributed-Nodes)**
+- **[Plugins & Integrations](Plugins-and-Integrations)**
+- **[Security & Backups](Security-and-Backups)**
+- **[API Reference](API-Reference)**

@@ -1,0 +1,24 @@
+[Unit]
+Description=Helm — Distributed Remote Worker Node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Set HELM_NODE_TOKEN in an EnvironmentFile (0600) or drop-in override:
+# EnvironmentFile=%h/.config/helm/node.env
+Environment=HELM_SERVER_URL=http://127.0.0.1:8484
+Environment=HELM_STORAGE_MODE=relay
+Environment=HELM_NODE_DATA_DIR=%h/.local/share/helm-node
+Environment=HELM_NODE_CACHE_DIR=%h/.cache/helm-node
+Environment=RUST_LOG=info
+ExecStart=/usr/local/bin/helm node \
+  --server ${HELM_SERVER_URL} \
+  --storage-mode ${HELM_STORAGE_MODE} \
+  --data-dir ${HELM_NODE_DATA_DIR} \
+  --cache-dir ${HELM_NODE_CACHE_DIR}
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

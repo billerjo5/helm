@@ -1,0 +1,114 @@
+# Getting Started
+
+This guide covers installing prerequisites, building Helm from source, running it via systemd or Docker Compose, and verifying hardware acceleration.
+
+## Prerequisites
+
+### Required
+- **FFmpeg & `ffprobe`** on `PATH` (FFmpeg 6+ recommended).
+- For building from source: **Rust (`stable`)** and **Node.js 22+**.
+
+### Optional Media & Quality Tools
+- **`vmaf` CLI** — Enables **VMAF NEG** (`vmaf_v0.6.1neg`, `vmaf_4k_v0.6.1neg`) and **CAMBI** banding detection. Helm searches `$VMAF_BIN`, `$PATH`, `~/.local/bin/vmaf`, `/usr/local/bin/vmaf`, and `/usr/bin/vmaf`. *(Pure-Rust **SSIMULACRA2** and FFmpeg **SSIM** work out of the box without installing `vmaf`.)*
+- **`HandBrakeCLI`** — Enables the HandBrakeCLI engine & `handbrake_encode` flow block.
+- **`mkvmerge` / `mkvpropedit`** (`mkvtoolnix`) — Enables lossless Matroska remuxing via `mkvtoolnix_remux`.
+- **`python3` / `node`** — Required only if you run Python or Node.js external plugins.
+
+---
+
+## Building From Source
+
+```bash
+# 1. Build the React Web UI bundle into web/dist
+cd web
+npm ci
+npm run build
+cd ..
+
+# 2. Build the unified release binary (target/release/helm)
+cargo build --release --bin helm
+
+# 3. Verify detected media binaries & live-tested GPU encoders
+./target/release/helm doctor
+
+# 4. Launch Helm on http://localhost:8484
+./target/release/helm server
+```
+
+> **Tip:** `helm doctor` runs a real 1-frame micro-encode probe against every detected hardware encoder (`hevc_nvenc`, `h264_nvenc`, `av1_nvenc`, `hevc_vaapi`, `hevc_qsv`, `hevc_amf`, `hevc_videotoolbox`) so Helm never tries to dispatch to a driver-broken encoder.
+
+---
+
+## CLI Reference
+
+```bash
+# Run the Helm server + embedded local worker
+helm server \
+  --host 0.0.0.0 \
+  --port 8484 \
+  --data-dir ./data \
+  --web-dir ./web/dist
+
+# Run a standalone remote worker node (Linux or Windows)
+helm node \
+  --server http://<helm-host>:8484 \
+  --token hlm_join_... \
+  --storage-mode relay \
+  --name gpu-worker-1 \
+  --data-dir ./node-data \
+  --cache-dir ./node-cache
+
+# Print host media & GPU diagnostics (add --json for machine-readable output)
+helm doctor [--json]
+```
+
+---
+
+## Systemd Deployment (Linux)
+
+Ready-to-use systemd unit templates live in `deploy/`:
+- **Server:** `deploy/helm.service`
+- **Remote Worker:** `deploy/helm-node.service`
+
+For a user-level systemd service:
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp deploy/helm.service ~/.config/systemd/user/helm.service
+# Edit ExecStart / WorkingDirectory / paths as needed
+systemctl --user daemon-reload
+systemctl --user enable --now helm.service
+systemctl --user status helm.service
+```
+
+Check health anytime:
+```bash
+curl -s http://localhost:8484/health
+```
+
+---
+
+## Docker & GPU Deployment
+
+`docker/Dockerfile` builds a multi-stage image bundling `helm`, `web/dist`, `ffmpeg`, `HandBrakeCLI`, `mkvtoolnix`, and `python3`.
+
+```bash
+# Start Helm server on port 8484
+docker compose -f docker/compose.yaml up -d --build
+
+# Start an optional containerized HTTP Relay worker
+HELM_NODE_TOKEN=hlm_join_... docker compose -f docker/compose.yaml --profile worker up -d
+```
+
+### Hardware Passthrough
+- **Intel QSV / Linux VAAPI:** Uncomment `devices: ["/dev/dri:/dev/dri"]` in `docker/compose.yaml`.
+- **NVIDIA NVENC:** Install `nvidia-container-toolkit` and uncomment the `deploy.resources.reservations.devices` NVIDIA section in `docker/compose.yaml`.
+
+---
+
+## First-Run Checklist
+
+1. Open `http://localhost:8484` and visit **System** to confirm detected binaries (`FFmpeg`, `FFprobe`, `VMAF CLI`, `HandBrakeCLI`, `MKVToolNix`) and verified hardware encoders.
+2. Open **Libraries → New Library**, add one or more source directories, set an isolated **Cache Directory**, and keep **Staging Mode** enabled while validating your settings.
+3. Choose either a **Quick Transcode Profile** or assign a visual Flow from **Flows** (starter templates are pre-seeded on fresh installs).
+4. Click **Scan** on your library, monitor live encoding on **Dashboard**, inspect metrics & logs in **Jobs**, and approve/reject staged outputs under **Files → Staged**.

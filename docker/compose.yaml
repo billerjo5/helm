@@ -1,0 +1,69 @@
+services:
+  helm:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: helm
+    restart: unless-stopped
+    ports:
+      - "8484:8484"
+    environment:
+      HELM_HOST: 0.0.0.0
+      HELM_PORT: 8484
+      HELM_DATA_DIR: /data
+      RUST_LOG: info
+    volumes:
+      - ./data:/data
+      # Mount your media libraries & transcode cache:
+      # - /path/to/media:/media
+      # - /path/to/cache:/cache
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8484/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    # Uncomment for Linux VAAPI / Intel QSV / AMD AMF:
+    # devices:
+    #   - /dev/dri:/dev/dri
+    # Uncomment for NVIDIA NVENC (requires nvidia-container-toolkit):
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu, video]
+
+  # Optional standalone remote worker node using the exact same image:
+  # Run with: HELM_NODE_TOKEN=hlm_join_... docker compose -f docker/compose.yaml --profile worker up -d
+  helm-node:
+    profiles: ["worker"]
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: helm-node
+    restart: unless-stopped
+    command:
+      - "node"
+      - "--server"
+      - "http://helm:8484"
+      - "--storage-mode"
+      - "relay"
+      - "--data-dir"
+      - "/node-data"
+      - "--cache-dir"
+      - "/cache"
+    environment:
+      HELM_NODE_TOKEN: "${HELM_NODE_TOKEN:-}"
+      RUST_LOG: info
+    volumes:
+      - ./node-data:/node-data
+      - ./node-cache:/cache
+    healthcheck:
+      test: ["CMD-SHELL", "tr '\\0' ' ' < /proc/1/cmdline | grep -q ' node'"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    depends_on:
+      helm:
+        condition: service_healthy

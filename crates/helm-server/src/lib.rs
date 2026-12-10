@@ -1,0 +1,2587 @@
+pub mod auth;
+pub mod automations;
+pub mod nodes_ws;
+pub mod phase4_routes;
+pub mod scanner;
+
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
+use axum::http::{header, HeaderMap, StatusCode, Uri};
+use axum::middleware;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, patch, post, put};
+use axum::{Json, Router};
+use chrono::Utc;
+use futures_util::stream::Stream;
+use helm_core::*;
+use helm_db::{Database, FileQuery};
+use helm_flow::{builtin_blocks, default_flow_templates, simulate_flow, validate_flow_graph};
+use helm_media::probe_file;
+use helm_worker::WorkerManager;
+use serde::Deserialize;
+use serde_json::json;
+use tokio::fs;
+use tokio::sync::broadcast;
+use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::StreamExt;
+use tower_http::cors::CorsLayer;
+use tower_http::trace::TraceLayer;
+use tracing::{info, warn};
+use uuid::Uuid;
+
+use crate::automations::{execute_automation, spawn_automation_loops, validate_automation_request};
+use crate::scanner::FolderWatchManager;
+
+pub struct ServerConfig {
+    pub host: String,
+    pub port: u16,
+    pub data_dir: PathBuf,
+    pub web_dir: Option<PathBuf>,
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: Database,
+    pub workers: WorkerManager,
+    pub watchers: Arc<FolderWatchManager>,
+    pub events: broadcast::Sender<LiveEvent>,
+    pub data_dir: PathBuf,
+    pub web_dir: Option<PathBuf>,
+    pub started_at: Instant,
+    pub version: String,
+    pub login_limiter: auth::LoginRateLimiter,
+}
+
+pub async fn run_server(cfg: ServerConfig) -> Result<()> {
+    fs::create_dir_all(&cfg.data_dir).await?;
+    let db_path = cfg.data_dir.join("helm.db");
+    let db = Database::connect(&db_path).await?;
+    let recovered = db.recover_stale_processing().await?;
+    if recovered > 0 {
+        warn!(recovered, "Recovered interrupted jobs back to queued");
+    }
+
+    // Seed clean-room starter Flow templates on fresh installations
+    if db.list_flows().await?.is_empty() {
+        for tpl in default_flow_templates() {
+            let _ = db.create_flow(tpl).await;
+        }
+        info!("Seeded built-in starter Flow templates");
+    }
+
+    let (events_tx, _) = broadcast::channel::<LiveEvent>(512);
+    let version = env!("CARGO_PKG_VERSION").to_string();
+
+    let workers = WorkerManager::new(
+        db.clone(),
+        events_tx.clone(),
+        cfg.data_dir.clone(),
+        version.clone(),
+    )
+    .await?;
+    workers.start_background_loops();
+
+    let wake_workers = workers.clone();
+    let watchers = FolderWatchManager::new(
+        db.clone(),
+        events_tx.clone(),
+        Arc::new(move || wake_workers.notify_work()),
+    );
+    let _ = watchers.sync_watchers().await;
+
+    let state = AppState {
+        db,
+        workers,
+        watchers,
+        events: events_tx,
+        data_dir: cfg.data_dir.clone(),
+        web_dir: cfg.web_dir.clone(),
+        started_at: Instant::now(),
+        version,
+        login_limiter: auth::LoginRateLimiter::default(),
+    };
+
+    spawn_automation_loops(state.clone());
+    phase4_routes::spawn_integration_event_loop(state.clone());
+
+    // Periodic interval scanner loop
+    let periodic_state = state.clone();
+    tokio::spawn(async move {
+        let mut last_scans: std::collections::HashMap<String, Instant> =
+            std::collections::HashMap::new();
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            if let Ok(libs) = periodic_state.db.list_libraries().await {
+                for lib in libs {
+                    if lib.paused || lib.scan_interval_secs == 0 {
+                        continue;
+                    }
+                    let due = last_scans
+                        .get(&lib.id)
+                        .map(|t| t.elapsed() >= Duration::from_secs(lib.scan_interval_secs))
+                        .unwrap_or(false);
+                    if due {
+                        last_scans.insert(lib.id.clone(), Instant::now());
+                        if let Ok(res) =
+                            periodic_state.watchers.scan_library(&lib.id, false).await
+                        {
+                            if res.added > 0 || res.updated > 0 {
+                                periodic_state.workers.notify_work();
+                            }
+                        }
+                    } else {
+                        last_scans.entry(lib.id.clone()).or_insert_with(Instant::now);
+                    }
+                }
+            }
+        }
+    });
+
+    let app = build_router(state);
+    let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port).parse()?;
+    info!(%addr, data_dir = %cfg.data_dir.display(), "Helm server listening");
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+pub fn build_router(state: AppState) -> Router {
+    let api = Router::new()
+        .route("/events", get(sse_events))
+        .route("/dashboard", get(get_dashboard))
+        .route("/analytics", get(get_analytics))
+        .route("/libraries", get(list_libraries).post(create_library))
+        .route(
+            "/libraries/{id}",
+            get(get_library)
+                .patch(update_library)
+                .delete(delete_library),
+        )
+        .route("/libraries/{id}/scan", post(trigger_library_scan))
+        .route("/files", get(list_files))
+        .route("/files/bulk", post(bulk_file_action))
+        .route("/files/{id}", get(get_file).delete(delete_file))
+        .route("/files/{id}/requeue", post(requeue_file))
+        .route("/files/{id}/health-check", post(queue_health_check))
+        .route("/files/{id}/rescan", post(rescan_file))
+        .route("/files/{id}/verdict", post(file_staging_verdict))
+        .route("/jobs", get(list_jobs))
+        .route("/jobs/{id}", get(get_job))
+        .route("/jobs/{id}/log", get(get_job_log))
+        .route("/jobs/{id}/cancel", post(cancel_job))
+        .route("/blocks", get(list_blocks))
+        .route("/flows", get(list_flows).post(create_flow))
+        .route(
+            "/flows/{id}",
+            get(get_flow).patch(update_flow).delete(delete_flow),
+        )
+        .route("/flows/{id}/simulate", post(simulate_flow_handler))
+        .route("/automations", get(list_automations).post(create_automation))
+        .route(
+            "/automations/{id}",
+            patch(update_automation).delete(delete_automation),
+        )
+        .route("/automations/{id}/run", post(run_automation_now))
+        .route("/nodes", get(list_nodes))
+        .route("/nodes/ws", get(nodes_ws::node_ws_upgrade))
+        .route(
+            "/nodes/tokens",
+            get(list_enrollment_tokens).post(create_enrollment_token),
+        )
+        .route(
+            "/nodes/tokens/{id}",
+            delete(delete_enrollment_token),
+        )
+        .route(
+            "/nodes/tokens/{id}/revoke",
+            post(revoke_enrollment_token),
+        )
+        .route("/nodes/{id}", patch(update_node).delete(delete_node))
+        .route("/nodes/{id}/redetect", post(redetect_node))
+        .route("/nodes/{id}/test-mappings", post(test_node_mappings))
+        .route(
+            "/relay/jobs/{job_id}/source",
+            get(nodes_ws::relay_download_source),
+        )
+        .route(
+            "/relay/jobs/{job_id}/output",
+            put(nodes_ws::relay_upload_output).layer(DefaultBodyLimit::disable()),
+        )
+        .route("/system/capabilities", get(get_capabilities))
+        .route("/system/settings", get(get_settings).put(put_settings))
+        .route("/system/backup", post(create_backup))
+        .route("/system/backups", get(phase4_routes::list_backups))
+        .route(
+            "/system/backups/{name}/download",
+            get(phase4_routes::download_backup),
+        )
+        .route(
+            "/system/backups/{name}",
+            delete(phase4_routes::delete_backup),
+        )
+        .route(
+            "/system/backups/{name}/restore",
+            post(phase4_routes::restore_backup),
+        )
+        .route(
+            "/plugins",
+            get(phase4_routes::list_plugins).post(phase4_routes::create_plugin),
+        )
+        .route(
+            "/plugins/{id}",
+            patch(phase4_routes::update_plugin).delete(phase4_routes::delete_plugin),
+        )
+        .route("/plugins/{id}/test", post(phase4_routes::test_plugin))
+        .route(
+            "/integrations",
+            get(phase4_routes::list_integrations).post(phase4_routes::create_integration),
+        )
+        .route(
+            "/integrations/{id}",
+            patch(phase4_routes::update_integration).delete(phase4_routes::delete_integration),
+        )
+        .route(
+            "/integrations/{id}/test",
+            post(phase4_routes::test_integration_handler),
+        )
+        .route("/auth/status", get(auth::get_auth_status))
+        .route("/auth/setup", post(auth::setup_initial_admin))
+        .route("/auth/login", post(auth::login))
+        .route("/auth/logout", post(auth::logout))
+        .route("/auth/change-password", post(auth::change_password))
+        .route("/auth/mode", post(auth::set_auth_mode))
+        .route("/auth/users", get(auth::list_users).post(auth::create_user))
+        .route("/auth/users/{id}", delete(auth::delete_user))
+        .route(
+            "/auth/api-keys",
+            get(auth::list_api_keys).post(auth::create_api_key),
+        )
+        .route("/auth/api-keys/{id}", delete(auth::delete_api_key))
+        .route("/fs/list", get(list_directory))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::auth_middleware,
+        ));
+
+    Router::new()
+        .route("/health", get(health))
+        .nest("/api/v1", api)
+        .fallback(serve_web_asset)
+        .layer(CorsLayer::permissive())
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+// ─── Error helper ────────────────────────────────────────────────────────────
+
+pub struct ApiError(pub StatusCode, pub String);
+
+impl ApiError {
+    pub fn bad_request(msg: impl Into<String>) -> Self {
+        Self(StatusCode::BAD_REQUEST, msg.into())
+    }
+    pub fn not_found(msg: impl Into<String>) -> Self {
+        Self(StatusCode::NOT_FOUND, msg.into())
+    }
+    pub fn conflict(msg: impl std::fmt::Display) -> Self {
+        Self(StatusCode::CONFLICT, msg.to_string())
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(value: anyhow::Error) -> Self {
+        Self(StatusCode::INTERNAL_SERVER_ERROR, value.to_string())
+    }
+}
+
+impl From<std::io::Error> for ApiError {
+    fn from(value: std::io::Error) -> Self {
+        Self(StatusCode::INTERNAL_SERVER_ERROR, value.to_string())
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
+}
+
+pub type ApiResult<T> = std::result::Result<Json<T>, ApiError>;
+
+// ─── Handlers ────────────────────────────────────────────────────────────────
+
+async fn health(State(state): State<AppState>, headers: HeaderMap) -> Json<serde_json::Value> {
+    let auth_enabled = state.db.is_auth_enabled().await.unwrap_or(false);
+    let show_data_dir = if !auth_enabled {
+        true
+    } else {
+        auth::resolve_request_identity(&state, &headers)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+    };
+    let mut obj = json!({
+        "ok": true,
+        "name": "helm",
+        "version": state.version,
+        "uptimeSecs": state.started_at.elapsed().as_secs(),
+        "authEnabled": auth_enabled,
+    });
+    if show_data_dir {
+        obj["dataDir"] = json!(state.data_dir.to_string_lossy());
+    }
+    Json(obj)
+}
+
+async fn sse_events(
+    State(state): State<AppState>,
+) -> Sse<impl Stream<Item = std::result::Result<Event, Infallible>>> {
+    let rx = state.events.subscribe();
+    let stream = BroadcastStream::new(rx).filter_map(|item| match item {
+        Ok(ev) => {
+            let data = serde_json::to_string(&ev).unwrap_or_default();
+            Some(Ok(Event::default().data(data)))
+        }
+        Err(_) => None,
+    });
+    Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("ping"),
+    )
+}
+
+async fn get_dashboard(State(state): State<AppState>) -> ApiResult<DashboardSummary> {
+    let summary = state
+        .db
+        .dashboard_summary(&state.version, state.started_at.elapsed().as_secs())
+        .await?;
+    Ok(Json(summary))
+}
+
+async fn get_analytics(State(state): State<AppState>) -> ApiResult<AnalyticsSummary> {
+    Ok(Json(state.db.analytics_summary().await?))
+}
+
+// Libraries
+async fn list_libraries(State(state): State<AppState>) -> ApiResult<Vec<Library>> {
+    Ok(Json(state.db.list_libraries().await?))
+}
+
+async fn get_library(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Library> {
+    let lib = state
+        .db
+        .get_library(&id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Library not found"))?;
+    Ok(Json(lib))
+}
+
+fn normalize_path_for_compare(raw: &str) -> PathBuf {
+    let p = PathBuf::from(raw.trim());
+    std::fs::canonicalize(&p).unwrap_or(p)
+}
+
+fn validate_library_paths(
+    source_paths: &[String],
+    cache_dir: &str,
+    output_dir: Option<&str>,
+) -> Result<(), ApiError> {
+    let cache = normalize_path_for_compare(cache_dir);
+    let out = output_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_path_for_compare);
+
+    for src_raw in source_paths {
+        let src = normalize_path_for_compare(src_raw);
+        if src == cache || src.starts_with(&cache) {
+            return Err(ApiError::bad_request(
+                "Source path cannot equal or be inside the library's cache directory",
+            ));
+        }
+        if let Some(out_p) = &out {
+            if src == *out_p || src.starts_with(out_p) {
+                return Err(ApiError::bad_request(
+                    "Source path cannot equal or be inside the library's own output directory",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn create_library(
+    State(state): State<AppState>,
+    Json(req): Json<CreateLibraryRequest>,
+) -> ApiResult<Library> {
+    if req.name.trim().is_empty() {
+        return Err(ApiError::bad_request("Library name is required"));
+    }
+    if req.source_paths.is_empty() {
+        return Err(ApiError::bad_request("At least one source path is required"));
+    }
+    if req.cache_dir.trim().is_empty() {
+        return Err(ApiError::bad_request("Cache directory is required"));
+    }
+    validate_library_paths(&req.source_paths, &req.cache_dir, req.output_dir.as_deref())?;
+    if let Err(msg) = req.transcode_profile.validate() {
+        return Err(ApiError::bad_request(msg));
+    }
+    if let Some(fid) = req.flow_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        if state.db.get_flow(fid).await?.is_none() {
+            return Err(ApiError::bad_request(format!("Flow '{fid}' does not exist")));
+        }
+    }
+
+    let lib = state.db.create_library(req).await?;
+    let _ = state.watchers.sync_watchers().await;
+    state.workers.notify_work();
+    Ok(Json(lib))
+}
+
+async fn update_library(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<UpdateLibraryRequest>,
+) -> ApiResult<Library> {
+    let existing = state
+        .db
+        .get_library(&id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Library not found"))?;
+    let next_sources = req.source_paths.as_deref().unwrap_or(&existing.source_paths);
+    let next_cache = req.cache_dir.as_deref().unwrap_or(&existing.cache_dir);
+    let next_out: Option<&str> = match &req.output_dir {
+        Some(opt) => opt.as_deref(),
+        None => existing.output_dir.as_deref(),
+    };
+    validate_library_paths(next_sources, next_cache, next_out)?;
+
+    if let Some(profile) = &req.transcode_profile {
+        if let Err(msg) = profile.validate() {
+            return Err(ApiError::bad_request(msg));
+        }
+    }
+    let lib = {
+        let _guard = state.workers.lock_state().await;
+        if let Some(Some(fid)) = &req.flow_id {
+            if !fid.trim().is_empty() && state.db.get_flow(fid).await?.is_none() {
+                return Err(ApiError::bad_request(format!("Flow '{fid}' does not exist")));
+            }
+        }
+        state
+            .db
+            .update_library(&id, req)
+            .await?
+            .ok_or_else(|| ApiError::not_found("Library not found"))?
+    };
+    let _ = state.watchers.sync_watchers().await;
+    state.workers.notify_work();
+    Ok(Json(lib))
+}
+
+async fn delete_library(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<serde_json::Value> {
+    {
+        let _guard = state.workers.lock_state().await;
+        if state.workers.is_library_active(&id).await {
+            return Err(ApiError::conflict(
+                "Cannot delete library while jobs are actively running in it; cancel active jobs first",
+            ));
+        }
+        let deleted = state.db.delete_library(&id).await?;
+        if !deleted {
+            return Err(ApiError::not_found("Library not found"));
+        }
+    }
+    let _ = state.watchers.sync_watchers().await;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+#[derive(Deserialize, Default)]
+struct ScanRequest {
+    #[serde(default)]
+    fresh: bool,
+}
+
+async fn trigger_library_scan(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<ScanRequest>>,
+) -> ApiResult<ScanResult> {
+    let lib = state
+        .db
+        .get_library(&id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Library not found"))?;
+    let fresh = body.map(|b| b.fresh).unwrap_or(false);
+    let res = state.watchers.scan_library(&lib.id, fresh).await?;
+    state.workers.notify_work();
+    Ok(Json(res))
+}
+
+// Files
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct FilesQueryParams {
+    library_id: Option<String>,
+    status: Option<String>,
+    health_status: Option<String>,
+    search: Option<String>,
+    #[serde(default = "default_limit")]
+    limit: i64,
+    #[serde(default)]
+    offset: i64,
+}
+
+fn default_limit() -> i64 {
+    50
+}
+
+async fn ensure_file_not_active(state: &AppState, file: &MediaFile) -> Result<(), ApiError> {
+    if file.status == FileStatus::Processing || state.workers.is_file_active(&file.id).await {
+        return Err(ApiError::conflict(
+            "File is currently owned by an active worker; cancel the running job before modifying it",
+        ));
+    }
+    Ok(())
+}
+
+async fn list_files(
+    State(state): State<AppState>,
+    Query(q): Query<FilesQueryParams>,
+) -> ApiResult<PagedResult<MediaFile>> {
+    let res = state
+        .db
+        .list_files(FileQuery {
+            library_id: q.library_id,
+            status: q.status,
+            health_status: q.health_status,
+            search: q.search,
+            limit: q.limit,
+            offset: q.offset,
+        })
+        .await?;
+    Ok(Json(res))
+}
+
+async fn get_file(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<MediaFile> {
+    let file = state
+        .db
+        .get_file(&id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("File not found"))?;
+    Ok(Json(file))
+}
+
+async fn delete_file(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<serde_json::Value> {
+    let _guard = state.workers.lock_state().await;
+    let file = state
+        .db
+        .get_file(&id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("File not found"))?;
+    ensure_file_not_active(&state, &file).await?;
+
+    let deleted = state.db.delete_file_if_idle(&id).await?;
+    if !deleted {
+        return Err(ApiError::conflict(
+            "File is currently owned by an active worker; cancel the running job before deleting it",
+        ));
+    }
+    Ok(Json(json!({ "deleted": true })))
+}
+
+async fn requeue_file(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<MediaFile> {
+    let updated = {
+        let _guard = state.workers.lock_state().await;
+        let file = state
+            .db
+            .get_file(&id)
+            .await?
+            .ok_or_else(|| ApiError::not_found("File not found"))?;
+        ensure_file_not_active(&state, &file).await?;
+
+        if !state
+            .db
+            .update_file_status_if_idle(&file.id, FileStatus::Queued, None)
+            .await?
+        {
+            return Err(ApiError::conflict("File is currently being processed"));
+        }
+        state.db.get_file(&file.id).await?.unwrap()
+    };
+    state.workers.notify_work();
+    Ok(Json(updated))
+}
+
+async fn queue_health_check(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<MediaFile> {
+    let updated = {
+        let _guard = state.workers.lock_state().await;
+        let file = state
+            .db
+            .get_file(&id)
+            .await?
+            .ok_or_else(|| ApiError::not_found("File not found"))?;
+        ensure_file_not_active(&state, &file).await?;
+
+        state
+            .db
+            .update_file_health(&file.id, HealthStatus::Queued, None)
+            .await?;
+        state.db.get_file(&file.id).await?.unwrap()
+    };
+    state.workers.notify_work();
+    Ok(Json(updated))
+}
+
+async fn rescan_file(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<MediaFile> {
+    // Hold an exclusive per-file lease across ffprobe + DB upsert so no worker or concurrent
+    // mutation can race with this rescan.
+    let _lease = state
+        .workers
+        .acquire_file_lease(&id)
+        .await
+        .map_err(ApiError::conflict)?;
+
+    let file = state
+        .db
+        .get_file(&id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("File not found"))?;
+
+    let path = Path::new(&file.abs_path);
+    let meta = fs::metadata(path)
+        .await
+        .map_err(|_| ApiError::not_found("File no longer exists on disk"))?;
+    let probe = probe_file(path).await?;
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(file.mtime_ms);
+
+    let (updated, _) = state
+        .db
+        .upsert_scanned_file(helm_db::UpsertScannedFile {
+            library_id: file.library_id,
+            abs_path: file.abs_path,
+            relative_path: file.relative_path,
+            file_name: file.file_name,
+            extension: file.extension,
+            size_bytes: meta.len() as i64,
+            mtime_ms,
+            initial_status: file.status,
+            initial_health_status: file.health_status,
+            container: probe.container,
+            video_codec: probe.video_codec,
+            video_width: probe.video_width,
+            video_height: probe.video_height,
+            video_bit_depth: probe.video_bit_depth,
+            hdr_format: probe.hdr_format,
+            audio_codecs: probe.audio_codecs,
+            subtitle_codecs: probe.subtitle_codecs,
+            duration_secs: probe.duration_secs,
+            bitrate_bps: probe.bitrate_bps,
+            probe_json: Some(probe.raw_json),
+        })
+        .await?;
+    Ok(Json(updated))
+}
+
+async fn file_staging_verdict(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<StagingVerdictRequest>,
+) -> ApiResult<MediaFile> {
+    let updated = state
+        .workers
+        .apply_staging_verdict(&id, req.approve)
+        .await
+        .map_err(ApiError::conflict)?;
+    Ok(Json(updated))
+}
+
+async fn bulk_file_action(
+    State(state): State<AppState>,
+    Json(req): Json<BulkFileActionRequest>,
+) -> ApiResult<serde_json::Value> {
+    let valid_action = matches!(
+        req.action.as_str(),
+        "requeue" | "skip" | "hold" | "health_check" | "delete"
+    );
+    if !valid_action {
+        return Err(ApiError::bad_request(format!(
+            "Unknown bulk action: {}",
+            req.action
+        )));
+    }
+
+    let (affected, active_count) = {
+        let _guard = state.workers.lock_state().await;
+
+        let mut active_count = 0usize;
+        let mut eligible = Vec::with_capacity(req.file_ids.len());
+        for id in &req.file_ids {
+            if let Some(f) = state.db.get_file(id).await? {
+                if f.status == FileStatus::Processing || state.workers.is_file_active(id).await {
+                    active_count += 1;
+                } else {
+                    eligible.push(id.clone());
+                }
+            }
+        }
+
+        if active_count > 0 && eligible.is_empty() {
+            return Err(ApiError::conflict(format!(
+                "All {active_count} selected file(s) are currently being processed by active workers"
+            )));
+        }
+
+        let mut affected = 0usize;
+        for id in &eligible {
+            match req.action.as_str() {
+                "requeue" => {
+                    if state
+                        .db
+                        .update_file_status_if_idle(id, FileStatus::Queued, None)
+                        .await?
+                    {
+                        affected += 1;
+                    }
+                }
+                "skip" => {
+                    if state
+                        .db
+                        .update_file_status_if_idle(id, FileStatus::Skipped, None)
+                        .await?
+                    {
+                        affected += 1;
+                    }
+                }
+                "hold" => {
+                    if state
+                        .db
+                        .update_file_status_if_idle(id, FileStatus::Hold, None)
+                        .await?
+                    {
+                        affected += 1;
+                    }
+                }
+                "health_check" => {
+                    state
+                        .db
+                        .update_file_health(id, HealthStatus::Queued, None)
+                        .await?;
+                    affected += 1;
+                }
+                "delete" => {
+                    if state.db.delete_file_if_idle(id).await? {
+                        affected += 1;
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        (affected, active_count)
+    };
+    state.workers.notify_work();
+    Ok(Json(json!({
+        "affected": affected,
+        "skippedActive": active_count,
+    })))
+}
+
+// Jobs
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct JobsQueryParams {
+    #[serde(default = "default_job_limit")]
+    limit: i64,
+    status: Option<String>,
+    file_id: Option<String>,
+}
+
+fn default_job_limit() -> i64 {
+    100
+}
+
+async fn list_jobs(
+    State(state): State<AppState>,
+    Query(q): Query<JobsQueryParams>,
+) -> ApiResult<Vec<Job>> {
+    let jobs = state
+        .db
+        .list_jobs(q.limit, q.status.as_deref(), q.file_id.as_deref())
+        .await?;
+    Ok(Json(jobs))
+}
+
+async fn get_job(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Job> {
+    let job = state
+        .db
+        .get_job(&id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Job not found"))?;
+    Ok(Json(job))
+}
+
+async fn get_job_log(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<serde_json::Value> {
+    // Strictly validate job ID as UUID and confirm the job record exists in SQLite
+    let parsed_id = Uuid::parse_str(&id)
+        .map_err(|_| ApiError::bad_request("Invalid job ID format; expected UUID"))?;
+    let canonical_id = parsed_id.to_string();
+
+    state
+        .db
+        .get_job(&canonical_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Job not found"))?;
+
+    let reports_dir = state.workers.reports_dir();
+    let candidate = state.workers.report_path(&canonical_id);
+
+    let content = match (fs::canonicalize(&reports_dir).await, fs::canonicalize(&candidate).await) {
+        (Ok(canon_dir), Ok(canon_file)) if canon_file.starts_with(&canon_dir) => {
+            fs::read_to_string(&canon_file).await.unwrap_or_default()
+        }
+        _ => String::new(),
+    };
+
+    Ok(Json(json!({ "jobId": canonical_id, "log": content })))
+}
+
+async fn cancel_job(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<serde_json::Value> {
+    let signalled = state.workers.cancel_job(&id).await;
+    Ok(Json(json!({ "cancelled": signalled })))
+}
+
+// Flows & Blocks
+async fn list_blocks() -> ApiResult<Vec<BlockDefinition>> {
+    Ok(Json(builtin_blocks()))
+}
+
+async fn list_flows(State(state): State<AppState>) -> ApiResult<Vec<FlowRecord>> {
+    Ok(Json(state.db.list_flows().await?))
+}
+
+async fn get_flow(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<FlowRecord> {
+    let flow = state
+        .db
+        .get_flow(&id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Flow not found"))?;
+    Ok(Json(flow))
+}
+
+async fn create_flow(
+    State(state): State<AppState>,
+    Json(req): Json<CreateFlowRequest>,
+) -> ApiResult<FlowRecord> {
+    if req.name.trim().is_empty() {
+        return Err(ApiError::bad_request("Flow name is required"));
+    }
+    if let Err(msg) = validate_flow_graph(&req.graph) {
+        return Err(ApiError::bad_request(msg));
+    }
+    Ok(Json(state.db.create_flow(req).await?))
+}
+
+async fn update_flow(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<UpdateFlowRequest>,
+) -> ApiResult<FlowRecord> {
+    if let Some(graph) = &req.graph {
+        if let Err(msg) = validate_flow_graph(graph) {
+            return Err(ApiError::bad_request(msg));
+        }
+    }
+    let flow = state
+        .db
+        .update_flow(&id, req)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Flow not found"))?;
+    Ok(Json(flow))
+}
+
+async fn delete_flow(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<serde_json::Value> {
+    let _guard = state.workers.lock_state().await;
+    let refs = state.db.count_libraries_using_flow(&id).await?;
+    if refs > 0 {
+        return Err(ApiError::conflict(format!(
+            "Cannot delete flow while {refs} library(ies) still reference it; unassign it first"
+        )));
+    }
+    let deleted = state.db.delete_flow(&id).await?;
+    if !deleted {
+        return Err(ApiError::not_found("Flow not found"));
+    }
+    Ok(Json(json!({ "deleted": true })))
+}
+
+async fn simulate_flow_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<SimulateFlowRequest>,
+) -> ApiResult<FlowSimulationResult> {
+    let graph = match req.graph {
+        Some(g) => g,
+        None => {
+            state
+                .db
+                .get_flow(&id)
+                .await?
+                .ok_or_else(|| ApiError::not_found("Flow not found"))?
+                .graph
+        }
+    };
+    let file = state
+        .db
+        .get_file(&req.file_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("File not found"))?;
+    let cache_dir = state
+        .db
+        .get_library(&file.library_id)
+        .await?
+        .map(|l| l.cache_dir)
+        .unwrap_or_else(|| "/tmp/helm-cache".to_string());
+    let caps = state.workers.capabilities().await;
+    let sim = simulate_flow(&graph, &file, &cache_dir, &caps).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    Ok(Json(sim))
+}
+
+// Automations
+async fn list_automations(State(state): State<AppState>) -> ApiResult<Vec<AutomationRecord>> {
+    Ok(Json(state.db.list_automations().await?))
+}
+
+async fn create_automation(
+    State(state): State<AppState>,
+    Json(req): Json<CreateAutomationRequest>,
+) -> ApiResult<AutomationRecord> {
+    if req.name.trim().is_empty() {
+        return Err(ApiError::bad_request("Automation name is required"));
+    }
+    if let Err(msg) = validate_automation_request(
+        &req.trigger_type,
+        &req.action_type,
+        req.target_library_id.as_deref(),
+        &req.action_config,
+    ) {
+        return Err(ApiError::bad_request(msg));
+    }
+    Ok(Json(state.db.create_automation(req).await?))
+}
+
+async fn update_automation(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<UpdateAutomationRequest>,
+) -> ApiResult<AutomationRecord> {
+    let existing = state
+        .db
+        .get_automation(&id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Automation not found"))?;
+    let next_trigger = req.trigger_type.as_deref().unwrap_or(&existing.trigger_type);
+    let next_action = req.action_type.as_deref().unwrap_or(&existing.action_type);
+    let next_lib: Option<&str> = match &req.target_library_id {
+        Some(opt) => opt.as_deref(),
+        None => existing.target_library_id.as_deref(),
+    };
+    let next_cfg = req.action_config.as_ref().unwrap_or(&existing.action_config);
+    if let Err(msg) = validate_automation_request(next_trigger, next_action, next_lib, next_cfg) {
+        return Err(ApiError::bad_request(msg));
+    }
+    let updated = state
+        .db
+        .update_automation(&id, req)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Automation not found"))?;
+    Ok(Json(updated))
+}
+
+async fn delete_automation(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<serde_json::Value> {
+    let deleted = state.db.delete_automation(&id).await?;
+    if !deleted {
+        return Err(ApiError::not_found("Automation not found"));
+    }
+    Ok(Json(json!({ "deleted": true })))
+}
+
+async fn run_automation_now(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<serde_json::Value> {
+    let auto = state
+        .db
+        .get_automation(&id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Automation not found"))?;
+    let message = execute_automation(&state, &auto)
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    Ok(Json(json!({ "ok": true, "message": message })))
+}
+
+// Nodes & Enrollment Tokens
+async fn list_nodes(State(state): State<AppState>) -> ApiResult<Vec<NodeRecord>> {
+    Ok(Json(state.db.list_nodes().await?))
+}
+
+async fn update_node(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<UpdateNodeRequest>,
+) -> ApiResult<NodeRecord> {
+    let node = state
+        .db
+        .update_node(&id, req)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Node not found"))?;
+    state.workers.push_node_config_update(&node).await;
+    state.workers.notify_work();
+    Ok(Json(node))
+}
+
+async fn delete_node(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<serde_json::Value> {
+    if id == helm_worker::EMBEDDED_NODE_ID {
+        return Err(ApiError::bad_request(
+            "Cannot delete the embedded local node",
+        ));
+    }
+    if state.workers.is_remote_node_connected(&id).await {
+        return Err(ApiError::conflict(
+            "Cannot remove a node while it is online; stop the remote agent first",
+        ));
+    }
+    let deleted = state.db.delete_node(&id).await?;
+    if !deleted {
+        return Err(ApiError::not_found("Node not found"));
+    }
+    Ok(Json(json!({ "deleted": true })))
+}
+
+async fn redetect_node(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<NodeCapabilities> {
+    let caps = state
+        .workers
+        .redetect_node_capabilities(&id)
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    Ok(Json(caps))
+}
+
+async fn test_node_mappings(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<TestPathMappingsRequest>,
+) -> ApiResult<TestPathMappingsResponse> {
+    let res = state
+        .workers
+        .test_node_path_mappings(&id, req.server_paths)
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    Ok(Json(res))
+}
+
+async fn list_enrollment_tokens(
+    State(state): State<AppState>,
+) -> ApiResult<Vec<EnrollmentTokenRecord>> {
+    Ok(Json(state.db.list_enrollment_tokens().await?))
+}
+
+async fn create_enrollment_token(
+    State(state): State<AppState>,
+    Json(req): Json<CreateEnrollmentTokenRequest>,
+) -> ApiResult<CreateEnrollmentTokenResponse> {
+    Ok(Json(state.db.create_enrollment_token(req).await?))
+}
+
+async fn revoke_enrollment_token(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<serde_json::Value> {
+    let ok = state.db.revoke_enrollment_token(&id).await?;
+    if !ok {
+        return Err(ApiError::not_found("Enrollment token not found"));
+    }
+    Ok(Json(json!({ "revoked": true })))
+}
+
+async fn delete_enrollment_token(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<serde_json::Value> {
+    let ok = state.db.delete_enrollment_token(&id).await?;
+    if !ok {
+        return Err(ApiError::not_found("Enrollment token not found"));
+    }
+    Ok(Json(json!({ "deleted": true })))
+}
+
+// System
+async fn get_capabilities(State(state): State<AppState>) -> ApiResult<NodeCapabilities> {
+    Ok(Json(state.workers.capabilities().await))
+}
+
+async fn get_settings(
+    State(state): State<AppState>,
+) -> ApiResult<serde_json::Map<String, serde_json::Value>> {
+    Ok(Json(state.db.list_settings().await?))
+}
+
+async fn put_settings(
+    State(state): State<AppState>,
+    Json(body): Json<serde_json::Map<String, serde_json::Value>>,
+) -> ApiResult<serde_json::Map<String, serde_json::Value>> {
+    for (k, v) in body {
+        state.db.set_setting(&k, &v).await?;
+    }
+    Ok(Json(state.db.list_settings().await?))
+}
+
+async fn create_backup(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
+    let backups_dir = state.data_dir.join("backups");
+    let stamp = Utc::now().format("%Y%m%d-%H%M%S");
+    let suffix = &Uuid::new_v4().simple().to_string()[..6];
+    let name = format!("helm-{stamp}-{suffix}.db");
+    let dest = backups_dir.join(&name);
+    let size = state.db.backup_to(&dest).await?;
+    Ok(Json(json!({
+        "ok": true,
+        "name": name,
+        "path": dest.to_string_lossy(),
+        "sizeBytes": size,
+        "createdAt": Utc::now().to_rfc3339(),
+    })))
+}
+
+// Filesystem browser
+#[derive(Deserialize, Default)]
+struct FsListParams {
+    path: Option<String>,
+}
+
+async fn list_directory(Query(q): Query<FsListParams>) -> ApiResult<DirectoryListing> {
+    let raw = q.path.unwrap_or_default();
+    let target = if raw.trim().is_empty() {
+        #[cfg(windows)]
+        {
+            PathBuf::from("C:\\")
+        }
+        #[cfg(not(windows))]
+        {
+            PathBuf::from("/")
+        }
+    } else {
+        PathBuf::from(raw.trim())
+    };
+
+    let mut read_dir = fs::read_dir(&target)
+        .await
+        .map_err(|e| ApiError::bad_request(format!("Cannot read {}: {e}", target.display())))?;
+
+    let mut entries = Vec::new();
+    while let Ok(Some(entry)) = read_dir.next_entry().await {
+        let Ok(ft) = entry.file_type().await else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        entries.push(DirectoryEntry {
+            name,
+            path: entry.path().to_string_lossy().to_string(),
+            is_dir: true,
+        });
+    }
+    entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+
+    let parent = target
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .filter(|p| !p.is_empty());
+
+    Ok(Json(DirectoryListing {
+        path: target.to_string_lossy().to_string(),
+        parent,
+        entries,
+    }))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WebAssetResolution {
+    File(PathBuf),
+    SpaFallback(PathBuf),
+    Forbidden,
+}
+
+/// Strictly resolve a request URI path within `web_dir`, rejecting absolute paths, parent-dir
+/// traversal, backslashes, null bytes, and symlinks escaping `web_dir`.
+fn resolve_safe_web_asset(web_dir: &Path, uri_path: &str) -> WebAssetResolution {
+    if uri_path.contains('\0') || uri_path.contains('\\') {
+        return WebAssetResolution::Forbidden;
+    }
+
+    let Ok(canon_root) = std::fs::canonicalize(web_dir) else {
+        return WebAssetResolution::Forbidden;
+    };
+
+    let stripped = uri_path.strip_prefix('/').unwrap_or(uri_path);
+    // Reject extra leading slashes like `//etc/passwd`
+    if stripped.starts_with('/') {
+        return WebAssetResolution::Forbidden;
+    }
+
+    if stripped.is_empty() {
+        return WebAssetResolution::SpaFallback(canon_root.join("index.html"));
+    }
+
+    let mut safe_rel = PathBuf::new();
+    for comp in Path::new(stripped).components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if s == ".." || s.contains("..") {
+                    return WebAssetResolution::Forbidden;
+                }
+                safe_rel.push(seg);
+            }
+            Component::CurDir => continue,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return WebAssetResolution::Forbidden;
+            }
+        }
+    }
+
+    let candidate = canon_root.join(&safe_rel);
+    if let Ok(canon_cand) = std::fs::canonicalize(&candidate) {
+        if !canon_cand.starts_with(&canon_root) {
+            return WebAssetResolution::Forbidden;
+        }
+        if canon_cand.is_file() {
+            return WebAssetResolution::File(canon_cand);
+        }
+    }
+
+    WebAssetResolution::SpaFallback(canon_root.join("index.html"))
+}
+
+// Static web UI serving with strict boundary checks and SPA fallback
+async fn serve_web_asset(State(state): State<AppState>, uri: Uri) -> Response {
+    let Some(web_dir) = &state.web_dir else {
+        return (
+            StatusCode::NOT_FOUND,
+            "Web UI directory not configured. Build web/dist or pass --web-dir.",
+        )
+            .into_response();
+    };
+
+    let req_path = uri.path();
+    if req_path.starts_with("/api/") {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "Not found" }))).into_response();
+    }
+
+    let target = match resolve_safe_web_asset(web_dir, req_path) {
+        WebAssetResolution::File(p) | WebAssetResolution::SpaFallback(p) => p,
+        WebAssetResolution::Forbidden => {
+            return (StatusCode::BAD_REQUEST, "Invalid path").into_response();
+        }
+    };
+
+    match fs::read(&target).await {
+        Ok(bytes) => {
+            let mime = mime_guess::from_path(&target).first_or_octet_stream();
+            ([(header::CONTENT_TYPE, mime.as_ref())], bytes).into_response()
+        }
+        Err(_) => (
+            StatusCode::NOT_FOUND,
+            format!(
+                "UI bundle not found at {}. Run `npm run build` in web/.",
+                target.display()
+            ),
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scanner::scan_library;
+    use tempfile::TempDir;
+
+    #[test]
+    fn web_asset_resolver_blocks_traversal_and_absolute_paths() {
+        let tmp = TempDir::new().unwrap();
+        let web_dir = tmp.path().join("dist");
+        std::fs::create_dir_all(web_dir.join("assets")).unwrap();
+        std::fs::write(web_dir.join("index.html"), b"<html></html>").unwrap();
+        std::fs::write(web_dir.join("assets/app.js"), b"console.log(1)").unwrap();
+
+        assert_eq!(
+            resolve_safe_web_asset(&web_dir, "/..//etc/passwd"),
+            WebAssetResolution::Forbidden
+        );
+        assert_eq!(
+            resolve_safe_web_asset(&web_dir, "//etc/passwd"),
+            WebAssetResolution::Forbidden
+        );
+        assert_eq!(
+            resolve_safe_web_asset(&web_dir, "/assets/../../etc/passwd"),
+            WebAssetResolution::Forbidden
+        );
+        assert_eq!(
+            resolve_safe_web_asset(&web_dir, "/assets\\app.js"),
+            WebAssetResolution::Forbidden
+        );
+
+        match resolve_safe_web_asset(&web_dir, "/assets/app.js") {
+            WebAssetResolution::File(p) => assert!(p.ends_with("assets/app.js")),
+            other => panic!("expected File, got {other:?}"),
+        }
+
+        match resolve_safe_web_asset(&web_dir, "/dashboard") {
+            WebAssetResolution::SpaFallback(p) => assert!(p.ends_with("index.html")),
+            other => panic!("expected SpaFallback, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn end_to_end_remote_relay_node_enrolls_transcodes_and_stages() {
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("server-data");
+        let media_dir = tmp.path().join("media");
+        let cache_dir = tmp.path().join("server-cache");
+        let node_data = tmp.path().join("node-data");
+        let node_cache = tmp.path().join("node-cache");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        // Generate a tiny 2s synthetic H.264 clip
+        let src_file = media_dir.join("remote_sample.mp4");
+        let gen = tokio::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=duration=2:size=320x240:rate=24",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-b:v",
+                "1800k",
+            ])
+            .arg(&src_file)
+            .output()
+            .await
+            .unwrap();
+        assert!(gen.status.success());
+
+        let db = Database::connect(&data_dir.join("helm.db")).await.unwrap();
+        let (events_tx, _) = broadcast::channel::<LiveEvent>(256);
+        let workers = WorkerManager::new(
+            db.clone(),
+            events_tx.clone(),
+            data_dir.clone(),
+            "0.1.0-test".into(),
+        )
+        .await
+        .unwrap();
+
+        // Pause the embedded worker so ONLY the remote Relay node can process the file
+        db.update_node(
+            helm_worker::EMBEDDED_NODE_ID,
+            UpdateNodeRequest {
+                paused: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // Create library with CPU ultrafast HEVC profile and staging enabled
+        let mut profile = TranscodeProfile::default();
+        profile.hw_accel = HwAccelPreference::Cpu;
+        profile.preset = "ultrafast".into();
+        profile.quality = 30;
+        profile.reject_if_larger = false;
+
+        let lib = db
+            .create_library(CreateLibraryRequest {
+                name: "Remote Test Lib".into(),
+                source_paths: vec![media_dir.to_string_lossy().to_string()],
+                cache_dir: cache_dir.to_string_lossy().to_string(),
+                output_dir: None,
+                container_filter: default_container_filter(),
+                exclude_patterns: vec![],
+                folder_watch: false,
+                scan_interval_secs: 0,
+                paused: false,
+                staging_mode: true,
+                schedule: default_schedule(),
+                health_check_mode: HealthCheckMode::Off,
+                transcode_profile: profile,
+                flow_id: None,
+            })
+            .await
+            .unwrap();
+
+        let scan_res = scan_library(&db, &events_tx, &lib, false).await.unwrap();
+        assert_eq!(scan_res.added, 1);
+
+        let token_resp = db
+            .create_enrollment_token(CreateEnrollmentTokenRequest {
+                label: "Test Relay Worker".into(),
+                max_uses: Some(1),
+                expires_in_hours: Some(1),
+            })
+            .await
+            .unwrap();
+
+        workers.start_background_loops();
+        let watchers = FolderWatchManager::new(db.clone(), events_tx.clone(), Arc::new(|| {}));
+        let state = AppState {
+            db: db.clone(),
+            workers: workers.clone(),
+            watchers,
+            events: events_tx,
+            data_dir: data_dir.clone(),
+            web_dir: None,
+            started_at: Instant::now(),
+            version: "0.1.0-test".into(),
+            login_limiter: auth::LoginRateLimiter::default(),
+        };
+
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let server_url = format!("http://{addr}");
+
+        // Verify unauthorized relay request is rejected with 401
+        let http = reqwest::Client::new();
+        let unauth = http
+            .get(format!("{server_url}/api/v1/relay/jobs/fake-job/source"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Spawn the real standalone remote node agent in HTTP Relay mode
+        let agent_handle = tokio::spawn(helm_worker::agent::run_remote_node(
+            helm_worker::agent::RemoteNodeConfig {
+                server_url: server_url.clone(),
+                token: Some(token_resp.token.clone()),
+                name: Some("E2E-Relay-Node".into()),
+                storage_mode: StorageMode::Relay,
+                data_dir: node_data.clone(),
+                cache_dir: node_cache.clone(),
+                version: "0.1.0-test".into(),
+            },
+        ));
+
+        // Poll until the remote node enrolls, pulls via HTTP Relay, transcodes, uploads, and stages!
+        let mut staged_file: Option<MediaFile> = None;
+        for _ in 0..80 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let page = db
+                .list_files(FileQuery {
+                    library_id: Some(lib.id.clone()),
+                    status: None,
+                    health_status: None,
+                    search: None,
+                    limit: 10,
+                    offset: 0,
+                })
+                .await
+                .unwrap();
+            if let Some(f) = page.items.into_iter().next() {
+                if f.status == FileStatus::Staged {
+                    staged_file = Some(f);
+                    break;
+                }
+                if f.status == FileStatus::Error {
+                    panic!("Remote relay transcode failed: {:?}", f.last_error);
+                }
+            }
+        }
+
+        let staged = staged_file.expect("Remote relay node did not finish staging within timeout");
+        assert!(staged.staged_cache_path.is_some());
+        assert!(Path::new(staged.staged_cache_path.as_deref().unwrap()).exists());
+
+        // Verify persistent node credentials were saved and node is online
+        assert!(node_data.join("node-credentials.json").exists());
+        let nodes = db.list_nodes().await.unwrap();
+        let remote = nodes
+            .iter()
+            .find(|n| !n.is_embedded && n.name == "E2E-Relay-Node")
+            .expect("Remote node should be registered");
+        assert_eq!(remote.status, "online");
+
+        // Verify jobs table records the remote node ID
+        let jobs = db.list_jobs(10, None, Some(&staged.id)).await.unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].node_id, remote.id);
+        assert_eq!(jobs[0].status, JobStatus::Staged);
+
+        // Verify live path-mapping test endpoint responds cleanly
+        let map_res = workers
+            .test_node_path_mappings(&remote.id, vec![])
+            .await
+            .unwrap();
+        assert_eq!(map_res.storage_mode, StorageMode::Relay);
+        assert!(!map_res.checks.is_empty());
+
+        agent_handle.abort();
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn remote_node_disconnect_requeues_in_flight_job() {
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let media_dir = tmp.path().join("media");
+        let cache_dir = tmp.path().join("cache");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let src = media_dir.join("clip.mp4");
+        std::fs::write(&src, b"dummy video bytes for disconnect test").unwrap();
+
+        let db = Database::connect(&data_dir.join("helm.db")).await.unwrap();
+        let (events_tx, _) = broadcast::channel::<LiveEvent>(64);
+        let workers = WorkerManager::new(
+            db.clone(),
+            events_tx.clone(),
+            data_dir,
+            "0.1.0-test".into(),
+        )
+        .await
+        .unwrap();
+
+        // Pause embedded worker so our simulated remote node gets the job
+        db.update_node(
+            helm_worker::EMBEDDED_NODE_ID,
+            UpdateNodeRequest {
+                paused: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let lib = db
+            .create_library(CreateLibraryRequest {
+                name: "Disconnect Test".into(),
+                source_paths: vec![media_dir.to_string_lossy().to_string()],
+                cache_dir: cache_dir.to_string_lossy().to_string(),
+                output_dir: None,
+                container_filter: default_container_filter(),
+                exclude_patterns: vec![],
+                folder_watch: false,
+                scan_interval_secs: 0,
+                paused: false,
+                staging_mode: true,
+                schedule: default_schedule(),
+                health_check_mode: HealthCheckMode::Off,
+                transcode_profile: TranscodeProfile::default(),
+                flow_id: None,
+            })
+            .await
+            .unwrap();
+
+        let (file, _) = db
+            .upsert_scanned_file(helm_db::UpsertScannedFile {
+                library_id: lib.id.clone(),
+                abs_path: src.to_string_lossy().to_string(),
+                relative_path: "clip.mp4".into(),
+                file_name: "clip.mp4".into(),
+                extension: "mp4".into(),
+                size_bytes: 37,
+                mtime_ms: 1000,
+                initial_status: FileStatus::Queued,
+                initial_health_status: HealthStatus::Unscanned,
+                container: Some("mp4".into()),
+                video_codec: Some("h264".into()),
+                video_width: Some(1280),
+                video_height: Some(720),
+                video_bit_depth: Some(8),
+                hdr_format: None,
+                audio_codecs: vec!["aac".into()],
+                subtitle_codecs: vec![],
+                duration_secs: Some(10.0),
+                bitrate_bps: Some(1000),
+                probe_json: None,
+            })
+            .await
+            .unwrap();
+
+        let tok = db
+            .create_enrollment_token(CreateEnrollmentTokenRequest {
+                label: "DropNode".into(),
+                max_uses: Some(1),
+                expires_in_hours: Some(1),
+            })
+            .await
+            .unwrap();
+
+        let (node, _, mut rx, shutdown_rx, session_id) = workers
+            .authenticate_and_register_remote_node(
+                None,
+                "Dropping-Worker".into(),
+                tok.token,
+                "linux".into(),
+                "x86_64".into(),
+                "0.1.0".into(),
+                StorageMode::Relay,
+                NodeCapabilities {
+                    ffmpeg_version: Some("ffmpeg 6.1".into()),
+                    ffprobe_version: Some("ffprobe 6.1".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        workers.start_background_loops();
+
+        // Wait for AssignJob message on the remote node's channel
+        let assigned = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for AssignJob")
+            .expect("channel closed");
+        assert!(matches!(assigned, ServerToNodeMsg::AssignJob { .. }));
+
+        let mid = db.get_file(&file.id).await.unwrap().unwrap();
+        assert_eq!(mid.status, FileStatus::Processing);
+
+        // Simulate abrupt node disconnect / heartbeat expiry -> shutdown_rx must fire so WS closes,
+        // job is reaped, and file is cleanly requeued.
+        workers.unregister_remote_node(&node.id, session_id).await;
+        assert!(*shutdown_rx.borrow(), "shutdown_rx should signal WebSocket close");
+
+        let after_file = db.get_file(&file.id).await.unwrap().unwrap();
+        assert_eq!(after_file.status, FileStatus::Queued);
+        let after_node = db.get_node(&node.id).await.unwrap().unwrap();
+        assert_eq!(after_node.status, "offline");
+        let jobs = db.list_jobs(10, None, Some(&file.id)).await.unwrap();
+        assert_eq!(jobs[0].status, JobStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn scheduler_skips_worker_missing_required_tool_and_dispatches_to_capable_node() {
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let media_dir = tmp.path().join("media");
+        let cache_dir = tmp.path().join("cache");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let src = media_dir.join("hb_clip.mp4");
+        std::fs::write(&src, b"dummy handbrake clip").unwrap();
+
+        let db = Database::connect(&data_dir.join("helm.db")).await.unwrap();
+        let (events_tx, _) = broadcast::channel::<LiveEvent>(64);
+        let workers = WorkerManager::new(
+            db.clone(),
+            events_tx.clone(),
+            data_dir,
+            "0.1.0-test".into(),
+        )
+        .await
+        .unwrap();
+
+        db.update_node(
+            helm_worker::EMBEDDED_NODE_ID,
+            UpdateNodeRequest {
+                paused: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut hb_profile = TranscodeProfile::default();
+        hb_profile.engine = MediaEngine::Handbrake;
+
+        let lib = db
+            .create_library(CreateLibraryRequest {
+                name: "HandBrake Lib".into(),
+                source_paths: vec![media_dir.to_string_lossy().to_string()],
+                cache_dir: cache_dir.to_string_lossy().to_string(),
+                output_dir: None,
+                container_filter: default_container_filter(),
+                exclude_patterns: vec![],
+                folder_watch: false,
+                scan_interval_secs: 0,
+                paused: false,
+                staging_mode: true,
+                schedule: default_schedule(),
+                health_check_mode: HealthCheckMode::Off,
+                transcode_profile: hb_profile,
+                flow_id: None,
+            })
+            .await
+            .unwrap();
+
+        db.upsert_scanned_file(helm_db::UpsertScannedFile {
+            library_id: lib.id.clone(),
+            abs_path: src.to_string_lossy().to_string(),
+            relative_path: "hb_clip.mp4".into(),
+            file_name: "hb_clip.mp4".into(),
+            extension: "mp4".into(),
+            size_bytes: 20,
+            mtime_ms: 1000,
+            initial_status: FileStatus::Queued,
+            initial_health_status: HealthStatus::Unscanned,
+            container: Some("mp4".into()),
+            video_codec: Some("h264".into()),
+            video_width: Some(1280),
+            video_height: Some(720),
+            video_bit_depth: Some(8),
+            hdr_format: None,
+            audio_codecs: vec!["aac".into()],
+            subtitle_codecs: vec![],
+            duration_secs: Some(10.0),
+            bitrate_bps: Some(1000),
+            probe_json: None,
+        })
+        .await
+        .unwrap();
+
+        let tok = db
+            .create_enrollment_token(CreateEnrollmentTokenRequest {
+                label: "ToolsTest".into(),
+                max_uses: Some(2),
+                expires_in_hours: Some(1),
+            })
+            .await
+            .unwrap();
+
+        // High-priority node WITHOUT HandBrakeCLI
+        let (no_hb_node, _, mut no_hb_rx, _, _) = workers
+            .authenticate_and_register_remote_node(
+                None,
+                "No-HandBrake".into(),
+                tok.token.clone(),
+                "linux".into(),
+                "x86_64".into(),
+                "0.1.0".into(),
+                StorageMode::Relay,
+                NodeCapabilities {
+                    ffmpeg_version: Some("ffmpeg 6.1".into()),
+                    ffprobe_version: Some("ffprobe 6.1".into()),
+                    handbrake_version: None,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        db.update_node(
+            &no_hb_node.id,
+            UpdateNodeRequest {
+                priority: Some(50),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // Lower-priority node WITH HandBrakeCLI
+        let (hb_node, _, mut hb_rx, _, _) = workers
+            .authenticate_and_register_remote_node(
+                None,
+                "Has-HandBrake".into(),
+                tok.token,
+                "linux".into(),
+                "x86_64".into(),
+                "0.1.0".into(),
+                StorageMode::Relay,
+                NodeCapabilities {
+                    ffmpeg_version: Some("ffmpeg 6.1".into()),
+                    ffprobe_version: Some("ffprobe 6.1".into()),
+                    handbrake_version: Some("HandBrake 1.7.2".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        db.update_node(
+            &hb_node.id,
+            UpdateNodeRequest {
+                priority: Some(10),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        workers.start_background_loops();
+
+        let assigned = tokio::time::timeout(Duration::from_secs(5), hb_rx.recv())
+            .await
+            .expect("capable HandBrake node should receive job")
+            .expect("channel closed");
+        assert!(matches!(assigned, ServerToNodeMsg::AssignJob { .. }));
+        assert!(
+            no_hb_rx.try_recv().is_err(),
+            "worker missing HandBrakeCLI must not claim a HandBrake job"
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_flow_mp4_output_verifies_despite_mkv_profile_and_rejects_late_relay_upload() {
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let media_dir = tmp.path().join("media");
+        let cache_dir = tmp.path().join("cache");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        // Create a real synthetic MP4 clip as both source and simulated encoded MP4 output
+        let src_mp4 = media_dir.join("input.mkv");
+        let encoded_mp4 = tmp.path().join("encoded.mp4");
+        let gen = tokio::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=duration=2:size=320x240:rate=24",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+            ])
+            .arg(&encoded_mp4)
+            .output()
+            .await
+            .unwrap();
+        assert!(gen.status.success());
+        std::fs::copy(&encoded_mp4, &src_mp4).unwrap();
+
+        let db = Database::connect(&data_dir.join("helm.db")).await.unwrap();
+        let (events_tx, _) = broadcast::channel::<LiveEvent>(64);
+        let workers = WorkerManager::new(
+            db.clone(),
+            events_tx.clone(),
+            data_dir,
+            "0.1.0-test".into(),
+        )
+        .await
+        .unwrap();
+
+        db.update_node(
+            helm_worker::EMBEDDED_NODE_ID,
+            UpdateNodeRequest {
+                paused: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // Flow outputs MP4 while the library's unused quick profile specifies MKV!
+        let mp4_flow = db
+            .create_flow(CreateFlowRequest {
+                name: "MP4 Flow".into(),
+                description: "Outputs mp4".into(),
+                is_template: false,
+                graph: FlowGraph {
+                    nodes: vec![
+                        FlowNode {
+                            id: "n1".into(),
+                            block_type: "input_file".into(),
+                            label: "In".into(),
+                            position: FlowPosition { x: 0.0, y: 0.0 },
+                            config: serde_json::Map::new(),
+                        },
+                        FlowNode {
+                            id: "n2".into(),
+                            block_type: "ffmpeg_begin".into(),
+                            label: "Begin MP4".into(),
+                            position: FlowPosition { x: 100.0, y: 0.0 },
+                            config: serde_json::from_value(json!({"container": "mp4", "hwAccel": "cpu"})).unwrap(),
+                        },
+                        FlowNode {
+                            id: "n3".into(),
+                            block_type: "ffmpeg_execute".into(),
+                            label: "Exec".into(),
+                            position: FlowPosition { x: 200.0, y: 0.0 },
+                            config: serde_json::Map::new(),
+                        },
+                        FlowNode {
+                            id: "n4".into(),
+                            block_type: "stage_for_approval".into(),
+                            label: "Stage".into(),
+                            position: FlowPosition { x: 300.0, y: 0.0 },
+                            config: serde_json::Map::new(),
+                        },
+                    ],
+                    edges: vec![
+                        FlowEdge { id: "e1".into(), source: "n1".into(), source_handle: "out".into(), target: "n2".into(), target_handle: "in".into() },
+                        FlowEdge { id: "e2".into(), source: "n2".into(), source_handle: "out".into(), target: "n3".into(), target_handle: "in".into() },
+                        FlowEdge { id: "e3".into(), source: "n3".into(), source_handle: "success".into(), target: "n4".into(), target_handle: "in".into() },
+                    ],
+                },
+            })
+            .await
+            .unwrap();
+
+        let mut quick_mkv = TranscodeProfile::default();
+        quick_mkv.target_container = "mkv".into();
+
+        let lib = db
+            .create_library(CreateLibraryRequest {
+                name: "Flow MP4 Lib".into(),
+                source_paths: vec![media_dir.to_string_lossy().to_string()],
+                cache_dir: cache_dir.to_string_lossy().to_string(),
+                output_dir: None,
+                container_filter: default_container_filter(),
+                exclude_patterns: vec![],
+                folder_watch: false,
+                scan_interval_secs: 0,
+                paused: false,
+                staging_mode: true,
+                schedule: default_schedule(),
+                health_check_mode: HealthCheckMode::Off,
+                transcode_profile: quick_mkv,
+                flow_id: Some(mp4_flow.id.clone()),
+            })
+            .await
+            .unwrap();
+
+        let scan = scan_library(&db, &events_tx, &lib, false).await.unwrap();
+        assert_eq!(scan.added, 1);
+
+        let tok = db
+            .create_enrollment_token(CreateEnrollmentTokenRequest {
+                label: "FlowNode".into(),
+                max_uses: Some(1),
+                expires_in_hours: Some(1),
+            })
+            .await
+            .unwrap();
+
+        let (node, _, mut rx, _, _) = workers
+            .authenticate_and_register_remote_node(
+                None,
+                "Flow-Worker".into(),
+                tok.token,
+                "linux".into(),
+                "x86_64".into(),
+                "0.1.0".into(),
+                StorageMode::Relay,
+                NodeCapabilities {
+                    ffmpeg_version: Some("ffmpeg 6.1".into()),
+                    ffprobe_version: Some("ffprobe 6.1".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        workers.start_background_loops();
+
+        let assigned = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for AssignJob")
+            .expect("channel closed");
+        let ServerToNodeMsg::AssignJob { assignment } = assigned else {
+            panic!("expected AssignJob");
+        };
+        let relay_tok = assignment.relay_token.clone().unwrap();
+
+        // 1. Reserve TWO distinct uploads before finalizing (simulating concurrent/rogue second PUT)
+        let (up1_id, up1_part, up1_final) = workers
+            .begin_relay_upload(&assignment.job_id, &relay_tok, Some("mp4"))
+            .await
+            .unwrap();
+        let (up2_id, up2_part, up2_final) = workers
+            .begin_relay_upload(&assignment.job_id, &relay_tok, Some("mp4"))
+            .await
+            .unwrap();
+        assert_ne!(up1_part, up2_part);
+        assert_ne!(up1_final, up2_final);
+
+        // Complete upload #1 with valid MP4 bytes
+        std::fs::copy(&encoded_mp4, &up1_part).unwrap();
+        workers
+            .complete_relay_upload(&assignment.job_id, &relay_tok, &up1_id, &up1_part, up1_final.clone())
+            .await
+            .unwrap();
+
+        // Write malicious/corrupt bytes into upload #2's part file, but finish job BEFORE upload #2 commits
+        std::fs::write(&up2_part, b"corrupt attacker bytes").unwrap();
+
+        let mp4_size = std::fs::metadata(&encoded_mp4).unwrap().len() as i64;
+        workers
+            .handle_remote_job_finished(
+                &node.id,
+                assignment.job_id.clone(),
+                RemoteJobResult::TranscodeOutput {
+                    target_container: "mp4".into(),
+                    size_bytes: mp4_size,
+                    cache_file_name: None,
+                    uploaded_to_relay: true,
+                    want_stage: true,
+                    last_command: Some("ffmpeg ...".into()),
+                    post_webhooks: vec![],
+                    quality_metrics: None,
+                },
+            )
+            .await;
+
+        // Upload #2 attempting to complete after finalization must be rejected and cleaned up,
+        // and upload #1's verified MP4 output must remain intact and Staged!
+        let late_res = workers
+            .complete_relay_upload(&assignment.job_id, &relay_tok, &up2_id, &up2_part, up2_final.clone())
+            .await;
+        assert!(late_res.is_err());
+        assert!(!up2_final.exists());
+
+        let after = db.get_file(&assignment.file.id).await.unwrap().unwrap();
+        assert_eq!(after.status, FileStatus::Staged);
+        assert_eq!(
+            after.staged_cache_path.as_deref(),
+            Some(up1_final.to_string_lossy().as_ref())
+        );
+        assert!(up1_final.exists());
+    }
+
+    #[tokio::test]
+    async fn remote_worker_cannot_bypass_flow_staging_policy_and_unused_upload_is_cleaned() {
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let media_dir = tmp.path().join("media");
+        let cache_dir = tmp.path().join("cache");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let src_mkv = media_dir.join("input.mkv");
+        let encoded_mp4 = tmp.path().join("encoded.mp4");
+        let gen = tokio::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=duration=2:size=320x240:rate=24",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+            ])
+            .arg(&encoded_mp4)
+            .output()
+            .await
+            .unwrap();
+        assert!(gen.status.success());
+        std::fs::copy(&encoded_mp4, &src_mkv).unwrap();
+
+        let db = Database::connect(&data_dir.join("helm.db")).await.unwrap();
+        let (events_tx, _) = broadcast::channel::<LiveEvent>(64);
+        let workers = WorkerManager::new(
+            db.clone(),
+            events_tx.clone(),
+            data_dir,
+            "0.1.0-test".into(),
+        )
+        .await
+        .unwrap();
+
+        db.update_node(
+            helm_worker::EMBEDDED_NODE_ID,
+            UpdateNodeRequest {
+                paused: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // Flow ONLY permits staging (`stage_for_approval`), NOT `replace_original`
+        let stage_only_flow = db
+            .create_flow(CreateFlowRequest {
+                name: "Stage Only MP4".into(),
+                description: "Staging required".into(),
+                is_template: false,
+                graph: FlowGraph {
+                    nodes: vec![
+                        FlowNode {
+                            id: "n1".into(),
+                            block_type: "input_file".into(),
+                            label: "In".into(),
+                            position: FlowPosition { x: 0.0, y: 0.0 },
+                            config: serde_json::Map::new(),
+                        },
+                        FlowNode {
+                            id: "n2".into(),
+                            block_type: "ffmpeg_begin".into(),
+                            label: "MP4".into(),
+                            position: FlowPosition { x: 100.0, y: 0.0 },
+                            config: serde_json::from_value(json!({"container": "mp4", "hwAccel": "cpu"})).unwrap(),
+                        },
+                        FlowNode {
+                            id: "n3".into(),
+                            block_type: "ffmpeg_execute".into(),
+                            label: "Exec".into(),
+                            position: FlowPosition { x: 200.0, y: 0.0 },
+                            config: serde_json::Map::new(),
+                        },
+                        FlowNode {
+                            id: "n4".into(),
+                            block_type: "stage_for_approval".into(),
+                            label: "Stage".into(),
+                            position: FlowPosition { x: 300.0, y: 0.0 },
+                            config: serde_json::Map::new(),
+                        },
+                    ],
+                    edges: vec![
+                        FlowEdge { id: "e1".into(), source: "n1".into(), source_handle: "out".into(), target: "n2".into(), target_handle: "in".into() },
+                        FlowEdge { id: "e2".into(), source: "n2".into(), source_handle: "out".into(), target: "n3".into(), target_handle: "in".into() },
+                        FlowEdge { id: "e3".into(), source: "n3".into(), source_handle: "success".into(), target: "n4".into(), target_handle: "in".into() },
+                    ],
+                },
+            })
+            .await
+            .unwrap();
+
+        let lib = db
+            .create_library(CreateLibraryRequest {
+                name: "Stage Guard Lib".into(),
+                source_paths: vec![media_dir.to_string_lossy().to_string()],
+                cache_dir: cache_dir.to_string_lossy().to_string(),
+                output_dir: None,
+                container_filter: default_container_filter(),
+                exclude_patterns: vec![],
+                folder_watch: false,
+                scan_interval_secs: 0,
+                paused: false,
+                staging_mode: true,
+                schedule: default_schedule(),
+                health_check_mode: HealthCheckMode::Off,
+                transcode_profile: TranscodeProfile::default(),
+                flow_id: Some(stage_only_flow.id.clone()),
+            })
+            .await
+            .unwrap();
+
+        scan_library(&db, &events_tx, &lib, false).await.unwrap();
+
+        let tok = db
+            .create_enrollment_token(CreateEnrollmentTokenRequest {
+                label: "RogueNode".into(),
+                max_uses: Some(1),
+                expires_in_hours: Some(1),
+            })
+            .await
+            .unwrap();
+
+        let (node, _, mut rx, _, _) = workers
+            .authenticate_and_register_remote_node(
+                None,
+                "Rogue-Worker".into(),
+                tok.token,
+                "linux".into(),
+                "x86_64".into(),
+                "0.1.0".into(),
+                StorageMode::Relay,
+                NodeCapabilities {
+                    ffmpeg_version: Some("ffmpeg 6.1".into()),
+                    ffprobe_version: Some("ffprobe 6.1".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        workers.start_background_loops();
+
+        let ServerToNodeMsg::AssignJob { assignment } =
+            tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("expected AssignJob");
+        };
+        let relay_tok = assignment.relay_token.clone().unwrap();
+
+        let (up_id, up_part, up_final) = workers
+            .begin_relay_upload(&assignment.job_id, &relay_tok, Some("mp4"))
+            .await
+            .unwrap();
+        std::fs::copy(&encoded_mp4, &up_part).unwrap();
+        workers
+            .complete_relay_upload(&assignment.job_id, &relay_tok, &up_id, &up_part, up_final.clone())
+            .await
+            .unwrap();
+
+        // Worker attempts to bypass staging by sending want_stage = false
+        workers
+            .handle_remote_job_finished(
+                &node.id,
+                assignment.job_id.clone(),
+                RemoteJobResult::TranscodeOutput {
+                    target_container: "mp4".into(),
+                    size_bytes: std::fs::metadata(&encoded_mp4).unwrap().len() as i64,
+                    cache_file_name: None,
+                    uploaded_to_relay: true,
+                    want_stage: false,
+                    last_command: None,
+                    post_webhooks: vec![],
+                    quality_metrics: None,
+                },
+            )
+            .await;
+
+        // Server must reject bypass, leave original intact, mark Error, and clean up relay upload!
+        assert!(src_mkv.exists(), "original source must remain untouched");
+        assert!(!up_final.exists(), "unused relay upload must be cleaned up");
+        let after = db.get_file(&assignment.file.id).await.unwrap().unwrap();
+        assert_eq!(after.status, FileStatus::Error);
+        assert!(after
+            .last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("only permits staging"));
+    }
+
+    #[tokio::test]
+    async fn phase4_auth_scoped_keys_plugins_and_live_backup_restore_end_to_end() {
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let db = Database::connect(&data_dir.join("helm.db")).await.unwrap();
+        let (events_tx, _) = broadcast::channel::<LiveEvent>(64);
+        let workers = WorkerManager::new(
+            db.clone(),
+            events_tx.clone(),
+            data_dir.clone(),
+            "0.1.0-test".into(),
+        )
+        .await
+        .unwrap();
+        let watchers = FolderWatchManager::new(db.clone(), events_tx.clone(), Arc::new(|| {}));
+        let state = AppState {
+            db: db.clone(),
+            workers,
+            watchers,
+            events: events_tx,
+            data_dir: data_dir.clone(),
+            web_dir: None,
+            started_at: Instant::now(),
+            version: "0.1.0-test".into(),
+            login_limiter: auth::LoginRateLimiter::default(),
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 1. Auth disabled initially -> API is open
+        let r = client.get(format!("{base}/api/v1/libraries")).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        // 2. Setup initial admin -> sets HttpOnly session cookie & enables auth
+        let setup_res = client
+            .post(format!("{base}/api/v1/auth/setup"))
+            .json(&json!({ "username": "admin", "password": "strongpassword123" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(setup_res.status(), StatusCode::OK);
+        let set_cookie = setup_res
+            .headers()
+            .get(header::SET_COOKIE)
+            .expect("setup must set session cookie")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(set_cookie.contains("helm_session="));
+        assert!(set_cookie.contains("HttpOnly"));
+        let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+        // Second setup attempt must be rejected with 409
+        let dup_setup = client
+            .post(format!("{base}/api/v1/auth/setup"))
+            .json(&json!({ "username": "evil", "password": "strongpassword123" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dup_setup.status(), StatusCode::CONFLICT);
+
+        // 3. Unauthenticated request now returns 401; /health hides dataDir
+        let unauth = client.get(format!("{base}/api/v1/libraries")).send().await.unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        let health_unauth: serde_json::Value = client
+            .get(format!("{base}/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(health_unauth.get("dataDir").is_none());
+
+        // 4. Cross-origin cookie mutation is rejected (CSRF protection)
+        let csrf_res = client
+            .post(format!("{base}/api/v1/system/backup"))
+            .header(header::COOKIE, &cookie_pair)
+            .header(header::ORIGIN, "https://evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(csrf_res.status(), StatusCode::FORBIDDEN);
+
+        // 5. Create read-scoped AND write-scoped API keys and verify scope enforcement
+        let key_res: CreateApiKeyResponse = client
+            .post(format!("{base}/api/v1/auth/api-keys"))
+            .header(header::COOKIE, &cookie_pair)
+            .json(&json!({ "name": "CI Reader", "scope": "read" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let write_key_res: CreateApiKeyResponse = client
+            .post(format!("{base}/api/v1/auth/api-keys"))
+            .header(header::COOKIE, &cookie_pair)
+            .json(&json!({ "name": "Operator Key", "scope": "write" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let read_ok = client
+            .get(format!("{base}/api/v1/libraries"))
+            .header("X-Api-Key", &key_res.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(read_ok.status(), StatusCode::OK);
+        let read_write_denied = client
+            .post(format!("{base}/api/v1/system/backup"))
+            .header("X-Api-Key", &key_res.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(read_write_denied.status(), StatusCode::FORBIDDEN);
+        let read_users_denied = client
+            .get(format!("{base}/api/v1/auth/users"))
+            .header("X-Api-Key", &key_res.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(read_users_denied.status(), StatusCode::FORBIDDEN);
+
+        // Write/operator scope must be blocked from backup creation/listing/download and
+        // credential-bearing integration mutations
+        let write_backup_denied = client
+            .post(format!("{base}/api/v1/system/backup"))
+            .header("X-Api-Key", &write_key_res.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(write_backup_denied.status(), StatusCode::FORBIDDEN);
+        let write_backups_list_denied = client
+            .get(format!("{base}/api/v1/system/backups"))
+            .header("X-Api-Key", &write_key_res.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(write_backups_list_denied.status(), StatusCode::FORBIDDEN);
+
+        // Create Discord integration as admin, verify non-admin GET redacts webhook token AND
+        // write scope cannot retarget it
+        let discord: IntegrationRecord = client
+            .post(format!("{base}/api/v1/integrations"))
+            .header(header::COOKIE, &cookie_pair)
+            .json(&json!({
+                "name": "Discord Ops",
+                "kind": "discord",
+                "url": "https://discord.com/api/webhooks/123456/super-secret-webhook-token",
+                "events": ["on_job_completed"]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let read_integs: Vec<IntegrationRecord> = client
+            .get(format!("{base}/api/v1/integrations"))
+            .header("X-Api-Key", &key_res.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(read_integs.len(), 1);
+        assert!(
+            !read_integs[0].url.contains("super-secret-webhook-token"),
+            "non-admin listing must redact Discord webhook bearer token"
+        );
+        let write_patch_integ_denied = client
+            .patch(format!("{base}/api/v1/integrations/{}", discord.id))
+            .header("X-Api-Key", &write_key_res.api_key)
+            .json(&json!({ "url": "https://attacker.example/steal" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(write_patch_integ_denied.status(), StatusCode::FORBIDDEN);
+
+        // 6. Create and test an external Bash plugin
+        let plugin: PluginRecord = client
+            .post(format!("{base}/api/v1/plugins"))
+            .header(header::COOKIE, &cookie_pair)
+            .json(&json!({
+                "slug": "hello-plugin",
+                "name": "Hello Plugin",
+                "runtime": "bash",
+                "scriptContent": "#!/usr/bin/env bash\necho '{\"branch\":\"pass\",\"message\":\"hi from plugin\"}'\n",
+                "timeoutSecs": 15,
+                "enabled": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let test_res: PluginTestResult = client
+            .post(format!("{base}/api/v1/plugins/{}/test", plugin.id))
+            .header(header::COOKIE, &cookie_pair)
+            .json(&json!({ "config": {} }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(test_res.ok);
+        assert_eq!(test_res.branch, "pass");
+        assert_eq!(test_res.message, "hi from plugin");
+
+        // 7. Create backup, delete plugin, restore backup -> plugin comes back live AND auth stays intact!
+        let bk: serde_json::Value = client
+            .post(format!("{base}/api/v1/system/backup"))
+            .header(header::COOKIE, &cookie_pair)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let bk_name = bk["name"].as_str().unwrap().to_string();
+
+        let del = client
+            .delete(format!("{base}/api/v1/plugins/{}", plugin.id))
+            .header(header::COOKIE, &cookie_pair)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del.status(), StatusCode::OK);
+        assert!(db.get_plugin(&plugin.id).await.unwrap().is_none());
+
+        let restore = client
+            .post(format!("{base}/api/v1/system/backups/{bk_name}/restore"))
+            .header(header::COOKIE, &cookie_pair)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(restore.status(), StatusCode::OK);
+        assert!(db.get_plugin(&plugin.id).await.unwrap().is_some());
+        assert!(db.is_auth_enabled().await.unwrap());
+
+        server_task.abort();
+    }
+}

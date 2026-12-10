@@ -1,0 +1,121 @@
+# API Reference
+
+All API endpoints are served under `/api/v1` (except `/health`). JSON payloads use `camelCase` field names.
+
+When local authentication is enabled, authenticate using either a session cookie or `X-Api-Key: hlm_key_...` / `Authorization: Bearer hlm_key_...`.
+
+---
+
+## Health, Dashboard & Live Events
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/health` | Unauthenticated server health check (`ok`, `version`, `uptimeSecs`, `authEnabled`, `dataDir`). |
+| `GET` | `/api/v1/events` | Server-Sent Events (SSE) stream of live `LiveEvent` updates. |
+| `GET` | `/api/v1/dashboard` | Summary counters, space saved, online nodes, and active jobs. |
+| `GET` | `/api/v1/analytics` | Breakdown buckets by video codec, container, resolution, and status. |
+| `GET` | `/api/v1/fs/list?path=...` | Server filesystem directory browser for library path pickers. |
+
+## Libraries
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/api/v1/libraries` | List all configured libraries. |
+| `POST` | `/api/v1/libraries` | Create a new library. |
+| `GET` | `/api/v1/libraries/{id}` | Get a single library. |
+| `PATCH` | `/api/v1/libraries/{id}` | Update library settings, schedule, transcode profile, or `flowId`. |
+| `DELETE` | `/api/v1/libraries/{id}` | Delete a library record and its indexed file rows (never deletes media on disk). |
+| `POST` | `/api/v1/libraries/{id}/scan` | Trigger an immediate background scan. |
+
+## Files & Staging Queue
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/api/v1/files` | Paginated file query (`status`, `healthStatus`, `libraryId`, `search`, `limit`, `offset`). |
+| `POST` | `/api/v1/files/bulk` | Bulk action (`requeue`, `health_check`, `hold`, `skip`, `delete`) over `{ ids, action }`. |
+| `GET` | `/api/v1/files/{id}` | Get file record including `probeJson` and `stagedQualityMetrics`. |
+| `DELETE` | `/api/v1/files/{id}` | Remove file record from database. |
+| `POST` | `/api/v1/files/{id}/requeue` | Requeue a file for transcoding. |
+| `POST` | `/api/v1/files/{id}/health-check` | Queue a file for health check. |
+| `POST` | `/api/v1/files/{id}/rescan` | Re-run `ffprobe` on a single file and update metadata. |
+| `POST` | `/api/v1/files/{id}/verdict` | Approve or reject a staged output (`{ approve: true | false }`). |
+
+## Jobs & Reports
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/api/v1/jobs` | List recent jobs (`limit`, `status`, `fileId`). |
+| `GET` | `/api/v1/jobs/{id}` | Get a single job record including `qualityMetrics` and `commandPreview`. |
+| `GET` | `/api/v1/jobs/{id}/log` | Read persisted job log output. |
+| `POST` | `/api/v1/jobs/{id}/cancel` | Cancel a running embedded or remote job immediately. |
+
+## Flows, Simulator & Automations
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/api/v1/blocks` | List all 31 built-in Flow block definitions, input schemas, and ports. |
+| `GET` | `/api/v1/flows` | List all Flows and starter templates. |
+| `POST` | `/api/v1/flows` | Create and validate a new Flow. |
+| `GET` | `/api/v1/flows/{id}` | Get a single Flow. |
+| `PATCH` | `/api/v1/flows/{id}` | Update and validate a Flow graph or metadata. |
+| `DELETE` | `/api/v1/flows/{id}` | Delete a Flow. |
+| `POST` | `/api/v1/flows/{id}/simulate` | Dry-run a Flow against `{ fileId, graph? }` without touching disk. |
+| `GET` | `/api/v1/automations` | List all automation rules. |
+| `POST` | `/api/v1/automations` | Create an automation rule. |
+| `PATCH` | `/api/v1/automations/{id}` | Update an automation rule. |
+| `DELETE` | `/api/v1/automations/{id}` | Delete an automation rule. |
+| `POST` | `/api/v1/automations/{id}/run` | Run an automation immediately. |
+
+## Worker Nodes & HTTP Relay
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/api/v1/nodes` | List embedded and remote worker nodes with capabilities & telemetry. |
+| `GET` | `/api/v1/nodes/ws` | WebSocket control plane for `helm node` agents. |
+| `PATCH` | `/api/v1/nodes/{id}` | Update node name, worker limits, priority, allowed libraries, path mappings, storage mode, or pause state. |
+| `DELETE` | `/api/v1/nodes/{id}` | Remove a remote worker node. |
+| `POST` | `/api/v1/nodes/{id}/redetect` | Re-detect binaries & GPU encoders on a node. |
+| `POST` | `/api/v1/nodes/{id}/test-mappings` | Run path mapping existence/read/write checks on a remote worker. |
+| `GET` | `/api/v1/nodes/tokens` | List enrollment tokens. |
+| `POST` | `/api/v1/nodes/tokens` | Create a join token (`label`, `maxUses`, `expiresInHours`). |
+| `POST` | `/api/v1/nodes/tokens/{id}/revoke` | Revoke an enrollment token. |
+| `DELETE` | `/api/v1/nodes/tokens/{id}` | Delete an enrollment token. |
+| `GET` | `/api/v1/relay/jobs/{job_id}/source` | Resumable `Range` download of source media for HTTP Relay workers. |
+| `PUT` | `/api/v1/relay/jobs/{job_id}/output` | Streaming upload of encoded output from HTTP Relay workers. |
+
+## Plugins & Integrations
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/api/v1/plugins` | List external plugins. |
+| `POST` | `/api/v1/plugins` | Create an external plugin. |
+| `PATCH` | `/api/v1/plugins/{id}` | Update plugin script, runtime, timeout, or enabled state. |
+| `DELETE` | `/api/v1/plugins/{id}` | Delete an external plugin. |
+| `POST` | `/api/v1/plugins/{id}/test` | Execute a live test run of an external plugin against a sample or real file. |
+| `GET` | `/api/v1/integrations` | List configured integrations (secrets redacted). |
+| `POST` | `/api/v1/integrations` | Create an integration (Sonarr, Radarr, Plex, Jellyfin, Discord, Slack, Webhook). |
+| `PATCH` | `/api/v1/integrations/{id}` | Update an integration. |
+| `DELETE` | `/api/v1/integrations/{id}` | Delete an integration. |
+| `POST` | `/api/v1/integrations/{id}/test` | Send a live test request to an integration. |
+
+## System, Backups & Auth
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/api/v1/system/capabilities` | Host media binaries (`ffmpeg`, `ffprobe`, `vmaf`, `HandBrakeCLI`, `mkvmerge`) & verified hardware encoders. |
+| `GET` / `PUT` | `/api/v1/system/settings` | Get or update global settings. |
+| `POST` | `/api/v1/system/backup` | Create a hot SQLite backup (`VACUUM INTO`). |
+| `GET` | `/api/v1/system/backups` | List available backups. |
+| `GET` | `/api/v1/system/backups/{name}/download` | Download a backup `.db` file. |
+| `POST` | `/api/v1/system/backups/{name}/restore` | Live-restore a backup (auto-creates a safety snapshot first). |
+| `DELETE` | `/api/v1/system/backups/{name}` | Delete a backup file. |
+| `GET` | `/api/v1/auth/status` | Auth enabled state, `hasUsers`, and current user info. |
+| `POST` | `/api/v1/auth/setup` | Initialize first admin account and enable local auth. |
+| `POST` | `/api/v1/auth/login` | Sign in with username/password (sets `HttpOnly` session cookie). |
+| `POST` | `/api/v1/auth/logout` | Sign out and invalidate current session. |
+| `POST` | `/api/v1/auth/change-password` | Update current user password. |
+| `POST` | `/api/v1/auth/mode` | Enable or disable local auth (admin only). |
+| `GET` / `POST` | `/api/v1/auth/users` | List or create users (admin only). |
+| `DELETE` | `/api/v1/auth/users/{id}` | Delete a user (admin only). |
+| `GET` / `POST` | `/api/v1/auth/api-keys` | List or create scoped API keys (admin only). |
+| `DELETE` | `/api/v1/auth/api-keys/{id}` | Revoke and delete an API key (admin only). |

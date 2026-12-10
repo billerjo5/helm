@@ -1,0 +1,13 @@
+/target
+/data
+/testdata
+*.db
+*.db-wal
+*.db-shm
+*.log
+.env
+.env.*
+web/node_modules
+web/dist
+web/*.tsbuildinfo
+.DS_Store

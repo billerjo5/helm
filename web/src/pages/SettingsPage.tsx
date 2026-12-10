@@ -1,0 +1,745 @@
+import { useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  CheckCircle2,
+  Copy,
+  Database,
+  Download,
+  HardDrive,
+  KeyRound,
+  Lock,
+  Plus,
+  RotateCcw,
+  ShieldCheck,
+  Trash2,
+  UserPlus,
+  Users,
+} from 'lucide-react';
+import { helmApi } from '../api/helm';
+import type { ApiKeyScope, UserRole } from '../types/helm';
+import { Badge, Button, Input, Panel, PanelHeader, Select } from '../components/ui';
+import { useToast } from '../components/Toast';
+import { formatBytes, formatRelativeTime, formatUptime } from '../lib/format';
+
+export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) {
+  const qc = useQueryClient();
+  const { notify } = useToast();
+
+  const [backingUp, setBackingUp] = useState(false);
+  const [restoringName, setRestoringName] = useState<string | null>(null);
+
+  // Initial admin setup state
+  const [setupUser, setSetupUser] = useState('admin');
+  const [setupPass, setSetupPass] = useState('');
+  const [setupBusy, setSetupBusy] = useState(false);
+
+  // Change password state
+  const [currPass, setCurrPass] = useState('');
+  const [newPass, setNewPass] = useState('');
+  const [pwBusy, setPwBusy] = useState(false);
+
+  // Add user state
+  const [newUsername, setNewUsername] = useState('');
+  const [newUserPass, setNewUserPass] = useState('');
+  const [newUserRole, setNewUserRole] = useState<UserRole>('operator');
+
+  // API key state
+  const [keyName, setKeyName] = useState('');
+  const [keyScope, setKeyScope] = useState<ApiKeyScope>('read');
+  const [keyDays, setKeyDays] = useState('90');
+  const [revealedKey, setRevealedKey] = useState<string | null>(null);
+
+  const { data: health } = useQuery({
+    queryKey: ['health'],
+    queryFn: helmApi.health,
+    refetchInterval: 10000,
+  });
+
+  const { data: caps } = useQuery({
+    queryKey: ['capabilities'],
+    queryFn: helmApi.capabilities,
+  });
+
+  const { data: authStatus, refetch: refetchAuth } = useQuery({
+    queryKey: ['auth-status'],
+    queryFn: helmApi.authStatus,
+  });
+
+  const isAdmin =
+    !authStatus?.authEnabled || authStatus?.user?.role === 'admin' || !authStatus?.user;
+
+  const { data: backups = [] } = useQuery({
+    queryKey: ['system-backups'],
+    queryFn: helmApi.listBackups,
+    enabled: isAdmin,
+  });
+
+  const { data: users = [] } = useQuery({
+    queryKey: ['auth-users'],
+    queryFn: helmApi.listUsers,
+    enabled: Boolean(authStatus?.hasUsers && isAdmin),
+  });
+
+  const { data: apiKeys = [] } = useQuery({
+    queryKey: ['auth-api-keys'],
+    queryFn: helmApi.listApiKeys,
+    enabled: Boolean(authStatus?.hasUsers && isAdmin),
+  });
+
+  const handleBackup = async () => {
+    setBackingUp(true);
+    try {
+      const res = await helmApi.createBackup();
+      notify('success', 'SQLite backup created', `${res.name} (${formatBytes(res.sizeBytes)})`);
+      qc.invalidateQueries({ queryKey: ['system-backups'] });
+    } catch (e) {
+      notify('error', 'Backup failed', e instanceof Error ? e.message : undefined);
+    } finally {
+      setBackingUp(false);
+    }
+  };
+
+  const handleRestore = async (name: string) => {
+    if (
+      !window.confirm(
+        `Restore live database from "${name}"?\n\nHelm will automatically create a pre-restore safety snapshot first. Active jobs must be paused/stopped.`,
+      )
+    ) {
+      return;
+    }
+    setRestoringName(name);
+    try {
+      const res = await helmApi.restoreBackup(name);
+      notify(
+        'success',
+        'Database restored live',
+        `${res.restoredTables} tables restored (safety backup: ${res.safetyBackup})`,
+      );
+      qc.invalidateQueries();
+      onAuthChanged?.();
+    } catch (e) {
+      notify('error', 'Restore failed', e instanceof Error ? e.message : undefined);
+    } finally {
+      setRestoringName(null);
+    }
+  };
+
+  const handleDeleteBackup = async (name: string) => {
+    if (!window.confirm(`Delete backup file "${name}"?`)) return;
+    try {
+      await helmApi.deleteBackup(name);
+      notify('info', 'Backup deleted', name);
+      qc.invalidateQueries({ queryKey: ['system-backups'] });
+    } catch (e) {
+      notify('error', 'Delete failed', e instanceof Error ? e.message : undefined);
+    }
+  };
+
+  const handleInitialSetup = async () => {
+    if (!setupUser.trim() || setupPass.length < 8) {
+      notify('error', 'Username and password (min 8 chars) are required');
+      return;
+    }
+    setSetupBusy(true);
+    try {
+      await helmApi.authSetup(setupUser.trim(), setupPass);
+      setSetupPass('');
+      notify('success', 'Local authentication enabled', `Signed in as ${setupUser.trim()}`);
+      await refetchAuth();
+      qc.invalidateQueries({ queryKey: ['auth-users'] });
+      qc.invalidateQueries({ queryKey: ['auth-api-keys'] });
+      onAuthChanged?.();
+    } catch (e) {
+      notify('error', 'Auth setup failed', e instanceof Error ? e.message : undefined);
+    } finally {
+      setSetupBusy(false);
+    }
+  };
+
+  const handleToggleAuthMode = async (enable: boolean) => {
+    let pw: string | undefined;
+    if (!enable) {
+      const entered = window.prompt(
+        'Enter your current admin password to disable local authentication:',
+      );
+      if (!entered) return;
+      pw = entered;
+    }
+    try {
+      await helmApi.authSetMode(enable, pw);
+      notify('success', enable ? 'Authentication enabled' : 'Authentication disabled');
+      await refetchAuth();
+      onAuthChanged?.();
+    } catch (e) {
+      notify('error', 'Failed to update auth mode', e instanceof Error ? e.message : undefined);
+    }
+  };
+
+  const handleChangePassword = async () => {
+    if (!currPass || newPass.length < 8) {
+      notify('error', 'Enter current password and a new password (min 8 chars)');
+      return;
+    }
+    setPwBusy(true);
+    try {
+      await helmApi.authChangePassword(currPass, newPass);
+      setCurrPass('');
+      setNewPass('');
+      notify('success', 'Password updated', 'Other active sessions were signed out');
+    } catch (e) {
+      notify('error', 'Password change failed', e instanceof Error ? e.message : undefined);
+    } finally {
+      setPwBusy(false);
+    }
+  };
+
+  const handleCreateUser = async () => {
+    if (!newUsername.trim() || newUserPass.length < 8) {
+      notify('error', 'Username and password (min 8 chars) are required');
+      return;
+    }
+    try {
+      await helmApi.createUser(newUsername.trim(), newUserPass, newUserRole);
+      setNewUsername('');
+      setNewUserPass('');
+      notify('success', 'User created');
+      qc.invalidateQueries({ queryKey: ['auth-users'] });
+    } catch (e) {
+      notify('error', 'Create user failed', e instanceof Error ? e.message : undefined);
+    }
+  };
+
+  const handleDeleteUser = async (id: string, username: string) => {
+    if (!window.confirm(`Delete user "${username}"?`)) return;
+    try {
+      await helmApi.deleteUser(id);
+      notify('info', 'User deleted', username);
+      qc.invalidateQueries({ queryKey: ['auth-users'] });
+    } catch (e) {
+      notify('error', 'Delete user failed', e instanceof Error ? e.message : undefined);
+    }
+  };
+
+  const handleCreateApiKey = async () => {
+    if (!keyName.trim()) {
+      notify('error', 'API key label is required');
+      return;
+    }
+    try {
+      const days = Number(keyDays);
+      const res = await helmApi.createApiKey({
+        name: keyName.trim(),
+        scope: keyScope,
+        expiresInDays: Number.isFinite(days) && days > 0 ? days : null,
+      });
+      setKeyName('');
+      setRevealedKey(res.apiKey);
+      notify('success', 'API key generated', 'Copy it now — it will not be shown again');
+      qc.invalidateQueries({ queryKey: ['auth-api-keys'] });
+    } catch (e) {
+      notify('error', 'Create API key failed', e instanceof Error ? e.message : undefined);
+    }
+  };
+
+  const handleDeleteApiKey = async (id: string, name: string) => {
+    if (!window.confirm(`Revoke and delete API key "${name}"?`)) return;
+    try {
+      await helmApi.deleteApiKey(id);
+      notify('info', 'API key revoked', name);
+      qc.invalidateQueries({ queryKey: ['auth-api-keys'] });
+    } catch (e) {
+      notify('error', 'Delete failed', e instanceof Error ? e.message : undefined);
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      {/* Engine Status */}
+      <Panel>
+        <PanelHeader
+          title="Helm Engine Status"
+          subtitle="Clean-room Rust backend + SQLite WAL store"
+          icon={<ShieldCheck className="h-4 w-4 text-emerald-400" />}
+          action={
+            <Button variant="primary" size="xs" disabled={backingUp} onClick={handleBackup}>
+              <Database className="h-3.5 w-3.5" />
+              {backingUp ? 'Backing up…' : 'Create Hot Backup'}
+            </Button>
+          }
+        />
+        <div className="p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+          <div className="rounded-xl border border-slate-800 bg-[#090d14] p-3">
+            <div className="text-slate-400">Version</div>
+            <div className="mt-1 font-mono text-sm font-semibold text-slate-100">
+              v{health?.version ?? '0.1.0'}
+            </div>
+          </div>
+          <div className="rounded-xl border border-slate-800 bg-[#090d14] p-3">
+            <div className="text-slate-400">Uptime</div>
+            <div className="mt-1 font-mono text-sm font-semibold text-slate-100">
+              {formatUptime(health?.uptimeSecs)}
+            </div>
+          </div>
+          <div className="rounded-xl border border-slate-800 bg-[#090d14] p-3 sm:col-span-2">
+            <div className="text-slate-400">Data Directory</div>
+            <div className="mt-1 font-mono text-xs text-cyan-300 truncate">
+              {health?.dataDir ?? '—'}
+            </div>
+          </div>
+        </div>
+      </Panel>
+
+      {/* Security & Optional Local Auth */}
+      <Panel>
+        <PanelHeader
+          title="Security & Optional Local Authentication"
+          subtitle="Argon2id password hashing, HTTP-only session cookies, CSRF origin checks, and scoped API keys"
+          icon={<Lock className="h-4 w-4 text-cyan-400" />}
+          action={
+            authStatus?.hasUsers && isAdmin ? (
+              <Button
+                variant={authStatus.authEnabled ? 'secondary' : 'emerald'}
+                size="xs"
+                onClick={() => handleToggleAuthMode(!authStatus.authEnabled)}
+              >
+                {authStatus.authEnabled ? 'Disable Auth' : 'Re-Enable Auth'}
+              </Button>
+            ) : undefined
+          }
+        />
+        <div className="p-4 space-y-4 text-xs">
+          {!authStatus?.hasUsers ? (
+            <div className="rounded-xl border border-slate-800 bg-[#090d14] p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="font-semibold text-slate-100">
+                    Authentication is currently disabled (Open Homelab Mode)
+                  </div>
+                  <p className="text-slate-400 mt-0.5">
+                    Create an initial admin account below to lock down the Web UI and API with
+                    HTTP-only sessions and scoped API keys.
+                  </p>
+                </div>
+                <Badge variant="neutral">Open</Badge>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                <Input
+                  placeholder="Admin username"
+                  value={setupUser}
+                  onChange={(e) => setSetupUser(e.target.value)}
+                />
+                <Input
+                  type="password"
+                  placeholder="Password (min 8 characters)"
+                  value={setupPass}
+                  onChange={(e) => setSetupPass(e.target.value)}
+                />
+                <Button variant="primary" disabled={setupBusy} onClick={handleInitialSetup}>
+                  <Lock className="h-3.5 w-3.5" />
+                  {setupBusy ? 'Enabling…' : 'Create Admin & Enable Auth'}
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {/* Status + Change Password */}
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                <div className="rounded-xl border border-slate-800 bg-[#090d14] p-3.5 space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-slate-200 flex items-center gap-1.5">
+                      <Lock className="h-3.5 w-3.5 text-cyan-400" /> Session Status
+                    </span>
+                    <Badge variant={authStatus.authEnabled ? 'emerald' : 'amber'}>
+                      {authStatus.authEnabled ? 'Protected' : 'Disabled'}
+                    </Badge>
+                  </div>
+                  <div className="text-slate-400">
+                    Signed in as:{' '}
+                    <span className="font-mono text-slate-100">
+                      {authStatus.user?.username ?? 'Anonymous (auth paused)'}
+                    </span>
+                    {authStatus.user && (
+                      <Badge variant="cyan" className="ml-2">
+                        {authStatus.user.role}
+                      </Badge>
+                    )}
+                  </div>
+                  {authStatus.user && (
+                    <div className="pt-2 border-t border-slate-800 space-y-2">
+                      <div className="text-[11px] text-slate-400">Change Your Password</div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <Input
+                          type="password"
+                          placeholder="Current password"
+                          value={currPass}
+                          onChange={(e) => setCurrPass(e.target.value)}
+                        />
+                        <Input
+                          type="password"
+                          placeholder="New password (8+ chars)"
+                          value={newPass}
+                          onChange={(e) => setNewPass(e.target.value)}
+                        />
+                      </div>
+                      <Button
+                        variant="secondary"
+                        size="xs"
+                        disabled={pwBusy}
+                        onClick={handleChangePassword}
+                      >
+                        {pwBusy ? 'Updating…' : 'Update Password'}
+                      </Button>
+                    </div>
+                  )}
+                </div>
+
+                {/* Users Management */}
+                {isAdmin && (
+                  <div className="rounded-xl border border-slate-800 bg-[#090d14] p-3.5 space-y-2.5">
+                    <div className="font-semibold text-slate-200 flex items-center gap-1.5">
+                      <Users className="h-3.5 w-3.5 text-cyan-400" /> Users ({users.length})
+                    </div>
+                    <div className="space-y-1.5 max-h-36 overflow-y-auto">
+                      {users.map((u) => (
+                        <div
+                          key={u.id}
+                          className="flex items-center justify-between rounded-lg border border-slate-800/80 bg-[#0d1119] px-2.5 py-1.5"
+                        >
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono text-slate-100">{u.username}</span>
+                            <Badge variant={u.role === 'admin' ? 'cyan' : 'neutral'}>
+                              {u.role}
+                            </Badge>
+                          </div>
+                          <Button
+                            variant="danger"
+                            size="xs"
+                            onClick={() => handleDeleteUser(u.id, u.username)}
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </Button>
+                        </div>
+                      ))}
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-4 gap-1.5 pt-1 border-t border-slate-800">
+                      <Input
+                        placeholder="username"
+                        value={newUsername}
+                        onChange={(e) => setNewUsername(e.target.value)}
+                      />
+                      <Input
+                        type="password"
+                        placeholder="password"
+                        value={newUserPass}
+                        onChange={(e) => setNewUserPass(e.target.value)}
+                      />
+                      <Select
+                        value={newUserRole}
+                        onChange={(e) => setNewUserRole(e.target.value as UserRole)}
+                      >
+                        <option value="operator">operator</option>
+                        <option value="viewer">viewer</option>
+                        <option value="admin">admin</option>
+                      </Select>
+                      <Button variant="secondary" size="xs" onClick={handleCreateUser}>
+                        <UserPlus className="h-3.5 w-3.5" /> Add
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Scoped API Keys */}
+              {isAdmin && (
+                <div className="rounded-xl border border-slate-800 bg-[#090d14] p-3.5 space-y-3">
+                  <div className="flex items-center justify-between flex-wrap gap-2">
+                    <div className="font-semibold text-slate-200 flex items-center gap-1.5">
+                      <KeyRound className="h-3.5 w-3.5 text-amber-400" /> Scoped API Keys (
+                      {apiKeys.length})
+                    </div>
+                    <span className="font-mono text-[11px] text-slate-400">
+                      Header: X-Api-Key: hlm_key_… or Authorization: Bearer hlm_key_…
+                    </span>
+                  </div>
+
+                  {revealedKey && (
+                    <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-[11px] font-semibold text-emerald-300">
+                          Copy your new API key now (shown once):
+                        </div>
+                        <div className="font-mono text-xs text-emerald-100 break-all mt-0.5">
+                          {revealedKey}
+                        </div>
+                      </div>
+                      <Button
+                        variant="emerald"
+                        size="xs"
+                        onClick={() => {
+                          navigator.clipboard?.writeText(revealedKey);
+                          notify('success', 'Copied API key');
+                        }}
+                      >
+                        <Copy className="h-3.5 w-3.5" /> Copy
+                      </Button>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                    <Input
+                      placeholder="Key label (e.g. Monitoring)"
+                      value={keyName}
+                      onChange={(e) => setKeyName(e.target.value)}
+                    />
+                    <Select
+                      value={keyScope}
+                      onChange={(e) => setKeyScope(e.target.value as ApiKeyScope)}
+                    >
+                      <option value="read">read (GET/SSE only)</option>
+                      <option value="write">write (jobs/libraries/flows)</option>
+                      <option value="admin">admin (full access)</option>
+                    </Select>
+                    <Input
+                      type="number"
+                      min={0}
+                      placeholder="Expires in days (0=never)"
+                      value={keyDays}
+                      onChange={(e) => setKeyDays(e.target.value)}
+                    />
+                    <Button variant="primary" size="xs" onClick={handleCreateApiKey}>
+                      <Plus className="h-3.5 w-3.5" /> Generate Key
+                    </Button>
+                  </div>
+
+                  {apiKeys.length > 0 && (
+                    <div className="space-y-1.5">
+                      {apiKeys.map((k) => (
+                        <div
+                          key={k.id}
+                          className="flex items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-[#0d1119] px-3 py-2"
+                        >
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-medium text-slate-100">{k.name}</span>
+                            <Badge variant="neutral" className="font-mono">
+                              {k.keyPrefix}…
+                            </Badge>
+                            <Badge
+                              variant={
+                                k.scope === 'admin'
+                                  ? 'rose'
+                                  : k.scope === 'write'
+                                    ? 'amber'
+                                    : 'cyan'
+                              }
+                            >
+                              {k.scope}
+                            </Badge>
+                            {k.lastUsedAt && (
+                              <span className="text-[11px] text-slate-400">
+                                used {formatRelativeTime(k.lastUsedAt)}
+                              </span>
+                            )}
+                          </div>
+                          <Button
+                            variant="danger"
+                            size="xs"
+                            onClick={() => handleDeleteApiKey(k.id, k.name)}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </Button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </Panel>
+
+      {/* Database Backups & Live Restore */}
+      {isAdmin && (
+        <Panel>
+          <PanelHeader
+            title={`Database Backups & Live Restore (${backups.length})`}
+            subtitle="Consistent SQLite WAL hot backups via VACUUM INTO with transactional live restore"
+            icon={<Database className="h-4 w-4 text-emerald-400" />}
+            action={
+              <Button variant="secondary" size="xs" disabled={backingUp} onClick={handleBackup}>
+                <Plus className="h-3.5 w-3.5" /> New Snapshot
+              </Button>
+            }
+          />
+          <div className="p-4 text-xs">
+            {backups.length === 0 ? (
+              <div className="text-slate-400 text-center py-4">
+                No snapshots created yet. Click “Create Hot Backup” to capture a consistent SQLite
+                backup.
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                {backups.map((b) => (
+                  <div
+                    key={b.name}
+                    className="flex items-center justify-between gap-3 rounded-lg border border-slate-800 bg-[#090d14] px-3 py-2"
+                  >
+                    <div className="min-w-0 flex items-center gap-3 flex-wrap">
+                      <span className="font-mono text-slate-100 truncate">{b.name}</span>
+                      <Badge variant="neutral">{formatBytes(b.sizeBytes)}</Badge>
+                      <span className="text-slate-400">{formatRelativeTime(b.createdAt)}</span>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <a
+                        href={helmApi.backupDownloadUrl(b.name)}
+                        download={b.name}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-700/80 bg-slate-800/90 px-2 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700/90"
+                      >
+                        <Download className="h-3 w-3" /> Download
+                      </a>
+                      <Button
+                        variant="secondary"
+                        size="xs"
+                        disabled={restoringName === b.name}
+                        onClick={() => handleRestore(b.name)}
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        {restoringName === b.name ? 'Restoring…' : 'Restore'}
+                      </Button>
+                      <Button
+                        variant="danger"
+                        size="xs"
+                        onClick={() => handleDeleteBackup(b.name)}
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </Button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </Panel>
+      )}
+
+      {/* Host Media Diagnostics */}
+      <Panel>
+        <PanelHeader
+          title="Host Media Diagnostics"
+          subtitle="Auto-detected binaries and verified GPU encoders on this host"
+          icon={<HardDrive className="h-4 w-4 text-cyan-400" />}
+        />
+        <div className="p-4 space-y-3 text-xs font-mono">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+            <div className="rounded-lg border border-slate-800 bg-[#090d14] p-3">
+              <div className="text-slate-400 font-sans text-[11px]">FFmpeg</div>
+              <div className="text-slate-200 mt-0.5 truncate">
+                {caps?.ffmpegVersion ?? 'Not found'}
+              </div>
+            </div>
+            <div className="rounded-lg border border-slate-800 bg-[#090d14] p-3">
+              <div className="text-slate-400 font-sans text-[11px]">FFprobe</div>
+              <div className="text-slate-200 mt-0.5 truncate">
+                {caps?.ffprobeVersion ?? 'Not found'}
+              </div>
+            </div>
+            <div className="rounded-lg border border-slate-800 bg-[#090d14] p-3">
+              <div className="text-slate-400 font-sans text-[11px]">HandBrakeCLI</div>
+              <div className="text-slate-200 mt-0.5 truncate">
+                {caps?.handbrakeVersion ?? 'Not installed (optional)'}
+              </div>
+            </div>
+            <div className="rounded-lg border border-slate-800 bg-[#090d14] p-3">
+              <div className="text-slate-400 font-sans text-[11px]">MKVToolNix</div>
+              <div className="text-slate-200 mt-0.5 truncate">
+                {caps?.mkvmergeVersion ?? 'Not installed (optional)'}
+              </div>
+            </div>
+            <div className="rounded-lg border border-slate-800 bg-[#090d14] p-3">
+              <div className="text-slate-400 font-sans text-[11px]">VMAF CLI (VMAF NEG / CAMBI)</div>
+              <div className="text-slate-200 mt-0.5 truncate">
+                {caps?.vmafVersion ?? 'Not installed (optional)'}
+              </div>
+            </div>
+            <div className="rounded-lg border border-slate-800 bg-[#090d14] p-3">
+              <div className="text-slate-400 font-sans text-[11px]">SSIMULACRA2 &amp; SSIM</div>
+              <div className="text-emerald-300 mt-0.5 truncate">
+                Built-in (pure Rust SSIMULACRA2 + FFmpeg/VMAF SSIM)
+              </div>
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-slate-800 bg-[#090d14] p-3">
+            <div className="text-slate-400 font-sans text-[11px] mb-1.5">
+              Verified Hardware Encoders
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {caps?.hwEncoders?.length ? (
+                caps.hwEncoders.map((e) => (
+                  <Badge key={e} variant="emerald">
+                    <CheckCircle2 className="h-3 w-3" /> {e}
+                  </Badge>
+                ))
+              ) : (
+                <span className="text-slate-500">None verified (CPU encoders active)</span>
+              )}
+            </div>
+          </div>
+        </div>
+      </Panel>
+
+      {/* Build Roadmap */}
+      <Panel>
+        <PanelHeader
+          title="Helm Build Roadmap"
+          subtitle="All four clean-room milestones live"
+        />
+        <div className="p-4 grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+          <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/8 p-3">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-emerald-200">Phase 1 — Core Engine</span>
+              <Badge variant="emerald">Active</Badge>
+            </div>
+            <p className="mt-1 text-slate-300">
+              Rust server, SQLite WAL, scanner & watcher, FFmpeg/HandBrakeCLI/MKVToolNix runners,
+              health checks, staging & atomic swap, SSE live UI.
+            </p>
+          </div>
+          <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/8 p-3">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-emerald-200">Phase 2 — Native Flow Studio</span>
+              <Badge variant="emerald">Active</Badge>
+            </div>
+            <p className="mt-1 text-slate-300">
+              DAG flow engine, built-in condition/encoder/remux/notify blocks, dry-run Flow
+              Simulator, and interval/event/manual automations.
+            </p>
+          </div>
+          <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/8 p-3">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-emerald-200">Phase 3 — Distributed Nodes</span>
+              <Badge variant="emerald">Active</Badge>
+            </div>
+            <p className="mt-1 text-slate-300">
+              Standalone Linux & Windows `helm node` agents with Mapped Storage (SMB/NFS) and
+              resumable HTTP Relay transfer, GPU telemetry, and lease recovery.
+            </p>
+          </div>
+          <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/8 p-3">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-emerald-200">
+                Phase 4 — Plugins, Auth & Integrations
+              </span>
+              <Badge variant="emerald">Active</Badge>
+            </div>
+            <p className="mt-1 text-slate-300">
+              External plugin protocol & test runner, Sonarr/Radarr/Plex/Jellyfin/Discord/Slack
+              integrations, optional Argon2id auth + scoped API keys, live DB restore, and Docker
+              packaging.
+            </p>
+          </div>
+        </div>
+      </Panel>
+    </div>
+  );
+}

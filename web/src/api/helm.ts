@@ -1,0 +1,443 @@
+import type {
+  AnalyticsSummary,
+  ApiKeyRecord,
+  ApiKeyScope,
+  AuthStatusResponse,
+  AutomationRecord,
+  BackupRecord,
+  BlockDefinition,
+  CreateApiKeyResponse,
+  CreateEnrollmentTokenResponse,
+  CreateLibraryRequest,
+  DashboardSummary,
+  DirectoryListing,
+  EnrollmentTokenRecord,
+  FlowGraph,
+  FlowRecord,
+  FlowSimulationResult,
+  IntegrationKind,
+  IntegrationRecord,
+  IntegrationTestResult,
+  Job,
+  Library,
+  MediaFile,
+  NodeCapabilities,
+  NodeRecord,
+  PagedResult,
+  PathMapping,
+  PluginRecord,
+  PluginRuntime,
+  PluginTestResult,
+  ScanResult,
+  StorageMode,
+  TestPathMappingsResponse,
+  UserRecord,
+  UserRole,
+  WorkerLimits,
+} from '../types/helm';
+
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setUnauthorizedHandler(fn: (() => void) | null) {
+  unauthorizedHandler = fn;
+}
+
+async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, {
+    credentials: 'same-origin',
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers ?? {}),
+    },
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    if (res.status === 401 && unauthorizedHandler && !path.startsWith('/api/v1/auth/')) {
+      unauthorizedHandler();
+    }
+    let message = `HTTP ${res.status}`;
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed?.error) message = parsed.error;
+    } catch {
+      if (text) message = text.slice(0, 200);
+    }
+    throw new Error(message);
+  }
+  return text ? (JSON.parse(text) as T) : (undefined as T);
+}
+
+export const helmApi = {
+  health: () =>
+    apiFetch<{
+      ok: boolean;
+      name: string;
+      version: string;
+      uptimeSecs: number;
+      dataDir?: string;
+      authEnabled?: boolean;
+    }>('/health'),
+  dashboard: () => apiFetch<DashboardSummary>('/api/v1/dashboard'),
+  analytics: () => apiFetch<AnalyticsSummary>('/api/v1/analytics'),
+
+  // Libraries
+  listLibraries: () => apiFetch<Library[]>('/api/v1/libraries'),
+  createLibrary: (body: CreateLibraryRequest) =>
+    apiFetch<Library>('/api/v1/libraries', { method: 'POST', body: JSON.stringify(body) }),
+  updateLibrary: (id: string, body: Partial<Library>) =>
+    apiFetch<Library>(`/api/v1/libraries/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  deleteLibrary: (id: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/v1/libraries/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  scanLibrary: (id: string, fresh = false) =>
+    apiFetch<ScanResult>(`/api/v1/libraries/${encodeURIComponent(id)}/scan`, {
+      method: 'POST',
+      body: JSON.stringify({ fresh }),
+    }),
+
+  // Files
+  listFiles: (params: {
+    libraryId?: string;
+    status?: string;
+    healthStatus?: string;
+    search?: string;
+    limit?: number;
+    offset?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params.libraryId) qs.set('libraryId', params.libraryId);
+    if (params.status && params.status !== 'all') qs.set('status', params.status);
+    if (params.healthStatus && params.healthStatus !== 'all')
+      qs.set('healthStatus', params.healthStatus);
+    if (params.search) qs.set('search', params.search);
+    if (params.limit) qs.set('limit', String(params.limit));
+    if (params.offset) qs.set('offset', String(params.offset));
+    return apiFetch<PagedResult<MediaFile>>(`/api/v1/files?${qs.toString()}`);
+  },
+  getFile: (id: string) => apiFetch<MediaFile>(`/api/v1/files/${encodeURIComponent(id)}`),
+  deleteFile: (id: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/v1/files/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  requeueFile: (id: string) =>
+    apiFetch<MediaFile>(`/api/v1/files/${encodeURIComponent(id)}/requeue`, { method: 'POST' }),
+  queueHealthCheck: (id: string) =>
+    apiFetch<MediaFile>(`/api/v1/files/${encodeURIComponent(id)}/health-check`, { method: 'POST' }),
+  rescanFile: (id: string) =>
+    apiFetch<MediaFile>(`/api/v1/files/${encodeURIComponent(id)}/rescan`, { method: 'POST' }),
+  stagingVerdict: (id: string, approve: boolean) =>
+    apiFetch<MediaFile>(`/api/v1/files/${encodeURIComponent(id)}/verdict`, {
+      method: 'POST',
+      body: JSON.stringify({ approve }),
+    }),
+  bulkFiles: (fileIds: string[], action: string) =>
+    apiFetch<{ affected: number; skippedActive?: number }>('/api/v1/files/bulk', {
+      method: 'POST',
+      body: JSON.stringify({ fileIds, action }),
+    }),
+
+  // Jobs
+  listJobs: (params?: { limit?: number; status?: string; fileId?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.status && params.status !== 'all') qs.set('status', params.status);
+    if (params?.fileId) qs.set('fileId', params.fileId);
+    return apiFetch<Job[]>(`/api/v1/jobs?${qs.toString()}`);
+  },
+  getJob: (id: string) => apiFetch<Job>(`/api/v1/jobs/${encodeURIComponent(id)}`),
+  getJobLog: (id: string) =>
+    apiFetch<{ jobId: string; log: string }>(`/api/v1/jobs/${encodeURIComponent(id)}/log`),
+  cancelJob: (id: string) =>
+    apiFetch<{ cancelled: boolean }>(`/api/v1/jobs/${encodeURIComponent(id)}/cancel`, {
+      method: 'POST',
+    }),
+
+  // Nodes & Enrollment Tokens
+  listNodes: () => apiFetch<NodeRecord[]>('/api/v1/nodes'),
+  updateNode: (
+    id: string,
+    body: {
+      name?: string;
+      workerLimits?: WorkerLimits;
+      pathMappings?: PathMapping[];
+      allowedLibraryIds?: string[];
+      storageMode?: StorageMode;
+      paused?: boolean;
+      priority?: number;
+    },
+  ) =>
+    apiFetch<NodeRecord>(`/api/v1/nodes/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  deleteNode: (id: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/v1/nodes/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  redetectNode: (id: string) =>
+    apiFetch<NodeCapabilities>(`/api/v1/nodes/${encodeURIComponent(id)}/redetect`, {
+      method: 'POST',
+    }),
+  testNodeMappings: (id: string, serverPaths: string[] = []) =>
+    apiFetch<TestPathMappingsResponse>(
+      `/api/v1/nodes/${encodeURIComponent(id)}/test-mappings`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ serverPaths }),
+      },
+    ),
+  listEnrollmentTokens: () => apiFetch<EnrollmentTokenRecord[]>('/api/v1/nodes/tokens'),
+  createEnrollmentToken: (body: { label: string; maxUses?: number | null; expiresInHours?: number | null }) =>
+    apiFetch<CreateEnrollmentTokenResponse>('/api/v1/nodes/tokens', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  revokeEnrollmentToken: (id: string) =>
+    apiFetch<{ revoked: boolean }>(`/api/v1/nodes/tokens/${encodeURIComponent(id)}/revoke`, {
+      method: 'POST',
+    }),
+  deleteEnrollmentToken: (id: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/v1/nodes/tokens/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  // System
+  capabilities: () => apiFetch<NodeCapabilities>('/api/v1/system/capabilities'),
+  settings: () => apiFetch<Record<string, unknown>>('/api/v1/system/settings'),
+  saveSettings: (body: Record<string, unknown>) =>
+    apiFetch<Record<string, unknown>>('/api/v1/system/settings', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  createBackup: () =>
+    apiFetch<{ ok: boolean; name: string; path: string; sizeBytes: number; createdAt: string }>(
+      '/api/v1/system/backup',
+      {
+        method: 'POST',
+      },
+    ),
+  listBackups: () => apiFetch<BackupRecord[]>('/api/v1/system/backups'),
+  deleteBackup: (name: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/v1/system/backups/${encodeURIComponent(name)}`, {
+      method: 'DELETE',
+    }),
+  restoreBackup: (name: string, includeAuth = false) =>
+    apiFetch<{
+      ok: boolean;
+      restoredFrom: string;
+      restoredTables: number;
+      recoveredJobs: number;
+      authPreserved: boolean;
+      safetyBackup: string;
+    }>(`/api/v1/system/backups/${encodeURIComponent(name)}/restore`, {
+      method: 'POST',
+      body: JSON.stringify({ includeAuth }),
+    }),
+  backupDownloadUrl: (name: string) =>
+    `/api/v1/system/backups/${encodeURIComponent(name)}/download`,
+
+  // Plugins
+  listPlugins: () => apiFetch<PluginRecord[]>('/api/v1/plugins'),
+  createPlugin: (body: {
+    slug: string;
+    name: string;
+    description?: string;
+    runtime: PluginRuntime;
+    scriptContent?: string;
+    entrypoint?: string | null;
+    timeoutSecs?: number;
+    enabled?: boolean;
+  }) =>
+    apiFetch<PluginRecord>('/api/v1/plugins', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updatePlugin: (
+    id: string,
+    body: Partial<{
+      name: string;
+      description: string;
+      runtime: PluginRuntime;
+      scriptContent: string;
+      entrypoint: string | null;
+      timeoutSecs: number;
+      enabled: boolean;
+    }>,
+  ) =>
+    apiFetch<PluginRecord>(`/api/v1/plugins/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  deletePlugin: (id: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/v1/plugins/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  testPlugin: (id: string, body: { fileId?: string | null; config?: Record<string, unknown> }) =>
+    apiFetch<PluginTestResult>(`/api/v1/plugins/${encodeURIComponent(id)}/test`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  // Integrations
+  listIntegrations: () => apiFetch<IntegrationRecord[]>('/api/v1/integrations'),
+  createIntegration: (body: {
+    name: string;
+    kind: IntegrationKind;
+    enabled?: boolean;
+    url: string;
+    apiKey?: string;
+    events?: string[];
+    config?: Record<string, unknown>;
+  }) =>
+    apiFetch<IntegrationRecord>('/api/v1/integrations', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateIntegration: (
+    id: string,
+    body: Partial<{
+      name: string;
+      kind: IntegrationKind;
+      enabled: boolean;
+      url: string;
+      apiKey: string;
+      clearApiKey: boolean;
+      events: string[];
+      config: Record<string, unknown>;
+    }>,
+  ) =>
+    apiFetch<IntegrationRecord>(`/api/v1/integrations/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  deleteIntegration: (id: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/v1/integrations/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  testIntegration: (id: string) =>
+    apiFetch<IntegrationTestResult>(`/api/v1/integrations/${encodeURIComponent(id)}/test`, {
+      method: 'POST',
+    }),
+
+  // Auth, Users & API Keys
+  authStatus: () => apiFetch<AuthStatusResponse>('/api/v1/auth/status'),
+  authSetup: (username: string, password: string) =>
+    apiFetch<{ ok: boolean; user: UserRecord }>('/api/v1/auth/setup', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
+  authLogin: (username: string, password: string) =>
+    apiFetch<{ ok: boolean; user: UserRecord }>('/api/v1/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
+  authLogout: () => apiFetch<{ ok: boolean }>('/api/v1/auth/logout', { method: 'POST' }),
+  authChangePassword: (currentPassword: string, newPassword: string) =>
+    apiFetch<{ ok: boolean }>('/api/v1/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify({ currentPassword, newPassword }),
+    }),
+  authSetMode: (enabled: boolean, password?: string) =>
+    apiFetch<{ ok: boolean; authEnabled: boolean }>('/api/v1/auth/mode', {
+      method: 'POST',
+      body: JSON.stringify({ enabled, password }),
+    }),
+  listUsers: () => apiFetch<UserRecord[]>('/api/v1/auth/users'),
+  createUser: (username: string, password: string, role: UserRole) =>
+    apiFetch<UserRecord>('/api/v1/auth/users', {
+      method: 'POST',
+      body: JSON.stringify({ username, password, role }),
+    }),
+  deleteUser: (id: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/v1/auth/users/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  listApiKeys: () => apiFetch<ApiKeyRecord[]>('/api/v1/auth/api-keys'),
+  createApiKey: (body: { name: string; scope: ApiKeyScope; expiresInDays?: number | null }) =>
+    apiFetch<CreateApiKeyResponse>('/api/v1/auth/api-keys', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  deleteApiKey: (id: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/v1/auth/api-keys/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  // Filesystem
+  listDir: (path?: string) => {
+    const qs = path ? `?path=${encodeURIComponent(path)}` : '';
+    return apiFetch<DirectoryListing>(`/api/v1/fs/list${qs}`);
+  },
+
+  // Flows & Blocks
+  listBlocks: () => apiFetch<BlockDefinition[]>('/api/v1/blocks'),
+  listFlows: () => apiFetch<FlowRecord[]>('/api/v1/flows'),
+  getFlow: (id: string) => apiFetch<FlowRecord>(`/api/v1/flows/${encodeURIComponent(id)}`),
+  createFlow: (body: { name: string; description?: string; graph: FlowGraph; isTemplate?: boolean }) =>
+    apiFetch<FlowRecord>('/api/v1/flows', { method: 'POST', body: JSON.stringify(body) }),
+  updateFlow: (
+    id: string,
+    body: { name?: string; description?: string; graph?: FlowGraph; isTemplate?: boolean },
+  ) =>
+    apiFetch<FlowRecord>(`/api/v1/flows/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  deleteFlow: (id: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/v1/flows/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  simulateFlow: (id: string, fileId: string, graph?: FlowGraph) =>
+    apiFetch<FlowSimulationResult>(`/api/v1/flows/${encodeURIComponent(id)}/simulate`, {
+      method: 'POST',
+      body: JSON.stringify({ fileId, graph }),
+    }),
+
+  // Automations
+  listAutomations: () => apiFetch<AutomationRecord[]>('/api/v1/automations'),
+  createAutomation: (body: {
+    name: string;
+    enabled?: boolean;
+    triggerType: string;
+    triggerConfig?: Record<string, unknown>;
+    actionType: string;
+    targetLibraryId?: string | null;
+    flowId?: string | null;
+    actionConfig?: Record<string, unknown>;
+  }) =>
+    apiFetch<AutomationRecord>('/api/v1/automations', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateAutomation: (
+    id: string,
+    body: Partial<{
+      name: string;
+      enabled: boolean;
+      triggerType: string;
+      triggerConfig: Record<string, unknown>;
+      actionType: string;
+      targetLibraryId: string | null;
+      flowId: string | null;
+      actionConfig: Record<string, unknown>;
+    }>,
+  ) =>
+    apiFetch<AutomationRecord>(`/api/v1/automations/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  deleteAutomation: (id: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/v1/automations/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  runAutomation: (id: string) =>
+    apiFetch<{ ok: boolean; message: string }>(
+      `/api/v1/automations/${encodeURIComponent(id)}/run`,
+      { method: 'POST' },
+    ),
+};
