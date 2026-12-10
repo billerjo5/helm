@@ -1944,22 +1944,26 @@ pub fn flow_uses_gpu_with_subflows(
     sub_flows: &HashMap<String, FlowRecord>,
     caps: &NodeCapabilities,
 ) -> bool {
-    let mut visited_flows = HashSet::new();
-    flow_uses_gpu_inner(graph, sub_flows, caps, &mut visited_flows, 0)
+    let mut active_stack = HashSet::new();
+    let mut memo: HashMap<(String, usize), bool> = HashMap::new();
+    let (uses_gpu, _) =
+        flow_uses_gpu_inner(graph, sub_flows, caps, &mut active_stack, &mut memo, 0);
+    uses_gpu
 }
 
 fn flow_uses_gpu_inner(
     graph: &FlowGraph,
     sub_flows: &HashMap<String, FlowRecord>,
     caps: &NodeCapabilities,
-    visited_flows: &mut HashSet<String>,
+    active_stack: &mut HashSet<String>,
+    memo: &mut HashMap<(String, usize), bool>,
     depth: usize,
-) -> bool {
+) -> (bool, bool) {
     if depth > MAX_SUBFLOW_DEPTH {
-        return false;
+        return (false, false);
     }
     let Some(entry) = graph.nodes.iter().find(|n| n.block_type == "input_file") else {
-        return false;
+        return (false, false);
     };
 
     let node_map: HashMap<&str, &helm_core::FlowNode> =
@@ -1978,6 +1982,7 @@ fn flow_uses_gpu_inner(
     let mut visited: HashSet<(&str, &'static str, String)> = HashSet::new();
     let mut stack: Vec<(&str, HwAccelPreference, String)> =
         vec![(entry.id.as_str(), HwAccelPreference::Auto, "hevc".to_string())];
+    let mut hit_cycle = false;
 
     while let Some((nid, mut ff_hw, mut ff_codec)) = stack.pop() {
         let hw_key = hw_pref_key(ff_hw);
@@ -2015,7 +2020,7 @@ fn flow_uses_gpu_inner(
                     ..Default::default()
                 };
                 if profile_uses_gpu(&profile, caps) {
-                    return true;
+                    return (true, hit_cycle);
                 }
             }
             "handbrake_encode" => {
@@ -2037,7 +2042,7 @@ fn flow_uses_gpu_inner(
                     ..Default::default()
                 };
                 if profile_uses_gpu(&profile, caps) {
-                    return true;
+                    return (true, hit_cycle);
                 }
             }
             "sub_flow" | "retry_sub_flow" => {
@@ -2048,18 +2053,31 @@ fn flow_uses_gpu_inner(
                     .map(str::trim)
                 {
                     if let Some(sub) = sub_flows.get(fid) {
-                        if visited_flows.insert(fid.to_string()) {
-                            let child_gpu = flow_uses_gpu_inner(
+                        let key = (fid.to_string(), depth + 1);
+                        if let Some(&cached) = memo.get(&key) {
+                            if cached {
+                                return (true, hit_cycle);
+                            }
+                        } else if active_stack.insert(fid.to_string()) {
+                            let (child_gpu, child_cycle) = flow_uses_gpu_inner(
                                 &sub.graph,
                                 sub_flows,
                                 caps,
-                                visited_flows,
+                                active_stack,
+                                memo,
                                 depth + 1,
                             );
-                            visited_flows.remove(fid);
-                            if child_gpu {
-                                return true;
+                            active_stack.remove(fid);
+                            if child_cycle {
+                                hit_cycle = true;
+                            } else {
+                                memo.insert(key, child_gpu);
                             }
+                            if child_gpu {
+                                return (true, hit_cycle);
+                            }
+                        } else {
+                            hit_cycle = true;
                         }
                     }
                 }
@@ -2074,7 +2092,7 @@ fn flow_uses_gpu_inner(
             }
         }
     }
-    false
+    (false, hit_cycle)
 }
 
 fn hw_pref_key(pref: HwAccelPreference) -> &'static str {
@@ -2112,24 +2130,34 @@ pub fn flow_node_has_required_tools_with_subflows(
     sub_flows: &HashMap<String, FlowRecord>,
     caps: &NodeCapabilities,
 ) -> bool {
-    let mut visited_flows = HashSet::new();
-    flow_node_has_required_tools_inner(graph, sub_flows, caps, &mut visited_flows, 0)
+    let mut active_stack = HashSet::new();
+    let mut memo: HashMap<(String, usize), bool> = HashMap::new();
+    let (ok, _) = flow_node_has_required_tools_inner(
+        graph,
+        sub_flows,
+        caps,
+        &mut active_stack,
+        &mut memo,
+        0,
+    );
+    ok
 }
 
 fn flow_node_has_required_tools_inner(
     graph: &FlowGraph,
     sub_flows: &HashMap<String, FlowRecord>,
     caps: &NodeCapabilities,
-    visited_flows: &mut HashSet<String>,
+    active_stack: &mut HashSet<String>,
+    memo: &mut HashMap<(String, usize), bool>,
     depth: usize,
-) -> bool {
+) -> (bool, bool) {
     if depth > MAX_SUBFLOW_DEPTH {
-        return true;
+        return (true, false);
     }
     let node_map: HashMap<&str, &FlowNode> =
         graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let Some(entry) = graph.nodes.iter().find(|n| n.block_type == "input_file") else {
-        return false;
+        return (false, false);
     };
 
     let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -2145,6 +2173,7 @@ fn flow_node_has_required_tools_inner(
 
     let mut visited: HashSet<&str> = HashSet::new();
     let mut stack: Vec<&str> = vec![entry.id.as_str()];
+    let mut hit_cycle = false;
 
     while let Some(nid) = stack.pop() {
         if !visited.insert(nid) {
@@ -2157,12 +2186,12 @@ fn flow_node_has_required_tools_inner(
         match node.block_type.as_str() {
             "ffmpeg_execute" | "health_check" => {
                 if caps.ffmpeg_version.is_none() || caps.ffprobe_version.is_none() {
-                    return false;
+                    return (false, hit_cycle);
                 }
             }
             "ffmpeg_quality_stepdown" => {
                 if caps.ffmpeg_version.is_none() || caps.ffprobe_version.is_none() {
-                    return false;
+                    return (false, hit_cycle);
                 }
                 let metric = node
                     .config
@@ -2170,27 +2199,27 @@ fn flow_node_has_required_tools_inner(
                     .and_then(|v| v.as_str())
                     .unwrap_or("vmaf_neg");
                 if matches!(metric, "vmaf_neg" | "cambi") && caps.vmaf_version.is_none() {
-                    return false;
+                    return (false, hit_cycle);
                 }
             }
             "handbrake_encode" => {
                 if caps.handbrake_version.is_none() || caps.ffprobe_version.is_none() {
-                    return false;
+                    return (false, hit_cycle);
                 }
             }
             "mkvtoolnix_remux" => {
                 if caps.mkvmerge_version.is_none() || caps.ffprobe_version.is_none() {
-                    return false;
+                    return (false, hit_cycle);
                 }
             }
             "measure_quality" => {
                 if caps.ffmpeg_version.is_none() || caps.ffprobe_version.is_none() {
-                    return false;
+                    return (false, hit_cycle);
                 }
                 let vmaf_neg = node.config.get("vmafNeg").and_then(|v| v.as_bool()).unwrap_or(true);
                 let cambi = node.config.get("cambi").and_then(|v| v.as_bool()).unwrap_or(true);
                 if (vmaf_neg || cambi) && caps.vmaf_version.is_none() {
-                    return false;
+                    return (false, hit_cycle);
                 }
             }
             "sub_flow" | "retry_sub_flow" => {
@@ -2201,18 +2230,31 @@ fn flow_node_has_required_tools_inner(
                     .map(str::trim)
                 {
                     if let Some(sub) = sub_flows.get(fid) {
-                        if visited_flows.insert(fid.to_string()) {
-                            let ok = flow_node_has_required_tools_inner(
+                        let key = (fid.to_string(), depth + 1);
+                        if let Some(&cached) = memo.get(&key) {
+                            if !cached {
+                                return (false, hit_cycle);
+                            }
+                        } else if active_stack.insert(fid.to_string()) {
+                            let (ok, child_cycle) = flow_node_has_required_tools_inner(
                                 &sub.graph,
                                 sub_flows,
                                 caps,
-                                visited_flows,
+                                active_stack,
+                                memo,
                                 depth + 1,
                             );
-                            visited_flows.remove(fid);
-                            if !ok {
-                                return false;
+                            active_stack.remove(fid);
+                            if child_cycle {
+                                hit_cycle = true;
+                            } else {
+                                memo.insert(key, ok);
                             }
+                            if !ok {
+                                return (false, hit_cycle);
+                            }
+                        } else {
+                            hit_cycle = true;
                         }
                     }
                 }
@@ -2228,7 +2270,7 @@ fn flow_node_has_required_tools_inner(
         }
     }
 
-    true
+    (true, hit_cycle)
 }
 
 #[derive(Debug, Clone)]
@@ -2250,39 +2292,49 @@ pub fn flow_output_verification_spec_with_subflows(
     graph: &FlowGraph,
     sub_flows: &HashMap<String, FlowRecord>,
 ) -> FlowOutputVerificationSpec {
-    let mut visited_flows = HashSet::new();
-    flow_output_verification_spec_inner(graph, sub_flows, &mut visited_flows, 0)
+    let mut active_stack = HashSet::new();
+    let mut memo: HashMap<(String, usize), FlowOutputVerificationSpec> = HashMap::new();
+    let (spec, _) =
+        flow_output_verification_spec_inner(graph, sub_flows, &mut active_stack, &mut memo, 0);
+    spec
 }
 
 fn flow_output_verification_spec_inner(
     graph: &FlowGraph,
     sub_flows: &HashMap<String, FlowRecord>,
-    visited_flows: &mut HashSet<String>,
+    active_stack: &mut HashSet<String>,
+    memo: &mut HashMap<(String, usize), FlowOutputVerificationSpec>,
     depth: usize,
-) -> FlowOutputVerificationSpec {
+) -> (FlowOutputVerificationSpec, bool) {
     let mut allowed_containers = HashSet::new();
     let mut max_tol = 5.0_f64;
     let mut allows_replace = false;
     let mut allows_stage = false;
 
     if depth > MAX_SUBFLOW_DEPTH {
-        return FlowOutputVerificationSpec {
-            allowed_containers,
-            duration_tolerance_pct: max_tol,
-            allows_replace,
-            allows_stage,
-        };
+        return (
+            FlowOutputVerificationSpec {
+                allowed_containers,
+                duration_tolerance_pct: max_tol,
+                allows_replace,
+                allows_stage,
+            },
+            false,
+        );
     }
 
     let node_map: HashMap<&str, &FlowNode> =
         graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let Some(entry) = graph.nodes.iter().find(|n| n.block_type == "input_file") else {
-        return FlowOutputVerificationSpec {
-            allowed_containers,
-            duration_tolerance_pct: max_tol,
-            allows_replace,
-            allows_stage,
-        };
+        return (
+            FlowOutputVerificationSpec {
+                allowed_containers,
+                duration_tolerance_pct: max_tol,
+                allows_replace,
+                allows_stage,
+            },
+            false,
+        );
     };
 
     let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -2298,6 +2350,7 @@ fn flow_output_verification_spec_inner(
 
     let mut visited: HashSet<(&str, String)> = HashSet::new();
     let mut stack: Vec<(&str, String)> = vec![(entry.id.as_str(), "mkv".to_string())];
+    let mut hit_cycle = false;
 
     while let Some((nid, mut ff_container)) = stack.pop() {
         if !visited.insert((nid, ff_container.clone())) {
@@ -2361,14 +2414,29 @@ fn flow_output_verification_spec_inner(
                     .map(str::trim)
                 {
                     if let Some(sub) = sub_flows.get(fid) {
-                        if visited_flows.insert(fid.to_string()) {
-                            let child_spec = flow_output_verification_spec_inner(
+                        let key = (fid.to_string(), depth + 1);
+                        let child_spec_opt = if let Some(cached) = memo.get(&key) {
+                            Some(cached.clone())
+                        } else if active_stack.insert(fid.to_string()) {
+                            let (spec, child_cycle) = flow_output_verification_spec_inner(
                                 &sub.graph,
                                 sub_flows,
-                                visited_flows,
+                                active_stack,
+                                memo,
                                 depth + 1,
                             );
-                            visited_flows.remove(fid);
+                            active_stack.remove(fid);
+                            if child_cycle {
+                                hit_cycle = true;
+                            } else {
+                                memo.insert(key, spec.clone());
+                            }
+                            Some(spec)
+                        } else {
+                            hit_cycle = true;
+                            None
+                        };
+                        if let Some(child_spec) = child_spec_opt {
                             allowed_containers.extend(child_spec.allowed_containers);
                             max_tol = max_tol.max(child_spec.duration_tolerance_pct);
                             if propagate {
@@ -2390,12 +2458,15 @@ fn flow_output_verification_spec_inner(
         }
     }
 
-    FlowOutputVerificationSpec {
-        allowed_containers,
-        duration_tolerance_pct: max_tol,
-        allows_replace,
-        allows_stage,
-    }
+    (
+        FlowOutputVerificationSpec {
+            allowed_containers,
+            duration_tolerance_pct: max_tol,
+            allows_replace,
+            allows_stage,
+        },
+        hit_cycle,
+    )
 }
 
 /// Returns `true` if any reachable block in `graph` requires server-local resources (external
@@ -2409,23 +2480,27 @@ pub fn flow_requires_embedded_node_with_subflows(
     graph: &FlowGraph,
     sub_flows: &HashMap<String, FlowRecord>,
 ) -> bool {
-    let mut visited_flows = HashSet::new();
-    flow_requires_embedded_node_inner(graph, sub_flows, &mut visited_flows, 0)
+    let mut active_stack = HashSet::new();
+    let mut memo: HashMap<(String, usize), bool> = HashMap::new();
+    let (req, _) =
+        flow_requires_embedded_node_inner(graph, sub_flows, &mut active_stack, &mut memo, 0);
+    req
 }
 
 fn flow_requires_embedded_node_inner(
     graph: &FlowGraph,
     sub_flows: &HashMap<String, FlowRecord>,
-    visited_flows: &mut HashSet<String>,
+    active_stack: &mut HashSet<String>,
+    memo: &mut HashMap<(String, usize), bool>,
     depth: usize,
-) -> bool {
+) -> (bool, bool) {
     if depth > MAX_SUBFLOW_DEPTH {
-        return false;
+        return (false, false);
     }
     let node_map: HashMap<&str, &FlowNode> =
         graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let Some(entry) = graph.nodes.iter().find(|n| n.block_type == "input_file") else {
-        return false;
+        return (false, false);
     };
     let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
     for edge in &graph.edges {
@@ -2439,13 +2514,14 @@ fn flow_requires_embedded_node_inner(
     }
     let mut visited: HashSet<&str> = HashSet::new();
     let mut stack: Vec<&str> = vec![entry.id.as_str()];
+    let mut hit_cycle = false;
     while let Some(nid) = stack.pop() {
         if !visited.insert(nid) {
             continue;
         }
         if let Some(node) = node_map.get(nid) {
             match node.block_type.as_str() {
-                "external_plugin" | "notify_integration" => return true,
+                "external_plugin" | "notify_integration" => return (true, hit_cycle),
                 "sub_flow" | "retry_sub_flow" => {
                     if let Some(fid) = node
                         .config
@@ -2454,17 +2530,30 @@ fn flow_requires_embedded_node_inner(
                         .map(str::trim)
                     {
                         if let Some(sub) = sub_flows.get(fid) {
-                            if visited_flows.insert(fid.to_string()) {
-                                let child_req = flow_requires_embedded_node_inner(
+                            let key = (fid.to_string(), depth + 1);
+                            if let Some(&cached) = memo.get(&key) {
+                                if cached {
+                                    return (true, hit_cycle);
+                                }
+                            } else if active_stack.insert(fid.to_string()) {
+                                let (child_req, child_cycle) = flow_requires_embedded_node_inner(
                                     &sub.graph,
                                     sub_flows,
-                                    visited_flows,
+                                    active_stack,
+                                    memo,
                                     depth + 1,
                                 );
-                                visited_flows.remove(fid);
-                                if child_req {
-                                    return true;
+                                active_stack.remove(fid);
+                                if child_cycle {
+                                    hit_cycle = true;
+                                } else {
+                                    memo.insert(key, child_req);
                                 }
+                                if child_req {
+                                    return (true, hit_cycle);
+                                }
+                            } else {
+                                hit_cycle = true;
                             }
                         }
                     }
@@ -2477,5 +2566,5 @@ fn flow_requires_embedded_node_inner(
             stack.extend(nexts.iter().copied());
         }
     }
-    false
+    (false, hit_cycle)
 }

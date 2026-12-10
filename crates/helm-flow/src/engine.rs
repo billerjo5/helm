@@ -1153,9 +1153,10 @@ fn simulate_graph_inner(
     while let Some(nid) = current_id {
         ctx.steps += 1;
         if ctx.steps > MAX_FLOW_STEPS {
-            ctx.warnings
-                .push(format!("Simulation hit max step limit ({MAX_FLOW_STEPS})"));
-            break;
+            ctx.warnings.push(format!(
+                "Simulation exceeded maximum step limit ({MAX_FLOW_STEPS})"
+            ));
+            return Ok(SimSubOutcome::Failed);
         }
         let node = node_map[nid];
         let mut branch_taken: Option<String> = None;
@@ -1328,6 +1329,9 @@ fn simulate_graph_inner(
 
                 ctx.visited[step_idx].branch_taken = Some(port.to_string());
                 ctx.visited[step_idx].summary = desc;
+                if ctx.steps > MAX_FLOW_STEPS {
+                    return Ok(SimSubOutcome::Failed);
+                }
                 let next = next_node_id(&edges_by_src, nid, port);
                 if port == "error" && next.is_none() {
                     return Ok(SimSubOutcome::Failed);
@@ -1469,6 +1473,9 @@ fn simulate_graph_inner(
 
                 ctx.visited[step_idx].branch_taken = Some(port.to_string());
                 ctx.visited[step_idx].summary = desc;
+                if ctx.steps > MAX_FLOW_STEPS {
+                    return Ok(SimSubOutcome::Failed);
+                }
                 let next = next_node_id(&edges_by_src, nid, port);
                 if port == "exhausted" && next.is_none() {
                     return Ok(SimSubOutcome::Failed);
@@ -5741,9 +5748,71 @@ mod tests {
         let root_diamond = diamond["f_0_0"].graph.clone();
         let t0 = std::time::Instant::now();
         validate_flow_references(Some("f_0_0"), &root_diamond, &diamond).unwrap();
+        // All 4 static analyzers must also memoize shared sub-flows in polynomial time
+        use crate::catalog::{
+            flow_node_has_required_tools_with_subflows, flow_output_verification_spec_with_subflows,
+            flow_requires_embedded_node_with_subflows, flow_uses_gpu_with_subflows,
+        };
+        let caps_empty = NodeCapabilities::default();
+        assert!(!flow_uses_gpu_with_subflows(&root_diamond, &diamond, &caps_empty));
+        assert!(flow_node_has_required_tools_with_subflows(&root_diamond, &diamond, &caps_empty));
+        let _ = flow_output_verification_spec_with_subflows(&root_diamond, &diamond);
+        assert!(!flow_requires_embedded_node_with_subflows(&root_diamond, &diamond));
         assert!(
             t0.elapsed().as_secs_f64() < 1.0,
-            "memoized reference validation should finish well under 1s"
+            "memoized reference validation and all 4 static analyzers should finish well under 1s"
+        );
+
+        // Exceeding MAX_FLOW_STEPS inside a nested sub-flow must fail the simulation even if
+        // the parent had a prior stage_for_approval or an error edge!
+        let mut long_nodes = vec![mk_node("l0", "input_file", json!({}))];
+        let mut long_edges = Vec::new();
+        for i in 1..=220 {
+            long_nodes.push(mk_node(&format!("l{i}"), "comment", json!({"note": "step"})));
+            long_edges.push(mk_edge(
+                &format!("le{i}"),
+                &format!("l{}", i - 1),
+                "out",
+                &format!("l{i}"),
+            ));
+        }
+        let long_child = FlowGraph {
+            nodes: long_nodes,
+            edges: long_edges,
+        };
+        let overflow_parent = FlowGraph {
+            nodes: vec![
+                mk_node("op1", "input_file", json!({})),
+                mk_node("op2", "ffmpeg_begin", json!({"container": "mkv", "hwAccel": "cpu"})),
+                mk_node("op3", "ffmpeg_execute", json!({"durationTolerancePct": 5})),
+                mk_node("op4", "stage_for_approval", json!({})),
+                mk_node("op5", "sub_flow", json!({"flowId": "long-child", "inputSource": "working"})),
+                mk_node("op6", "sub_flow", json!({"flowId": "long-child", "inputSource": "working"})),
+            ],
+            edges: vec![
+                mk_edge("oe1", "op1", "out", "op2"),
+                mk_edge("oe2", "op2", "out", "op3"),
+                mk_edge("oe3", "op3", "success", "op4"),
+                mk_edge("oe4", "op4", "done", "op5"),
+                mk_edge("oe5", "op5", "done", "op6"),
+            ],
+        };
+        let mut overflow_subs = HashMap::new();
+        overflow_subs.insert(
+            "long-child".into(),
+            mk_flow_rec("long-child", "Long Child", long_child),
+        );
+        let sim_overflow = simulate_flow_with_subflows(
+            &overflow_parent,
+            &sample_file("h264", "/media/Sample.mp4"),
+            "/cache",
+            &caps_empty,
+            &overflow_subs,
+        )
+        .unwrap();
+        assert_eq!(
+            sim_overflow.final_outcome, "fail",
+            "truncated simulation exceeding MAX_FLOW_STEPS must fail, not report stage"
         );
 
         // 2. Unhandled failing sub-flow after a pending stage_for_approval must simulate as `fail`
