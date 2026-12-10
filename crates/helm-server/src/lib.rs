@@ -1351,7 +1351,7 @@ async fn get_settings(
 
 async fn put_settings(
     State(state): State<AppState>,
-    Json(body): Json<serde_json::Map<String, serde_json::Value>>,
+    Json(mut body): Json<serde_json::Map<String, serde_json::Value>>,
 ) -> ApiResult<serde_json::Map<String, serde_json::Value>> {
     let mut notify_workers = false;
     if let Some(raw_order) = body.get("queue_order") {
@@ -1360,9 +1360,8 @@ async fn put_settings(
                 "Setting 'queue_order' must be a string",
             ));
         };
-        if let Err(msg) = QueueOrder::from_str_strict(s) {
-            return Err(ApiError::bad_request(msg));
-        }
+        let parsed = QueueOrder::from_str_strict(s).map_err(ApiError::bad_request)?;
+        body.insert("queue_order".to_string(), json!(parsed.as_str()));
         notify_workers = true;
     }
     for (k, v) in body {
@@ -2991,11 +2990,17 @@ mod tests {
 
         let ok_set = client
             .put(format!("{base}/api/v1/system/settings"))
-            .json(&json!({ "queue_order": "bitrate_desc" }))
+            .json(&json!({ "queue_order": "  BITRATE_DESC  " }))
             .send()
             .await
             .unwrap();
         assert_eq!(ok_set.status(), StatusCode::OK);
+        let saved_settings: serde_json::Map<String, serde_json::Value> =
+            ok_set.json().await.unwrap();
+        assert_eq!(
+            saved_settings.get("queue_order").and_then(|v| v.as_str()),
+            Some("bitrate_desc")
+        );
         assert_eq!(db.get_global_queue_order().await.unwrap(), QueueOrder::BitrateDesc);
 
         // 4. Files query rejects invalid sortBy / hdr / negative minSizeMb

@@ -69,7 +69,7 @@ Workers dispatch both transcode and health-check jobs using a two-level determin
 
 ### Sorting & Filtering in **Files**
 
-- **Sort selector:** Sort by `Recently Updated`, `Dispatch Order (Queue)` (mirrors the exact priority + queue-order sequence workers will pick next, auto-selected when clicking the **Queued** tab), `File Size`, `Bitrate`, `Path`, `Indexed Date`, or `File Modified`.
+- **Sort selector:** Sort by `Recently Updated`, `Dispatch Order (Queue)` (shows the configured priority + queue order across matching files, auto-selected when clicking the **Queued** tab), `File Size`, `Bitrate`, `Path`, `Indexed Date`, or `File Modified`. Paused libraries, 7×24 schedules, and worker node restrictions can change what runs next.
 - **Advanced Media Filters:** Expand the **Filters** drawer to combine server-side filters by **Video Codec** (including aliases like `hevc`/`h265`, `h264`/`avc`, `av1`), **Resolution** (`4K`, `1080p`, `720p`, `SD`), **HDR** (`HDR Only`, `SDR Only`), **Container** (`mkv`, `mp4`, etc.), **Min/Max Size (MB)**, and **Folder / Path Contains**, alongside the existing status, health, library, and search filters.
 
 ---

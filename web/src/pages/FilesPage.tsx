@@ -400,7 +400,7 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
       </div>
 
       {/* Collapsible Advanced Media Filter Bar */}
-      {(showFilters || activeFilterCount > 0) && (
+      {showFilters && (
         <div className="rounded-xl border border-slate-800/90 bg-[#0d1119] p-3 flex flex-wrap items-end gap-2.5">
           <div>
             <label className="block text-[10px] uppercase tracking-wider text-slate-500 mb-1">

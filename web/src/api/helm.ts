@@ -128,13 +128,13 @@ export const helmApi = {
     if (params.videoCodec && params.videoCodec !== 'all') qs.set('videoCodec', params.videoCodec);
     if (params.container && params.container !== 'all') qs.set('container', params.container);
     if (params.hdr && params.hdr !== 'all') qs.set('hdr', params.hdr);
-    if (params.minHeight !== undefined && params.minHeight > 0)
+    if (params.minHeight !== undefined && params.minHeight >= 0)
       qs.set('minHeight', String(params.minHeight));
-    if (params.maxHeight !== undefined && params.maxHeight > 0)
+    if (params.maxHeight !== undefined && params.maxHeight >= 0)
       qs.set('maxHeight', String(params.maxHeight));
-    if (params.minSizeMb !== undefined && params.minSizeMb > 0)
+    if (params.minSizeMb !== undefined && params.minSizeMb >= 0)
       qs.set('minSizeMb', String(params.minSizeMb));
-    if (params.maxSizeMb !== undefined && params.maxSizeMb > 0)
+    if (params.maxSizeMb !== undefined && params.maxSizeMb >= 0)
       qs.set('maxSizeMb', String(params.maxSizeMb));
     if (params.pathPrefix) qs.set('pathPrefix', params.pathPrefix);
     if (params.sortBy) qs.set('sortBy', params.sortBy);
