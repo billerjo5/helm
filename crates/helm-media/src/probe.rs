@@ -121,8 +121,11 @@ async fn probe_bounded_frame_side_data(
     path: &Path,
     stream_index: i64,
 ) -> Vec<serde_json::Value> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+
     let sel = stream_index.to_string();
-    let fut = Command::new("ffprobe")
+    let Ok(mut child) = Command::new("ffprobe")
         .args([
             "-v",
             "quiet",
@@ -137,15 +140,37 @@ async fn probe_bounded_frame_side_data(
             "frame=side_data_list",
         ])
         .arg(path)
-        .output();
-
-    let Ok(Ok(output)) = tokio::time::timeout(std::time::Duration::from_secs(5), fut).await else {
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+    else {
         return Vec::new();
     };
-    if !output.status.success() {
+
+    let mut stdout = child.stdout.take();
+    let read_and_wait = async {
+        let mut buf = Vec::new();
+        if let Some(ref mut out) = stdout {
+            let _ = out.read_to_end(&mut buf).await;
+        }
+        let status = child.wait().await.ok()?;
+        Some((status, buf))
+    };
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), read_and_wait).await;
+    let Some(Some((status, stdout_bytes))) = result.ok() else {
+        // Timeout elapsed: explicitly terminate and reap the child process so slow/stalled
+        // storage never leaks orphaned ffprobe processes or file descriptors.
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return Vec::new();
+    };
+    if !status.success() {
         return Vec::new();
     }
-    let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+    let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&stdout_bytes) else {
         return Vec::new();
     };
 

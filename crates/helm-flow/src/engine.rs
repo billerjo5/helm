@@ -373,12 +373,23 @@ impl FfmpegBuilderState {
     }
 
     fn has_custom_hdr_args(&self) -> bool {
-        self.extra_args.iter().any(|a| {
-            matches!(
-                a.as_str(),
-                "-pix_fmt" | "-color_trc" | "-color_primaries" | "-colorspace"
-            ) || a.starts_with("-pix_fmt:")
-        })
+        self.has_custom_pix_fmt()
+            || self.has_custom_color_flag("-color_trc")
+            || self.has_custom_color_flag("-color_primaries")
+            || self.has_custom_color_flag("-colorspace")
+    }
+
+    fn has_custom_pix_fmt(&self) -> bool {
+        self.extra_args
+            .iter()
+            .any(|a| a == "-pix_fmt" || a.starts_with("-pix_fmt:"))
+    }
+
+    fn has_custom_color_flag(&self, flag: &str) -> bool {
+        let prefix = format!("{flag}:");
+        self.extra_args
+            .iter()
+            .any(|a| a == flag || a.starts_with(&prefix))
     }
 
     fn has_custom_audio_args(&self) -> bool {
@@ -479,42 +490,50 @@ impl FfmpegBuilderState {
                     ));
                 }
 
-                // 3. Color tags & pixel format (only when user hasn't manually overridden them)
-                if !self.has_custom_hdr_args() {
-                    if tonemapping {
-                        extra.extend([
-                            "-color_primaries".into(),
-                            "bt709".into(),
-                            "-color_trc".into(),
-                            "bt709".into(),
-                            "-colorspace".into(),
-                            "bt709".into(),
-                        ]);
-                    } else if matches!(hdr_mode, "preserve_hdr" | "strip_dv_to_hdr10")
-                        && source_meta.is_any_hdr()
-                    {
-                        let primaries = source_meta
-                            .color_primaries
-                            .as_deref()
-                            .unwrap_or("bt2020");
-                        let transfer = source_meta.color_transfer.as_deref().unwrap_or(
-                            if source_meta.has_hlg && !source_meta.has_hdr10 {
-                                "arib-std-b67"
-                            } else {
-                                "smpte2084"
-                            },
-                        );
-                        let space = source_meta.color_space.as_deref().unwrap_or("bt2020nc");
-                        extra.extend([
-                            "-color_primaries".into(),
-                            primaries.to_string(),
-                            "-color_trc".into(),
-                            transfer.to_string(),
-                            "-colorspace".into(),
-                            space.to_string(),
-                        ]);
-                    }
+                // 3. Color tags & pixel format — check each flag independently so a custom
+                //    `-pix_fmt` never suppresses BT.709 tone-map color tags (or vice versa).
+                let has_custom_primaries = self.has_custom_color_flag("-color_primaries");
+                let has_custom_trc = self.has_custom_color_flag("-color_trc");
+                let has_custom_colorspace = self.has_custom_color_flag("-colorspace");
+                let has_custom_pix_fmt = self.has_custom_pix_fmt();
 
+                if tonemapping {
+                    if !has_custom_primaries {
+                        extra.extend(["-color_primaries".into(), "bt709".into()]);
+                    }
+                    if !has_custom_trc {
+                        extra.extend(["-color_trc".into(), "bt709".into()]);
+                    }
+                    if !has_custom_colorspace {
+                        extra.extend(["-colorspace".into(), "bt709".into()]);
+                    }
+                } else if matches!(hdr_mode, "preserve_hdr" | "strip_dv_to_hdr10")
+                    && source_meta.is_any_hdr()
+                {
+                    let primaries = source_meta
+                        .color_primaries
+                        .as_deref()
+                        .unwrap_or("bt2020");
+                    let transfer = source_meta.color_transfer.as_deref().unwrap_or(
+                        if source_meta.has_hlg && !source_meta.has_hdr10 {
+                            "arib-std-b67"
+                        } else {
+                            "smpte2084"
+                        },
+                    );
+                    let space = source_meta.color_space.as_deref().unwrap_or("bt2020nc");
+                    if !has_custom_primaries {
+                        extra.extend(["-color_primaries".into(), primaries.to_string()]);
+                    }
+                    if !has_custom_trc {
+                        extra.extend(["-color_trc".into(), transfer.to_string()]);
+                    }
+                    if !has_custom_colorspace {
+                        extra.extend(["-colorspace".into(), space.to_string()]);
+                    }
+                }
+
+                if !has_custom_pix_fmt {
                     let is_hevc_or_av1 = matches!(
                         normalize_codec(&self.codec.to_ascii_lowercase()),
                         "hevc" | "av1"
@@ -4604,19 +4623,18 @@ fn execute_graph_inner<'a>(
                     };
 
                     // Re-verify source identity immediately before invoking mkvpropedit on source.
-                    if editing_source_in_place {
+                    let pre_edit_source_id = if editing_source_in_place {
                         let expected_id = state
                             .in_place_mutation
                             .as_ref()
                             .map(|m| (m.size_bytes, m.mtime_ms))
                             .or(env.runtime_ctx.expected_source_identity);
-                        if let (Some(exp), Ok(curr_id)) =
-                            (expected_id, snapshot_path_identity(&target_path).await)
-                        {
-                            if curr_id != exp {
+                        let curr_id = snapshot_path_identity(&target_path).await.ok();
+                        if let (Some(exp), Some(curr)) = (expected_id, curr_id) {
+                            if curr != exp {
                                 let msg = anyhow!(
                                     "Source file changed immediately before direct in-place MKVPropEdit (expected size={}/mtime={}, found size={}/mtime={}); aborting",
-                                    exp.0, exp.1, curr_id.0, curr_id.1
+                                    exp.0, exp.1, curr.0, curr.1
                                 );
                                 let _ = ltx.send(format!("[helm:flow] {msg}"));
                                 if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
@@ -4627,7 +4645,10 @@ fn execute_graph_inner<'a>(
                                 }
                             }
                         }
-                    }
+                        curr_id
+                    } else {
+                        None
+                    };
 
                     state.st.last_command = Some(built.preview.clone());
                     let allow_cancel_kill = !editing_source_in_place;
@@ -4761,6 +4782,30 @@ fn execute_graph_inner<'a>(
                         Err(err) => {
                             if isolated_candidate {
                                 let _ = fs::remove_file(&target_path).await;
+                            } else if editing_source_in_place {
+                                // Even a failed mkvpropedit (e.g. ENOSPC mid-write) may have
+                                // partially modified the source file on disk. Inspect its
+                                // identity and record `in_place_mutation` if it changed so the
+                                // worker reconciles stored size/mtime/probe metadata.
+                                if let Ok(post_id) = snapshot_path_identity(&target_path).await {
+                                    if pre_edit_source_id.is_none_or(|pre| pre != post_id) {
+                                        let post_probe = probe_file(&target_path).await.ok();
+                                        let verified_post = snapshot_path_identity(&target_path)
+                                            .await
+                                            .ok()
+                                            .filter(|&id| id == post_id)
+                                            .and(post_probe);
+                                        if let Some(ref p) = verified_post {
+                                            state.st.apply_in_place_probed(post_id.0, p.clone());
+                                        }
+                                        state.in_place_mutation = Some(InPlaceSourceMutation {
+                                            size_bytes: post_id.0,
+                                            mtime_ms: post_id.1,
+                                            probe: verified_post,
+                                            last_command: state.st.last_command.clone(),
+                                        });
+                                    }
+                                }
                             }
                             if err.to_string().contains("cancelled") {
                                 return Err(err);
@@ -7420,6 +7465,40 @@ mod tests {
         assert!(tm_preview.contains("tonemap=tonemap=mobius"), "tonemap algo missing: {tm_preview}");
         assert!(tm_preview.contains("scale=-2:1080"), "maxHeight scale missing: {tm_preview}");
         assert!(tm_preview.contains("-tune grain"), "x265 tune missing: {tm_preview}");
+
+        // 4. Custom `-pix_fmt yuv420p` in Extra Output Args must NOT suppress BT.709 color tags
+        //    when tone-mapping HDR -> SDR!
+        let tonemap_custom_pixfmt = FlowGraph {
+            nodes: vec![
+                mk_node("n1", "input_file", json!({})),
+                mk_node("n2", "ffmpeg_begin", json!({"container": "mkv", "hwAccel": "cpu"})),
+                mk_node("n3", "ffmpeg_video", json!({"codec": "hevc", "quality": 22, "preset": "medium"})),
+                mk_node("n4", "ffmpeg_hdr_options", json!({"hdrMode": "tonemap_sdr", "tonemapAlgo": "hable", "tenBitPolicy": "force_8bit"})),
+                mk_node("n5", "ffmpeg_custom_args", json!({"args": "-pix_fmt yuv420p"})),
+                mk_node("n6", "ffmpeg_execute", json!({})),
+            ],
+            edges: vec![
+                mk_edge("e1", "n1", "out", "n2"),
+                mk_edge("e2", "n2", "out", "n3"),
+                mk_edge("e3", "n3", "out", "n4"),
+                mk_edge("e4", "n4", "out", "n5"),
+                mk_edge("e5", "n5", "out", "n6"),
+            ],
+        };
+        let sim_tm_pf = simulate_flow(&tonemap_custom_pixfmt, &dv7_file, "/tmp", &caps).unwrap();
+        let tm_pf_step = sim_tm_pf.visited_steps.iter().find(|s| s.node_id == "n6").unwrap();
+        let tm_pf_preview = tm_pf_step.command_preview.as_deref().unwrap_or("");
+        assert!(
+            tm_pf_preview.contains("-color_primaries bt709")
+                && tm_pf_preview.contains("-color_trc bt709")
+                && tm_pf_preview.contains("-colorspace bt709"),
+            "custom -pix_fmt must not drop BT.709 color tags during tonemap: {tm_pf_preview}"
+        );
+        assert_eq!(
+            tm_pf_preview.matches("-pix_fmt").count(),
+            1,
+            "should not duplicate user's -pix_fmt: {tm_pf_preview}"
+        );
     }
 
     #[tokio::test]
