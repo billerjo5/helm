@@ -64,6 +64,55 @@ impl HealthCheckMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueOrder {
+    #[default]
+    OldestFirst,
+    NewestFirst,
+    LargestFirst,
+    SmallestFirst,
+    PathAsc,
+    PathDesc,
+    BitrateDesc,
+    ModifiedNewest,
+}
+
+impl QueueOrder {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::OldestFirst => "oldest_first",
+            Self::NewestFirst => "newest_first",
+            Self::LargestFirst => "largest_first",
+            Self::SmallestFirst => "smallest_first",
+            Self::PathAsc => "path_asc",
+            Self::PathDesc => "path_desc",
+            Self::BitrateDesc => "bitrate_desc",
+            Self::ModifiedNewest => "modified_newest",
+        }
+    }
+
+    pub fn from_str_strict(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "oldest_first" => Ok(Self::OldestFirst),
+            "newest_first" => Ok(Self::NewestFirst),
+            "largest_first" => Ok(Self::LargestFirst),
+            "smallest_first" => Ok(Self::SmallestFirst),
+            "path_asc" => Ok(Self::PathAsc),
+            "path_desc" => Ok(Self::PathDesc),
+            "bitrate_desc" => Ok(Self::BitrateDesc),
+            "modified_newest" => Ok(Self::ModifiedNewest),
+            other => Err(format!(
+                "Invalid queue order '{other}' (expected oldest_first, newest_first, largest_first, smallest_first, path_asc, path_desc, bitrate_desc, or modified_newest)"
+            )),
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        Self::from_str_strict(s).unwrap_or(Self::OldestFirst)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FileStatus {
@@ -362,6 +411,10 @@ pub struct Library {
     pub health_check_mode: HealthCheckMode,
     pub transcode_profile: TranscodeProfile,
     pub flow_id: Option<String>,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub queue_order: Option<QueueOrder>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -392,6 +445,10 @@ pub struct CreateLibraryRequest {
     #[serde(default)]
     pub transcode_profile: TranscodeProfile,
     pub flow_id: Option<String>,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub queue_order: Option<QueueOrder>,
 }
 
 fn default_true() -> bool {
@@ -433,6 +490,9 @@ pub struct UpdateLibraryRequest {
     pub transcode_profile: Option<TranscodeProfile>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub flow_id: Option<Option<String>>,
+    pub priority: Option<i32>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub queue_order: Option<Option<QueueOrder>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

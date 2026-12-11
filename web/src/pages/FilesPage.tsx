@@ -3,6 +3,8 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   CheckCircle2,
   FileVideo,
+  Filter,
+  ListOrdered,
   PauseCircle,
   RefreshCw,
   RotateCcw,
@@ -14,7 +16,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { helmApi } from '../api/helm';
-import type { Job, MediaFile } from '../types/helm';
+import type { Job, MediaFile, QueueOrder } from '../types/helm';
 import { Badge, Button, EmptyState, Input, Panel, Select } from '../components/ui';
 import { QualityMetricBadges, QualityMetricsCard } from '../components/QualityMetricsCard';
 import { TrackInventoryPanel } from '../components/TrackInventoryPanel';
@@ -32,6 +34,48 @@ const STATUS_TABS = [
   { id: 'hold', label: 'Hold' },
 ];
 
+const QUEUE_ORDER_OPTIONS: { value: QueueOrder; label: string }[] = [
+  { value: 'oldest_first', label: 'Oldest Added (FIFO)' },
+  { value: 'newest_first', label: 'Newest Added' },
+  { value: 'largest_first', label: 'Largest File First' },
+  { value: 'smallest_first', label: 'Smallest File First' },
+  { value: 'bitrate_desc', label: 'Highest Bitrate First' },
+  { value: 'path_asc', label: 'Path A → Z' },
+  { value: 'path_desc', label: 'Path Z → A' },
+  { value: 'modified_newest', label: 'Recently Modified First' },
+];
+
+const SORT_PRESETS = [
+  { id: 'queue_order:asc', label: 'Dispatch Order (Queue)', sortBy: 'queue_order', sortDir: 'asc' as const },
+  { id: 'updated_at:desc', label: 'Recently Updated', sortBy: 'updated_at', sortDir: 'desc' as const },
+  { id: 'size_bytes:desc', label: 'Largest First', sortBy: 'size_bytes', sortDir: 'desc' as const },
+  { id: 'size_bytes:asc', label: 'Smallest First', sortBy: 'size_bytes', sortDir: 'asc' as const },
+  { id: 'bitrate_bps:desc', label: 'Highest Bitrate', sortBy: 'bitrate_bps', sortDir: 'desc' as const },
+  { id: 'video_height:desc', label: 'Resolution (High → Low)', sortBy: 'video_height', sortDir: 'desc' as const },
+  { id: 'created_at:desc', label: 'Newest Added', sortBy: 'created_at', sortDir: 'desc' as const },
+  { id: 'created_at:asc', label: 'Oldest Added', sortBy: 'created_at', sortDir: 'asc' as const },
+  { id: 'relative_path:asc', label: 'Path A → Z', sortBy: 'relative_path', sortDir: 'asc' as const },
+  { id: 'relative_path:desc', label: 'Path Z → A', sortBy: 'relative_path', sortDir: 'desc' as const },
+  { id: 'mtime_ms:desc', label: 'Recently Modified', sortBy: 'mtime_ms', sortDir: 'desc' as const },
+];
+
+type ResolutionPreset = 'all' | '4k' | '1080p' | '720p' | 'sd';
+
+function resolutionBounds(preset: ResolutionPreset): { minHeight?: number; maxHeight?: number } {
+  switch (preset) {
+    case '4k':
+      return { minHeight: 2160 };
+    case '1080p':
+      return { minHeight: 1080, maxHeight: 2159 };
+    case '720p':
+      return { minHeight: 720, maxHeight: 1079 };
+    case 'sd':
+      return { maxHeight: 719 };
+    default:
+      return {};
+  }
+}
+
 export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }) {
   const qc = useQueryClient();
   const { notify } = useToast();
@@ -40,10 +84,20 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
   const [healthStatus, setHealthStatus] = useState('all');
   const [libraryId, setLibraryId] = useState('');
   const [search, setSearch] = useState('');
+  const [sortPresetId, setSortPresetId] = useState('updated_at:desc');
+  const [showFilters, setShowFilters] = useState(false);
+  const [videoCodec, setVideoCodec] = useState('all');
+  const [container, setContainer] = useState('all');
+  const [hdr, setHdr] = useState('all');
+  const [resPreset, setResPreset] = useState<ResolutionPreset>('all');
+  const [minSizeMbText, setMinSizeMbText] = useState('');
+  const [maxSizeMbText, setMaxSizeMbText] = useState('');
+  const [pathPrefix, setPathPrefix] = useState('');
   const [page, setPage] = useState(0);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [inspectFile, setInspectFile] = useState<MediaFile | null>(null);
   const [showRawProbe, setShowRawProbe] = useState(false);
+  const [savingGlobalOrder, setSavingGlobalOrder] = useState(false);
 
   const limit = 50;
 
@@ -52,17 +106,116 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
     queryFn: helmApi.listLibraries,
   });
 
+  const { data: settings } = useQuery({
+    queryKey: ['system-settings'],
+    queryFn: helmApi.settings,
+  });
+
+  const { data: authStatus } = useQuery({
+    queryKey: ['auth-status'],
+    queryFn: helmApi.authStatus,
+  });
+  const isAdmin =
+    !authStatus?.authEnabled || authStatus?.user?.role === 'admin' || !authStatus?.user;
+
+  const globalQueueOrder =
+    (typeof settings?.queue_order === 'string'
+      ? (settings.queue_order as QueueOrder)
+      : 'oldest_first') || 'oldest_first';
+
+  const libraryMap = new Map(libraries.map((l) => [l.id, l]));
+
+  const activeSort = SORT_PRESETS.find((s) => s.id === sortPresetId) ?? SORT_PRESETS[1];
+  const { minHeight, maxHeight } = resolutionBounds(resPreset);
+  const parsedMinMb = minSizeMbText.trim() ? Number(minSizeMbText) : undefined;
+  const parsedMaxMb = maxSizeMbText.trim() ? Number(maxSizeMbText) : undefined;
+  const minSizeMb =
+    parsedMinMb !== undefined && Number.isFinite(parsedMinMb) && parsedMinMb >= 0
+      ? parsedMinMb
+      : undefined;
+  const maxSizeMb =
+    parsedMaxMb !== undefined && Number.isFinite(parsedMaxMb) && parsedMaxMb >= 0
+      ? parsedMaxMb
+      : undefined;
+  const invalidSizeRange =
+    minSizeMb !== undefined && maxSizeMb !== undefined && minSizeMb > maxSizeMb;
+
+  const activeFilterCount = [
+    videoCodec !== 'all',
+    container !== 'all',
+    hdr !== 'all',
+    resPreset !== 'all',
+    minSizeMb !== undefined,
+    maxSizeMb !== undefined,
+    pathPrefix.trim().length > 0,
+  ].filter(Boolean).length;
+
+  const clearAdvancedFilters = () => {
+    setVideoCodec('all');
+    setContainer('all');
+    setHdr('all');
+    setResPreset('all');
+    setMinSizeMbText('');
+    setMaxSizeMbText('');
+    setPathPrefix('');
+    setPage(0);
+  };
+
+  const handleGlobalQueueOrderChange = async (nextOrder: QueueOrder) => {
+    setSavingGlobalOrder(true);
+    try {
+      await helmApi.saveSettings({ queue_order: nextOrder });
+      notify('success', 'Global queue order updated');
+      qc.invalidateQueries({ queryKey: ['system-settings'] });
+      qc.invalidateQueries({ queryKey: ['files'] });
+    } catch (e) {
+      notify('error', 'Failed to update queue order', e instanceof Error ? e.message : undefined);
+    } finally {
+      setSavingGlobalOrder(false);
+    }
+  };
+
   const { data: filesPage, isFetching } = useQuery({
-    queryKey: ['files', { status, healthStatus, libraryId, search, page }],
+    queryKey: [
+      'files',
+      {
+        status,
+        healthStatus,
+        libraryId,
+        search,
+        videoCodec,
+        container,
+        hdr,
+        minHeight,
+        maxHeight,
+        minSizeMb,
+        maxSizeMb,
+        pathPrefix,
+        sortBy: activeSort.sortBy,
+        sortDir: activeSort.sortDir,
+        page,
+      },
+    ],
     queryFn: () =>
       helmApi.listFiles({
         status,
         healthStatus,
         libraryId: libraryId || undefined,
         search: search || undefined,
+        videoCodec: videoCodec !== 'all' ? videoCodec : undefined,
+        container: container !== 'all' ? container : undefined,
+        hdr: hdr !== 'all' ? hdr : undefined,
+        minHeight,
+        maxHeight,
+        minSizeMb,
+        maxSizeMb,
+        pathPrefix: pathPrefix.trim() || undefined,
+        sortBy: activeSort.sortBy,
+        sortDir: activeSort.sortDir,
         limit,
         offset: page * limit,
       }),
+    enabled: !invalidSizeRange,
     refetchInterval: 6000,
   });
 
@@ -72,8 +225,8 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
     enabled: Boolean(inspectFile?.id),
   });
 
-  const items = filesPage?.items ?? [];
-  const total = filesPage?.total ?? 0;
+  const items = invalidSizeRange ? [] : filesPage?.items ?? [];
+  const total = invalidSizeRange ? 0 : filesPage?.total ?? 0;
 
   const toggleSelect = (id: string) => {
     setSelectedIds((prev) =>
@@ -158,6 +311,9 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
               key={t.id}
               onClick={() => {
                 setStatus(t.id);
+                if (t.id === 'queued') {
+                  setSortPresetId('queue_order:asc');
+                }
                 setPage(0);
               }}
               className={`rounded-lg px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
@@ -203,7 +359,32 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
             <option value="error">Health Error</option>
           </Select>
 
-          <div className="relative w-56">
+          <Select
+            className="!w-44"
+            value={sortPresetId}
+            onChange={(e) => {
+              setSortPresetId(e.target.value);
+              setPage(0);
+            }}
+            title="Sort files"
+          >
+            {SORT_PRESETS.map((s) => (
+              <option key={s.id} value={s.id}>
+                Sort: {s.label}
+              </option>
+            ))}
+          </Select>
+
+          <Button
+            variant={showFilters || activeFilterCount > 0 ? 'primary' : 'secondary'}
+            size="xs"
+            onClick={() => setShowFilters((v) => !v)}
+          >
+            <Filter className="h-3.5 w-3.5" />
+            Filters{activeFilterCount > 0 ? ` (${activeFilterCount})` : ''}
+          </Button>
+
+          <div className="relative w-52">
             <Search className="h-3.5 w-3.5 text-slate-500 absolute left-2.5 top-2" />
             <Input
               className="!pl-8"
@@ -217,6 +398,177 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
           </div>
         </div>
       </div>
+
+      {/* Collapsible Advanced Media Filter Bar */}
+      {showFilters && (
+        <div className="rounded-xl border border-slate-800/90 bg-[#0d1119] p-3 flex flex-wrap items-end gap-2.5">
+          <div>
+            <label className="block text-[10px] uppercase tracking-wider text-slate-500 mb-1">
+              Video Codec
+            </label>
+            <Select
+              className="!w-32"
+              value={videoCodec}
+              onChange={(e) => {
+                setVideoCodec(e.target.value);
+                setPage(0);
+              }}
+            >
+              <option value="all">Any Codec</option>
+              <option value="h264">H.264 / AVC</option>
+              <option value="hevc">HEVC / H.265</option>
+              <option value="av1">AV1</option>
+              <option value="vp9">VP9</option>
+              <option value="mpeg2video">MPEG-2</option>
+              <option value="vc1">VC-1</option>
+            </Select>
+          </div>
+          <div>
+            <label className="block text-[10px] uppercase tracking-wider text-slate-500 mb-1">
+              Resolution
+            </label>
+            <Select
+              className="!w-36"
+              value={resPreset}
+              onChange={(e) => {
+                setResPreset(e.target.value as ResolutionPreset);
+                setPage(0);
+              }}
+            >
+              <option value="all">Any Resolution</option>
+              <option value="4k">4K (≥ 2160p)</option>
+              <option value="1080p">1080p (1080–2159p)</option>
+              <option value="720p">720p (720–1079p)</option>
+              <option value="sd">SD (&lt; 720p)</option>
+            </Select>
+          </div>
+          <div>
+            <label className="block text-[10px] uppercase tracking-wider text-slate-500 mb-1">
+              HDR / Dynamic Range
+            </label>
+            <Select
+              className="!w-36"
+              value={hdr}
+              onChange={(e) => {
+                setHdr(e.target.value);
+                setPage(0);
+              }}
+            >
+              <option value="all">Any Range</option>
+              <option value="any_hdr">Any HDR</option>
+              <option value="dolby_vision">Dolby Vision</option>
+              <option value="hdr10">HDR10 / HDR10+</option>
+              <option value="sdr">SDR Only</option>
+            </Select>
+          </div>
+          <div>
+            <label className="block text-[10px] uppercase tracking-wider text-slate-500 mb-1">
+              Container
+            </label>
+            <Select
+              className="!w-28"
+              value={container}
+              onChange={(e) => {
+                setContainer(e.target.value);
+                setPage(0);
+              }}
+            >
+              <option value="all">Any</option>
+              <option value="mkv">MKV</option>
+              <option value="mp4">MP4</option>
+              <option value="mov">MOV</option>
+              <option value="avi">AVI</option>
+              <option value="ts">TS</option>
+              <option value="m2ts">M2TS</option>
+              <option value="webm">WebM</option>
+            </Select>
+          </div>
+          <div>
+            <label className="block text-[10px] uppercase tracking-wider text-slate-500 mb-1">
+              Min Size (MB)
+            </label>
+            <Input
+              type="number"
+              min={0}
+              className="!w-28"
+              placeholder="e.g. 2000"
+              value={minSizeMbText}
+              onChange={(e) => {
+                setMinSizeMbText(e.target.value);
+                setPage(0);
+              }}
+            />
+          </div>
+          <div>
+            <label className="block text-[10px] uppercase tracking-wider text-slate-500 mb-1">
+              Max Size (MB)
+            </label>
+            <Input
+              type="number"
+              min={0}
+              className="!w-28"
+              placeholder="e.g. 50000"
+              value={maxSizeMbText}
+              onChange={(e) => {
+                setMaxSizeMbText(e.target.value);
+                setPage(0);
+              }}
+            />
+          </div>
+          <div className="flex-1 min-w-[160px]">
+            <label className="block text-[10px] uppercase tracking-wider text-slate-500 mb-1">
+              Folder / Path Contains
+            </label>
+            <Input
+              placeholder="e.g. Movies/4K/"
+              value={pathPrefix}
+              onChange={(e) => {
+                setPathPrefix(e.target.value);
+                setPage(0);
+              }}
+            />
+          </div>
+          {invalidSizeRange && (
+            <div className="w-full text-[11px] text-amber-400">
+              Min Size (MB) cannot exceed Max Size (MB).
+            </div>
+          )}
+          {activeFilterCount > 0 && (
+            <Button variant="ghost" size="xs" onClick={clearAdvancedFilters}>
+              <X className="h-3.5 w-3.5" /> Clear
+            </Button>
+          )}
+        </div>
+      )}
+
+      {/* Live Queue Dispatch Order Banner (on Queued tab or Dispatch Order sort) */}
+      {(status === 'queued' || activeSort.sortBy === 'queue_order') && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800/90 bg-[#0d1119] px-3.5 py-2 text-xs">
+          <div className="flex items-center gap-2 text-slate-300">
+            <ListOrdered className="h-4 w-4 text-cyan-400 shrink-0" />
+            <span>
+              Workers drain higher-priority libraries first, then order within each library by its
+              override or the global default.
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <span className="text-[11px] text-slate-400">Global Default:</span>
+            <Select
+              className="!w-48"
+              value={globalQueueOrder}
+              disabled={!isAdmin || savingGlobalOrder}
+              title={!isAdmin ? 'Admin role required to change global settings' : undefined}
+              onChange={(e) => handleGlobalQueueOrderChange(e.target.value as QueueOrder)}
+            >
+              {QUEUE_ORDER_OPTIONS.map((o) => (
+                <option key={o.value} value={o.value}>
+                  {o.label}
+                </option>
+              ))}
+            </Select>
+          </div>
+        </div>
+      )}
 
       {/* Bulk action bar */}
       {selectedIds.length > 0 && (
@@ -299,8 +651,20 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                         <div className="font-medium text-slate-100 group-hover:text-cyan-300 truncate max-w-xs sm:max-w-sm">
                           {f.fileName}
                         </div>
-                        <div className="text-[11px] text-slate-500 font-mono truncate max-w-xs sm:max-w-sm">
-                          {f.relativePath}
+                        <div className="flex items-center gap-1.5 text-[11px] text-slate-500 font-mono truncate max-w-xs sm:max-w-sm">
+                          {activeSort.sortBy === 'queue_order' && (() => {
+                            const lib = libraryMap.get(f.libraryId);
+                            if (!lib || lib.priority === 0) return null;
+                            return (
+                              <Badge
+                                variant={lib.priority > 0 ? 'emerald' : 'neutral'}
+                                className="font-mono !text-[10px]"
+                              >
+                                P{lib.priority > 0 ? `+${lib.priority}` : lib.priority}
+                              </Badge>
+                            );
+                          })()}
+                          <span className="truncate">{f.relativePath}</span>
                         </div>
                       </button>
                       {f.status === 'staged' && f.stagedQualityMetrics && (

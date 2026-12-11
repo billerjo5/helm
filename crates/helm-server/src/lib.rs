@@ -449,6 +449,11 @@ async fn create_library(
     if req.cache_dir.trim().is_empty() {
         return Err(ApiError::bad_request("Cache directory is required"));
     }
+    if !(-1000..=1000).contains(&req.priority) {
+        return Err(ApiError::bad_request(
+            "Library priority must be between -1000 and 1000",
+        ));
+    }
     validate_library_paths(&req.source_paths, &req.cache_dir, req.output_dir.as_deref())?;
     if let Err(msg) = req.transcode_profile.validate() {
         return Err(ApiError::bad_request(msg));
@@ -483,6 +488,13 @@ async fn update_library(
     };
     validate_library_paths(next_sources, next_cache, next_out)?;
 
+    if let Some(prio) = req.priority {
+        if !(-1000..=1000).contains(&prio) {
+            return Err(ApiError::bad_request(
+                "Library priority must be between -1000 and 1000",
+            ));
+        }
+    }
     if let Some(profile) = &req.transcode_profile {
         if let Err(msg) = profile.validate() {
             return Err(ApiError::bad_request(msg));
@@ -556,6 +568,16 @@ struct FilesQueryParams {
     status: Option<String>,
     health_status: Option<String>,
     search: Option<String>,
+    video_codec: Option<String>,
+    container: Option<String>,
+    hdr: Option<String>,
+    min_height: Option<i64>,
+    max_height: Option<i64>,
+    min_size_mb: Option<f64>,
+    max_size_mb: Option<f64>,
+    path_prefix: Option<String>,
+    sort_by: Option<String>,
+    sort_dir: Option<String>,
     #[serde(default = "default_limit")]
     limit: i64,
     #[serde(default)]
@@ -579,6 +601,75 @@ async fn list_files(
     State(state): State<AppState>,
     Query(q): Query<FilesQueryParams>,
 ) -> ApiResult<PagedResult<MediaFile>> {
+    if let Some(hdr) = q.hdr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !matches!(
+            hdr.to_ascii_lowercase().as_str(),
+            "all" | "any_hdr" | "sdr" | "dolby_vision" | "hdr10"
+        ) {
+            return Err(ApiError::bad_request(format!(
+                "Invalid hdr filter '{hdr}' (expected all, any_hdr, sdr, dolby_vision, or hdr10)"
+            )));
+        }
+    }
+    if let Some(sb) = q.sort_by.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !matches!(
+            sb.to_ascii_lowercase().as_str(),
+            "updated_at"
+                | "created_at"
+                | "size_bytes"
+                | "file_name"
+                | "relative_path"
+                | "bitrate_bps"
+                | "video_height"
+                | "mtime_ms"
+                | "queue_order"
+        ) {
+            return Err(ApiError::bad_request(format!(
+                "Invalid sortBy '{sb}'"
+            )));
+        }
+    }
+    if let Some(sd) = q.sort_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !matches!(sd.to_ascii_lowercase().as_str(), "asc" | "desc") {
+            return Err(ApiError::bad_request(format!(
+                "Invalid sortDir '{sd}' (expected 'asc' or 'desc')"
+            )));
+        }
+    }
+    if let Some(min_h) = q.min_height {
+        if min_h < 0 {
+            return Err(ApiError::bad_request("minHeight must be non-negative"));
+        }
+    }
+    if let Some(max_h) = q.max_height {
+        if max_h < 0 {
+            return Err(ApiError::bad_request("maxHeight must be non-negative"));
+        }
+    }
+    if let (Some(min_h), Some(max_h)) = (q.min_height, q.max_height) {
+        if min_h > max_h {
+            return Err(ApiError::bad_request("minHeight cannot exceed maxHeight"));
+        }
+    }
+    let min_size_bytes = match q.min_size_mb {
+        Some(mb) if !mb.is_finite() || mb < 0.0 => {
+            return Err(ApiError::bad_request("minSizeMb must be a non-negative finite number"));
+        }
+        Some(mb) => Some(((mb * 1024.0 * 1024.0).ceil()).min(i64::MAX as f64) as i64),
+        None => None,
+    };
+    let max_size_bytes = match q.max_size_mb {
+        Some(mb) if !mb.is_finite() || mb < 0.0 => {
+            return Err(ApiError::bad_request("maxSizeMb must be a non-negative finite number"));
+        }
+        Some(mb) => Some(((mb * 1024.0 * 1024.0).floor()).min(i64::MAX as f64) as i64),
+        None => None,
+    };
+    if let (Some(min_mb), Some(max_mb)) = (q.min_size_mb, q.max_size_mb) {
+        if min_mb > max_mb {
+            return Err(ApiError::bad_request("minSizeMb cannot exceed maxSizeMb"));
+        }
+    }
     let res = state
         .db
         .list_files(FileQuery {
@@ -586,6 +677,16 @@ async fn list_files(
             status: q.status,
             health_status: q.health_status,
             search: q.search,
+            video_codec: q.video_codec,
+            container: q.container,
+            hdr: q.hdr,
+            min_height: q.min_height,
+            max_height: q.max_height,
+            min_size_bytes,
+            max_size_bytes,
+            path_prefix: q.path_prefix,
+            sort_by: q.sort_by,
+            sort_dir: q.sort_dir,
             limit: q.limit,
             offset: q.offset,
         })
@@ -1601,10 +1702,24 @@ async fn get_settings(
 
 async fn put_settings(
     State(state): State<AppState>,
-    Json(body): Json<serde_json::Map<String, serde_json::Value>>,
+    Json(mut body): Json<serde_json::Map<String, serde_json::Value>>,
 ) -> ApiResult<serde_json::Map<String, serde_json::Value>> {
+    let mut notify_workers = false;
+    if let Some(raw_order) = body.get("queue_order") {
+        let Some(s) = raw_order.as_str() else {
+            return Err(ApiError::bad_request(
+                "Setting 'queue_order' must be a string",
+            ));
+        };
+        let parsed = QueueOrder::from_str_strict(s).map_err(ApiError::bad_request)?;
+        body.insert("queue_order".to_string(), json!(parsed.as_str()));
+        notify_workers = true;
+    }
     for (k, v) in body {
         state.db.set_setting(&k, &v).await?;
+    }
+    if notify_workers {
+        state.workers.notify_work();
     }
     Ok(Json(state.db.list_settings().await?))
 }
@@ -1901,6 +2016,8 @@ mod tests {
                 health_check_mode: HealthCheckMode::Off,
                 transcode_profile: profile,
                 flow_id: None,
+                priority: 0,
+                queue_order: None,
             })
             .await
             .unwrap();
@@ -1969,11 +2086,8 @@ mod tests {
             let page = db
                 .list_files(FileQuery {
                     library_id: Some(lib.id.clone()),
-                    status: None,
-                    health_status: None,
-                    search: None,
                     limit: 10,
-                    offset: 0,
+                    ..Default::default()
                 })
                 .await
                 .unwrap();
@@ -2070,6 +2184,8 @@ mod tests {
                 health_check_mode: HealthCheckMode::Off,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
+                priority: 0,
+                queue_order: None,
             })
             .await
             .unwrap();
@@ -2205,6 +2321,8 @@ mod tests {
                 health_check_mode: HealthCheckMode::Off,
                 transcode_profile: hb_profile,
                 flow_id: None,
+                priority: 0,
+                queue_order: None,
             })
             .await
             .unwrap();
@@ -2435,6 +2553,8 @@ mod tests {
                 health_check_mode: HealthCheckMode::Off,
                 transcode_profile: quick_mkv,
                 flow_id: Some(mp4_flow.id.clone()),
+                priority: 0,
+                queue_order: None,
             })
             .await
             .unwrap();
@@ -2654,6 +2774,8 @@ mod tests {
                 health_check_mode: HealthCheckMode::Off,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: Some(stage_only_flow.id.clone()),
+                priority: 0,
+                queue_order: None,
             })
             .await
             .unwrap();
@@ -3124,6 +3246,211 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(del_a.status(), StatusCode::OK);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn queue_ordering_and_filtering_api_end_to_end() {
+        let dir = TempDir::new().unwrap();
+        let media_dir = dir.path().join("media");
+        let cache_dir = dir.path().join("cache");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let db = Database::connect(&dir.path().join("helm.db")).await.unwrap();
+        let (events, _) = broadcast::channel(64);
+        let workers = WorkerManager::new(db.clone(), events.clone(), dir.path().to_path_buf(), "test".into())
+            .await
+            .unwrap();
+        let watchers = FolderWatchManager::new(db.clone(), events.clone(), Arc::new(|| {}));
+        let state = AppState {
+            db: db.clone(),
+            workers,
+            watchers,
+            events,
+            data_dir: dir.path().to_path_buf(),
+            web_dir: None,
+            started_at: Instant::now(),
+            version: "test".into(),
+            login_limiter: auth::LoginRateLimiter::default(),
+        };
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+
+        // 1. Reject out-of-range library priority
+        let bad_prio = client
+            .post(format!("{base}/api/v1/libraries"))
+            .json(&json!({
+                "name": "Bad Prio",
+                "sourcePaths": [media_dir.to_string_lossy()],
+                "cacheDir": cache_dir.to_string_lossy(),
+                "priority": 5000
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_prio.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Create library with priority + queueOrder, then reset queueOrder to null (inherit)
+        let lib: Library = client
+            .post(format!("{base}/api/v1/libraries"))
+            .json(&json!({
+                "name": "Priority Lib",
+                "sourcePaths": [media_dir.to_string_lossy()],
+                "cacheDir": cache_dir.to_string_lossy(),
+                "priority": 25,
+                "queueOrder": "largest_first"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(lib.priority, 25);
+        assert_eq!(lib.queue_order, Some(QueueOrder::LargestFirst));
+
+        let updated: Library = client
+            .patch(format!("{base}/api/v1/libraries/{}", lib.id))
+            .json(&json!({ "queueOrder": null }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(updated.priority, 25);
+        assert_eq!(updated.queue_order, None);
+
+        // 3. System settings validates queue_order enum strictly
+        let bad_set = client
+            .put(format!("{base}/api/v1/system/settings"))
+            .json(&json!({ "queue_order": "random_nonsense" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_set.status(), StatusCode::BAD_REQUEST);
+
+        let ok_set = client
+            .put(format!("{base}/api/v1/system/settings"))
+            .json(&json!({ "queue_order": "  BITRATE_DESC  " }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_set.status(), StatusCode::OK);
+        let saved_settings: serde_json::Map<String, serde_json::Value> =
+            ok_set.json().await.unwrap();
+        assert_eq!(
+            saved_settings.get("queue_order").and_then(|v| v.as_str()),
+            Some("bitrate_desc")
+        );
+        assert_eq!(db.get_global_queue_order().await.unwrap(), QueueOrder::BitrateDesc);
+
+        // 4. Files query rejects invalid sortBy / hdr / negative minSizeMb
+        let bad_sort = client
+            .get(format!("{base}/api/v1/files?sortBy=drop_table"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_sort.status(), StatusCode::BAD_REQUEST);
+
+        let bad_hdr = client
+            .get(format!("{base}/api/v1/files?hdr=bogus"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_hdr.status(), StatusCode::BAD_REQUEST);
+
+        let bad_size = client
+            .get(format!("{base}/api/v1/files?minSizeMb=-10"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_size.status(), StatusCode::BAD_REQUEST);
+
+        let neg_height = client
+            .get(format!("{base}/api/v1/files?minHeight=-1080"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(neg_height.status(), StatusCode::BAD_REQUEST);
+
+        let inverted_height = client
+            .get(format!("{base}/api/v1/files?minHeight=2160&maxHeight=1080"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(inverted_height.status(), StatusCode::BAD_REQUEST);
+
+        let inverted_size = client
+            .get(format!("{base}/api/v1/files?minSizeMb=500&maxSizeMb=100"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(inverted_size.status(), StatusCode::BAD_REQUEST);
+
+        // Insert a 10 MB file and verify maxSizeMb=0 and maxSizeMb=0.0000001 strictly exclude it
+        db.upsert_scanned_file(helm_db::UpsertScannedFile {
+            library_id: lib.id.clone(),
+            abs_path: media_dir.join("sample.mkv").to_string_lossy().to_string(),
+            relative_path: "sample.mkv".into(),
+            file_name: "sample.mkv".into(),
+            extension: "mkv".into(),
+            size_bytes: 10 * 1024 * 1024,
+            mtime_ms: 1000,
+            initial_status: FileStatus::Queued,
+            initial_health_status: HealthStatus::Queued,
+            container: Some("mkv".into()),
+            video_codec: Some("hevc".into()),
+            video_width: Some(1920),
+            video_height: Some(1080),
+            video_bit_depth: Some(10),
+            hdr_format: Some("HDR10".into()),
+            audio_codecs: vec!["aac".into()],
+            subtitle_codecs: vec![],
+            duration_secs: Some(60.0),
+            bitrate_bps: Some(5_000_000),
+            probe_json: None,
+        })
+        .await
+        .unwrap();
+
+        let tiny_max: PagedResult<MediaFile> = client
+            .get(format!("{base}/api/v1/files?maxSizeMb=0.0000001"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(tiny_max.total, 0);
+
+        let zero_max: PagedResult<MediaFile> = client
+            .get(format!("{base}/api/v1/files?maxSizeMb=0"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(zero_max.total, 0);
+
+        let ok_files = client
+            .get(format!("{base}/api/v1/files?sortBy=queue_order&videoCodec=hevc&hdr=any_hdr&minHeight=1080&minSizeMb=1"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_files.status(), StatusCode::OK);
+        let ok_body: PagedResult<MediaFile> = ok_files.json().await.unwrap();
+        assert_eq!(ok_body.total, 1);
 
         server_task.abort();
     }

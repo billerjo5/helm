@@ -7,6 +7,7 @@ import {
   Download,
   HardDrive,
   KeyRound,
+  ListOrdered,
   Lock,
   Plus,
   RotateCcw,
@@ -16,7 +17,7 @@ import {
   Users,
 } from 'lucide-react';
 import { helmApi } from '../api/helm';
-import type { ApiKeyScope, UserRole } from '../types/helm';
+import type { ApiKeyScope, QueueOrder, UserRole } from '../types/helm';
 import { Badge, Button, Input, Panel, PanelHeader, Select } from '../components/ui';
 import { useToast } from '../components/Toast';
 import { formatBytes, formatRelativeTime, formatUptime } from '../lib/format';
@@ -67,6 +68,31 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
 
   const isAdmin =
     !authStatus?.authEnabled || authStatus?.user?.role === 'admin' || !authStatus?.user;
+
+  const { data: settings } = useQuery({
+    queryKey: ['system-settings'],
+    queryFn: helmApi.settings,
+  });
+
+  const [savingOrder, setSavingOrder] = useState(false);
+  const globalQueueOrder: QueueOrder =
+    (typeof settings?.queue_order === 'string'
+      ? (settings.queue_order as QueueOrder)
+      : 'oldest_first') || 'oldest_first';
+
+  const handleSaveGlobalQueueOrder = async (next: QueueOrder) => {
+    setSavingOrder(true);
+    try {
+      await helmApi.saveSettings({ queue_order: next });
+      notify('success', 'Default queue order updated');
+      qc.invalidateQueries({ queryKey: ['system-settings'] });
+      qc.invalidateQueries({ queryKey: ['files'] });
+    } catch (e) {
+      notify('error', 'Failed to update setting', e instanceof Error ? e.message : undefined);
+    } finally {
+      setSavingOrder(false);
+    }
+  };
 
   const { data: backups = [] } = useQuery({
     queryKey: ['system-backups'],
@@ -286,6 +312,39 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
               {health?.dataDir ?? '—'}
             </div>
           </div>
+        </div>
+      </Panel>
+
+      {/* Queue & Scheduling Defaults */}
+      <Panel>
+        <PanelHeader
+          title="Queue & Scheduling Defaults"
+          subtitle="Global default dispatch order for libraries set to Inherit Global Default"
+          icon={<ListOrdered className="h-4 w-4 text-cyan-400" />}
+        />
+        <div className="p-4 flex flex-wrap items-center justify-between gap-4 text-xs">
+          <div className="max-w-xl text-slate-400">
+            Workers always drain higher-priority libraries first (configurable per library from{' '}
+            <span className="font-mono text-slate-300">-1000</span> to{' '}
+            <span className="font-mono text-slate-300">+1000</span>). Within each priority tier,
+            libraries without a per-library override use this global ordering policy.
+          </div>
+          <Select
+            className="!w-56"
+            value={globalQueueOrder}
+            disabled={!isAdmin || savingOrder}
+            title={!isAdmin ? 'Admin role required to change system settings' : undefined}
+            onChange={(e) => handleSaveGlobalQueueOrder(e.target.value as QueueOrder)}
+          >
+            <option value="oldest_first">Oldest Added First (FIFO)</option>
+            <option value="newest_first">Newest Added First</option>
+            <option value="largest_first">Largest File First</option>
+            <option value="smallest_first">Smallest File First</option>
+            <option value="bitrate_desc">Highest Bitrate First</option>
+            <option value="path_asc">Path A → Z</option>
+            <option value="path_desc">Path Z → A</option>
+            <option value="modified_newest">Recently Modified First</option>
+          </Select>
         </div>
       </Panel>
 

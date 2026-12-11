@@ -21,9 +21,9 @@ When local authentication is enabled, authenticate using either a session cookie
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/api/v1/libraries` | List all configured libraries. |
-| `POST` | `/api/v1/libraries` | Create a new library. |
+| `POST` | `/api/v1/libraries` | Create a new library (supports `priority` `-1000..=1000` and optional `queueOrder` override). |
 | `GET` | `/api/v1/libraries/{id}` | Get a single library. |
-| `PATCH` | `/api/v1/libraries/{id}` | Update library settings, schedule, transcode profile, or `flowId`. |
+| `PATCH` | `/api/v1/libraries/{id}` | Update library settings, schedule, transcode profile, `priority`, `queueOrder` (`null` to inherit global), or `flowId`. |
 | `DELETE` | `/api/v1/libraries/{id}` | Delete a library record and its indexed file rows (never deletes media on disk). |
 | `POST` | `/api/v1/libraries/{id}/scan` | Trigger an immediate background scan. |
 
@@ -31,7 +31,7 @@ When local authentication is enabled, authenticate using either a session cookie
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/api/v1/files` | Paginated file query (`status`, `healthStatus`, `libraryId`, `search`, `limit`, `offset`). |
+| `GET` | `/api/v1/files` | Paginated file query (`status`, `healthStatus`, `libraryId`, `search`, `videoCodec`, `container`, `hdr`, `minHeight`, `maxHeight`, `minSizeMb`, `maxSizeMb`, `pathPrefix`, `sortBy`, `sortDir`, `limit`, `offset`). `sortBy=queue_order` previews worker dispatch priority and per-library queue order across matching libraries. |
 | `POST` | `/api/v1/files/bulk` | Bulk action (`requeue`, `health_check`, `hold`, `skip`, `delete`) over `{ ids, action }`. |
 | `GET` | `/api/v1/files/{id}` | Get file record including `probeJson` and `stagedQualityMetrics`. |
 | `DELETE` | `/api/v1/files/{id}` | Remove file record from database. |
@@ -109,7 +109,7 @@ When local authentication is enabled, authenticate using either a session cookie
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/api/v1/system/capabilities` | Host media binaries (`ffmpeg`, `ffprobe`, `vmaf`, `HandBrakeCLI`, `mkvmerge`) & verified hardware encoders. |
-| `GET` / `PUT` | `/api/v1/system/settings` | Get or update global settings. |
+| `GET` / `PUT` | `/api/v1/system/settings` | Get or update global settings (including `queue_order`: `oldest_first`, `newest_first`, `largest_first`, `smallest_first`, `path_asc`, `path_desc`, `bitrate_desc`, `modified_newest`; `PUT` requires admin). |
 | `POST` | `/api/v1/system/backup` | Create a hot SQLite backup (`VACUUM INTO`). |
 | `GET` | `/api/v1/system/backups` | List available backups. |
 | `GET` | `/api/v1/system/backups/{name}/download` | Download a backup `.db` file. |

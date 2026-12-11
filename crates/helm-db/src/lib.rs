@@ -1,3 +1,5 @@
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 use std::str::FromStr;
 
@@ -36,8 +38,86 @@ pub struct FileQuery {
     pub status: Option<String>,
     pub health_status: Option<String>,
     pub search: Option<String>,
+    pub video_codec: Option<String>,
+    pub container: Option<String>,
+    pub hdr: Option<String>,
+    pub min_height: Option<i64>,
+    pub max_height: Option<i64>,
+    pub min_size_bytes: Option<i64>,
+    pub max_size_bytes: Option<i64>,
+    pub path_prefix: Option<String>,
+    pub sort_by: Option<String>,
+    pub sort_dir: Option<String>,
     pub limit: i64,
     pub offset: i64,
+}
+
+enum SqlBind {
+    Text(String),
+    Int(i64),
+}
+
+fn escape_like_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn queue_order_sql(order: QueueOrder, prefix: &str) -> String {
+    match order {
+        QueueOrder::OldestFirst => format!("{prefix}created_at ASC, {prefix}id ASC"),
+        QueueOrder::NewestFirst => format!("{prefix}created_at DESC, {prefix}id ASC"),
+        QueueOrder::LargestFirst => {
+            format!("{prefix}size_bytes DESC, {prefix}created_at ASC, {prefix}id ASC")
+        }
+        QueueOrder::SmallestFirst => {
+            format!("{prefix}size_bytes ASC, {prefix}created_at ASC, {prefix}id ASC")
+        }
+        QueueOrder::PathAsc => format!("LOWER({prefix}relative_path) ASC, {prefix}id ASC"),
+        QueueOrder::PathDesc => format!("LOWER({prefix}relative_path) DESC, {prefix}id ASC"),
+        QueueOrder::BitrateDesc => {
+            format!("COALESCE({prefix}bitrate_bps, 0) DESC, {prefix}size_bytes DESC, {prefix}id ASC")
+        }
+        QueueOrder::ModifiedNewest => format!("{prefix}mtime_ms DESC, {prefix}id ASC"),
+    }
+}
+
+/// Partition `(library_id, priority, effective_queue_order)` into deterministic priority tiers
+/// (highest priority first), grouped by effective `QueueOrder` within each tier.
+/// Shared by both worker claim scheduling and `list_files(sortBy=queue_order)`.
+fn partition_libraries_by_priority_and_order(
+    libraries: &[(String, i32, QueueOrder)],
+) -> BTreeMap<Reverse<i32>, BTreeMap<QueueOrder, Vec<String>>> {
+    let mut tiers: BTreeMap<Reverse<i32>, BTreeMap<QueueOrder, Vec<String>>> = BTreeMap::new();
+    for (lib_id, prio, order) in libraries {
+        tiers
+            .entry(Reverse(*prio))
+            .or_default()
+            .entry(*order)
+            .or_default()
+            .push(lib_id.clone());
+    }
+    tiers
+}
+
+/// Canonical tie-breaker when multiple libraries in the same priority tier use different
+/// `QueueOrder` policies: compare each policy group's head candidate by earliest `created_at`,
+/// then `id`. Shared by both worker claim scheduling and `list_files(sortBy=queue_order)`.
+fn compare_tier_candidates(
+    a_created_at: &str,
+    a_id: &str,
+    b_created_at: &str,
+    b_id: &str,
+) -> std::cmp::Ordering {
+    a_created_at.cmp(b_created_at).then_with(|| a_id.cmp(b_id))
 }
 
 #[derive(Debug, Clone)]
@@ -142,7 +222,7 @@ impl Database {
     // ─── Libraries ───────────────────────────────────────────────────────────
 
     pub async fn list_libraries(&self) -> Result<Vec<Library>> {
-        let rows = sqlx::query("SELECT * FROM libraries ORDER BY created_at ASC")
+        let rows = sqlx::query("SELECT * FROM libraries ORDER BY priority DESC, created_at ASC")
             .fetch_all(&self.pool)
             .await?;
         rows.iter().map(row_to_library).collect()
@@ -180,6 +260,8 @@ impl Database {
             health_check_mode: req.health_check_mode,
             transcode_profile: req.transcode_profile,
             flow_id: req.flow_id,
+            priority: req.priority.clamp(-1000, 1000),
+            queue_order: req.queue_order,
             created_at: now.clone(),
             updated_at: now,
         };
@@ -191,8 +273,8 @@ impl Database {
                 container_filter_json, exclude_patterns_json,
                 folder_watch, scan_interval_secs, paused, staging_mode,
                 schedule_json, health_check_mode, transcode_profile_json, flow_id,
-                created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                priority, queue_order, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&lib.id)
@@ -210,6 +292,8 @@ impl Database {
         .bind(lib.health_check_mode.as_str())
         .bind(serde_json::to_string(&lib.transcode_profile)?)
         .bind(&lib.flow_id)
+        .bind(lib.priority)
+        .bind(lib.queue_order.map(|q| q.as_str()))
         .bind(&lib.created_at)
         .bind(&lib.updated_at)
         .execute(&self.pool)
@@ -241,6 +325,8 @@ impl Database {
         if let Some(v) = req.health_check_mode { lib.health_check_mode = v; }
         if let Some(v) = req.transcode_profile { lib.transcode_profile = v; }
         if let Some(v) = req.flow_id { lib.flow_id = v; }
+        if let Some(v) = req.priority { lib.priority = v.clamp(-1000, 1000); }
+        if let Some(v) = req.queue_order { lib.queue_order = v; }
         lib.updated_at = Utc::now().to_rfc3339();
 
         sqlx::query(
@@ -250,7 +336,7 @@ impl Database {
                 container_filter_json = ?, exclude_patterns_json = ?,
                 folder_watch = ?, scan_interval_secs = ?, paused = ?, staging_mode = ?,
                 schedule_json = ?, health_check_mode = ?, transcode_profile_json = ?,
-                flow_id = ?, updated_at = ?
+                flow_id = ?, priority = ?, queue_order = ?, updated_at = ?
             WHERE id = ?
             "#,
         )
@@ -268,6 +354,8 @@ impl Database {
         .bind(lib.health_check_mode.as_str())
         .bind(serde_json::to_string(&lib.transcode_profile)?)
         .bind(&lib.flow_id)
+        .bind(lib.priority)
+        .bind(lib.queue_order.map(|q| q.as_str()))
         .bind(&lib.updated_at)
         .bind(&lib.id)
         .execute(&self.pool)
@@ -506,55 +594,197 @@ impl Database {
         Ok(res.rows_affected())
     }
 
+    pub async fn get_global_queue_order(&self) -> Result<QueueOrder> {
+        let val = self.get_setting("queue_order").await?;
+        Ok(val
+            .and_then(|v| v.as_str().map(QueueOrder::from_str_lossy))
+            .unwrap_or(QueueOrder::OldestFirst))
+    }
+
     pub async fn list_files(&self, query: FileQuery) -> Result<PagedResult<MediaFile>> {
         let limit = if query.limit <= 0 { 50 } else { query.limit.min(500) };
         let offset = query.offset.max(0);
 
         let mut where_clauses = vec!["1=1".to_string()];
-        let mut binds: Vec<String> = Vec::new();
+        let mut binds: Vec<SqlBind> = Vec::new();
 
         if let Some(lib_id) = &query.library_id {
             if !lib_id.is_empty() {
-                where_clauses.push("library_id = ?".to_string());
-                binds.push(lib_id.clone());
+                where_clauses.push("f.library_id = ?".to_string());
+                binds.push(SqlBind::Text(lib_id.clone()));
             }
         }
         if let Some(st) = &query.status {
             if !st.is_empty() && st != "all" {
-                where_clauses.push("status = ?".to_string());
-                binds.push(st.clone());
+                where_clauses.push("f.status = ?".to_string());
+                binds.push(SqlBind::Text(st.clone()));
             }
         }
         if let Some(hs) = &query.health_status {
             if !hs.is_empty() && hs != "all" {
-                where_clauses.push("health_status = ?".to_string());
-                binds.push(hs.clone());
+                where_clauses.push("f.health_status = ?".to_string());
+                binds.push(SqlBind::Text(hs.clone()));
             }
         }
         if let Some(s) = &query.search {
             if !s.trim().is_empty() {
-                where_clauses.push("(file_name LIKE ? OR relative_path LIKE ? OR video_codec LIKE ?)".to_string());
-                let pat = format!("%{}%", s.trim());
-                binds.push(pat.clone());
-                binds.push(pat.clone());
-                binds.push(pat);
+                where_clauses.push(
+                    "(f.file_name LIKE ? ESCAPE '\\' OR f.relative_path LIKE ? ESCAPE '\\' OR COALESCE(f.video_codec, '') LIKE ? ESCAPE '\\')"
+                        .to_string(),
+                );
+                let pat = format!("%{}%", escape_like_literal(s.trim()));
+                binds.push(SqlBind::Text(pat.clone()));
+                binds.push(SqlBind::Text(pat.clone()));
+                binds.push(SqlBind::Text(pat));
+            }
+        }
+        if let Some(vc) = &query.video_codec {
+            let norm = vc.trim().to_ascii_lowercase();
+            if !norm.is_empty() && norm != "all" {
+                match norm.as_str() {
+                    "hevc" | "h265" | "x265" => {
+                        where_clauses
+                            .push("LOWER(COALESCE(f.video_codec, '')) IN ('hevc', 'h265')".into());
+                    }
+                    "h264" | "avc" | "x264" => {
+                        where_clauses
+                            .push("LOWER(COALESCE(f.video_codec, '')) IN ('h264', 'avc')".into());
+                    }
+                    other => {
+                        where_clauses.push("LOWER(COALESCE(f.video_codec, '')) = ?".into());
+                        binds.push(SqlBind::Text(other.to_string()));
+                    }
+                }
+            }
+        }
+        if let Some(cont) = &query.container {
+            let norm = cont.trim().trim_start_matches('.').to_ascii_lowercase();
+            if !norm.is_empty() && norm != "all" {
+                where_clauses.push("LOWER(f.extension) = ?".into());
+                binds.push(SqlBind::Text(norm));
+            }
+        }
+        if let Some(hdr) = &query.hdr {
+            match hdr.trim().to_ascii_lowercase().as_str() {
+                "" | "all" => {}
+                "any_hdr" => {
+                    where_clauses.push("(f.hdr_format IS NOT NULL AND f.hdr_format != '')".into());
+                }
+                "sdr" => {
+                    where_clauses.push("(f.hdr_format IS NULL OR f.hdr_format = '')".into());
+                }
+                "dolby_vision" => {
+                    where_clauses.push("LOWER(COALESCE(f.hdr_format, '')) LIKE '%dolby%'".into());
+                }
+                "hdr10" => {
+                    where_clauses.push("LOWER(COALESCE(f.hdr_format, '')) LIKE '%hdr10%'".into());
+                }
+                _ => {}
+            }
+        }
+        if let Some(min_h) = query.min_height {
+            where_clauses.push("f.video_height IS NOT NULL AND f.video_height >= ?".into());
+            binds.push(SqlBind::Int(min_h));
+        }
+        if let Some(max_h) = query.max_height {
+            where_clauses.push("f.video_height IS NOT NULL AND f.video_height <= ?".into());
+            binds.push(SqlBind::Int(max_h));
+        }
+        if let Some(min_b) = query.min_size_bytes {
+            where_clauses.push("f.size_bytes >= ?".into());
+            binds.push(SqlBind::Int(min_b));
+        }
+        if let Some(max_b) = query.max_size_bytes {
+            where_clauses.push("f.size_bytes <= ?".into());
+            binds.push(SqlBind::Int(max_b));
+        }
+        if let Some(prefix) = &query.path_prefix {
+            let trimmed = prefix.trim().trim_start_matches('/');
+            if !trimmed.is_empty() {
+                where_clauses.push("LOWER(f.relative_path) LIKE ? ESCAPE '\\'".into());
+                binds.push(SqlBind::Text(format!(
+                    "%{}%",
+                    escape_like_literal(&trimmed.to_ascii_lowercase())
+                )));
             }
         }
 
         let where_sql = where_clauses.join(" AND ");
-        let count_sql = format!("SELECT COUNT(*) FROM media_files WHERE {where_sql}");
+        let count_sql = format!(
+            "SELECT COUNT(*) FROM media_files f JOIN libraries l ON l.id = f.library_id WHERE {where_sql}"
+        );
         let mut count_q = sqlx::query_scalar::<_, i64>(&count_sql);
         for b in &binds {
-            count_q = count_q.bind(b);
+            count_q = match b {
+                SqlBind::Text(s) => count_q.bind(s),
+                SqlBind::Int(n) => count_q.bind(*n),
+            };
         }
         let total = count_q.fetch_one(&self.pool).await?;
 
+        let sort_key = query
+            .sort_by
+            .as_deref()
+            .unwrap_or("updated_at")
+            .trim()
+            .to_ascii_lowercase();
+        let dir_override = query
+            .sort_dir
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase());
+        let dir = |default_dir: &'static str| -> &'static str {
+            match dir_override.as_deref() {
+                Some("asc") => "ASC",
+                Some("desc") => "DESC",
+                _ => default_dir,
+            }
+        };
+
+        if sort_key == "queue_order" {
+            let items = self
+                .list_files_in_queue_order(
+                    &where_sql,
+                    &binds,
+                    query.library_id.as_deref().filter(|s| !s.is_empty()),
+                    total,
+                    limit,
+                    offset,
+                )
+                .await?;
+            return Ok(PagedResult {
+                items,
+                total,
+                limit,
+                offset,
+            });
+        }
+
+        let order_sql: String = match sort_key.as_str() {
+            "created_at" => format!("f.created_at {}, f.id ASC", dir("DESC")),
+            "size_bytes" => format!("f.size_bytes {}, f.created_at ASC, f.id ASC", dir("DESC")),
+            "file_name" => format!("LOWER(f.file_name) {}, f.id ASC", dir("ASC")),
+            "relative_path" => format!("LOWER(f.relative_path) {}, f.id ASC", dir("ASC")),
+            "bitrate_bps" => format!(
+                "COALESCE(f.bitrate_bps, 0) {}, f.size_bytes DESC, f.id ASC",
+                dir("DESC")
+            ),
+            "video_height" => format!(
+                "COALESCE(f.video_height, 0) {}, f.size_bytes DESC, f.id ASC",
+                dir("DESC")
+            ),
+            "mtime_ms" => format!("f.mtime_ms {}, f.id ASC", dir("DESC")),
+            _ => format!("f.updated_at {}, f.id ASC", dir("DESC")),
+        };
+
         let list_sql = format!(
-            "SELECT * FROM media_files WHERE {where_sql} ORDER BY updated_at DESC LIMIT ? OFFSET ?"
+            "SELECT f.* FROM media_files f JOIN libraries l ON l.id = f.library_id WHERE {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?"
         );
         let mut list_q = sqlx::query(&list_sql);
         for b in &binds {
-            list_q = list_q.bind(b);
+            list_q = match b {
+                SqlBind::Text(s) => list_q.bind(s),
+                SqlBind::Int(n) => list_q.bind(*n),
+            };
         }
         list_q = list_q.bind(limit).bind(offset);
 
@@ -567,6 +797,202 @@ impl Database {
             limit,
             offset,
         })
+    }
+
+    async fn list_files_in_queue_order(
+        &self,
+        where_sql: &str,
+        binds: &[SqlBind],
+        library_id_filter: Option<&str>,
+        total: i64,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<MediaFile>> {
+        if total <= 0 || offset >= total || limit <= 0 {
+            return Ok(Vec::new());
+        }
+
+        let global_order = self.get_global_queue_order().await?;
+        let libs = self.list_libraries().await?;
+        let target_libs: Vec<(String, i32, QueueOrder)> = libs
+            .into_iter()
+            .filter(|l| library_id_filter.map(|id| l.id == id).unwrap_or(true))
+            .map(|l| (l.id, l.priority, l.queue_order.unwrap_or(global_order)))
+            .collect();
+        if target_libs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let tiers = partition_libraries_by_priority_and_order(&target_libs);
+
+        // Fast path: all matching libraries share a single priority tier and a single QueueOrder.
+        if tiers.len() == 1 {
+            let order_groups = tiers.values().next().unwrap();
+            if order_groups.len() == 1 {
+                let &order = order_groups.keys().next().unwrap();
+                let order_sql = queue_order_sql(order, "f.");
+                let list_sql = format!(
+                    "SELECT f.* FROM media_files f JOIN libraries l ON l.id = f.library_id WHERE {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?"
+                );
+                let mut q = sqlx::query(&list_sql);
+                for b in binds {
+                    q = match b {
+                        SqlBind::Text(s) => q.bind(s),
+                        SqlBind::Int(n) => q.bind(*n),
+                    };
+                }
+                let rows = q.bind(limit).bind(offset).fetch_all(&self.pool).await?;
+                return rows.iter().map(row_to_file).collect();
+            }
+        }
+
+        let mut remaining_skip = offset;
+        let mut remaining_take = limit;
+        let mut items: Vec<MediaFile> = Vec::with_capacity(limit as usize);
+
+        for (_prio, order_groups) in tiers {
+            if remaining_take <= 0 {
+                break;
+            }
+            let tier_lib_ids: Vec<&String> = order_groups.values().flatten().collect();
+            if tier_lib_ids.is_empty() {
+                continue;
+            }
+
+            let tier_ph = tier_lib_ids
+                .iter()
+                .map(|_| "?")
+                .collect::<Vec<_>>()
+                .join(", ");
+            let tier_count_sql = format!(
+                "SELECT COUNT(*) FROM media_files f JOIN libraries l ON l.id = f.library_id WHERE {where_sql} AND f.library_id IN ({tier_ph})"
+            );
+            let mut cq = sqlx::query_scalar::<_, i64>(&tier_count_sql);
+            for b in binds {
+                cq = match b {
+                    SqlBind::Text(s) => cq.bind(s),
+                    SqlBind::Int(n) => cq.bind(*n),
+                };
+            }
+            for id in &tier_lib_ids {
+                cq = cq.bind(*id);
+            }
+            let tier_count = cq.fetch_one(&self.pool).await?;
+            if tier_count <= 0 {
+                continue;
+            }
+            if remaining_skip >= tier_count {
+                remaining_skip -= tier_count;
+                continue;
+            }
+
+            let take_from_tier = remaining_take.min(tier_count - remaining_skip);
+            if order_groups.len() == 1 {
+                let (&order, lib_ids) = order_groups.iter().next().unwrap();
+                let lib_ph = lib_ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+                let order_sql = queue_order_sql(order, "f.");
+                let sql = format!(
+                    "SELECT f.* FROM media_files f JOIN libraries l ON l.id = f.library_id WHERE {where_sql} AND f.library_id IN ({lib_ph}) ORDER BY {order_sql} LIMIT ? OFFSET ?"
+                );
+                let mut q = sqlx::query(&sql);
+                for b in binds {
+                    q = match b {
+                        SqlBind::Text(s) => q.bind(s),
+                        SqlBind::Int(n) => q.bind(*n),
+                    };
+                }
+                for id in lib_ids {
+                    q = q.bind(id);
+                }
+                let rows = q
+                    .bind(take_from_tier)
+                    .bind(remaining_skip)
+                    .fetch_all(&self.pool)
+                    .await?;
+                for row in &rows {
+                    items.push(row_to_file(row)?);
+                }
+            } else {
+                // Multiple QueueOrder policies share this priority tier: perform the exact same
+                // k-way head merge used by `claim_next_file_ordered`.
+                let need = remaining_skip + take_from_tier;
+                let mut streams: Vec<VecDeque<(String, String)>> =
+                    Vec::with_capacity(order_groups.len());
+                for (&order, lib_ids) in &order_groups {
+                    let lib_ph = lib_ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+                    let order_sql = queue_order_sql(order, "f.");
+                    let sql = format!(
+                        "SELECT f.id, f.created_at FROM media_files f JOIN libraries l ON l.id = f.library_id WHERE {where_sql} AND f.library_id IN ({lib_ph}) ORDER BY {order_sql} LIMIT ?"
+                    );
+                    let mut q = sqlx::query(&sql);
+                    for b in binds {
+                        q = match b {
+                            SqlBind::Text(s) => q.bind(s),
+                            SqlBind::Int(n) => q.bind(*n),
+                        };
+                    }
+                    for id in lib_ids {
+                        q = q.bind(id);
+                    }
+                    let rows = q.bind(need).fetch_all(&self.pool).await?;
+                    let stream: VecDeque<(String, String)> = rows
+                        .iter()
+                        .map(|r| {
+                            Ok((
+                                r.try_get::<String, _>("id")?,
+                                r.try_get::<String, _>("created_at")?,
+                            ))
+                        })
+                        .collect::<Result<_>>()?;
+                    if !stream.is_empty() {
+                        streams.push(stream);
+                    }
+                }
+
+                let mut page_ids: Vec<String> = Vec::with_capacity(take_from_tier as usize);
+                for step in 0..need {
+                    let best_idx = streams
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, s)| s.front().map(|head| (i, head)))
+                        .min_by(|(_, (a_id, a_created)), (_, (b_id, b_created))| {
+                            compare_tier_candidates(a_created, a_id, b_created, b_id)
+                        })
+                        .map(|(i, _)| i);
+                    let Some(idx) = best_idx else { break };
+                    let (id, _created_at) = streams[idx].pop_front().unwrap();
+                    if step >= remaining_skip {
+                        page_ids.push(id);
+                    }
+                }
+
+                if !page_ids.is_empty() {
+                    let id_ph = page_ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+                    let hydrate_sql = format!("SELECT * FROM media_files WHERE id IN ({id_ph})");
+                    let mut hq = sqlx::query(&hydrate_sql);
+                    for id in &page_ids {
+                        hq = hq.bind(id);
+                    }
+                    let rows = hq.fetch_all(&self.pool).await?;
+                    let mut by_id: HashMap<String, MediaFile> =
+                        HashMap::with_capacity(rows.len());
+                    for row in &rows {
+                        let mf = row_to_file(row)?;
+                        by_id.insert(mf.id.clone(), mf);
+                    }
+                    for id in page_ids {
+                        if let Some(mf) = by_id.remove(&id) {
+                            items.push(mf);
+                        }
+                    }
+                }
+            }
+
+            remaining_skip = 0;
+            remaining_take -= take_from_tier;
+        }
+
+        Ok(items)
     }
 
     pub async fn update_file_status(
@@ -768,51 +1194,23 @@ impl Database {
         allowed_library_ids: &[String],
         exclude_file_ids: &[String],
     ) -> Result<Option<MediaFile>> {
-        if allowed_library_ids.is_empty() {
-            return Ok(None);
-        }
-        let lib_ph = allowed_library_ids
+        let libs: Vec<(String, i32, QueueOrder)> = allowed_library_ids
             .iter()
-            .map(|_| "?")
-            .collect::<Vec<_>>()
-            .join(", ");
-        let excl_clause = if exclude_file_ids.is_empty() {
-            String::new()
-        } else {
-            let ex_ph = exclude_file_ids
-                .iter()
-                .map(|_| "?")
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!(" AND id NOT IN ({ex_ph})")
-        };
-        let sql = format!(
-            "SELECT * FROM media_files WHERE status = 'queued' AND library_id IN ({lib_ph}){excl_clause} ORDER BY created_at ASC LIMIT 1"
-        );
-        let mut q = sqlx::query(&sql);
-        for id in allowed_library_ids {
-            q = q.bind(id);
-        }
-        for id in exclude_file_ids {
-            q = q.bind(id);
-        }
-        let Some(row) = q.fetch_optional(&self.pool).await? else {
-            return Ok(None);
-        };
-        let file = row_to_file(&row)?;
-        let now = Utc::now().to_rfc3339();
-        let res = sqlx::query(
-            "UPDATE media_files SET status = 'processing', updated_at = ? WHERE id = ? AND status = 'queued'",
-        )
-        .bind(&now)
-        .bind(&file.id)
-        .execute(&self.pool)
-        .await?;
-        if res.rows_affected() == 1 {
-            Ok(self.get_file(&file.id).await?)
-        } else {
-            Ok(None)
-        }
+            .map(|id| (id.clone(), 0, QueueOrder::OldestFirst))
+            .collect();
+        self.claim_next_transcode_file_ordered(&libs, exclude_file_ids)
+            .await
+    }
+
+    /// Claim the next queued transcode file respecting per-library priority weights (descending)
+    /// and each library's effective `QueueOrder`.
+    pub async fn claim_next_transcode_file_ordered(
+        &self,
+        allowed_libraries: &[(String, i32, QueueOrder)],
+        exclude_file_ids: &[String],
+    ) -> Result<Option<MediaFile>> {
+        self.claim_next_file_ordered(allowed_libraries, exclude_file_ids, false)
+            .await
     }
 
     pub async fn claim_next_health_file(
@@ -820,14 +1218,37 @@ impl Database {
         allowed_library_ids: &[String],
         exclude_file_ids: &[String],
     ) -> Result<Option<MediaFile>> {
-        if allowed_library_ids.is_empty() {
+        let libs: Vec<(String, i32, QueueOrder)> = allowed_library_ids
+            .iter()
+            .map(|id| (id.clone(), 0, QueueOrder::OldestFirst))
+            .collect();
+        self.claim_next_health_file_ordered(&libs, exclude_file_ids)
+            .await
+    }
+
+    /// Claim the next queued health-check file respecting per-library priority weights (descending)
+    /// and each library's effective `QueueOrder`.
+    pub async fn claim_next_health_file_ordered(
+        &self,
+        allowed_libraries: &[(String, i32, QueueOrder)],
+        exclude_file_ids: &[String],
+    ) -> Result<Option<MediaFile>> {
+        self.claim_next_file_ordered(allowed_libraries, exclude_file_ids, true)
+            .await
+    }
+
+    async fn claim_next_file_ordered(
+        &self,
+        allowed_libraries: &[(String, i32, QueueOrder)],
+        exclude_file_ids: &[String],
+        is_health: bool,
+    ) -> Result<Option<MediaFile>> {
+        if allowed_libraries.is_empty() {
             return Ok(None);
         }
-        let lib_ph = allowed_library_ids
-            .iter()
-            .map(|_| "?")
-            .collect::<Vec<_>>()
-            .join(", ");
+
+        let tiers = partition_libraries_by_priority_and_order(allowed_libraries);
+
         let excl_clause = if exclude_file_ids.is_empty() {
             String::new()
         } else {
@@ -838,33 +1259,65 @@ impl Database {
                 .join(", ");
             format!(" AND id NOT IN ({ex_ph})")
         };
-        let sql = format!(
-            "SELECT * FROM media_files WHERE health_status = 'queued' AND status != 'processing' AND library_id IN ({lib_ph}){excl_clause} ORDER BY created_at ASC LIMIT 1"
-        );
-        let mut q = sqlx::query(&sql);
-        for id in allowed_library_ids {
-            q = q.bind(id);
-        }
-        for id in exclude_file_ids {
-            q = q.bind(id);
-        }
-        let Some(row) = q.fetch_optional(&self.pool).await? else {
-            return Ok(None);
-        };
-        let file = row_to_file(&row)?;
-        let now = Utc::now().to_rfc3339();
-        let res = sqlx::query(
-            "UPDATE media_files SET health_status = 'unscanned', updated_at = ? WHERE id = ? AND health_status = 'queued'",
-        )
-        .bind(&now)
-        .bind(&file.id)
-        .execute(&self.pool)
-        .await?;
-        if res.rows_affected() == 1 {
-            Ok(self.get_file(&file.id).await?)
+        let status_filter = if is_health {
+            "health_status = 'queued' AND status != 'processing'"
         } else {
-            Ok(None)
+            "status = 'queued'"
+        };
+
+        for (_prio, order_groups) in tiers {
+            let mut tier_candidates: Vec<MediaFile> = Vec::new();
+            for (order, lib_ids) in order_groups {
+                let lib_ph = lib_ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+                let order_sql = queue_order_sql(order, "");
+                let sql = format!(
+                    "SELECT * FROM media_files WHERE {status_filter} AND library_id IN ({lib_ph}){excl_clause} ORDER BY {order_sql} LIMIT 1"
+                );
+                let mut q = sqlx::query(&sql);
+                for id in &lib_ids {
+                    q = q.bind(id);
+                }
+                for id in exclude_file_ids {
+                    q = q.bind(id);
+                }
+                if let Some(row) = q.fetch_optional(&self.pool).await? {
+                    tier_candidates.push(row_to_file(&row)?);
+                }
+            }
+            if tier_candidates.is_empty() {
+                continue;
+            }
+            // If libraries in the same priority tier used different QueueOrders, break ties fairly
+            // and deterministically using the exact same comparator as `list_files(sortBy=queue_order)`.
+            tier_candidates.sort_by(|a, b| {
+                compare_tier_candidates(&a.created_at, &a.id, &b.created_at, &b.id)
+            });
+            let winner = &tier_candidates[0];
+            let now = Utc::now().to_rfc3339();
+            let res = if is_health {
+                sqlx::query(
+                    "UPDATE media_files SET health_status = 'unscanned', updated_at = ? WHERE id = ? AND health_status = 'queued'",
+                )
+                .bind(&now)
+                .bind(&winner.id)
+                .execute(&self.pool)
+                .await?
+            } else {
+                sqlx::query(
+                    "UPDATE media_files SET status = 'processing', updated_at = ? WHERE id = ? AND status = 'queued'",
+                )
+                .bind(&now)
+                .bind(&winner.id)
+                .execute(&self.pool)
+                .await?
+            };
+            if res.rows_affected() == 1 {
+                return Ok(self.get_file(&winner.id).await?);
+            }
+            return Ok(None);
         }
+
+        Ok(None)
     }
 
     // ─── Jobs ────────────────────────────────────────────────────────────────
@@ -1840,6 +2293,12 @@ fn row_to_library(r: &sqlx::sqlite::SqliteRow) -> Result<Library> {
         health_check_mode: HealthCheckMode::from_str_lossy(r.get("health_check_mode")),
         transcode_profile,
         flow_id: r.get("flow_id"),
+        priority: r.try_get::<i32, _>("priority").unwrap_or(0),
+        queue_order: r
+            .try_get::<Option<String>, _>("queue_order")
+            .ok()
+            .flatten()
+            .and_then(|s| QueueOrder::from_str_strict(&s).ok()),
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
     })
@@ -2034,6 +2493,8 @@ mod tests {
                 health_check_mode: HealthCheckMode::Quick,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
+                priority: 0,
+                queue_order: None,
             })
             .await
             .unwrap();
@@ -2134,6 +2595,8 @@ mod tests {
                 health_check_mode: HealthCheckMode::Thorough,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
+                priority: 0,
+                queue_order: None,
             })
             .await
             .unwrap();
@@ -2294,5 +2757,368 @@ mod tests {
         let found = db.find_node_by_token_hash(&h).await.unwrap().unwrap();
         assert_eq!(found.id, "node-abc");
         assert_eq!(found.allowed_library_ids, vec!["lib-1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn queue_ordering_priority_weights_and_rich_filters() {
+        let dir = TempDir::new().unwrap();
+        let db = Database::connect(&dir.path().join("test.db")).await.unwrap();
+
+        let lib_high = db
+            .create_library(CreateLibraryRequest {
+                name: "4K Movies".into(),
+                source_paths: vec!["/media/4k".into()],
+                cache_dir: "/cache".into(),
+                output_dir: None,
+                container_filter: default_container_filter(),
+                exclude_patterns: vec![],
+                folder_watch: false,
+                scan_interval_secs: 3600,
+                paused: false,
+                staging_mode: true,
+                schedule: default_schedule(),
+                health_check_mode: HealthCheckMode::Quick,
+                transcode_profile: TranscodeProfile::default(),
+                flow_id: None,
+                priority: 10,
+                queue_order: Some(QueueOrder::LargestFirst),
+            })
+            .await
+            .unwrap();
+
+        let lib_low = db
+            .create_library(CreateLibraryRequest {
+                name: "TV Shows".into(),
+                source_paths: vec!["/media/tv".into()],
+                cache_dir: "/cache".into(),
+                output_dir: None,
+                container_filter: default_container_filter(),
+                exclude_patterns: vec![],
+                folder_watch: false,
+                scan_interval_secs: 3600,
+                paused: false,
+                staging_mode: true,
+                schedule: default_schedule(),
+                health_check_mode: HealthCheckMode::Quick,
+                transcode_profile: TranscodeProfile::default(),
+                flow_id: None,
+                priority: -5,
+                queue_order: None, // inherits global setting
+            })
+            .await
+            .unwrap();
+
+        // Global default -> path_asc for inheriting libraries
+        db.set_setting("queue_order", &serde_json::json!("path_asc"))
+            .await
+            .unwrap();
+        assert_eq!(db.get_global_queue_order().await.unwrap(), QueueOrder::PathAsc);
+
+        let files_spec = [
+            (&lib_high.id, "/media/4k/small.mkv", "small.mkv", "mkv", 500_000_000i64, 1000i64, "h264", 1080, None, 4_000_000),
+            (&lib_high.id, "/media/4k/huge.mkv", "huge.mkv", "mkv", 9_000_000_000i64, 2000i64, "hevc", 2160, Some("Dolby Vision"), 25_000_000),
+            (&lib_low.id, "/media/tv/Show_A/S01E02.mp4", "Show_A/S01E02.mp4", "mp4", 2_000_000_000i64, 3000i64, "h264", 1080, Some("HDR10"), 8_000_000),
+            (&lib_low.id, "/media/tv/Show_A/S01E01.mp4", "Show_A/S01E01.mp4", "mp4", 1_000_000_000i64, 4000i64, "av1", 720, None, 2_000_000),
+        ];
+        for (lib_id, abs, rel, ext, size, mtime, codec, height, hdr, bitrate) in files_spec {
+            let fname = Path::new(abs).file_name().unwrap().to_string_lossy().to_string();
+            db.upsert_scanned_file(UpsertScannedFile {
+                library_id: lib_id.clone(),
+                abs_path: abs.into(),
+                relative_path: rel.into(),
+                file_name: fname,
+                extension: ext.into(),
+                size_bytes: size,
+                mtime_ms: mtime,
+                initial_status: FileStatus::Queued,
+                initial_health_status: HealthStatus::Queued,
+                container: Some(ext.into()),
+                video_codec: Some(codec.into()),
+                video_width: Some(1920),
+                video_height: Some(height),
+                video_bit_depth: Some(if hdr.is_some() { 10 } else { 8 }),
+                hdr_format: hdr.map(str::to_string),
+                audio_codecs: vec!["aac".into()],
+                subtitle_codecs: vec![],
+                duration_secs: Some(120.0),
+                bitrate_bps: Some(bitrate),
+                probe_json: None,
+            })
+            .await
+            .unwrap();
+        }
+
+        // 1. Dispatch-order preview in list_files matches priority DESC + per-library queue_order
+        let preview = db
+            .list_files(FileQuery {
+                status: Some("queued".into()),
+                sort_by: Some("queue_order".into()),
+                limit: 20,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let preview_names: Vec<&str> = preview.items.iter().map(|f| f.file_name.as_str()).collect();
+        assert_eq!(
+            preview_names,
+            vec!["huge.mkv", "small.mkv", "S01E01.mp4", "S01E02.mp4"]
+        );
+
+        // 2. Rich filters: codec alias (h265 -> hevc), HDR, resolution, size, container, pathPrefix
+        let hevc_only = db
+            .list_files(FileQuery {
+                video_codec: Some("h265".into()),
+                hdr: Some("dolby_vision".into()),
+                min_height: Some(2160),
+                min_size_bytes: Some(5_000_000_000),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(hevc_only.total, 1);
+        assert_eq!(hevc_only.items[0].file_name, "huge.mkv");
+
+        let sdr_only = db
+            .list_files(FileQuery {
+                hdr: Some("sdr".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(sdr_only.total, 2);
+
+        let prefix_match = db
+            .list_files(FileQuery {
+                path_prefix: Some("Show_A/".into()),
+                container: Some("mp4".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(prefix_match.total, 2);
+
+        // Literal '_' in pathPrefix must NOT match arbitrary single char (e.g. 'ShowXA/')
+        let prefix_miss = db
+            .list_files(FileQuery {
+                path_prefix: Some("Show%A".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(prefix_miss.total, 0);
+
+        // 3. Worker claim order drains high-priority (largest_first) before low-priority (path_asc)
+        let allowed = vec![
+            (lib_high.id.clone(), lib_high.priority, QueueOrder::LargestFirst),
+            (lib_low.id.clone(), lib_low.priority, QueueOrder::PathAsc),
+        ];
+        let mut claimed = Vec::new();
+        while let Some(f) = db.claim_next_transcode_file_ordered(&allowed, &[]).await.unwrap() {
+            claimed.push(f.file_name);
+        }
+        assert_eq!(claimed, vec!["huge.mkv", "small.mkv", "S01E01.mp4", "S01E02.mp4"]);
+
+        // 4. Zero max_size_bytes is strictly enforced (does NOT get discarded as "unbounded")
+        let zero_max = db
+            .list_files(FileQuery {
+                max_size_bytes: Some(0),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(zero_max.total, 0);
+    }
+
+    #[tokio::test]
+    async fn queue_order_preview_matches_repeated_claims_for_mixed_policies_and_ties() {
+        let dir = TempDir::new().unwrap();
+        let db = Database::connect(&dir.path().join("helm.db")).await.unwrap();
+
+        // Two equal-priority libraries with DIFFERENT QueueOrders (largest_first vs oldest_first)
+        let lib_largest = db
+            .create_library(CreateLibraryRequest {
+                name: "Equal Prio Largest".into(),
+                source_paths: vec!["/media/a".into()],
+                cache_dir: "/cache".into(),
+                output_dir: None,
+                container_filter: default_container_filter(),
+                exclude_patterns: vec![],
+                folder_watch: false,
+                scan_interval_secs: 3600,
+                paused: false,
+                staging_mode: true,
+                schedule: default_schedule(),
+                health_check_mode: HealthCheckMode::Quick,
+                transcode_profile: TranscodeProfile::default(),
+                flow_id: None,
+                priority: 10,
+                queue_order: Some(QueueOrder::LargestFirst),
+            })
+            .await
+            .unwrap();
+
+        let lib_oldest = db
+            .create_library(CreateLibraryRequest {
+                name: "Equal Prio Oldest".into(),
+                source_paths: vec!["/media/b".into()],
+                cache_dir: "/cache".into(),
+                output_dir: None,
+                container_filter: default_container_filter(),
+                exclude_patterns: vec![],
+                folder_watch: false,
+                scan_interval_secs: 3600,
+                paused: false,
+                staging_mode: true,
+                schedule: default_schedule(),
+                health_check_mode: HealthCheckMode::Quick,
+                transcode_profile: TranscodeProfile::default(),
+                flow_id: None,
+                priority: 10,
+                queue_order: Some(QueueOrder::OldestFirst),
+            })
+            .await
+            .unwrap();
+
+        // Lower-priority library with bitrate_desc to verify exact tie-breaker parity (bitrate -> size -> id)
+        let lib_bitrate = db
+            .create_library(CreateLibraryRequest {
+                name: "Tie Bitrate".into(),
+                source_paths: vec!["/media/c".into()],
+                cache_dir: "/cache".into(),
+                output_dir: None,
+                container_filter: default_container_filter(),
+                exclude_patterns: vec![],
+                folder_watch: false,
+                scan_interval_secs: 3600,
+                paused: false,
+                staging_mode: true,
+                schedule: default_schedule(),
+                health_check_mode: HealthCheckMode::Quick,
+                transcode_profile: TranscodeProfile::default(),
+                flow_id: None,
+                priority: 0,
+                queue_order: Some(QueueOrder::BitrateDesc),
+            })
+            .await
+            .unwrap();
+
+        let insert_with_ts = |lib_id: String, name: &str, size: i64, bitrate: i64, mtime: i64| {
+            UpsertScannedFile {
+                library_id: lib_id,
+                abs_path: format!("/media/{name}"),
+                relative_path: name.to_string(),
+                file_name: name.to_string(),
+                extension: "mkv".into(),
+                size_bytes: size,
+                mtime_ms: mtime,
+                initial_status: FileStatus::Queued,
+                initial_health_status: HealthStatus::Queued,
+                container: Some("mkv".into()),
+                video_codec: Some("h264".into()),
+                video_width: Some(1920),
+                video_height: Some(1080),
+                video_bit_depth: Some(8),
+                hdr_format: None,
+                audio_codecs: vec!["aac".into()],
+                subtitle_codecs: vec![],
+                duration_secs: Some(60.0),
+                bitrate_bps: Some(bitrate),
+                probe_json: None,
+            }
+        };
+
+        // Insert files and set explicit created_at timestamps to reproduce mixed-policy & tie edge cases
+        let f_small_old = db
+            .upsert_scanned_file(insert_with_ts(lib_largest.id.clone(), "small_old.mkv", 1_000, 5_000, 100))
+            .await
+            .unwrap();
+        let f_mid = db
+            .upsert_scanned_file(insert_with_ts(lib_oldest.id.clone(), "mid_oldest.mkv", 2_000, 5_000, 100))
+            .await
+            .unwrap();
+        let f_big_new = db
+            .upsert_scanned_file(insert_with_ts(lib_largest.id.clone(), "big_new.mkv", 10_000, 5_000, 100))
+            .await
+            .unwrap();
+        // Equal bitrate in lib_bitrate: smaller file is OLDER, larger file is NEWER.
+        // BitrateDesc tie-breaker MUST pick larger file first (size_bytes DESC), NOT created_at ASC.
+        let f_tie_small_older = db
+            .upsert_scanned_file(insert_with_ts(lib_bitrate.id.clone(), "tie_small_older.mkv", 1_500, 8_000, 500))
+            .await
+            .unwrap();
+        let f_tie_large_newer = db
+            .upsert_scanned_file(insert_with_ts(lib_bitrate.id.clone(), "tie_large_newer.mkv", 9_500, 8_000, 500))
+            .await
+            .unwrap();
+
+        for (id, ts) in [
+            (&f_small_old.0.id, "2026-01-01T00:00:00Z"),
+            (&f_mid.0.id, "2026-01-02T00:00:00Z"),
+            (&f_big_new.0.id, "2026-01-03T00:00:00Z"),
+            (&f_tie_small_older.0.id, "2026-01-01T00:00:00Z"),
+            (&f_tie_large_newer.0.id, "2026-01-05T00:00:00Z"),
+        ] {
+            sqlx::query("UPDATE media_files SET created_at = ? WHERE id = ?")
+                .bind(ts)
+                .bind(id)
+                .execute(db.pool())
+                .await
+                .unwrap();
+        }
+
+        // Full preview
+        let full_preview = db
+            .list_files(FileQuery {
+                status: Some("queued".into()),
+                sort_by: Some("queue_order".into()),
+                limit: 20,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let preview_names: Vec<String> = full_preview
+            .items
+            .iter()
+            .map(|f| f.file_name.clone())
+            .collect();
+
+        // Paginated preview (1 item per page across tier boundaries and mixed-policy tier)
+        let mut paged_names = Vec::new();
+        for offset in 0..5 {
+            let page = db
+                .list_files(FileQuery {
+                    status: Some("queued".into()),
+                    sort_by: Some("queue_order".into()),
+                    limit: 1,
+                    offset,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(page.items.len(), 1);
+            paged_names.push(page.items[0].file_name.clone());
+        }
+
+        // Actual repeated worker claims
+        let allowed = vec![
+            (lib_largest.id.clone(), lib_largest.priority, QueueOrder::LargestFirst),
+            (lib_oldest.id.clone(), lib_oldest.priority, QueueOrder::OldestFirst),
+            (lib_bitrate.id.clone(), lib_bitrate.priority, QueueOrder::BitrateDesc),
+        ];
+        let mut claimed_names = Vec::new();
+        while let Some(f) = db.claim_next_transcode_file_ordered(&allowed, &[]).await.unwrap() {
+            claimed_names.push(f.file_name);
+        }
+
+        let expected = vec![
+            "mid_oldest.mkv".to_string(),
+            "big_new.mkv".to_string(),
+            "small_old.mkv".to_string(),
+            "tie_large_newer.mkv".to_string(),
+            "tie_small_older.mkv".to_string(),
+        ];
+        assert_eq!(claimed_names, expected);
+        assert_eq!(preview_names, claimed_names);
+        assert_eq!(paged_names, claimed_names);
     }
 }

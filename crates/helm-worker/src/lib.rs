@@ -757,6 +757,8 @@ impl WorkerManager {
             return Ok(());
         }
 
+        let global_queue_order = self.db.get_global_queue_order().await?;
+
         // Snapshot all referenced flows and their transitive sub-flows ONCE under state_lock so
         // concurrent flow edits cannot switch a reserved CPU slot into a GPU encode (or vice versa)
         // on any node.
@@ -862,11 +864,17 @@ impl WorkerManager {
             // 1. Health checks for this node (only when FFmpeg & ffprobe are installed)
             let can_health =
                 node_caps.ffmpeg_version.is_some() && node_caps.ffprobe_version.is_some();
-            let health_libs: Vec<String> = if can_health {
+            let health_libs: Vec<(String, i32, QueueOrder)> = if can_health {
                 node_libs
                     .values()
                     .filter(|l| l.health_check_mode != HealthCheckMode::Off)
-                    .map(|l| l.id.clone())
+                    .map(|l| {
+                        (
+                            l.id.clone(),
+                            l.priority,
+                            l.queue_order.unwrap_or(global_queue_order),
+                        )
+                    })
                     .collect()
             } else {
                 Vec::new()
@@ -874,7 +882,11 @@ impl WorkerManager {
 
             while running_health < node.worker_limits.health_check && !health_libs.is_empty() {
                 let exclude = self.locked_file_ids().await;
-                let Some(file) = self.db.claim_next_health_file(&health_libs, &exclude).await? else {
+                let Some(file) = self
+                    .db
+                    .claim_next_health_file_ordered(&health_libs, &exclude)
+                    .await?
+                else {
                     break;
                 };
                 if let Some(lib) = active_libs.get(&file.library_id).cloned() {
@@ -891,8 +903,8 @@ impl WorkerManager {
 
             // 2. Partition this node's eligible libraries by GPU vs CPU using THIS node's
             //    capabilities, skipping any library whose required media tools are missing.
-            let mut gpu_libs = Vec::new();
-            let mut cpu_libs = Vec::new();
+            let mut gpu_libs: Vec<(String, i32, QueueOrder)> = Vec::new();
+            let mut cpu_libs: Vec<(String, i32, QueueOrder)> = Vec::new();
             for lib in node_libs.values() {
                 let uses_gpu =
                     if let Some(flow_id) = lib.flow_id.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -925,16 +937,25 @@ impl WorkerManager {
                     } else {
                         continue;
                     };
+                let entry = (
+                    lib.id.clone(),
+                    lib.priority,
+                    lib.queue_order.unwrap_or(global_queue_order),
+                );
                 if uses_gpu {
-                    gpu_libs.push(lib.id.clone());
+                    gpu_libs.push(entry);
                 } else {
-                    cpu_libs.push(lib.id.clone());
+                    cpu_libs.push(entry);
                 }
             }
 
             while running_gpu < node.worker_limits.transcode_gpu && !gpu_libs.is_empty() {
                 let exclude = self.locked_file_ids().await;
-                let Some(file) = self.db.claim_next_transcode_file(&gpu_libs, &exclude).await? else {
+                let Some(file) = self
+                    .db
+                    .claim_next_transcode_file_ordered(&gpu_libs, &exclude)
+                    .await?
+                else {
                     break;
                 };
                 if let Some(lib) = active_libs.get(&file.library_id).cloned() {
@@ -966,7 +987,11 @@ impl WorkerManager {
 
             while running_cpu < node.worker_limits.transcode_cpu && !cpu_libs.is_empty() {
                 let exclude = self.locked_file_ids().await;
-                let Some(file) = self.db.claim_next_transcode_file(&cpu_libs, &exclude).await? else {
+                let Some(file) = self
+                    .db
+                    .claim_next_transcode_file_ordered(&cpu_libs, &exclude)
+                    .await?
+                else {
                     break;
                 };
                 if let Some(lib) = active_libs.get(&file.library_id).cloned() {
@@ -1013,7 +1038,7 @@ impl WorkerManager {
             node_id: EMBEDDED_NODE_ID.to_string(),
             worker_slot: "health".to_string(),
             status: JobStatus::Running,
-            priority: 0,
+            priority: lib.priority,
             progress_pct: 0.0,
             fps: 0.0,
             speed: 0.0,
@@ -1211,7 +1236,7 @@ impl WorkerManager {
             node_id: EMBEDDED_NODE_ID.to_string(),
             worker_slot: slot,
             status: JobStatus::Running,
-            priority: 0,
+            priority: lib.priority,
             progress_pct: 0.0,
             fps: 0.0,
             speed: 0.0,
@@ -1967,7 +1992,7 @@ impl WorkerManager {
             node_id: node.id.clone(),
             worker_slot: "health".to_string(),
             status: JobStatus::Running,
-            priority: node.priority,
+            priority: lib.priority,
             progress_pct: 0.0,
             fps: 0.0,
             speed: 0.0,
@@ -2098,7 +2123,7 @@ impl WorkerManager {
             node_id: node.id.clone(),
             worker_slot: slot,
             status: JobStatus::Running,
-            priority: node.priority,
+            priority: lib.priority,
             progress_pct: 0.0,
             fps: 0.0,
             speed: 0.0,

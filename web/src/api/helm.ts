@@ -112,6 +112,16 @@ export const helmApi = {
     status?: string;
     healthStatus?: string;
     search?: string;
+    videoCodec?: string;
+    container?: string;
+    hdr?: string;
+    minHeight?: number;
+    maxHeight?: number;
+    minSizeMb?: number;
+    maxSizeMb?: number;
+    pathPrefix?: string;
+    sortBy?: string;
+    sortDir?: 'asc' | 'desc';
     limit?: number;
     offset?: number;
   }) => {
@@ -121,6 +131,20 @@ export const helmApi = {
     if (params.healthStatus && params.healthStatus !== 'all')
       qs.set('healthStatus', params.healthStatus);
     if (params.search) qs.set('search', params.search);
+    if (params.videoCodec && params.videoCodec !== 'all') qs.set('videoCodec', params.videoCodec);
+    if (params.container && params.container !== 'all') qs.set('container', params.container);
+    if (params.hdr && params.hdr !== 'all') qs.set('hdr', params.hdr);
+    if (params.minHeight !== undefined && params.minHeight >= 0)
+      qs.set('minHeight', String(params.minHeight));
+    if (params.maxHeight !== undefined && params.maxHeight >= 0)
+      qs.set('maxHeight', String(params.maxHeight));
+    if (params.minSizeMb !== undefined && params.minSizeMb >= 0)
+      qs.set('minSizeMb', String(params.minSizeMb));
+    if (params.maxSizeMb !== undefined && params.maxSizeMb >= 0)
+      qs.set('maxSizeMb', String(params.maxSizeMb));
+    if (params.pathPrefix) qs.set('pathPrefix', params.pathPrefix);
+    if (params.sortBy) qs.set('sortBy', params.sortBy);
+    if (params.sortDir) qs.set('sortDir', params.sortDir);
     if (params.limit) qs.set('limit', String(params.limit));
     if (params.offset) qs.set('offset', String(params.offset));
     return apiFetch<PagedResult<MediaFile>>(`/api/v1/files?${qs.toString()}`);
