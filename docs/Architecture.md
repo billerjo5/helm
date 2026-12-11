@@ -8,8 +8,8 @@ Helm is designed as a single-binary, clean-room Rust platform backed by embedded
 |---|---|
 | `crates/helm-core` | Shared domain structs (`Library`, `MediaFile`, `Job`, `NodeRecord`, `FlowGraph`, `QualityMetricsSummary`), WebSocket node protocol, SSE `LiveEvent`, and path translation logic. |
 | `crates/helm-db` | Async `sqlx` SQLite pool (`WAL` + `NORMAL` sync), embedded migrations (`0001`–`0006`), crash recovery (`recover_stale_processing`), hot `VACUUM INTO` backups, and transactional live restore. |
-| `crates/helm-media` | Media tool runners (`FFmpeg`, `HandBrakeCLI`, `mkvmerge`), `ffprobe` metadata parser, live GPU micro-probe (`capabilities.rs`), perceptual quality measurement (`quality.rs`), stream track planner (`tracks.rs`), and atomic output commit (`safety.rs`). |
-| `crates/helm-flow` | DAG validator, dry-run `simulate_flow`, live `execute_flow_with_context`, 31-block catalog, starter templates, process-isolated external plugin runner, and native integration dispatchers. |
+| `crates/helm-media` | Media tool runners (`FFmpeg`, `HandBrakeCLI`, `mkvmerge`, `mkvpropedit`), `ffprobe` & Dolby Vision/HDR10+ metadata parser, live GPU micro-probe (`capabilities.rs`), perceptual quality measurement (`quality.rs`), stream track planner (`tracks.rs`), and atomic output commit (`safety.rs`). |
+| `crates/helm-flow` | DAG validator, dry-run `simulate_flow`, live `execute_flow_with_context`, 41-block catalog, starter templates, process-isolated external plugin runner, and native integration dispatchers. |
 | `crates/helm-worker` | Multi-node scheduler, embedded local worker loop, standalone `helm node` WebSocket agent, resumable HTTP Relay client/server plumbing, and host/GPU telemetry. |
 | `crates/helm-server` | Axum HTTP/WebSocket/SSE server (`/api/v1/*`), optional Argon2id auth + session/CSRF/API-key middleware, parallel library scanner, `notify` folder watcher, and automation/integration background loops. |
 | `crates/helm-cli` | Unified binary entrypoint (`helm server`, `helm node`, `helm doctor`). |

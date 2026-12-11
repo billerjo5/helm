@@ -79,6 +79,15 @@ function summarizeFlowHighlights(
   if (types.has('mkvtoolnix_remux')) {
     tags.push({ label: 'MKVToolNix', variant: 'cyan' });
   }
+  if (types.has('mkvpropedit_edit')) {
+    tags.push({ label: 'MKVPropEdit', variant: 'cyan' });
+  }
+  if (types.has('ffmpeg_hdr_options') || types.has('check_hdr')) {
+    tags.push({ label: 'HDR / DV', variant: 'amber' });
+  }
+  if (types.has('check_hw_encoder')) {
+    tags.push({ label: 'HW Routing', variant: 'violet' });
+  }
   if (types.has('health_check')) {
     tags.push({ label: 'Health Check', variant: 'emerald' });
   }

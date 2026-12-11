@@ -281,24 +281,108 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
         },
         BlockDefinition {
             block_type: "check_hdr".into(),
-            name: "Check HDR / Bit Depth".into(),
+            name: "Check HDR / Dolby Vision".into(),
             category: "condition".into(),
-            description: "Branch on HDR format (Dolby Vision, HDR10, HLG) or 10-bit+ video.".into(),
+            description: "Branch on HDR format (Dolby Vision Profile 5/7/8, HDR10+, HDR10, HLG), dynamic HDR metadata, or 10-bit+ video.".into(),
             has_input: true,
             inputs: vec![select_field(
                 "mode",
                 "Match Mode",
                 "any_hdr",
                 vec![
-                    opt("any_hdr", "Any HDR (DV / HDR10 / HLG)"),
-                    opt("dolby_vision", "Dolby Vision"),
-                    opt("hdr10", "HDR10 / HDR10+"),
+                    opt("any_hdr", "Any HDR (DV / HDR10+ / HDR10 / HLG)"),
+                    opt("dv_or_hdr10_plus", "Any Dynamic HDR (Dolby Vision or HDR10+)"),
+                    opt("dolby_vision", "Dolby Vision (Any Profile)"),
+                    opt("dv_profile_5", "Dolby Vision Profile 5 (No HDR10 Fallback)"),
+                    opt("dv_profile_7", "Dolby Vision Profile 7 (UHD Blu-ray FEL/MEL)"),
+                    opt("dv_profile_8", "Dolby Vision Profile 8 (HDR10/HLG Compatible)"),
+                    opt("hdr10_plus", "HDR10+ Dynamic Metadata (ST 2094-40)"),
+                    opt("hdr10", "HDR10 (PQ / SMPTE 2084)"),
+                    opt("hlg", "HLG (Hybrid Log-Gamma)"),
                     opt("10bit_plus", "10-bit or higher"),
                     opt("sdr", "SDR only"),
                 ],
                 None,
             )],
             outputs: vec![port("true", "True", "emerald"), port("false", "False", "amber")],
+        },
+        BlockDefinition {
+            block_type: "check_video_properties".into(),
+            name: "Check Video Properties".into(),
+            category: "condition".into(),
+            description: "Inspect interlacing, frame rate (FPS), duration, video-stream bitrate, bit depth, BT.2020 color space, pixel format, chapters, or embedded attachments.".into(),
+            has_input: true,
+            inputs: vec![
+                select_field(
+                    "mode",
+                    "Property Check",
+                    "is_interlaced",
+                    vec![
+                        opt("is_interlaced", "Video Is Interlaced (field_order tt/bb/tb/bt)"),
+                        opt("fps_gt", "Frame Rate (FPS) > Threshold"),
+                        opt("fps_lt", "Frame Rate (FPS) < Threshold"),
+                        opt("duration_gt", "Duration (Minutes) > Threshold"),
+                        opt("duration_lt", "Duration (Minutes) < Threshold"),
+                        opt("video_bitrate_gt", "Video Stream Bitrate (Mbps) > Threshold"),
+                        opt("video_bitrate_lt", "Video Stream Bitrate (Mbps) < Threshold"),
+                        opt("bit_depth_gte", "Video Bit Depth >= Threshold"),
+                        opt("color_space_bt2020", "Color Primaries / Space Is BT.2020"),
+                        opt("has_chapters", "Has Chapter Markers"),
+                        opt("has_attachments", "Has Embedded Cover Art / Attachments"),
+                        opt("pix_fmt_match", "Pixel Format Contains Substring"),
+                    ],
+                    None,
+                ),
+                number_field(
+                    "threshold",
+                    "Threshold (FPS / Mins / Mbps / Bits)",
+                    30.0,
+                    Some("Used for FPS, Duration (minutes), Video Bitrate (Mbps), or Bit Depth checks."),
+                ),
+                text_field(
+                    "matchText",
+                    "Match Substring (for Pixel Format)",
+                    "yuv420p10",
+                    "yuv420p10, yuv444p, yuv422",
+                    None,
+                ),
+            ],
+            outputs: vec![port("true", "True", "emerald"), port("false", "False", "amber")],
+        },
+        BlockDefinition {
+            block_type: "check_hw_encoder".into(),
+            name: "Check Hardware Encoder".into(),
+            category: "condition".into(),
+            description: "Branch dynamically based on the executing node's verified GPU/hardware encoders (e.g. av1_nvenc, hevc_nvenc, hevc_qsv, hevc_vaapi).".into(),
+            has_input: true,
+            inputs: vec![select_field(
+                "encoder",
+                "Required Hardware Encoder",
+                "any_hevc_hw",
+                vec![
+                    opt("any_gpu", "Any Verified GPU Encoder"),
+                    opt("any_hevc_hw", "Any HEVC Hardware Encoder"),
+                    opt("any_av1_hw", "Any AV1 Hardware Encoder"),
+                    opt("any_h264_hw", "Any H.264 Hardware Encoder"),
+                    opt("hevc_nvenc", "NVIDIA HEVC NVENC (hevc_nvenc)"),
+                    opt("av1_nvenc", "NVIDIA AV1 NVENC (av1_nvenc)"),
+                    opt("h264_nvenc", "NVIDIA H.264 NVENC (h264_nvenc)"),
+                    opt("hevc_vaapi", "Linux HEVC VAAPI (hevc_vaapi)"),
+                    opt("av1_vaapi", "Linux AV1 VAAPI (av1_vaapi)"),
+                    opt("h264_vaapi", "Linux H.264 VAAPI (h264_vaapi)"),
+                    opt("hevc_qsv", "Intel HEVC QSV (hevc_qsv)"),
+                    opt("av1_qsv", "Intel AV1 QSV (av1_qsv)"),
+                    opt("h264_qsv", "Intel H.264 QSV (h264_qsv)"),
+                    opt("hevc_amf", "AMD HEVC AMF (hevc_amf)"),
+                    opt("av1_amf", "AMD AV1 AMF (av1_amf)"),
+                    opt("hevc_videotoolbox", "Apple HEVC VideoToolbox"),
+                ],
+                None,
+            )],
+            outputs: vec![
+                port("available", "Available", "emerald"),
+                port("unavailable", "Unavailable", "amber"),
+            ],
         },
         BlockDefinition {
             block_type: "check_container".into(),
@@ -770,6 +854,76 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
             outputs: vec![port("out", "Next", "cyan")],
         },
         BlockDefinition {
+            block_type: "ffmpeg_hdr_options".into(),
+            name: "FFmpeg HDR, Color & Deinterlace".into(),
+            category: "ffmpeg".into(),
+            description: "Fine-tune HDR metadata preservation, Dolby Vision RPU stripping (HEVC copy), HDR-to-SDR tone mapping, 10-bit pixel format, deinterlacing, and encoder tuning.".into(),
+            has_input: true,
+            inputs: vec![
+                select_field(
+                    "hdrMode",
+                    "HDR / Dolby Vision Handling",
+                    "preserve_hdr",
+                    vec![
+                        opt("none", "None (Default FFmpeg Behavior)"),
+                        opt("preserve_hdr", "Preserve HDR10/HLG Color Tags & 10-Bit"),
+                        opt("strip_dv_to_hdr10", "Strip Dolby Vision RPU (HEVC Copy -> HDR10 Base)"),
+                        opt("tonemap_sdr", "Tone-Map HDR to BT.709 SDR (zscale + tonemap)"),
+                    ],
+                    Some("Strip DV RPU only applies to HEVC stream copy and refuses Dolby Vision Profile 5 (which lacks an HDR10 base layer)."),
+                ),
+                select_field(
+                    "tonemapAlgo",
+                    "Tone-Mapping Algorithm (for SDR Tone-Map)",
+                    "hable",
+                    vec![
+                        opt("hable", "Hable (Filmic — Balanced)"),
+                        opt("mobius", "Mobius (High Detail Retention)"),
+                        opt("reinhard", "Reinhard (Natural Brightness)"),
+                        opt("clip", "Clip (Hard Peak)"),
+                    ],
+                    None,
+                ),
+                select_field(
+                    "deinterlace",
+                    "Deinterlacing",
+                    "off",
+                    vec![
+                        opt("off", "Off"),
+                        opt("auto_if_interlaced", "Auto bwdif (Only If Probed Interlaced)"),
+                        opt("force_bwdif", "Always Apply bwdif"),
+                        opt("force_yadif", "Always Apply yadif"),
+                    ],
+                    None,
+                ),
+                select_field(
+                    "tenBitPolicy",
+                    "Output Bit Depth Policy",
+                    "auto",
+                    vec![
+                        opt("auto", "Auto (10-bit when source is HDR / >=10-bit)"),
+                        opt("force_10bit", "Force 10-Bit (HEVC / AV1 anti-banding)"),
+                        opt("force_8bit", "Force 8-Bit (yuv420p / nv12)"),
+                    ],
+                    None,
+                ),
+                select_field(
+                    "tune",
+                    "Encoder Tune (Software x264 / x265 / SVT-AV1)",
+                    "none",
+                    vec![
+                        opt("none", "None"),
+                        opt("film", "Film"),
+                        opt("animation", "Animation"),
+                        opt("grain", "Grain Preservation"),
+                        opt("fastdecode", "Fast Decode"),
+                    ],
+                    Some("Applied automatically on compatible encoders (safely skipped when unsupported by the active hardware encoder)."),
+                ),
+            ],
+            outputs: vec![port("out", "Next", "cyan")],
+        },
+        BlockDefinition {
             block_type: "ffmpeg_custom_args".into(),
             name: "FFmpeg Extra Output Args".into(),
             category: "ffmpeg".into(),
@@ -1002,6 +1156,97 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
             ],
             outputs: vec![
                 port("success", "Success", "emerald"),
+                port("error", "Error", "rose"),
+            ],
+        },
+        BlockDefinition {
+            block_type: "mkvpropedit_edit".into(),
+            name: "MKVPropEdit Header & Tags".into(),
+            category: "media".into(),
+            description: "Instant zero-remux Matroska (.mkv) header, title, default flag, XML tag, and track statistics updates via mkvpropedit.".into(),
+            has_input: true,
+            inputs: vec![
+                select_field(
+                    "editMode",
+                    "Edit Safety Mode",
+                    "working_copy",
+                    vec![
+                        opt("working_copy", "Working Copy in Cache (Safe for Staging / Output Dir / Remote)"),
+                        opt("in_place_source", "Direct In-Place on Source MKV (Instant, Embedded Only, No Staging)"),
+                    ],
+                    Some("Working Copy always edits an isolated cache candidate (safe for Staging, remote nodes, sub-flow rollbacks, and error branches). Direct In-Place edits the source MKV directly on embedded non-staged libraries."),
+                ),
+                select_field(
+                    "segmentTitleMode",
+                    "Segment Title",
+                    "delete",
+                    vec![
+                        opt("keep", "Keep Existing"),
+                        opt("delete", "Delete Segment Title"),
+                        opt("from_filename", "Set From Filename Stem"),
+                        opt("custom", "Set Custom Title"),
+                    ],
+                    None,
+                ),
+                text_field(
+                    "customTitle",
+                    "Custom Segment Title (for Custom mode)",
+                    "",
+                    "My Clean Movie Title",
+                    None,
+                ),
+                switch_field(
+                    "clearTrackTitles",
+                    "Clear Track Names (Video / Audio / Subtitles)",
+                    false,
+                    Some("Deletes release-group per-track name headers on all streams."),
+                ),
+                switch_field(
+                    "stripGlobalTags",
+                    "Strip Global XML Tags (--tags global:)",
+                    false,
+                    None,
+                ),
+                switch_field(
+                    "stripAllTags",
+                    "Strip All XML Tags (--tags all:)",
+                    false,
+                    None,
+                ),
+                switch_field(
+                    "addTrackStatisticsTags",
+                    "Write Track Statistics Tags (--add-track-statistics-tags)",
+                    true,
+                    Some("Computes accurate per-stream BPS/DURATION/NUMBER_OF_FRAMES tags for Plex/Jellyfin/Emby."),
+                ),
+                switch_field(
+                    "deleteTrackStatisticsTags",
+                    "Delete Track Statistics Tags",
+                    false,
+                    None,
+                ),
+                text_field(
+                    "defaultAudioLanguage",
+                    "Set Default Audio Track Language (ISO 639)",
+                    "",
+                    "eng (leave blank to keep)",
+                    Some("Marks the first audio track matching this language default=1 and others default=0."),
+                ),
+                select_field(
+                    "defaultSubtitleMode",
+                    "Default Subtitle Flags",
+                    "keep",
+                    vec![
+                        opt("keep", "Keep Existing"),
+                        opt("clear_all_default", "Clear Default Flag on All Subtitles"),
+                        opt("forced_only", "Default Only Forced Subtitles"),
+                    ],
+                    None,
+                ),
+            ],
+            outputs: vec![
+                port("success", "Success", "emerald"),
+                port("skipped", "Not MKV / No-Op", "amber"),
                 port("error", "Error", "rose"),
             ],
         },
@@ -1293,6 +1538,185 @@ pub fn validate_flow_graph(graph: &FlowGraph) -> Result<(), String> {
             if target.is_empty() {
                 return Err(format!(
                     "Node '{}' requires an integrationName (or integration ID)",
+                    node.label
+                ));
+            }
+        }
+        if node.block_type == "mkvpropedit_edit" {
+            let edit_mode = node
+                .config
+                .get("editMode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("working_copy");
+            if !matches!(edit_mode, "working_copy" | "in_place_source") {
+                return Err(format!(
+                    "Node '{}' has invalid editMode '{edit_mode}' (expected 'working_copy' or 'in_place_source')",
+                    node.label
+                ));
+            }
+            let title_mode = node
+                .config
+                .get("segmentTitleMode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("delete");
+            if !matches!(title_mode, "keep" | "delete" | "from_filename" | "custom") {
+                return Err(format!(
+                    "Node '{}' has invalid segmentTitleMode '{title_mode}'",
+                    node.label
+                ));
+            }
+            if title_mode == "custom" {
+                let ct = node
+                    .config
+                    .get("customTitle")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if ct.is_empty() {
+                    return Err(format!(
+                        "Node '{}' requires a non-empty customTitle when segmentTitleMode is 'custom'",
+                        node.label
+                    ));
+                }
+            }
+            let add_stats = node
+                .config
+                .get("addTrackStatisticsTags")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let del_stats = node
+                .config
+                .get("deleteTrackStatisticsTags")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if add_stats && del_stats {
+                return Err(format!(
+                    "Node '{}' cannot enable both addTrackStatisticsTags and deleteTrackStatisticsTags",
+                    node.label
+                ));
+            }
+            let sub_mode = node
+                .config
+                .get("defaultSubtitleMode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("keep");
+            if !matches!(sub_mode, "keep" | "clear_all_default" | "forced_only") {
+                return Err(format!(
+                    "Node '{}' has invalid defaultSubtitleMode '{sub_mode}'",
+                    node.label
+                ));
+            }
+            if edit_mode == "in_place_source" {
+                let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
+                for e in &graph.edges {
+                    adj.entry(e.source.as_str())
+                        .or_default()
+                        .push(e.target.as_str());
+                }
+                let node_by_id: HashMap<&str, &FlowNode> =
+                    graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+                let mut seen: HashSet<&str> = HashSet::new();
+                let mut q: VecDeque<&str> = VecDeque::new();
+                for e in &graph.edges {
+                    if e.source == node.id && matches!(e.source_handle.as_str(), "success" | "error") {
+                        q.push_back(e.target.as_str());
+                    }
+                }
+                while let Some(cur) = q.pop_front() {
+                    if !seen.insert(cur) {
+                        continue;
+                    }
+                    if let Some(dn) = node_by_id.get(cur) {
+                        let is_working_copy_propedit = dn.block_type == "mkvpropedit_edit"
+                            && dn
+                                .config
+                                .get("editMode")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("working_copy")
+                                != "in_place_source";
+                        if is_working_copy_propedit
+                            || matches!(
+                                dn.block_type.as_str(),
+                                "stage_for_approval"
+                                    | "ffmpeg_execute"
+                                    | "ffmpeg_quality_stepdown"
+                                    | "handbrake_encode"
+                                    | "mkvtoolnix_remux"
+                            )
+                        {
+                            return Err(format!(
+                                "Node '{}' uses Direct In-Place Source mode, which cannot feed into '{}'; switch editMode to 'Working Copy in Cache'",
+                                node.label, dn.label
+                            ));
+                        }
+                    }
+                    if let Some(nxts) = adj.get(cur) {
+                        for &nxt in nxts {
+                            q.push_back(nxt);
+                        }
+                    }
+                }
+            }
+        }
+        if node.block_type == "ffmpeg_hdr_options" {
+            let hdr_mode = node
+                .config
+                .get("hdrMode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("preserve_hdr");
+            if !matches!(
+                hdr_mode,
+                "none" | "preserve_hdr" | "strip_dv_to_hdr10" | "tonemap_sdr"
+            ) {
+                return Err(format!(
+                    "Node '{}' has invalid hdrMode '{hdr_mode}'",
+                    node.label
+                ));
+            }
+            let tm_algo = node
+                .config
+                .get("tonemapAlgo")
+                .and_then(|v| v.as_str())
+                .unwrap_or("hable");
+            if !matches!(tm_algo, "hable" | "mobius" | "reinhard" | "clip") {
+                return Err(format!(
+                    "Node '{}' has invalid tonemapAlgo '{tm_algo}'",
+                    node.label
+                ));
+            }
+            let deint = node
+                .config
+                .get("deinterlace")
+                .and_then(|v| v.as_str())
+                .unwrap_or("off");
+            if !matches!(
+                deint,
+                "off" | "auto_if_interlaced" | "force_bwdif" | "force_yadif"
+            ) {
+                return Err(format!(
+                    "Node '{}' has invalid deinterlace mode '{deint}'",
+                    node.label
+                ));
+            }
+            let bit_pol = node
+                .config
+                .get("tenBitPolicy")
+                .and_then(|v| v.as_str())
+                .unwrap_or("auto");
+            if !matches!(bit_pol, "auto" | "force_10bit" | "force_8bit") {
+                return Err(format!(
+                    "Node '{}' has invalid tenBitPolicy '{bit_pol}'",
+                    node.label
+                ));
+            }
+            let tune = node
+                .config
+                .get("tune")
+                .and_then(|v| v.as_str())
+                .unwrap_or("none");
+            if !matches!(tune, "none" | "film" | "animation" | "grain" | "fastdecode") {
+                return Err(format!(
+                    "Node '{}' has invalid tune '{tune}'",
                     node.label
                 ));
             }
@@ -1948,6 +2372,195 @@ pub fn validate_flow_references(
         }
     }
 
+    // 3. Cross-subflow Direct In-Place MKVPropEdit safety check:
+    //    - A `retry_sub_flow` loop may never invoke a sub-flow that mutates the source in place.
+    //    - No path (across sub-flows) may run `mkvpropedit_edit (in_place_source)` followed by
+    //      `stage_for_approval` or any cache-producing encode/remux/working_copy block.
+    fn is_in_place_propedit(node: &FlowNode) -> bool {
+        node.block_type == "mkvpropedit_edit"
+            && node
+                .config
+                .get("editMode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("working_copy")
+                == "in_place_source"
+    }
+
+    fn is_cache_or_stage_block(node: &FlowNode) -> bool {
+        let is_working_copy_propedit = node.block_type == "mkvpropedit_edit"
+            && node
+                .config
+                .get("editMode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("working_copy")
+                != "in_place_source";
+        is_working_copy_propedit
+            || matches!(
+                node.block_type.as_str(),
+                "stage_for_approval"
+                    | "ffmpeg_execute"
+                    | "ffmpeg_quality_stepdown"
+                    | "handbrake_encode"
+                    | "mkvtoolnix_remux"
+            )
+    }
+
+    fn flow_summary(
+        fid: &str,
+        root_key: &str,
+        root_graph: &FlowGraph,
+        all_flows: &HashMap<String, FlowRecord>,
+        cache: &mut HashMap<String, (bool, bool)>,
+    ) -> (bool, bool) {
+        if let Some(&res) = cache.get(fid) {
+            return res;
+        }
+        let g = if fid == root_key {
+            root_graph
+        } else if let Some(rec) = all_flows.get(fid) {
+            &rec.graph
+        } else {
+            return (false, false);
+        };
+        let mut has_in_place = false;
+        let mut has_cache_or_stage = false;
+        for n in &g.nodes {
+            if is_in_place_propedit(n) {
+                has_in_place = true;
+            }
+            if is_cache_or_stage_block(n) {
+                has_cache_or_stage = true;
+            }
+            if matches!(n.block_type.as_str(), "sub_flow" | "retry_sub_flow") {
+                if let Some(child_id) = n
+                    .config
+                    .get("flowId")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let (ci, cc) = flow_summary(child_id, root_key, root_graph, all_flows, cache);
+                    has_in_place |= ci;
+                    has_cache_or_stage |= cc;
+                }
+            }
+        }
+        cache.insert(fid.to_string(), (has_in_place, has_cache_or_stage));
+        (has_in_place, has_cache_or_stage)
+    }
+
+    fn validate_cross_subflow_in_place(
+        fid: &str,
+        root_key: &str,
+        root_graph: &FlowGraph,
+        all_flows: &HashMap<String, FlowRecord>,
+        cache: &mut HashMap<String, (bool, bool)>,
+    ) -> Result<(), String> {
+        let g = if fid == root_key {
+            root_graph
+        } else if let Some(rec) = all_flows.get(fid) {
+            &rec.graph
+        } else {
+            return Ok(());
+        };
+        let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
+        for e in &g.edges {
+            adj.entry(e.source.as_str())
+                .or_default()
+                .push(e.target.as_str());
+        }
+        let node_by_id: HashMap<&str, &FlowNode> =
+            g.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+
+        for node in &g.nodes {
+            if node.block_type == "retry_sub_flow" {
+                if let Some(child_id) = node
+                    .config
+                    .get("flowId")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let (child_in_place, _) =
+                        flow_summary(child_id, root_key, root_graph, all_flows, cache);
+                    if child_in_place {
+                        return Err(format!(
+                            "Retry loop '{}' cannot invoke a sub-flow containing Direct In-Place MKVPropEdit; switch editMode to 'Working Copy in Cache'",
+                            node.label
+                        ));
+                    }
+                }
+            }
+
+            let node_mutates_in_place = is_in_place_propedit(node)
+                || (node.block_type == "sub_flow"
+                    && node
+                        .config
+                        .get("flowId")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .is_some_and(|cid| {
+                            flow_summary(cid, root_key, root_graph, all_flows, cache).0
+                        }));
+            if !node_mutates_in_place {
+                continue;
+            }
+
+            let mut seen: HashSet<&str> = HashSet::new();
+            let mut q: VecDeque<&str> = VecDeque::new();
+            for e in &g.edges {
+                if e.source == node.id {
+                    if is_in_place_propedit(node) && e.source_handle == "skipped" {
+                        continue;
+                    }
+                    q.push_back(e.target.as_str());
+                }
+            }
+            while let Some(cur) = q.pop_front() {
+                if !seen.insert(cur) {
+                    continue;
+                }
+                if let Some(dn) = node_by_id.get(cur) {
+                    let downstream_produces_cache_or_stage = is_cache_or_stage_block(dn)
+                        || (matches!(dn.block_type.as_str(), "sub_flow" | "retry_sub_flow")
+                            && dn
+                                .config
+                                .get("flowId")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .is_some_and(|cid| {
+                                    flow_summary(cid, root_key, root_graph, all_flows, cache).1
+                                }));
+                    if downstream_produces_cache_or_stage {
+                        return Err(format!(
+                            "Node '{}' performs Direct In-Place MKVPropEdit and cannot feed into '{}'; switch editMode to 'Working Copy in Cache'",
+                            node.label, dn.label
+                        ));
+                    }
+                }
+                if let Some(nxts) = adj.get(cur) {
+                    for &nxt in nxts {
+                        q.push_back(nxt);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    let mut summary_cache: HashMap<String, (bool, bool)> = HashMap::new();
+    validate_cross_subflow_in_place(root_key, root_key, graph, all_flows, &mut summary_cache)?;
+    if self_flow_id.is_some() {
+        for fid in all_flows.keys() {
+            if fid == root_key {
+                continue;
+            }
+            validate_cross_subflow_in_place(fid, root_key, graph, all_flows, &mut summary_cache)?;
+        }
+    }
+
     Ok(())
 }
 
@@ -2257,6 +2870,11 @@ fn flow_node_has_required_tools_inner(
                     return (false, hit_cycle);
                 }
             }
+            "mkvpropedit_edit" => {
+                if caps.mkvpropedit_version.is_none() || caps.ffprobe_version.is_none() {
+                    return (false, hit_cycle);
+                }
+            }
             "measure_quality" => {
                 if caps.ffmpeg_version.is_none() || caps.ffprobe_version.is_none() {
                     return (false, hit_cycle);
@@ -2437,7 +3055,7 @@ fn flow_output_verification_spec_inner(
                     .unwrap_or_else(|| "mkv".to_string());
                 allowed_containers.insert(c);
             }
-            "mkvtoolnix_remux" => {
+            "mkvtoolnix_remux" | "mkvpropedit_edit" => {
                 allowed_containers.insert("mkv".to_string());
             }
             "replace_original" => {
@@ -2567,6 +3185,15 @@ fn flow_requires_embedded_node_inner(
         if let Some(node) = node_map.get(nid) {
             match node.block_type.as_str() {
                 "external_plugin" | "notify_integration" => return (true, hit_cycle),
+                "mkvpropedit_edit"
+                    if node
+                        .config
+                        .get("editMode")
+                        .and_then(|v| v.as_str())
+                        == Some("in_place_source") =>
+                {
+                    return (true, hit_cycle);
+                }
                 "sub_flow" | "retry_sub_flow" => {
                     if let Some(fid) = node
                         .config

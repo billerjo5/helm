@@ -53,7 +53,7 @@ When local authentication is enabled, authenticate using either a session cookie
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/api/v1/blocks` | List all 37 built-in Flow block definitions, input schemas, and ports. |
+| `GET` | `/api/v1/blocks` | List all 41 built-in Flow block definitions, input schemas, and ports. |
 | `GET` | `/api/v1/flows` | List all Flows and starter templates. |
 | `POST` | `/api/v1/flows` | Create and validate a new Flow. |
 | `POST` | `/api/v1/flows/import` | Atomically import a portable `helm.flow_bundle` v1 JSON bundle (including nested sub-flows with UUID remapping and missing-plugin warnings). |

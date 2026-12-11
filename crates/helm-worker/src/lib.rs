@@ -1458,6 +1458,13 @@ impl WorkerManager {
                     .map(|p| (p.slug.clone(), p))
                     .collect(),
                 sub_flows: sub_flows.clone(),
+                allow_in_place_source_edits: !lib.staging_mode
+                    && lib
+                        .output_dir
+                        .as_deref()
+                        .map(|s| s.trim().is_empty())
+                        .unwrap_or(true),
+                expected_source_identity: Some((source_size, source_mtime_ms)),
             };
 
             let outcome = execute_flow_with_context(
@@ -1478,27 +1485,38 @@ impl WorkerManager {
                 FlowExecutionOutcome::Skip {
                     reason,
                     quality_metrics,
+                    in_place_mutation,
                     post_webhooks,
                     post_integrations,
                 } => {
                     if let Some(qm) = quality_metrics.as_ref() {
                         let _ = self.db.set_job_quality_metrics(job_id, qm).await;
                     }
+                    let out_size = if let Some(mut_info) = in_place_mutation.as_ref() {
+                        self.reconcile_in_place_mutation(file, mut_info, &ltx).await;
+                        mut_info.size_bytes
+                    } else {
+                        source_size
+                    };
                     let _ = ltx.send(format!("[helm] Flow skipped file: {reason}"));
                     self.db
                         .update_file_status(&file.id, FileStatus::Skipped, None)
                         .await?;
-                    fire_webhooks(&post_webhooks, &ltx, file, "skipped", source_size, None).await;
-                    self.fire_integrations(&post_integrations, &ltx, file, "skipped", source_size, None)
+                    fire_webhooks(&post_webhooks, &ltx, file, "skipped", source_size, Some(out_size)).await;
+                    self.fire_integrations(&post_integrations, &ltx, file, "skipped", source_size, Some(out_size))
                         .await;
-                    Ok((JobStatus::Completed, Some(source_size)))
+                    Ok((JobStatus::Completed, Some(out_size)))
                 }
                 FlowExecutionOutcome::Fail {
                     message,
                     quality_metrics,
+                    in_place_mutation,
                 } => {
                     if let Some(qm) = quality_metrics.as_ref() {
                         let _ = self.db.set_job_quality_metrics(job_id, qm).await;
+                    }
+                    if let Some(mut_info) = in_place_mutation.as_ref() {
+                        self.reconcile_in_place_mutation(file, mut_info, &ltx).await;
                     }
                     Err(anyhow!(message))
                 }
@@ -1610,6 +1628,88 @@ impl WorkerManager {
                     )
                     .await;
                     Ok((JobStatus::Completed, Some(size_bytes)))
+                }
+                FlowExecutionOutcome::InPlaceUpdated {
+                    size_bytes,
+                    mtime_ms,
+                    probe,
+                    last_command,
+                    post_webhooks,
+                    post_integrations,
+                } => {
+                    if let Some(cmd) = last_command.as_deref() {
+                        let _ = self
+                            .db
+                            .update_job_progress(job_id, 100.0, 0.0, 0.0, Some(0.0), "Updated in place", Some(cmd))
+                            .await;
+                    }
+                    if self.db.get_file(&file.id).await?.is_none()
+                        || self.db.get_library(&lib.id).await?.is_none()
+                    {
+                        return Err(anyhow!(
+                            "File or library record was removed while flow was running"
+                        ));
+                    }
+                    let orig_path = Path::new(&file.abs_path);
+                    let (final_size, final_mtime, final_probe) = match snapshot_source_identity(orig_path).await {
+                        Ok((curr_size, curr_mtime)) if curr_size == size_bytes && curr_mtime == mtime_ms => {
+                            (size_bytes, mtime_ms, probe)
+                        }
+                        Ok((curr_size, curr_mtime)) => {
+                            // File changed after flow probe; re-probe once and verify stable identity
+                            // so stale metadata is never blessed as current.
+                            let fresh = probe_file(orig_path).await?;
+                            let (after_size, after_mtime) = snapshot_source_identity(orig_path).await?;
+                            if after_size != curr_size || after_mtime != curr_mtime {
+                                return Err(anyhow!(
+                                    "Source file changed concurrently while committing in-place metadata; refusing to store stale metadata"
+                                ));
+                            }
+                            (after_size, after_mtime, fresh)
+                        }
+                        Err(err) => {
+                            return Err(anyhow!(
+                                "Source file {} is no longer accessible after in-place edit: {err}",
+                                orig_path.display()
+                            ));
+                        }
+                    };
+                    self.db
+                        .mark_file_replaced(
+                            &file.id,
+                            &file.abs_path,
+                            &file.relative_path,
+                            &file.file_name,
+                            &file.extension,
+                            final_size,
+                            final_mtime,
+                            final_probe.container.as_deref(),
+                            final_probe.video_codec.as_deref(),
+                            final_probe.video_width,
+                            final_probe.video_height,
+                            final_probe.video_bit_depth,
+                            final_probe.hdr_format.as_deref(),
+                            &final_probe.audio_codecs,
+                            &final_probe.subtitle_codecs,
+                            final_probe.duration_secs,
+                            final_probe.bitrate_bps,
+                            Some(&final_probe.raw_json),
+                        )
+                        .await?;
+                    let _ = ltx.send(
+                        "[helm] Flow updated MKV headers/tags in place (zero remux) and refreshed metadata".to_string(),
+                    );
+                    fire_webhooks(&post_webhooks, &ltx, file, "completed", source_size, Some(final_size)).await;
+                    self.fire_integrations(
+                        &post_integrations,
+                        &ltx,
+                        file,
+                        "completed",
+                        source_size,
+                        Some(final_size),
+                    )
+                    .await;
+                    Ok((JobStatus::Completed, Some(final_size)))
                 }
             };
         }
@@ -1938,6 +2038,84 @@ impl WorkerManager {
             .await?;
 
         Ok(())
+    }
+
+    async fn reconcile_in_place_mutation(
+        &self,
+        file: &MediaFile,
+        mutation: &helm_flow::InPlaceSourceMutation,
+        ltx: &mpsc::UnboundedSender<String>,
+    ) {
+        let orig_path = Path::new(&file.abs_path);
+        let verified = match snapshot_source_identity(orig_path).await {
+            Ok((curr_size, curr_mtime)) => {
+                if curr_size == mutation.size_bytes && curr_mtime == mutation.mtime_ms {
+                    if let Some(p) = mutation.probe.clone() {
+                        Some((curr_size, curr_mtime, p))
+                    } else if let Ok(p) = probe_file(orig_path).await {
+                        if let Ok((after_size, after_mtime)) =
+                            snapshot_source_identity(orig_path).await
+                        {
+                            if after_size == curr_size && after_mtime == curr_mtime {
+                                Some((after_size, after_mtime, p))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else if let Ok(p) = probe_file(orig_path).await {
+                    if let Ok((after_size, after_mtime)) = snapshot_source_identity(orig_path).await
+                    {
+                        if after_size == curr_size && after_mtime == curr_mtime {
+                            Some((after_size, after_mtime, p))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            Err(_) => None,
+        };
+
+        if let Some((new_size, new_mtime, probe)) = verified {
+            if let Err(err) = self
+                .db
+                .refresh_file_metadata(
+                    &file.id,
+                    new_size,
+                    new_mtime,
+                    probe.container.as_deref(),
+                    probe.video_codec.as_deref(),
+                    probe.video_width,
+                    probe.video_height,
+                    probe.video_bit_depth,
+                    probe.hdr_format.as_deref(),
+                    &probe.audio_codecs,
+                    &probe.subtitle_codecs,
+                    probe.duration_secs,
+                    probe.bitrate_bps,
+                    Some(&probe.raw_json),
+                )
+                .await
+            {
+                let _ = ltx.send(format!(
+                    "[helm] Warning: failed to reconcile in-place MKV metadata in DB: {err}"
+                ));
+            } else {
+                let _ = ltx.send(
+                    "[helm] Reconciled in-place source MKV size/mtime/probe metadata in DB"
+                        .to_string(),
+                );
+            }
+        }
     }
 
     // ─── Distributed Remote Node Hub & HTTP Relay ────────────────────────────
