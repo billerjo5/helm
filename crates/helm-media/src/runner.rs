@@ -238,8 +238,55 @@ pub fn build_ffmpeg_command_with_tracks(
         }
     }
 
+    // Pre-scan extra_args so VAAPI merges software -vf chains and 10-bit p010 upload cleanly
+    // into a single -vf flag instead of emitting conflicting duplicate -vf / -pix_fmt flags.
+    let mut extra_vf_parts: Vec<String> = Vec::new();
+    let mut vaapi_ten_bit = false;
+    let mut filtered_extra: Vec<String> = Vec::with_capacity(profile.extra_args.len());
     if vcodec.ends_with("_vaapi") {
-        args.extend(["-vf".to_string(), "format=nv12,hwupload".to_string()]);
+        let mut i = 0;
+        while i < profile.extra_args.len() {
+            let a = profile.extra_args[i].as_str();
+            if (a == "-vf" || a == "-filter:v") && i + 1 < profile.extra_args.len() {
+                let val = profile.extra_args[i + 1].trim();
+                if !val.is_empty() {
+                    extra_vf_parts.push(val.to_string());
+                }
+                i += 2;
+                continue;
+            }
+            if a == "-pix_fmt" && i + 1 < profile.extra_args.len() {
+                let val = profile.extra_args[i + 1].trim().to_ascii_lowercase();
+                if val.contains("10") {
+                    vaapi_ten_bit = true;
+                }
+                // VAAPI upload pixel format is controlled via `format=p010|nv12,hwupload`.
+                i += 2;
+                continue;
+            }
+            if !a.trim().is_empty() {
+                filtered_extra.push(profile.extra_args[i].clone());
+            }
+            i += 1;
+        }
+        let vaapi_fmt = if vaapi_ten_bit { "p010" } else { "nv12" };
+        let combined_vf = if extra_vf_parts.is_empty() {
+            format!("format={vaapi_fmt},hwupload")
+        } else {
+            let joined = extra_vf_parts.join(",");
+            if joined.contains("hwupload") {
+                joined
+            } else {
+                format!("{joined},format={vaapi_fmt},hwupload")
+            }
+        };
+        args.extend(["-vf".to_string(), combined_vf]);
+    } else {
+        for extra in &profile.extra_args {
+            if !extra.trim().is_empty() {
+                filtered_extra.push(extra.clone());
+            }
+        }
     }
 
     args.extend(["-c:v".to_string(), vcodec.clone()]);
@@ -336,11 +383,7 @@ pub fn build_ffmpeg_command_with_tracks(
         args.extend(["-movflags".to_string(), "+faststart".to_string()]);
     }
 
-    for extra in &profile.extra_args {
-        if !extra.trim().is_empty() {
-            args.push(extra.clone());
-        }
-    }
+    args.extend(filtered_extra);
 
     args.push(output.to_string_lossy().to_string());
 
@@ -906,5 +949,51 @@ mod tests {
             &NodeCapabilities::default()
         )
         .is_err());
+    }
+
+    #[test]
+    fn vaapi_merges_software_vf_chain_and_uses_p010_for_10bit() {
+        let caps = NodeCapabilities {
+            hw_encoders: vec!["hevc_vaapi".into()],
+            ..Default::default()
+        };
+        let prof = TranscodeProfile {
+            engine: MediaEngine::Ffmpeg,
+            target_codec: "hevc".into(),
+            target_container: "mkv".into(),
+            hw_accel: HwAccelPreference::Vaapi,
+            extra_args: vec![
+                "-vf".into(),
+                "bwdif=mode=send_frame:parity=auto:deint=all,scale=-2:1080".into(),
+                "-pix_fmt".into(),
+                "yuv420p10le".into(),
+            ],
+            ..Default::default()
+        };
+        let built = build_ffmpeg_command(Path::new("in.mkv"), Path::new("out.mkv"), &prof, &caps);
+        let vf_indices: Vec<usize> = built
+            .args
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| if a == "-vf" { Some(i) } else { None })
+            .collect();
+        assert_eq!(vf_indices.len(), 1, "VAAPI must emit exactly one merged -vf: {:?}", built.args);
+        assert_eq!(
+            built.args[vf_indices[0] + 1],
+            "bwdif=mode=send_frame:parity=auto:deint=all,scale=-2:1080,format=p010,hwupload"
+        );
+        assert!(
+            !built.args.iter().any(|a| a == "-pix_fmt"),
+            "VAAPI must strip raw -pix_fmt flags that conflict with hwupload: {:?}",
+            built.args
+        );
+
+        let prof_8bit = TranscodeProfile {
+            extra_args: vec!["-pix_fmt".into(), "yuv420p".into()],
+            ..prof
+        };
+        let built_8 = build_ffmpeg_command(Path::new("in.mkv"), Path::new("out.mkv"), &prof_8bit, &caps);
+        let vf_pos = built_8.args.iter().position(|a| a == "-vf").unwrap();
+        assert_eq!(built_8.args[vf_pos + 1], "format=nv12,hwupload");
     }
 }

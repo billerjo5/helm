@@ -1148,6 +1148,59 @@ impl Database {
         Ok(())
     }
 
+    /// Refresh a file's on-disk identity (`size_bytes`, `mtime_ms`) and `ffprobe` metadata
+    /// after an in-place source modification without changing its current `status`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn refresh_file_metadata(
+        &self,
+        id: &str,
+        new_size: i64,
+        new_mtime_ms: i64,
+        container: Option<&str>,
+        video_codec: Option<&str>,
+        video_width: Option<i64>,
+        video_height: Option<i64>,
+        video_bit_depth: Option<i64>,
+        hdr_format: Option<&str>,
+        audio_codecs: &[String],
+        subtitle_codecs: &[String],
+        duration_secs: Option<f64>,
+        bitrate_bps: Option<i64>,
+        probe_json: Option<&serde_json::Value>,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            UPDATE media_files SET
+                size_bytes = ?, mtime_ms = ?,
+                container = ?, video_codec = ?, video_width = ?, video_height = ?,
+                video_bit_depth = ?, hdr_format = ?,
+                audio_codecs_json = ?, subtitle_codecs_json = ?,
+                duration_secs = ?, bitrate_bps = ?, probe_json = ?,
+                updated_at = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(new_size)
+        .bind(new_mtime_ms)
+        .bind(container)
+        .bind(video_codec)
+        .bind(video_width)
+        .bind(video_height)
+        .bind(video_bit_depth)
+        .bind(hdr_format)
+        .bind(serde_json::to_string(audio_codecs)?)
+        .bind(serde_json::to_string(subtitle_codecs)?)
+        .bind(duration_secs)
+        .bind(bitrate_bps)
+        .bind(probe_json.map(|v| v.to_string()))
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// Mark a file completed when written to a separate `output_dir` while keeping the source
     /// file's indexed identity (`abs_path`, `size_bytes`, `mtime_ms`) intact so rescans do not
     /// delete the completed record or re-enqueue the original source.

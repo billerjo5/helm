@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{anyhow, Result};
 use helm_core::{
@@ -11,12 +11,14 @@ use helm_core::{
     SimulatedStep, TranscodeProfile,
 };
 use helm_media::{
-    build_ffmpeg_command_with_tracks, build_transcode_command, is_missing_compat_track,
-    measure_video_quality, normalize_subtitle_codec, parse_language_list, parse_track_inventory,
-    probe_file, run_health_check, run_transcode, verify_output_file, AudioTrackFilterConfig,
-    CompatPlacement, CompatTrackMode, MediaProbeSummary, MetadataCleanupConfig,
-    QualityMeasureOptions, RunProgress, SamplingMode, SubtitleDefaultMode,
-    SubtitleTrackFilterConfig, TrackInventory, TrackProcessingPlan,
+    build_ffmpeg_command_with_tracks, build_mkvpropedit_command, build_transcode_command,
+    inspect_video_metadata, is_missing_compat_track, measure_video_quality,
+    normalize_subtitle_codec, parse_language_list, parse_track_inventory, probe_file,
+    resolve_ffmpeg_video_encoder, run_health_check, run_mkvpropedit, run_transcode,
+    verify_output_file, AudioTrackFilterConfig, CompatPlacement, CompatTrackMode,
+    MediaProbeSummary, MetadataCleanupConfig, MkvPropEditOptions, QualityMeasureOptions,
+    RunProgress, SamplingMode, SubtitleDefaultMode, SubtitleTrackFilterConfig, TrackInventory,
+    TrackProcessingPlan, VideoMetadataDetails,
 };
 use regex::RegexBuilder;
 use serde_json::json;
@@ -24,7 +26,9 @@ use tokio::fs;
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
-use crate::catalog::{parse_hw_pref, validate_flow_graph, MAX_SUBFLOW_DEPTH};
+use crate::catalog::{
+    parse_hw_pref, validate_flow_graph, validate_flow_references, MAX_SUBFLOW_DEPTH,
+};
 use crate::plugins::{run_external_plugin, PluginExecutionInput, PluginFileContext};
 
 const MAX_FLOW_STEPS: usize = 400;
@@ -165,6 +169,15 @@ fn stepdown_measure_options(
 }
 
 #[derive(Debug, Clone)]
+struct FfmpegHdrOptions {
+    hdr_mode: String,
+    tonemap_algo: String,
+    deinterlace: String,
+    ten_bit_policy: String,
+    tune: String,
+}
+
+#[derive(Debug, Clone)]
 struct FfmpegBuilderState {
     container: String,
     hw_accel: HwAccelPreference,
@@ -177,6 +190,7 @@ struct FfmpegBuilderState {
     strip_subtitles: bool,
     extra_args: Vec<String>,
     track_plan: TrackProcessingPlan,
+    hdr_options: Option<FfmpegHdrOptions>,
 }
 
 impl Default for FfmpegBuilderState {
@@ -193,6 +207,7 @@ impl Default for FfmpegBuilderState {
             strip_subtitles: false,
             extra_args: Vec::new(),
             track_plan: TrackProcessingPlan::default(),
+            hdr_options: None,
         }
     }
 }
@@ -358,12 +373,23 @@ impl FfmpegBuilderState {
     }
 
     fn has_custom_hdr_args(&self) -> bool {
-        self.extra_args.iter().any(|a| {
-            matches!(
-                a.as_str(),
-                "-pix_fmt" | "-color_trc" | "-color_primaries" | "-colorspace"
-            ) || a.starts_with("-pix_fmt:")
-        })
+        self.has_custom_pix_fmt()
+            || self.has_custom_color_flag("-color_trc")
+            || self.has_custom_color_flag("-color_primaries")
+            || self.has_custom_color_flag("-colorspace")
+    }
+
+    fn has_custom_pix_fmt(&self) -> bool {
+        self.extra_args
+            .iter()
+            .any(|a| a == "-pix_fmt" || a.starts_with("-pix_fmt:"))
+    }
+
+    fn has_custom_color_flag(&self, flag: &str) -> bool {
+        let prefix = format!("{flag}:");
+        self.extra_args
+            .iter()
+            .any(|a| a == flag || a.starts_with(&prefix))
     }
 
     fn has_custom_audio_args(&self) -> bool {
@@ -374,9 +400,29 @@ impl FfmpegBuilderState {
         })
     }
 
+    #[cfg(test)]
     fn to_profile(
         &self,
         source_height: Option<i64>,
+        duration_tol_pct: f64,
+    ) -> Result<TranscodeProfile> {
+        self.to_profile_with_context(
+            source_height,
+            None,
+            None,
+            &VideoMetadataDetails::default(),
+            &NodeCapabilities::default(),
+            duration_tol_pct,
+        )
+    }
+
+    fn to_profile_with_context(
+        &self,
+        source_height: Option<i64>,
+        source_video_codec: Option<&str>,
+        source_bit_depth: Option<i64>,
+        source_meta: &VideoMetadataDetails,
+        caps: &NodeCapabilities,
         duration_tol_pct: f64,
     ) -> Result<TranscodeProfile> {
         if self.track_plan.is_active() && self.extra_args.iter().any(|a| a == "-map") {
@@ -384,23 +430,200 @@ impl FfmpegBuilderState {
                 "Cannot combine FFmpeg Track Filter blocks with custom -map arguments in FFmpeg Extra Output Args"
             ));
         }
+
+        let is_copy = self.codec.eq_ignore_ascii_case("copy");
         let mut extra = self.extra_args.clone();
-        if !self.codec.eq_ignore_ascii_case("copy") && self.max_height > 0 {
+        let mut vf_parts: Vec<String> = Vec::new();
+        let (resolved_vcodec, _) = resolve_ffmpeg_video_encoder(&self.codec, self.hw_accel, caps);
+
+        if let Some(hdr) = &self.hdr_options {
+            let hdr_mode = hdr.hdr_mode.as_str();
+            let is_dv5 = source_meta.has_dolby_vision && source_meta.dv_profile == Some(5);
+
+            if hdr_mode == "strip_dv_to_hdr10" && is_dv5 {
+                return Err(anyhow!(
+                    "Cannot strip Dolby Vision RPU from Dolby Vision Profile 5 (no HDR10 base layer); route Profile 5 separately via Check HDR"
+                ));
+            }
+            if hdr_mode == "tonemap_sdr" && is_dv5 {
+                return Err(anyhow!(
+                    "Dolby Vision Profile 5 uses proprietary IPTPQc2 color space and cannot be tone-mapped with standard zscale; route Profile 5 separately via Check HDR"
+                ));
+            }
+
+            if is_copy {
+                if hdr_mode == "strip_dv_to_hdr10" {
+                    let src_is_hevc = source_video_codec
+                        .map(|c| matches!(c.to_ascii_lowercase().as_str(), "hevc" | "h265"))
+                        .unwrap_or(false);
+                    if src_is_hevc {
+                        extra.extend([
+                            "-bsf:v".to_string(),
+                            "filter_units=remove_types=62|63".to_string(),
+                        ]);
+                    }
+                }
+            } else {
+                // 1. Deinterlacing filter
+                match hdr.deinterlace.as_str() {
+                    "auto_if_interlaced" if source_meta.is_interlaced => {
+                        vf_parts.push("bwdif=mode=send_frame:parity=auto:deint=interlaced".into());
+                    }
+                    "force_bwdif" => {
+                        vf_parts.push("bwdif=mode=send_frame".into());
+                    }
+                    "force_yadif" => {
+                        vf_parts.push("yadif=mode=send_frame".into());
+                    }
+                    _ => {}
+                }
+
+                // 2. HDR -> SDR tone mapping filter
+                let tonemapping = hdr_mode == "tonemap_sdr" && source_meta.is_any_hdr();
+                if tonemapping {
+                    let algo = match hdr.tonemap_algo.as_str() {
+                        "mobius" | "reinhard" | "clip" => hdr.tonemap_algo.as_str(),
+                        _ => "hable",
+                    };
+                    vf_parts.push(format!(
+                        "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap={algo}:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+                    ));
+                }
+
+                // 3. Color tags & pixel format — check each flag independently so a custom
+                //    `-pix_fmt` never suppresses BT.709 tone-map color tags (or vice versa).
+                let has_custom_primaries = self.has_custom_color_flag("-color_primaries");
+                let has_custom_trc = self.has_custom_color_flag("-color_trc");
+                let has_custom_colorspace = self.has_custom_color_flag("-colorspace");
+                let has_custom_pix_fmt = self.has_custom_pix_fmt();
+
+                if tonemapping {
+                    if !has_custom_primaries {
+                        extra.extend(["-color_primaries".into(), "bt709".into()]);
+                    }
+                    if !has_custom_trc {
+                        extra.extend(["-color_trc".into(), "bt709".into()]);
+                    }
+                    if !has_custom_colorspace {
+                        extra.extend(["-colorspace".into(), "bt709".into()]);
+                    }
+                } else if matches!(hdr_mode, "preserve_hdr" | "strip_dv_to_hdr10")
+                    && source_meta.is_any_hdr()
+                {
+                    let primaries = source_meta
+                        .color_primaries
+                        .as_deref()
+                        .unwrap_or("bt2020");
+                    let transfer = source_meta.color_transfer.as_deref().unwrap_or(
+                        if source_meta.has_hlg && !source_meta.has_hdr10 {
+                            "arib-std-b67"
+                        } else {
+                            "smpte2084"
+                        },
+                    );
+                    let space = source_meta.color_space.as_deref().unwrap_or("bt2020nc");
+                    if !has_custom_primaries {
+                        extra.extend(["-color_primaries".into(), primaries.to_string()]);
+                    }
+                    if !has_custom_trc {
+                        extra.extend(["-color_trc".into(), transfer.to_string()]);
+                    }
+                    if !has_custom_colorspace {
+                        extra.extend(["-colorspace".into(), space.to_string()]);
+                    }
+                }
+
+                if !has_custom_pix_fmt {
+                    let is_hevc_or_av1 = matches!(
+                        normalize_codec(&self.codec.to_ascii_lowercase()),
+                        "hevc" | "av1"
+                    );
+                    let want_10bit = match hdr.ten_bit_policy.as_str() {
+                        "force_8bit" => false,
+                        "force_10bit" => is_hevc_or_av1 && !tonemapping,
+                        _ => {
+                            is_hevc_or_av1
+                                && !tonemapping
+                                && (source_meta.is_any_hdr() || source_bit_depth.unwrap_or(8) >= 10)
+                        }
+                    };
+                    if want_10bit {
+                        let pf = if resolved_vcodec.ends_with("_nvenc")
+                            || resolved_vcodec.ends_with("_vaapi")
+                            || resolved_vcodec.ends_with("_qsv")
+                            || resolved_vcodec.ends_with("_amf")
+                            || resolved_vcodec.ends_with("_videotoolbox")
+                        {
+                            "p010le"
+                        } else {
+                            "yuv420p10le"
+                        };
+                        extra.extend(["-pix_fmt".into(), pf.to_string()]);
+                    } else if hdr.ten_bit_policy == "force_8bit" {
+                        extra.extend(["-pix_fmt".into(), "yuv420p".into()]);
+                    }
+                }
+
+                // 4. Encoder tune (only on compatible software encoders)
+                if hdr.tune != "none" {
+                    let tune_ok = match resolved_vcodec.as_str() {
+                        "libx264" => matches!(
+                            hdr.tune.as_str(),
+                            "film" | "animation" | "grain" | "fastdecode"
+                        ),
+                        "libx265" => matches!(
+                            hdr.tune.as_str(),
+                            "animation" | "grain" | "fastdecode"
+                        ),
+                        _ => false,
+                    };
+                    if tune_ok {
+                        extra.extend(["-tune".into(), hdr.tune.clone()]);
+                    }
+                }
+            }
+        }
+
+        if !is_copy && self.max_height > 0 {
             if self.filter_complex_kind() == FilterComplexKind::VideoOrUnknown {
                 return Err(anyhow!(
                     "Cannot combine maxHeight ({}p) with a video or script -filter_complex graph; set maxHeight to 0 and include scaling in -filter_complex",
                     self.max_height
                 ));
             }
-            if source_height.is_some_and(|h| h > self.max_height) {
-                // Only inject -vf scale when user hasn't already provided a simple video filter/scale arg
-                // (audio-only -filter_complex graphs safely keep -vf scaling)
-                if !self.has_custom_video_scale() {
-                    extra.push("-vf".to_string());
-                    extra.push(format!("scale=-2:{}", self.max_height));
-                }
+            if source_height.is_some_and(|h| h > self.max_height) && !self.has_custom_video_scale() {
+                vf_parts.push(format!("scale=-2:{}", self.max_height));
             }
         }
+
+        if !vf_parts.is_empty() {
+            if self.filter_complex_kind() == FilterComplexKind::VideoOrUnknown {
+                return Err(anyhow!(
+                    "Cannot combine FFmpeg HDR/Deinterlace/Scale video filters with a video -filter_complex graph"
+                ));
+            }
+            // Merge cleanly with any existing -vf / -filter:v in extra_args into a single -vf flag.
+            let mut merged_extra: Vec<String> = Vec::with_capacity(extra.len() + 2);
+            let mut existing_vf: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < extra.len() {
+                if (extra[i] == "-vf" || extra[i] == "-filter:v") && i + 1 < extra.len() {
+                    let v = extra[i + 1].trim();
+                    if !v.is_empty() {
+                        existing_vf.push(v.to_string());
+                    }
+                    i += 2;
+                    continue;
+                }
+                merged_extra.push(extra[i].clone());
+                i += 1;
+            }
+            vf_parts.extend(existing_vf);
+            merged_extra.push("-vf".to_string());
+            merged_extra.push(vf_parts.join(","));
+            extra = merged_extra;
+        }
+
         Ok(TranscodeProfile {
             enabled: true,
             engine: MediaEngine::Ffmpeg,
@@ -487,6 +710,50 @@ impl WorkingState {
         self.quality_metrics = None;
     }
 
+    fn video_metadata(&self) -> VideoMetadataDetails {
+        let raw = self
+            .latest_probe
+            .as_ref()
+            .map(|p| &p.raw_json)
+            .or(self.current_probe_json.as_ref());
+        let mut details = inspect_video_metadata(raw);
+        if details.duration_secs.is_none() {
+            details.duration_secs = self.duration_secs;
+        }
+        if !details.is_any_hdr() {
+            if let Some(hdr) = self.hdr_format.as_deref() {
+                let lower = hdr.to_ascii_lowercase();
+                if lower.contains("dolby") {
+                    details.has_dolby_vision = true;
+                }
+                if lower.contains("hdr10+") {
+                    details.has_hdr10_plus = true;
+                    details.has_hdr10 = true;
+                } else if lower.contains("hdr10") {
+                    details.has_hdr10 = true;
+                } else if lower.contains("hlg") {
+                    details.has_hlg = true;
+                }
+            }
+        }
+        details
+    }
+
+    fn apply_in_place_probed(&mut self, size_bytes: i64, probe: MediaProbeSummary) {
+        self.size_bytes = size_bytes;
+        self.video_codec = probe.video_codec.clone();
+        self.video_width = probe.video_width;
+        self.video_height = probe.video_height;
+        self.video_bit_depth = probe.video_bit_depth;
+        self.hdr_format = probe.hdr_format.clone();
+        self.audio_codecs = probe.audio_codecs.clone();
+        self.subtitle_codecs = probe.subtitle_codecs.clone();
+        self.duration_secs = probe.duration_secs;
+        self.bitrate_bps = probe.bitrate_bps;
+        self.current_probe_json = Some(probe.raw_json.clone());
+        self.latest_probe = Some(probe);
+    }
+
     fn track_inventory(&self) -> Option<TrackInventory> {
         self.latest_probe
             .as_ref()
@@ -507,11 +774,36 @@ pub struct PendingIntegration {
     pub event_name: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct InPlaceSourceMutation {
+    pub size_bytes: i64,
+    pub mtime_ms: i64,
+    pub probe: Option<MediaProbeSummary>,
+    pub last_command: Option<String>,
+}
+
+async fn snapshot_path_identity(path: &Path) -> Result<(i64, i64)> {
+    let meta = fs::metadata(path).await?;
+    let size = meta.len() as i64;
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    Ok((size, mtime_ms))
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct FlowRuntimeContext {
     pub plugins_dir: Option<PathBuf>,
     pub plugins: HashMap<String, PluginRecord>,
     pub sub_flows: HashMap<String, FlowRecord>,
+    /// Permitted only on the embedded server when Staging Mode is off and `output_dir` is unset.
+    pub allow_in_place_source_edits: bool,
+    /// Verified `(size_bytes, mtime_ms)` of the original source file captured at job start so
+    /// direct in-place `mkvpropedit` refuses to edit a file that changed externally.
+    pub expected_source_identity: Option<(i64, i64)>,
 }
 
 #[derive(Debug)]
@@ -523,6 +815,14 @@ pub enum FlowExecutionOutcome {
         probe: MediaProbeSummary,
         last_command: Option<String>,
         quality_metrics: Option<QualityMetricsSummary>,
+        post_webhooks: Vec<PendingWebhook>,
+        post_integrations: Vec<PendingIntegration>,
+    },
+    InPlaceUpdated {
+        size_bytes: i64,
+        mtime_ms: i64,
+        probe: MediaProbeSummary,
+        last_command: Option<String>,
         post_webhooks: Vec<PendingWebhook>,
         post_integrations: Vec<PendingIntegration>,
     },
@@ -539,12 +839,14 @@ pub enum FlowExecutionOutcome {
     Skip {
         reason: String,
         quality_metrics: Option<QualityMetricsSummary>,
+        in_place_mutation: Option<InPlaceSourceMutation>,
         post_webhooks: Vec<PendingWebhook>,
         post_integrations: Vec<PendingIntegration>,
     },
     Fail {
         message: String,
         quality_metrics: Option<QualityMetricsSummary>,
+        in_place_mutation: Option<InPlaceSourceMutation>,
     },
 }
 
@@ -567,6 +869,62 @@ fn cfg_bool(node: &FlowNode, key: &str, default: bool) -> bool {
         .get(key)
         .and_then(|v| v.as_bool())
         .unwrap_or(default)
+}
+
+fn parse_ffmpeg_hdr_options_node(node: &FlowNode) -> FfmpegHdrOptions {
+    FfmpegHdrOptions {
+        hdr_mode: cfg_str(node, "hdrMode", "preserve_hdr").trim().to_ascii_lowercase(),
+        tonemap_algo: cfg_str(node, "tonemapAlgo", "hable").trim().to_ascii_lowercase(),
+        deinterlace: cfg_str(node, "deinterlace", "off").trim().to_ascii_lowercase(),
+        ten_bit_policy: cfg_str(node, "tenBitPolicy", "auto").trim().to_ascii_lowercase(),
+        tune: cfg_str(node, "tune", "none").trim().to_ascii_lowercase(),
+    }
+}
+
+fn parse_mkvpropedit_node(node: &FlowNode) -> (String, MkvPropEditOptions) {
+    let edit_mode = cfg_str(node, "editMode", "working_copy")
+        .trim()
+        .to_ascii_lowercase();
+    let opts = MkvPropEditOptions {
+        segment_title_mode: cfg_str(node, "segmentTitleMode", "delete")
+            .trim()
+            .to_ascii_lowercase(),
+        custom_title: Some(cfg_str(node, "customTitle", "").trim().to_string())
+            .filter(|s| !s.is_empty()),
+        clear_track_titles: cfg_bool(node, "clearTrackTitles", false),
+        strip_global_tags: cfg_bool(node, "stripGlobalTags", false),
+        strip_all_tags: cfg_bool(node, "stripAllTags", false),
+        add_track_statistics_tags: cfg_bool(node, "addTrackStatisticsTags", true),
+        delete_track_statistics_tags: cfg_bool(node, "deleteTrackStatisticsTags", false),
+        default_audio_language: Some(cfg_str(node, "defaultAudioLanguage", "").trim().to_string())
+            .filter(|s| !s.is_empty()),
+        default_subtitle_mode: cfg_str(node, "defaultSubtitleMode", "keep")
+            .trim()
+            .to_ascii_lowercase(),
+    };
+    (edit_mode, opts)
+}
+
+fn evaluate_hw_encoder(node: &FlowNode, caps: &NodeCapabilities) -> (&'static str, String) {
+    let wanted = cfg_str(node, "encoder", "any_hevc_hw")
+        .trim()
+        .to_ascii_lowercase();
+    let available = match wanted.as_str() {
+        "any_gpu" => !caps.hw_encoders.is_empty(),
+        "any_hevc_hw" => caps.hw_encoders.iter().any(|e| e.starts_with("hevc_")),
+        "any_av1_hw" => caps.hw_encoders.iter().any(|e| e.starts_with("av1_")),
+        "any_h264_hw" => caps.hw_encoders.iter().any(|e| e.starts_with("h264_")),
+        specific => caps
+            .hw_encoders
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(specific)),
+    };
+    let port = if available { "available" } else { "unavailable" };
+    let desc = format!(
+        "Hardware encoder '{wanted}' is {port} (node encoders: [{}])",
+        caps.hw_encoders.join(", ")
+    );
+    (port, desc)
 }
 
 fn normalize_codec(c: &str) -> &str {
@@ -616,22 +974,127 @@ fn evaluate_condition(node: &FlowNode, file: &MediaFile, st: &WorkingState) -> R
         }
         "check_hdr" => {
             let mode = cfg_str(node, "mode", "any_hdr");
-            let hdr = st.hdr_format.as_deref().unwrap_or("").to_lowercase();
+            let meta = st.video_metadata();
             let depth = st.video_bit_depth.unwrap_or(8);
             let ok = match mode {
-                "dolby_vision" => hdr.contains("dolby"),
-                "hdr10" => hdr.contains("hdr10"),
+                "dolby_vision" => meta.has_dolby_vision,
+                "dv_profile_5" => meta.has_dolby_vision && meta.dv_profile == Some(5),
+                "dv_profile_7" => meta.has_dolby_vision && meta.dv_profile == Some(7),
+                "dv_profile_8" => meta.has_dolby_vision && meta.dv_profile == Some(8),
+                "hdr10_plus" => meta.has_hdr10_plus,
+                "hdr10" => meta.has_hdr10,
+                "hlg" => meta.has_hlg,
+                "dv_or_hdr10_plus" => meta.is_dynamic_hdr(),
                 "10bit_plus" => depth >= 10,
-                "sdr" => hdr.is_empty(),
-                _ => !hdr.is_empty(),
+                "sdr" => !meta.is_any_hdr(),
+                _ => meta.is_any_hdr(),
             };
+            let dv_note = meta
+                .dv_profile
+                .map(|p| format!(" DV-P{p}"))
+                .unwrap_or_default();
+            let plus_note = if meta.has_hdr10_plus { " HDR10+" } else { "" };
             Ok((
                 if ok { "true" } else { "false" },
                 format!(
-                    "HDR={:?}, bitDepth={depth} vs mode '{mode}' -> {ok}",
+                    "HDR={:?}{dv_note}{plus_note}, bitDepth={depth} vs mode '{mode}' -> {ok}",
                     st.hdr_format.as_deref().unwrap_or("SDR")
                 ),
             ))
+        }
+        "check_video_properties" => {
+            let mode = cfg_str(node, "mode", "is_interlaced");
+            let threshold = cfg_f64(node, "threshold", 30.0);
+            let match_text = cfg_str(node, "matchText", "").trim().to_ascii_lowercase();
+            let meta = st.video_metadata();
+            let (ok, desc) = match mode {
+                "is_interlaced" => (
+                    meta.is_interlaced,
+                    format!(
+                        "Interlaced={} (field_order={:?})",
+                        meta.is_interlaced, meta.field_order
+                    ),
+                ),
+                "fps_gt" => {
+                    let fps = meta.frame_rate.unwrap_or(0.0);
+                    let ok = fps > threshold;
+                    (ok, format!("FPS {fps:.3} > {threshold} -> {ok}"))
+                }
+                "fps_lt" => {
+                    let fps = meta.frame_rate.unwrap_or(0.0);
+                    let ok = fps > 0.0 && fps < threshold;
+                    (ok, format!("FPS {fps:.3} < {threshold} -> {ok}"))
+                }
+                "duration_gt" => {
+                    let mins = meta.duration_secs.unwrap_or(0.0) / 60.0;
+                    let ok = mins > threshold;
+                    (ok, format!("Duration {mins:.1} min > {threshold} min -> {ok}"))
+                }
+                "duration_lt" => {
+                    let mins = meta.duration_secs.unwrap_or(0.0) / 60.0;
+                    let ok = mins > 0.0 && mins < threshold;
+                    (ok, format!("Duration {mins:.1} min < {threshold} min -> {ok}"))
+                }
+                "video_bitrate_gt" => match meta.video_bitrate_bps {
+                    Some(bps) => {
+                        let mbps = bps as f64 / 1_000_000.0;
+                        let ok = mbps > threshold;
+                        (ok, format!("Video stream bitrate {mbps:.2} Mbps > {threshold} Mbps -> {ok}"))
+                    }
+                    None => (
+                        false,
+                        "Video stream bitrate unknown (no stream bit_rate or MKV BPS tag; use check_bitrate for total container bitrate or run MKVPropEdit track statistics) -> false".to_string(),
+                    ),
+                },
+                "video_bitrate_lt" => match meta.video_bitrate_bps {
+                    Some(bps) => {
+                        let mbps = bps as f64 / 1_000_000.0;
+                        let ok = mbps > 0.0 && mbps < threshold;
+                        (ok, format!("Video stream bitrate {mbps:.2} Mbps < {threshold} Mbps -> {ok}"))
+                    }
+                    None => (
+                        false,
+                        "Video stream bitrate unknown (no stream bit_rate or MKV BPS tag; use check_bitrate for total container bitrate or run MKVPropEdit track statistics) -> false".to_string(),
+                    ),
+                },
+                "bit_depth_gte" => {
+                    let depth = st.video_bit_depth.unwrap_or(8) as f64;
+                    let ok = depth >= threshold;
+                    (ok, format!("Bit depth {depth:.0} >= {threshold:.0} -> {ok}"))
+                }
+                "color_space_bt2020" => {
+                    let ok = meta
+                        .color_primaries
+                        .as_deref()
+                        .is_some_and(|p| p.contains("bt2020"))
+                        || meta
+                            .color_space
+                            .as_deref()
+                            .is_some_and(|s| s.contains("bt2020"));
+                    (
+                        ok,
+                        format!(
+                            "Color primaries={:?}, space={:?} -> bt2020={ok}",
+                            meta.color_primaries, meta.color_space
+                        ),
+                    )
+                }
+                "has_chapters" => (meta.has_chapters, format!("Has chapters -> {}", meta.has_chapters)),
+                "has_attachments" => (
+                    meta.has_attachments,
+                    format!("Has attachments/cover art -> {}", meta.has_attachments),
+                ),
+                "pix_fmt_match" => {
+                    let pf = meta.pix_fmt.as_deref().unwrap_or("");
+                    let ok = !match_text.is_empty() && pf.contains(&match_text);
+                    (
+                        ok,
+                        format!("pix_fmt='{pf}' contains '{match_text}' -> {ok}"),
+                    )
+                }
+                other => return Err(anyhow!("Unsupported check_video_properties mode '{other}'")),
+            };
+            Ok((if ok { "true" } else { "false" }, desc))
         }
         "check_container" => {
             let list: Vec<String> = cfg_str(node, "containers", "mkv")
@@ -1005,6 +1468,10 @@ impl SimUncertainty {
                 "Node '{}' checks HDR/bit-depth after a simulated video encode; actual post-encode HDR metadata is only known after real execution.",
                 node.label
             )),
+            "check_video_properties" if self.hdr || self.bitrate || self.resolution || self.track_inventory => Some(format!(
+                "Node '{}' checks video/container properties after a simulated encode or header edit; actual values are only known after real execution.",
+                node.label
+            )),
             "check_audio_codec" if self.audio_codecs => Some(format!(
                 "Node '{}' checks audio codecs after a step whose output audio tracks cannot be fully predicted (e.g., language filtering, HandBrake copy fallback, or custom FFmpeg args); actual tracks are only known after real execution.",
                 node.label
@@ -1045,6 +1512,7 @@ struct SimRunCtx<'a> {
     visited: Vec<SimulatedStep>,
     warnings: Vec<String>,
     uses_gpu: bool,
+    sim_in_place_edited: bool,
     steps: usize,
     call_stack: Vec<String>,
 }
@@ -1083,6 +1551,7 @@ pub fn simulate_flow_with_subflows(
         visited: Vec::new(),
         warnings: Vec::new(),
         uses_gpu: false,
+        sim_in_place_edited: false,
         steps: 0,
         call_stack: Vec::new(),
     };
@@ -1101,9 +1570,30 @@ pub fn simulate_flow_with_subflows(
     )?;
 
     let final_outcome = match outcome {
-        SimSubOutcome::Completed { commit: Some("replace") } => "replace".to_string(),
-        SimSubOutcome::Completed { commit: Some("stage") } => "stage".to_string(),
-        SimSubOutcome::Completed { .. } => "no_terminal_action".to_string(),
+        SimSubOutcome::Completed { commit: Some("replace") } => {
+            if ctx.sim_in_place_edited && !st.is_modified {
+                "in_place_updated".to_string()
+            } else {
+                "replace".to_string()
+            }
+        }
+        SimSubOutcome::Completed { commit: Some("stage") } => {
+            if ctx.sim_in_place_edited && !st.is_modified {
+                ctx.warnings.push(
+                    "Direct in-place MKVPropEdit already modified the source file and cannot be held in Staging; live execution will fail".to_string(),
+                );
+                "fail".to_string()
+            } else {
+                "stage".to_string()
+            }
+        }
+        SimSubOutcome::Completed { .. } => {
+            if ctx.sim_in_place_edited && !st.is_modified {
+                "in_place_updated".to_string()
+            } else {
+                "no_terminal_action".to_string()
+            }
+        }
         SimSubOutcome::Skipped => "skip".to_string(),
         SimSubOutcome::Failed => "fail".to_string(),
     };
@@ -1486,6 +1976,7 @@ fn simulate_graph_inner(
             "check_video_codec"
             | "check_resolution"
             | "check_hdr"
+            | "check_video_properties"
             | "check_container"
             | "check_audio_codec"
             | "check_audio_tracks"
@@ -1500,6 +1991,35 @@ fn simulate_graph_inner(
                 } else {
                     false
                 };
+                if node.block_type == "check_video_properties" {
+                    let mode = cfg_str(node, "mode", "is_interlaced");
+                    let meta = st.video_metadata();
+                    if mode == "has_chapters" && !meta.chapters_inspected {
+                        ctx.warnings.push(format!(
+                            "Node '{}': cached probe predates chapter inspection (-show_chapters); live execution will refresh the probe automatically.",
+                            node.label
+                        ));
+                    } else if matches!(mode, "video_bitrate_gt" | "video_bitrate_lt")
+                        && meta.video_bitrate_bps.is_none()
+                    {
+                        ctx.warnings.push(format!(
+                            "Node '{}': video stream bitrate metadata is missing (use check_bitrate for container bitrate or run MKVPropEdit track statistics).",
+                            node.label
+                        ));
+                    }
+                } else if node.block_type == "check_hdr" {
+                    let mode = cfg_str(node, "mode", "any_hdr");
+                    let meta = st.video_metadata();
+                    if matches!(mode, "hdr10_plus" | "dv_or_hdr10_plus")
+                        && !meta.frame_side_data_inspected
+                        && (st.video_bit_depth.unwrap_or(8) >= 10 || meta.is_any_hdr())
+                    {
+                        ctx.warnings.push(format!(
+                            "Node '{}': cached probe predates decoded-frame HDR10+ side-data inspection; live execution will inspect frame side data automatically.",
+                            node.label
+                        ));
+                    }
+                }
                 let (port, desc) = evaluate_condition(node, ctx.file, st)?;
                 summary = if uncertain {
                     if matches!(
@@ -1513,6 +2033,12 @@ fn simulate_graph_inner(
                 } else {
                     desc
                 };
+                branch_taken = Some(port.to_string());
+                current_id = next_node_id(&edges_by_src, nid, port);
+            }
+            "check_hw_encoder" => {
+                let (port, desc) = evaluate_hw_encoder(node, ctx.caps);
+                summary = desc;
                 branch_taken = Some(port.to_string());
                 current_id = next_node_id(&edges_by_src, nid, port);
             }
@@ -1653,6 +2179,16 @@ fn simulate_graph_inner(
                 branch_taken = Some("out".into());
                 current_id = next_node_id(&edges_by_src, nid, "out");
             }
+            "ffmpeg_hdr_options" => {
+                let hcfg = parse_ffmpeg_hdr_options_node(node);
+                summary = format!(
+                    "HDR/Color: mode={}, deint={}, bitDepth={}, tune={}",
+                    hcfg.hdr_mode, hcfg.deinterlace, hcfg.ten_bit_policy, hcfg.tune
+                );
+                ff.hdr_options = Some(hcfg);
+                branch_taken = Some("out".into());
+                current_id = next_node_id(&edges_by_src, nid, "out");
+            }
             "ffmpeg_custom_args" => {
                 let raw = cfg_str(node, "args", "");
                 let tokens: Vec<String> = raw.split_whitespace().map(str::to_string).collect();
@@ -1669,7 +2205,17 @@ fn simulate_graph_inner(
                         exec_ff.quality = adj.apply(exec_ff.quality);
                     }
                 }
-                let built_res = exec_ff.to_profile(st.video_height, tol).and_then(|prof| {
+                let src_meta = st.video_metadata();
+                let built_res = exec_ff
+                    .to_profile_with_context(
+                        st.video_height,
+                        st.video_codec.as_deref(),
+                        st.video_bit_depth,
+                        &src_meta,
+                        ctx.caps,
+                        tol,
+                    )
+                    .and_then(|prof| {
                     let ext = prof.target_container.trim().trim_start_matches('.');
                     let ext = if ext.is_empty() { "mkv" } else { ext }.to_string();
                     let sim_out = PathBuf::from(ctx.cache_dir).join(format!("helm-sim.{ext}"));
@@ -1794,7 +2340,17 @@ fn simulate_graph_inner(
                     let mut attempt_ff = ff.clone();
                     attempt_ff.quality = ladder.first().copied().unwrap_or(effective_start);
 
-                    let built_res = attempt_ff.to_profile(st.video_height, tol).and_then(|prof| {
+                    let src_meta = st.video_metadata();
+                    let built_res = attempt_ff
+                        .to_profile_with_context(
+                            st.video_height,
+                            st.video_codec.as_deref(),
+                            st.video_bit_depth,
+                            &src_meta,
+                            ctx.caps,
+                            tol,
+                        )
+                        .and_then(|prof| {
                         let ext = prof.target_container.trim().trim_start_matches('.');
                         let ext = if ext.is_empty() { "mkv" } else { ext }.to_string();
                         let sim_out = PathBuf::from(ctx.cache_dir).join(format!("helm-sim.{ext}"));
@@ -1997,6 +2553,74 @@ fn simulate_graph_inner(
                     }
                 }
             }
+            "mkvpropedit_edit" => {
+                let (edit_mode, opts) = parse_mkvpropedit_node(node);
+                if ctx.caps.mkvpropedit_version.is_none() {
+                    ctx.warnings
+                        .push("mkvpropedit is not installed on this host".to_string());
+                }
+                if !st.extension.eq_ignore_ascii_case("mkv") {
+                    summary = format!(
+                        "Skipped MKVPropEdit: working file is '.{}' (MKV only)",
+                        st.extension
+                    );
+                    branch_taken = Some("skipped".into());
+                    current_id = next_node_id(&edges_by_src, nid, "skipped");
+                } else if edit_mode != "in_place_source" && ctx.sim_in_place_edited {
+                    summary = "Cannot run Working Copy MKVPropEdit after a Direct In-Place edit already modified the source file".to_string();
+                    ctx.warnings.push(summary.clone());
+                    branch_taken = Some("error".into());
+                    current_id = next_node_id(&edges_by_src, nid, "error");
+                } else {
+                    let inv = st.track_inventory();
+                    let editing_source_in_place = !st.is_modified && edit_mode == "in_place_source";
+                    let sim_target = if editing_source_in_place {
+                        st.path.clone()
+                    } else {
+                        PathBuf::from(ctx.cache_dir).join("helm-sim-propedit.mkv")
+                    };
+                    match build_mkvpropedit_command(
+                        &sim_target,
+                        &ctx.file.file_name,
+                        &opts,
+                        inv.as_ref(),
+                    ) {
+                        Ok(None) => {
+                            summary = "MKVPropEdit no-op (no matching header/tag edits enabled)"
+                                .to_string();
+                            branch_taken = Some("skipped".into());
+                            current_id = next_node_id(&edges_by_src, nid, "skipped");
+                        }
+                        Ok(Some(built)) => {
+                            cmd_preview = Some(built.preview.clone());
+                            // Header/flag/tag/statistics edits invalidate downstream track-flag,
+                            // size, and BPS-derived bitrate predictions until real execution.
+                            uncertainty.track_inventory = true;
+                            uncertainty.size = true;
+                            uncertainty.bitrate = true;
+                            if editing_source_in_place {
+                                ctx.sim_in_place_edited = true;
+                                summary =
+                                    "Would edit MKV headers/tags directly in place on source (embedded only, no staging)"
+                                        .to_string();
+                            } else {
+                                st.path = sim_target;
+                                st.is_modified = true;
+                                summary = "Would copy MKV to isolated cache candidate and update headers/tags via mkvpropedit (zero remux)"
+                                    .to_string();
+                            }
+                            branch_taken = Some("success".into());
+                            current_id = next_node_id(&edges_by_src, nid, "success");
+                        }
+                        Err(e) => {
+                            summary = format!("Invalid MKVPropEdit config: {e}");
+                            ctx.warnings.push(summary.clone());
+                            branch_taken = Some("error".into());
+                            current_id = next_node_id(&edges_by_src, nid, "error");
+                        }
+                    }
+                }
+            }
             "health_check" => {
                 let mode = cfg_str(node, "mode", "quick");
                 summary = format!("Would run '{mode}' health check (assuming healthy in dry-run)");
@@ -2049,19 +2673,28 @@ fn simulate_graph_inner(
                 current_id = next_node_id(&edges_by_src, nid, "done");
             }
             "replace_original" => {
-                if !st.is_modified {
-                    ctx.warnings.push("Replace Original reached before any encode/remux block produced a working file".into());
+                if ctx.sim_in_place_edited && !st.is_modified {
+                    summary = "Direct in-place MKVPropEdit already updated source MKV; would refresh DB metadata".to_string();
+                } else {
+                    if !st.is_modified {
+                        ctx.warnings.push("Replace Original reached before any encode/remux block produced a working file".into());
+                    }
+                    summary = "Would verify source unchanged and atomically commit output".to_string();
                 }
-                summary = "Would verify source unchanged and atomically commit output".to_string();
                 pending_commit = Some("replace");
                 branch_taken = Some("done".into());
                 current_id = next_node_id(&edges_by_src, nid, "done");
             }
             "stage_for_approval" => {
-                if !st.is_modified {
-                    ctx.warnings.push("Hold in Staging reached before any encode/remux block produced a working file".into());
+                if ctx.sim_in_place_edited {
+                    ctx.warnings.push("Hold in Staging cannot run after a Direct In-Place MKVPropEdit already modified the source file".into());
+                    summary = "Invalid: cannot stage after Direct In-Place source edit".to_string();
+                } else {
+                    if !st.is_modified {
+                        ctx.warnings.push("Hold in Staging reached before any encode/remux block produced a working file".into());
+                    }
+                    summary = "Would hold verified output in Staging Queue for approval".to_string();
                 }
-                summary = "Would hold verified output in Staging Queue for approval".to_string();
                 pending_commit = Some("stage");
                 branch_taken = Some("done".into());
                 current_id = next_node_id(&edges_by_src, nid, "done");
@@ -2259,6 +2892,10 @@ struct ExecEnv<'a> {
 
 struct ExecState {
     st: WorkingState,
+    /// Tracks any direct in-place mutation performed on the original source file (`in_place_source`
+    /// mode) independently of the terminal flow outcome so database metadata is always reconciled
+    /// and downstream cache-producing/staging steps are strictly blocked.
+    in_place_mutation: Option<InPlaceSourceMutation>,
     /// Diagnostic quality metrics from a failed/exhausted attempt or sub-flow, kept strictly
     /// separate from `st.quality_metrics` so downstream quality gates and plugins never evaluate
     /// a discarded candidate's score against the retained working file.
@@ -2296,6 +2933,10 @@ pub async fn execute_flow_with_context(
     cancel_rx: watch::Receiver<bool>,
 ) -> Result<FlowExecutionOutcome> {
     validate_flow_graph(graph).map_err(|e| anyhow!("Invalid flow graph: {e}"))?;
+    if !runtime_ctx.sub_flows.is_empty() {
+        validate_flow_references(None, graph, &runtime_ctx.sub_flows)
+            .map_err(|e| anyhow!("Invalid flow sub-flow references: {e}"))?;
+    }
 
     let cache_dir = PathBuf::from(&lib.cache_dir);
     fs::create_dir_all(&cache_dir).await?;
@@ -2315,6 +2956,7 @@ pub async fn execute_flow_with_context(
 
     let mut state = ExecState {
         st: WorkingState::from_media_file(file, source_size_bytes),
+        in_place_mutation: None,
         diagnostic_quality_metrics: None,
         created_cache_files: Vec::new(),
         post_webhooks: Vec::new(),
@@ -2335,23 +2977,54 @@ pub async fn execute_flow_with_context(
     };
 
     let result: Result<FlowExecutionOutcome> = match status_res {
-        Err(e) => Err(e),
+        Err(e) => {
+            if let Some(mutation) = state.in_place_mutation.take() {
+                // Never drop source-mutation accounting on downstream error or deferred cancel.
+                Ok(FlowExecutionOutcome::Fail {
+                    message: e.to_string(),
+                    quality_metrics: report_metrics_for_skip_or_fail(),
+                    in_place_mutation: Some(mutation),
+                })
+            } else {
+                Err(e)
+            }
+        }
         Ok(SubFlowStatus::Skipped { reason }) => Ok(FlowExecutionOutcome::Skip {
             reason,
             quality_metrics: report_metrics_for_skip_or_fail(),
+            in_place_mutation: state.in_place_mutation.take(),
             post_webhooks: std::mem::take(&mut state.post_webhooks),
             post_integrations: std::mem::take(&mut state.post_integrations),
         }),
         Ok(SubFlowStatus::Failed { message }) => Ok(FlowExecutionOutcome::Fail {
             message,
             quality_metrics: report_metrics_for_skip_or_fail(),
+            in_place_mutation: state.in_place_mutation.take(),
         }),
         Ok(SubFlowStatus::Completed { pending_commit }) => match pending_commit {
             Some("replace") => {
-                if !state.st.is_modified {
+                if let Some(mut mutation) = state.in_place_mutation.take() {
+                    if let Some(probe) = mutation.probe.take() {
+                        Ok(FlowExecutionOutcome::InPlaceUpdated {
+                            size_bytes: mutation.size_bytes,
+                            mtime_ms: mutation.mtime_ms,
+                            probe,
+                            last_command: mutation.last_command.or_else(|| state.st.last_command.clone()),
+                            post_webhooks: std::mem::take(&mut state.post_webhooks),
+                            post_integrations: std::mem::take(&mut state.post_integrations),
+                        })
+                    } else {
+                        Ok(FlowExecutionOutcome::Fail {
+                            message: "Direct in-place MKVPropEdit modified the source file, but post-edit metadata verification was unavailable".into(),
+                            quality_metrics: report_metrics_for_skip_or_fail(),
+                            in_place_mutation: Some(mutation),
+                        })
+                    }
+                } else if !state.st.is_modified {
                     Ok(FlowExecutionOutcome::Skip {
                         reason: "Flow reached Replace Original without modifying the file".into(),
                         quality_metrics: report_metrics_for_skip_or_fail(),
+                        in_place_mutation: None,
                         post_webhooks: std::mem::take(&mut state.post_webhooks),
                         post_integrations: std::mem::take(&mut state.post_integrations),
                     })
@@ -2373,10 +3046,17 @@ pub async fn execute_flow_with_context(
                 }
             }
             Some("stage") => {
-                if !state.st.is_modified {
+                if let Some(mutation) = state.in_place_mutation.take() {
+                    Ok(FlowExecutionOutcome::Fail {
+                        message: "Direct in-place MKVPropEdit already modified the source file and cannot be held in Staging; use Working Copy mode instead".into(),
+                        quality_metrics: report_metrics_for_skip_or_fail(),
+                        in_place_mutation: Some(mutation),
+                    })
+                } else if !state.st.is_modified {
                     Ok(FlowExecutionOutcome::Skip {
                         reason: "Flow reached Hold in Staging without modifying the file".into(),
                         quality_metrics: report_metrics_for_skip_or_fail(),
+                        in_place_mutation: None,
                         post_webhooks: std::mem::take(&mut state.post_webhooks),
                         post_integrations: std::mem::take(&mut state.post_integrations),
                     })
@@ -2397,12 +3077,34 @@ pub async fn execute_flow_with_context(
                     })
                 }
             }
-            _ => Ok(FlowExecutionOutcome::Skip {
-                reason: "Flow finished without a Replace or Stage action".into(),
-                quality_metrics: report_metrics_for_skip_or_fail(),
-                post_webhooks: std::mem::take(&mut state.post_webhooks),
-                post_integrations: std::mem::take(&mut state.post_integrations),
-            }),
+            _ => {
+                if let Some(mut mutation) = state.in_place_mutation.take() {
+                    if let Some(probe) = mutation.probe.take() {
+                        Ok(FlowExecutionOutcome::InPlaceUpdated {
+                            size_bytes: mutation.size_bytes,
+                            mtime_ms: mutation.mtime_ms,
+                            probe,
+                            last_command: mutation.last_command.or_else(|| state.st.last_command.clone()),
+                            post_webhooks: std::mem::take(&mut state.post_webhooks),
+                            post_integrations: std::mem::take(&mut state.post_integrations),
+                        })
+                    } else {
+                        Ok(FlowExecutionOutcome::Fail {
+                            message: "Direct in-place MKVPropEdit modified the source file, but post-edit metadata verification was unavailable".into(),
+                            quality_metrics: report_metrics_for_skip_or_fail(),
+                            in_place_mutation: Some(mutation),
+                        })
+                    }
+                } else {
+                    Ok(FlowExecutionOutcome::Skip {
+                        reason: "Flow finished without a Replace or Stage action".into(),
+                        quality_metrics: report_metrics_for_skip_or_fail(),
+                        in_place_mutation: None,
+                        post_webhooks: std::mem::take(&mut state.post_webhooks),
+                        post_integrations: std::mem::take(&mut state.post_integrations),
+                    })
+                }
+            }
         },
     };
 
@@ -2557,6 +3259,7 @@ fn execute_graph_inner<'a>(
                         flow_variables: child_vars,
                         steps: state.steps,
                         call_stack: state.call_stack.clone(),
+                        in_place_mutation: state.in_place_mutation.clone(),
                     };
                     child_state.call_stack.push(target_id.clone());
 
@@ -2569,10 +3272,21 @@ fn execute_graph_inner<'a>(
                     )
                     .await;
                     state.steps = child_state.steps;
+                    let child_mutated_in_place = child_state.in_place_mutation.is_some();
+                    if let Some(m) = child_state.in_place_mutation.take() {
+                        if !state.st.is_modified {
+                            if let Some(ref p) = m.probe {
+                                state.st.apply_in_place_probed(m.size_bytes, p.clone());
+                            }
+                        }
+                        state.in_place_mutation = Some(m);
+                    }
 
                     match child_res {
                         Ok(SubFlowStatus::Completed { pending_commit: child_commit }) => {
-                            let adopt_st = input_source == "working" || child_state.st.is_modified;
+                            let adopt_st = input_source == "working"
+                                || child_state.st.is_modified
+                                || child_mutated_in_place;
                             if adopt_st {
                                 let keep_child_path = child_state.st.path.clone();
                                 // Clean up intermediate child cache files immediately, keeping the winning output
@@ -2775,6 +3489,7 @@ fn execute_graph_inner<'a>(
                             flow_variables: attempt_vars,
                             steps: state.steps,
                             call_stack: state.call_stack.clone(),
+                            in_place_mutation: state.in_place_mutation.clone(),
                         };
                         child_state.call_stack.push(target_id.clone());
 
@@ -2787,6 +3502,23 @@ fn execute_graph_inner<'a>(
                         )
                         .await;
                         state.steps = child_state.steps;
+                        if let Some(m) = child_state.in_place_mutation.take() {
+                            if !state.st.is_modified {
+                                if let Some(ref p) = m.probe {
+                                    state.st.apply_in_place_probed(m.size_bytes, p.clone());
+                                }
+                            }
+                            state.in_place_mutation = Some(m);
+                            cleanup_unkept_cache_files(
+                                child_state.created_cache_files,
+                                Some(base_st.path.as_path()),
+                                None,
+                            )
+                            .await;
+                            return Err(anyhow!(
+                                "Retry loop cannot continue after a Direct In-Place MKVPropEdit modified the source file; switch editMode to 'Working Copy in Cache'"
+                            ));
+                        }
 
                         match child_res {
                             Ok(SubFlowStatus::Completed { pending_commit: child_commit }) => {
@@ -2911,6 +3643,7 @@ fn execute_graph_inner<'a>(
                 "check_video_codec"
                 | "check_resolution"
                 | "check_hdr"
+                | "check_video_properties"
                 | "check_container"
                 | "check_audio_codec"
                 | "check_audio_tracks"
@@ -2920,18 +3653,47 @@ fn execute_graph_inner<'a>(
                 | "check_path_regex"
                 | "compare_output_size"
                 | "check_quality_metric" => {
-                    if matches!(
-                        node.block_type.as_str(),
-                        "check_audio_tracks" | "check_subtitle_codec"
-                    ) && state.st.latest_probe.is_none()
-                        && state.st.current_probe_json.is_none()
-                    {
+                    let needs_probe_refresh = if state.st.latest_probe.is_none() {
+                        if matches!(
+                            node.block_type.as_str(),
+                            "check_audio_tracks" | "check_subtitle_codec" | "check_hdr" | "check_video_properties"
+                        ) && state.st.current_probe_json.is_none()
+                        {
+                            true
+                        } else if node.block_type == "check_video_properties"
+                            && cfg_str(node, "mode", "") == "has_chapters"
+                            && !state.st.video_metadata().chapters_inspected
+                        {
+                            true
+                        } else if node.block_type == "check_hdr"
+                            && matches!(
+                                cfg_str(node, "mode", ""),
+                                "hdr10_plus" | "dv_or_hdr10_plus" | "any_hdr"
+                            )
+                            && !state.st.video_metadata().frame_side_data_inspected
+                            && (state.st.video_bit_depth.unwrap_or(8) >= 10
+                                || state.st.video_metadata().is_any_hdr())
+                        {
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if needs_probe_refresh {
                         if let Ok(live_probe) = probe_file(&state.st.path).await {
                             state.st.current_probe_json = Some(live_probe.raw_json.clone());
+                            state.st.hdr_format = live_probe.hdr_format.clone();
                             state.st.latest_probe = Some(live_probe);
                         }
                     }
                     let (port, desc) = evaluate_condition(node, file, &state.st)?;
+                    let _ = ltx.send(format!("[helm:flow] {depth_prefix}  -> {desc} (branch: {port})"));
+                    current_id = next_node_id(&edges_by_src, nid, port);
+                }
+                "check_hw_encoder" => {
+                    let (port, desc) = evaluate_hw_encoder(node, caps);
                     let _ = ltx.send(format!("[helm:flow] {depth_prefix}  -> {desc} (branch: {port})"));
                     current_id = next_node_id(&edges_by_src, nid, port);
                 }
@@ -2983,6 +3745,10 @@ fn execute_graph_inner<'a>(
                     ff.track_plan.metadata = Some(parse_metadata_cleanup_node(node));
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
+                "ffmpeg_hdr_options" => {
+                    ff.hdr_options = Some(parse_ffmpeg_hdr_options_node(node));
+                    current_id = next_node_id(&edges_by_src, nid, "out");
+                }
                 "ffmpeg_custom_args" => {
                     let raw = cfg_str(node, "args", "");
                     ff.extra_args
@@ -2990,6 +3756,17 @@ fn execute_graph_inner<'a>(
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
                 "ffmpeg_execute" => {
+                    if state.in_place_mutation.is_some() {
+                        let err = anyhow!(
+                            "Cannot run FFmpeg Execute after a Direct In-Place MKVPropEdit already modified the source file; switch editMode to 'Working Copy in Cache'"
+                        );
+                        let _ = ltx.send(format!("[helm:flow] {err}"));
+                        if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                            current_id = Some(err_next);
+                            continue;
+                        }
+                        return Err(err);
+                    }
                     let tol = cfg_f64(node, "durationTolerancePct", 5.0);
                     let mut exec_ff = ff.clone();
                     if !exec_ff.quality_adjusted_by_retry && !exec_ff.codec.eq_ignore_ascii_case("copy") {
@@ -3004,7 +3781,24 @@ fn execute_graph_inner<'a>(
                             }
                         }
                     }
-                    let prof = match exec_ff.to_profile(state.st.video_height, tol) {
+                    if exec_ff.hdr_options.is_some()
+                        && state.st.latest_probe.is_none()
+                        && state.st.current_probe_json.is_none()
+                    {
+                        if let Ok(live_probe) = probe_file(&state.st.path).await {
+                            state.st.current_probe_json = Some(live_probe.raw_json.clone());
+                            state.st.latest_probe = Some(live_probe);
+                        }
+                    }
+                    let src_meta = state.st.video_metadata();
+                    let prof = match exec_ff.to_profile_with_context(
+                        state.st.video_height,
+                        state.st.video_codec.as_deref(),
+                        state.st.video_bit_depth,
+                        &src_meta,
+                        caps,
+                        tol,
+                    ) {
                         Ok(p) => p,
                         Err(err) => {
                             let _ = ltx.send(format!("[helm:flow] Invalid FFmpeg config: {err}"));
@@ -3100,6 +3894,17 @@ fn execute_graph_inner<'a>(
                     }
                 }
                 "ffmpeg_quality_stepdown" => {
+                    if state.in_place_mutation.is_some() {
+                        let err = anyhow!(
+                            "Cannot run FFmpeg Adaptive Quality Step-Down after a Direct In-Place MKVPropEdit already modified the source file; switch editMode to 'Working Copy in Cache'"
+                        );
+                        let _ = ltx.send(format!("[helm:stepdown] {err}"));
+                        if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                            current_id = Some(err_next);
+                            continue;
+                        }
+                        return Err(err);
+                    }
                     if ff.codec.eq_ignore_ascii_case("copy") {
                         let err = anyhow!(
                             "FFmpeg Adaptive Quality Step-Down requires a video encoder (codec cannot be 'copy')"
@@ -3200,6 +4005,10 @@ fn execute_graph_inner<'a>(
                     let base_input_height = state.st.video_height;
                     let orig_size = state.st.original_size_bytes;
 
+                    let base_input_video_codec = state.st.video_codec.clone();
+                    let base_input_bit_depth = state.st.video_bit_depth;
+                    let base_input_meta = state.st.video_metadata();
+
                     let mut best: Option<StepdownCandidate> = None;
                     let mut last_metrics: Option<QualityMetricsSummary> = None;
                     let mut attempt_history: Vec<serde_json::Value> = Vec::new();
@@ -3222,7 +4031,14 @@ fn execute_graph_inner<'a>(
 
                         let mut attempt_ff = ff.clone();
                         attempt_ff.quality = q;
-                        let prof = match attempt_ff.to_profile(base_input_height, tol) {
+                        let prof = match attempt_ff.to_profile_with_context(
+                            base_input_height,
+                            base_input_video_codec.as_deref(),
+                            base_input_bit_depth,
+                            &base_input_meta,
+                            caps,
+                            tol,
+                        ) {
                             Ok(p) => p,
                             Err(err) => {
                                 fatal_error = Some(err);
@@ -3491,6 +4307,17 @@ fn execute_graph_inner<'a>(
                     }
                 }
                 "handbrake_encode" => {
+                    if state.in_place_mutation.is_some() {
+                        let err = anyhow!(
+                            "Cannot run HandBrakeCLI Encode after a Direct In-Place MKVPropEdit already modified the source file; switch editMode to 'Working Copy in Cache'"
+                        );
+                        let _ = ltx.send(format!("[helm:flow] {err}"));
+                        if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                            current_id = Some(err_next);
+                            continue;
+                        }
+                        return Err(err);
+                    }
                     let mut prof = build_handbrake_profile(node);
                     if let Some(adj) = quality_adj {
                         let base_q = prof.quality;
@@ -3559,6 +4386,17 @@ fn execute_graph_inner<'a>(
                     }
                 }
                 "mkvtoolnix_remux" => {
+                    if state.in_place_mutation.is_some() {
+                        let err = anyhow!(
+                            "Cannot run MKVToolNix Remux after a Direct In-Place MKVPropEdit already modified the source file; switch editMode to 'Working Copy in Cache'"
+                        );
+                        let _ = ltx.send(format!("[helm:flow] {err}"));
+                        if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                            current_id = Some(err_next);
+                            continue;
+                        }
+                        return Err(err);
+                    }
                     let prof = build_mkv_profile(node);
                     let out_path = cache_dir.join(format!(
                         "helm-{job_id}-s{steps}-{}.mkv",
@@ -3606,6 +4444,373 @@ fn execute_graph_inner<'a>(
                                 return Err(err);
                             }
                             let _ = ltx.send(format!("[helm:flow] MKVToolNix failed: {err}"));
+                            if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                                current_id = Some(err_next);
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+                "mkvpropedit_edit" => {
+                    let (edit_mode, opts) = parse_mkvpropedit_node(node);
+                    if !state.st.extension.eq_ignore_ascii_case("mkv") {
+                        let _ = ltx.send(format!(
+                            "[helm:flow] {depth_prefix}  -> Skipping MKVPropEdit on non-MKV '.{}'",
+                            state.st.extension
+                        ));
+                        current_id = next_node_id(&edges_by_src, nid, "skipped");
+                        continue;
+                    }
+                    let editing_source_in_place =
+                        !state.st.is_modified && edit_mode == "in_place_source";
+                    if !editing_source_in_place && state.in_place_mutation.is_some() {
+                        let err = anyhow!(
+                            "Cannot run Working Copy MKVPropEdit after a Direct In-Place edit already modified the source file; keep all MKVPropEdit blocks in Working Copy mode"
+                        );
+                        let _ = ltx.send(format!("[helm:flow] {err}"));
+                        if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                            current_id = Some(err_next);
+                            continue;
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                    if editing_source_in_place && !env.runtime_ctx.allow_in_place_source_edits {
+                        let err = anyhow!(
+                            "Direct in-place MKVPropEdit requires embedded execution with Staging Mode disabled and no Output Directory configured; switch editMode to 'Working Copy in Cache'"
+                        );
+                        let _ = ltx.send(format!("[helm:flow] {err}"));
+                        if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                            current_id = Some(err_next);
+                            continue;
+                        } else {
+                            return Err(err);
+                        }
+                    }
+
+                    // For direct in-place source edits, verify the file on disk still matches
+                    // the expected job-start (or previous in-place edit) identity BEFORE probing
+                    // or editing so we never modify an externally replaced file.
+                    if editing_source_in_place {
+                        let expected_id = state
+                            .in_place_mutation
+                            .as_ref()
+                            .map(|m| (m.size_bytes, m.mtime_ms))
+                            .or(env.runtime_ctx.expected_source_identity);
+                        let curr_id = match snapshot_path_identity(&state.st.path).await {
+                            Ok(id) => id,
+                            Err(err) => {
+                                let msg = anyhow!(
+                                    "Original source file {} could not be stat'd before in-place MKVPropEdit: {err}",
+                                    state.st.path.display()
+                                );
+                                let _ = ltx.send(format!("[helm:flow] {msg}"));
+                                if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                                    current_id = Some(err_next);
+                                    continue;
+                                } else {
+                                    return Err(msg);
+                                }
+                            }
+                        };
+                        if let Some(exp) = expected_id {
+                            if curr_id != exp {
+                                let msg = anyhow!(
+                                    "Source file changed on disk since job started (expected size={}/mtime={}, found size={}/mtime={}); refusing direct in-place MKVPropEdit",
+                                    exp.0, exp.1, curr_id.0, curr_id.1
+                                );
+                                let _ = ltx.send(format!("[helm:flow] {msg}"));
+                                if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                                    current_id = Some(err_next);
+                                    continue;
+                                } else {
+                                    return Err(msg);
+                                }
+                            }
+                        }
+                    }
+
+                    if state.st.latest_probe.is_none() && state.st.current_probe_json.is_none() {
+                        if let Ok(live_probe) = probe_file(&state.st.path).await {
+                            state.st.current_probe_json = Some(live_probe.raw_json.clone());
+                            state.st.latest_probe = Some(live_probe);
+                        }
+                    }
+                    let inv = state.st.track_inventory();
+
+                    // Determine whether any edits are actually requested before copying large files
+                    let check_cmd = build_mkvpropedit_command(
+                        &state.st.path,
+                        &file.file_name,
+                        &opts,
+                        inv.as_ref(),
+                    );
+                    match check_cmd {
+                        Ok(None) => {
+                            let _ = ltx.send(format!(
+                                "[helm:flow] {depth_prefix}  -> MKVPropEdit no-op (nothing to update)"
+                            ));
+                            current_id = next_node_id(&edges_by_src, nid, "skipped");
+                            continue;
+                        }
+                        Err(err) => {
+                            let _ = ltx.send(format!("[helm:flow] Invalid MKVPropEdit config: {err}"));
+                            if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                                current_id = Some(err_next);
+                                continue;
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                        Ok(Some(_)) => {}
+                    }
+
+                    // Always isolate working-copy edits into a fresh cache candidate (even when
+                    // `state.st.is_modified` is already true!) so parent sub-flows and error
+                    // branches can never observe a mutated or half-written shared cache file.
+                    let (target_path, isolated_candidate) = if editing_source_in_place {
+                        (state.st.path.clone(), false)
+                    } else {
+                        let copy_path = cache_dir.join(format!(
+                            "helm-{job_id}-s{steps}-{}.mkv",
+                            Uuid::new_v4().simple()
+                        ));
+                        // Register before copying so any partial file is always tracked for cleanup.
+                        state.created_cache_files.push(copy_path.clone());
+                        let _ = ltx.send(format!(
+                            "[helm:flow] {depth_prefix}  -> Copying MKV into isolated cache candidate for safe MKVPropEdit"
+                        ));
+                        if let Err(err) = fs::copy(&state.st.path, &copy_path).await {
+                            let _ = fs::remove_file(&copy_path).await;
+                            let msg = anyhow!("Failed to copy MKV to cache for mkvpropedit: {err}");
+                            let _ = ltx.send(format!("[helm:flow] {msg}"));
+                            if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                                current_id = Some(err_next);
+                                continue;
+                            } else {
+                                return Err(msg);
+                            }
+                        }
+                        (copy_path, true)
+                    };
+
+                    let built = match build_mkvpropedit_command(
+                        &target_path,
+                        &file.file_name,
+                        &opts,
+                        inv.as_ref(),
+                    ) {
+                        Ok(Some(b)) => b,
+                        Ok(None) => {
+                            if isolated_candidate {
+                                let _ = fs::remove_file(&target_path).await;
+                            }
+                            current_id = next_node_id(&edges_by_src, nid, "skipped");
+                            continue;
+                        }
+                        Err(err) => {
+                            if isolated_candidate {
+                                let _ = fs::remove_file(&target_path).await;
+                            }
+                            if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                                current_id = Some(err_next);
+                                continue;
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    };
+
+                    // Re-verify source identity immediately before invoking mkvpropedit on source.
+                    let pre_edit_source_id = if editing_source_in_place {
+                        let expected_id = state
+                            .in_place_mutation
+                            .as_ref()
+                            .map(|m| (m.size_bytes, m.mtime_ms))
+                            .or(env.runtime_ctx.expected_source_identity);
+                        let curr_id = snapshot_path_identity(&target_path).await.ok();
+                        if let (Some(exp), Some(curr)) = (expected_id, curr_id) {
+                            if curr != exp {
+                                let msg = anyhow!(
+                                    "Source file changed immediately before direct in-place MKVPropEdit (expected size={}/mtime={}, found size={}/mtime={}); aborting",
+                                    exp.0, exp.1, curr.0, curr.1
+                                );
+                                let _ = ltx.send(format!("[helm:flow] {msg}"));
+                                if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                                    current_id = Some(err_next);
+                                    continue;
+                                } else {
+                                    return Err(msg);
+                                }
+                            }
+                        }
+                        curr_id
+                    } else {
+                        None
+                    };
+
+                    state.st.last_command = Some(built.preview.clone());
+                    let allow_cancel_kill = !editing_source_in_place;
+                    match run_mkvpropedit(&built, allow_cancel_kill, ltx.clone(), cancel_rx.clone())
+                        .await
+                    {
+                        Ok(_) => {
+                            if editing_source_in_place {
+                                // Associate post-edit probe with a single verified (size, mtime)
+                                // identity; retry once if file stats shifted during probe.
+                                let mut verified_pair: Option<(i64, i64, MediaProbeSummary)> = None;
+                                let mut last_probe_err: Option<anyhow::Error> = None;
+                                let mut fallback_id = snapshot_path_identity(&target_path)
+                                    .await
+                                    .unwrap_or((state.st.size_bytes, file.mtime_ms));
+
+                                for _ in 0..2 {
+                                    let pre_probe_id = match snapshot_path_identity(&target_path).await
+                                    {
+                                        Ok(id) => id,
+                                        Err(e) => {
+                                            last_probe_err = Some(e);
+                                            break;
+                                        }
+                                    };
+                                    fallback_id = pre_probe_id;
+                                    match probe_file(&target_path).await {
+                                        Ok(probe) => {
+                                            let post_probe_id =
+                                                match snapshot_path_identity(&target_path).await {
+                                                    Ok(id) => id,
+                                                    Err(e) => {
+                                                        last_probe_err = Some(e);
+                                                        break;
+                                                    }
+                                                };
+                                            fallback_id = post_probe_id;
+                                            if pre_probe_id == post_probe_id {
+                                                verified_pair =
+                                                    Some((post_probe_id.0, post_probe_id.1, probe));
+                                                break;
+                                            }
+                                            last_probe_err = Some(anyhow!(
+                                                "Source file changed while verifying post-edit metadata"
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            last_probe_err = Some(e);
+                                            break;
+                                        }
+                                    }
+                                }
+
+                                match verified_pair {
+                                    Some((new_size, new_mtime, probe)) => {
+                                        state.st.apply_in_place_probed(new_size, probe.clone());
+                                        state.in_place_mutation = Some(InPlaceSourceMutation {
+                                            size_bytes: new_size,
+                                            mtime_ms: new_mtime,
+                                            probe: Some(probe),
+                                            last_command: state.st.last_command.clone(),
+                                        });
+                                        if *cancel_rx.borrow() {
+                                            return Err(anyhow!(
+                                                "Job cancelled after in-place mkvpropedit completed safely"
+                                            ));
+                                        }
+                                        current_id = next_node_id(&edges_by_src, nid, "success");
+                                    }
+                                    None => {
+                                        let err = last_probe_err.unwrap_or_else(|| {
+                                            anyhow!("Post-mkvpropedit verification failed")
+                                        });
+                                        // Source was already modified on disk; preserve mutation record
+                                        // so the worker reconciles its on-disk identity even on failure.
+                                        state.in_place_mutation = Some(InPlaceSourceMutation {
+                                            size_bytes: fallback_id.0,
+                                            mtime_ms: fallback_id.1,
+                                            probe: None,
+                                            last_command: state.st.last_command.clone(),
+                                        });
+                                        let _ = ltx.send(format!(
+                                            "[helm:flow] Post-mkvpropedit probe failed: {err}"
+                                        ));
+                                        if let Some(err_next) =
+                                            next_node_id(&edges_by_src, nid, "error")
+                                        {
+                                            current_id = Some(err_next);
+                                        } else {
+                                            return Err(err);
+                                        }
+                                    }
+                                }
+                            } else {
+                                match probe_file(&target_path).await {
+                                    Ok(probe) => {
+                                        let new_size = fs::metadata(&target_path)
+                                            .await
+                                            .map(|m| m.len() as i64)
+                                            .unwrap_or(state.st.size_bytes);
+                                        let saved_qm = state.st.quality_metrics.clone();
+                                        state.st.apply_verified(
+                                            target_path,
+                                            "mkv",
+                                            new_size,
+                                            probe,
+                                        );
+                                        // MKVPropEdit never re-encodes video frames, so perceptual
+                                        // quality metrics measured upstream remain valid.
+                                        state.st.quality_metrics = saved_qm;
+                                        current_id = next_node_id(&edges_by_src, nid, "success");
+                                    }
+                                    Err(err) => {
+                                        if isolated_candidate {
+                                            let _ = fs::remove_file(&target_path).await;
+                                        }
+                                        let _ = ltx.send(format!(
+                                            "[helm:flow] Post-mkvpropedit probe failed: {err}"
+                                        ));
+                                        if let Some(err_next) =
+                                            next_node_id(&edges_by_src, nid, "error")
+                                        {
+                                            current_id = Some(err_next);
+                                        } else {
+                                            return Err(err);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if isolated_candidate {
+                                let _ = fs::remove_file(&target_path).await;
+                            } else if editing_source_in_place {
+                                // Even a failed mkvpropedit (e.g. ENOSPC mid-write) may have
+                                // partially modified the source file on disk. Inspect its
+                                // identity and record `in_place_mutation` if it changed so the
+                                // worker reconciles stored size/mtime/probe metadata.
+                                if let Ok(post_id) = snapshot_path_identity(&target_path).await {
+                                    if pre_edit_source_id.is_none_or(|pre| pre != post_id) {
+                                        let post_probe = probe_file(&target_path).await.ok();
+                                        let verified_post = snapshot_path_identity(&target_path)
+                                            .await
+                                            .ok()
+                                            .filter(|&id| id == post_id)
+                                            .and(post_probe);
+                                        if let Some(ref p) = verified_post {
+                                            state.st.apply_in_place_probed(post_id.0, p.clone());
+                                        }
+                                        state.in_place_mutation = Some(InPlaceSourceMutation {
+                                            size_bytes: post_id.0,
+                                            mtime_ms: post_id.1,
+                                            probe: verified_post,
+                                            last_command: state.st.last_command.clone(),
+                                        });
+                                    }
+                                }
+                            }
+                            if err.to_string().contains("cancelled") {
+                                return Err(err);
+                            }
+                            let _ = ltx.send(format!("[helm:flow] MKVPropEdit failed: {err}"));
                             if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
                                 current_id = Some(err_next);
                             } else {
@@ -3710,6 +4915,11 @@ fn execute_graph_inner<'a>(
                     current_id = next_node_id(&edges_by_src, nid, "done");
                 }
                 "stage_for_approval" => {
+                    if state.in_place_mutation.is_some() {
+                        return Err(anyhow!(
+                            "Direct in-place MKVPropEdit already modified the source file and cannot be held in Staging; switch editMode to 'Working Copy in Cache'"
+                        ));
+                    }
                     pending_commit = Some("stage");
                     current_id = next_node_id(&edges_by_src, nid, "done");
                 }
@@ -5481,6 +6691,8 @@ mod tests {
             plugins_dir: None,
             plugins: HashMap::new(),
             sub_flows: sub_flows.clone(),
+            allow_in_place_source_edits: false,
+            expected_source_identity: None,
         };
         let (ptx, _prx) = mpsc::unbounded_channel();
         let (ltx, _lrx) = mpsc::unbounded_channel();
@@ -5675,6 +6887,8 @@ mod tests {
             plugins_dir: None,
             plugins: HashMap::new(),
             sub_flows: retry_subs,
+            allow_in_place_source_edits: false,
+            expected_source_identity: None,
         };
         let (ptx, _prx) = mpsc::unbounded_channel();
         let (ltx, mut lrx2) = mpsc::unbounded_channel();
@@ -6042,6 +7256,7 @@ mod tests {
             FlowExecutionOutcome::Fail {
                 message,
                 quality_metrics,
+                ..
             } => {
                 assert!(message.contains("gate properly rejected"));
                 assert!(
@@ -6051,5 +7266,776 @@ mod tests {
             }
             other => panic!("Expected Fail (not Stage!), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn check_hdr_video_properties_and_hw_encoder_simulation_branching() {
+        // Hybrid Dolby Vision Profile 7 + HDR10+ + interlaced + chapters + attachment probe
+        let rich_probe = json!({
+            "format": {
+                "format_name": "matroska,webm",
+                "duration": "7200.0",
+                "bit_rate": "25000000"
+            },
+            "chapters": [{"id": 0, "start_time": "0.0", "end_time": "600.0"}],
+            "streams": [
+                {
+                    "index": 0,
+                    "codec_type": "video",
+                    "codec_name": "hevc",
+                    "profile": "Main 10",
+                    "width": 3840,
+                    "height": 2160,
+                    "pix_fmt": "yuv420p10le",
+                    "color_primaries": "bt2020",
+                    "color_transfer": "smpte2084",
+                    "color_space": "bt2020nc",
+                    "field_order": "tt",
+                    "avg_frame_rate": "60000/1001",
+                    "bit_rate": "22000000",
+                    "side_data_list": [
+                        {
+                            "side_data_type": "DOVI configuration record",
+                            "dv_profile": 7,
+                            "dv_bl_signal_compatibility_id": 6,
+                            "rpu_present_flag": 1,
+                            "el_present_flag": 1
+                        },
+                        {
+                            "side_data_type": "HDR Dynamic Metadata SMPTE2094-40 (HDR10+)"
+                        }
+                    ]
+                },
+                {
+                    "index": 1,
+                    "codec_type": "attachment",
+                    "codec_name": "ttf"
+                }
+            ]
+        });
+
+        let mut file = sample_file("hevc", "/media/dv7-rich.mkv");
+        file.video_width = Some(3840);
+        file.video_height = Some(2160);
+        file.video_bit_depth = Some(10);
+        file.hdr_format = Some("Dolby Vision".into());
+        file.duration_secs = Some(7200.0);
+        file.bitrate_bps = Some(25_000_000);
+        file.probe_json = Some(rich_probe);
+
+        let caps = NodeCapabilities {
+            hw_encoders: vec!["hevc_nvenc".into(), "av1_nvenc".into()],
+            ..Default::default()
+        };
+
+        let graph = FlowGraph {
+            nodes: vec![
+                mk_node("n1", "input_file", json!({})),
+                mk_node("n2", "check_hdr", json!({"mode": "dv_profile_7"})),
+                mk_node("n3", "check_hdr", json!({"mode": "hdr10_plus"})),
+                mk_node("n4", "check_hdr", json!({"mode": "dv_profile_5"})),
+                mk_node("n5", "check_video_properties", json!({"mode": "is_interlaced"})),
+                mk_node("n6", "check_video_properties", json!({"mode": "fps_gt", "threshold": 50.0})),
+                mk_node("n7", "check_video_properties", json!({"mode": "video_bitrate_gt", "threshold": 20.0})),
+                mk_node("n8", "check_video_properties", json!({"mode": "has_chapters"})),
+                mk_node("n9", "check_video_properties", json!({"mode": "has_attachments"})),
+                mk_node("n10", "check_hw_encoder", json!({"encoder": "av1_nvenc"})),
+                mk_node("n11", "check_hw_encoder", json!({"encoder": "hevc_qsv"})),
+                mk_node("n12", "stop_skip", json!({"reason": "all matched"})),
+            ],
+            edges: vec![
+                mk_edge("e1", "n1", "out", "n2"),
+                mk_edge("e2", "n2", "true", "n3"),
+                mk_edge("e3", "n3", "true", "n4"),
+                mk_edge("e4", "n4", "false", "n5"),
+                mk_edge("e5", "n5", "true", "n6"),
+                mk_edge("e6", "n6", "true", "n7"),
+                mk_edge("e7", "n7", "true", "n8"),
+                mk_edge("e8", "n8", "true", "n9"),
+                mk_edge("e9", "n9", "true", "n10"),
+                mk_edge("e10", "n10", "available", "n11"),
+                mk_edge("e11", "n11", "unavailable", "n12"),
+            ],
+        };
+
+        let sim = simulate_flow(&graph, &file, "/tmp", &caps).unwrap();
+        assert_eq!(sim.final_outcome, "skip", "trace: {:?}", sim.visited_steps);
+        assert!(sim.visited_steps.iter().any(|s| s.node_id == "n12"));
+    }
+
+    #[test]
+    fn ffmpeg_hdr_options_guards_dv_profile5_and_merges_vf_filters() {
+        let dv5_probe = json!({
+            "streams": [{
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "hevc",
+                "pix_fmt": "yuv420p10le",
+                "side_data_list": [{
+                    "side_data_type": "DOVI configuration record",
+                    "dv_profile": 5,
+                    "rpu_present_flag": 1
+                }]
+            }]
+        });
+
+        let dv7_probe = json!({
+            "streams": [{
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "hevc",
+                "pix_fmt": "yuv420p10le",
+                "color_primaries": "bt2020",
+                "color_transfer": "smpte2084",
+                "color_space": "bt2020nc",
+                "field_order": "tt",
+                "side_data_list": [{
+                    "side_data_type": "DOVI configuration record",
+                    "dv_profile": 7,
+                    "dv_bl_signal_compatibility_id": 6,
+                    "rpu_present_flag": 1
+                }]
+            }]
+        });
+
+        let caps = NodeCapabilities::default();
+
+        // 1. DV Profile 5 refused by strip_dv_to_hdr10 and tonemap_sdr
+        let mut dv5_file = sample_file("hevc", "/media/dv5.mkv");
+        dv5_file.probe_json = Some(dv5_probe);
+
+        let strip_graph = FlowGraph {
+            nodes: vec![
+                mk_node("n1", "input_file", json!({})),
+                mk_node("n2", "ffmpeg_begin", json!({"container": "mkv", "hwAccel": "cpu"})),
+                mk_node("n3", "ffmpeg_video", json!({"codec": "copy"})),
+                mk_node("n4", "ffmpeg_hdr_options", json!({"hdrMode": "strip_dv_to_hdr10"})),
+                mk_node("n5", "ffmpeg_execute", json!({})),
+                mk_node("n6", "fail_flow", json!({"message": "caught dv5 error"})),
+            ],
+            edges: vec![
+                mk_edge("e1", "n1", "out", "n2"),
+                mk_edge("e2", "n2", "out", "n3"),
+                mk_edge("e3", "n3", "out", "n4"),
+                mk_edge("e4", "n4", "out", "n5"),
+                mk_edge("e5", "n5", "error", "n6"),
+            ],
+        };
+        let sim_dv5 = simulate_flow(&strip_graph, &dv5_file, "/tmp", &caps).unwrap();
+        assert_eq!(sim_dv5.final_outcome, "fail");
+        assert!(sim_dv5
+            .warnings
+            .iter()
+            .any(|w| w.contains("Profile 5")));
+
+        // 2. DV Profile 7 HEVC copy strips RPU via filter_units=remove_types=62|63
+        let mut dv7_file = sample_file("hevc", "/media/dv7.mkv");
+        dv7_file.video_height = Some(2160);
+        dv7_file.probe_json = Some(dv7_probe);
+
+        let sim_dv7 = simulate_flow(&strip_graph, &dv7_file, "/tmp", &caps).unwrap();
+        let exec_step = sim_dv7.visited_steps.iter().find(|s| s.node_id == "n5").unwrap();
+        let preview = exec_step.command_preview.as_deref().unwrap_or("");
+        assert!(
+            preview.contains("filter_units=remove_types=62|63"),
+            "expected DV RPU bitstream filter in preview: {preview}"
+        );
+
+        // 3. Tone-map + auto deinterlace + scale merges into ONE -vf argument, and x265 gets -tune grain
+        let tonemap_graph = FlowGraph {
+            nodes: vec![
+                mk_node("n1", "input_file", json!({})),
+                mk_node("n2", "ffmpeg_begin", json!({"container": "mkv", "hwAccel": "cpu"})),
+                mk_node("n3", "ffmpeg_video", json!({"codec": "hevc", "quality": 22, "preset": "medium", "maxHeight": 1080})),
+                mk_node("n4", "ffmpeg_hdr_options", json!({"hdrMode": "tonemap_sdr", "tonemapAlgo": "mobius", "deinterlace": "auto_if_interlaced", "tenBitPolicy": "force_8bit", "tune": "grain"})),
+                mk_node("n5", "ffmpeg_execute", json!({})),
+            ],
+            edges: vec![
+                mk_edge("e1", "n1", "out", "n2"),
+                mk_edge("e2", "n2", "out", "n3"),
+                mk_edge("e3", "n3", "out", "n4"),
+                mk_edge("e4", "n4", "out", "n5"),
+            ],
+        };
+        let sim_tm = simulate_flow(&tonemap_graph, &dv7_file, "/tmp", &caps).unwrap();
+        let tm_step = sim_tm.visited_steps.iter().find(|s| s.node_id == "n5").unwrap();
+        let tm_preview = tm_step.command_preview.as_deref().unwrap_or("");
+        assert_eq!(tm_preview.matches(" -vf ").count(), 1, "must merge into one -vf: {tm_preview}");
+        assert!(tm_preview.contains("bwdif"), "interlaced source should auto-deinterlace: {tm_preview}");
+        assert!(tm_preview.contains("tonemap=tonemap=mobius"), "tonemap algo missing: {tm_preview}");
+        assert!(tm_preview.contains("scale=-2:1080"), "maxHeight scale missing: {tm_preview}");
+        assert!(tm_preview.contains("-tune grain"), "x265 tune missing: {tm_preview}");
+
+        // 4. Custom `-pix_fmt yuv420p` in Extra Output Args must NOT suppress BT.709 color tags
+        //    when tone-mapping HDR -> SDR!
+        let tonemap_custom_pixfmt = FlowGraph {
+            nodes: vec![
+                mk_node("n1", "input_file", json!({})),
+                mk_node("n2", "ffmpeg_begin", json!({"container": "mkv", "hwAccel": "cpu"})),
+                mk_node("n3", "ffmpeg_video", json!({"codec": "hevc", "quality": 22, "preset": "medium"})),
+                mk_node("n4", "ffmpeg_hdr_options", json!({"hdrMode": "tonemap_sdr", "tonemapAlgo": "hable", "tenBitPolicy": "force_8bit"})),
+                mk_node("n5", "ffmpeg_custom_args", json!({"args": "-pix_fmt yuv420p"})),
+                mk_node("n6", "ffmpeg_execute", json!({})),
+            ],
+            edges: vec![
+                mk_edge("e1", "n1", "out", "n2"),
+                mk_edge("e2", "n2", "out", "n3"),
+                mk_edge("e3", "n3", "out", "n4"),
+                mk_edge("e4", "n4", "out", "n5"),
+                mk_edge("e5", "n5", "out", "n6"),
+            ],
+        };
+        let sim_tm_pf = simulate_flow(&tonemap_custom_pixfmt, &dv7_file, "/tmp", &caps).unwrap();
+        let tm_pf_step = sim_tm_pf.visited_steps.iter().find(|s| s.node_id == "n6").unwrap();
+        let tm_pf_preview = tm_pf_step.command_preview.as_deref().unwrap_or("");
+        assert!(
+            tm_pf_preview.contains("-color_primaries bt709")
+                && tm_pf_preview.contains("-color_trc bt709")
+                && tm_pf_preview.contains("-colorspace bt709"),
+            "custom -pix_fmt must not drop BT.709 color tags during tonemap: {tm_pf_preview}"
+        );
+        assert_eq!(
+            tm_pf_preview.matches("-pix_fmt").count(),
+            1,
+            "should not duplicate user's -pix_fmt: {tm_pf_preview}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mkvpropedit_working_copy_in_place_and_static_guards() {
+        use crate::{
+            flow_node_has_required_tools_with_subflows,
+            flow_requires_embedded_node_with_subflows,
+        };
+
+        // Static validation & analyzers
+        let invalid_in_place = FlowGraph {
+            nodes: vec![
+                mk_node("n1", "input_file", json!({})),
+                mk_node("n2", "mkvpropedit_edit", json!({"editMode": "in_place_source", "segmentTitleMode": "delete"})),
+                mk_node("n3", "stage_for_approval", json!({})),
+            ],
+            edges: vec![
+                mk_edge("e1", "n1", "out", "n2"),
+                mk_edge("e2", "n2", "success", "n3"),
+            ],
+        };
+        let err = validate_flow_graph(&invalid_in_place).unwrap_err();
+        assert!(
+            err.contains("in_place_source") || err.contains("Direct In-Place") || err.contains("Staging"),
+            "expected validation error for in_place_source -> stage_for_approval, got: {err}"
+        );
+        assert!(flow_requires_embedded_node_with_subflows(&invalid_in_place, &HashMap::new()));
+        assert!(!flow_node_has_required_tools_with_subflows(
+            &invalid_in_place,
+            &HashMap::new(),
+            &NodeCapabilities { mkvpropedit_version: None, ..Default::default() },
+        ));
+        assert!(flow_node_has_required_tools_with_subflows(
+            &invalid_in_place,
+            &HashMap::new(),
+            &NodeCapabilities {
+                mkvpropedit_version: Some("v82.0".into()),
+                ffprobe_version: Some("6.1".into()),
+                ..Default::default()
+            },
+        ));
+
+        let working_copy_graph = FlowGraph {
+            nodes: vec![
+                mk_node("n1", "input_file", json!({})),
+                mk_node(
+                    "n2",
+                    "mkvpropedit_edit",
+                    json!({
+                        "editMode": "working_copy",
+                        "segmentTitleMode": "delete",
+                        "addTrackStatisticsTags": true,
+                        "defaultAudioLanguage": "eng"
+                    }),
+                ),
+                mk_node("n3", "replace_original", json!({})),
+            ],
+            edges: vec![
+                mk_edge("e1", "n1", "out", "n2"),
+                mk_edge("e2", "n2", "success", "n3"),
+            ],
+        };
+        assert!(!flow_requires_embedded_node_with_subflows(&working_copy_graph, &HashMap::new()));
+        assert!(validate_flow_graph(&working_copy_graph).is_ok());
+
+        // Live execution with synthetic MKV (if ffmpeg + mkvpropedit are installed)
+        let caps = helm_media::detect_capabilities().await;
+        if caps.ffmpeg_version.is_none() || caps.mkvpropedit_version.is_none() {
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("helm-flow-propedit-{}", Uuid::new_v4()));
+        let cache = dir.join("cache");
+        tokio::fs::create_dir_all(&cache).await.unwrap();
+        let src_mkv = dir.join("sample.mkv");
+
+        let status = tokio::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f", "lavfi", "-i", "testsrc=duration=1:size=160x120:rate=24",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+                "-metadata", "title=NOISY.RELEASE.TITLE",
+                "-metadata:s:a:0", "language=eng",
+                "-c:v", "libx264", "-preset", "ultrafast",
+                "-c:a", "aac",
+            ])
+            .arg(&src_mkv)
+            .output()
+            .await
+            .unwrap();
+        assert!(status.status.success());
+
+        let probe = helm_media::probe_file(&src_mkv).await.unwrap();
+        let src_size = tokio::fs::metadata(&src_mkv).await.unwrap().len() as i64;
+        let mut file = sample_file("h264", &src_mkv.to_string_lossy());
+        file.relative_path = "sample.mkv".into();
+        file.file_name = "sample.mkv".into();
+        file.extension = "mkv".into();
+        file.size_bytes = src_size;
+        file.original_size_bytes = src_size;
+        file.container = probe.container.clone();
+        file.video_codec = probe.video_codec.clone();
+        file.video_width = probe.video_width;
+        file.video_height = probe.video_height;
+        file.video_bit_depth = probe.video_bit_depth;
+        file.hdr_format = probe.hdr_format.clone();
+        file.audio_codecs = probe.audio_codecs.clone();
+        file.subtitle_codecs = probe.subtitle_codecs.clone();
+        file.duration_secs = probe.duration_secs;
+        file.bitrate_bps = probe.bitrate_bps;
+        file.probe_json = Some(probe.raw_json.clone());
+
+        let lib = Library {
+            id: "l1".into(),
+            name: "Lib".into(),
+            source_paths: vec![dir.to_string_lossy().to_string()],
+            cache_dir: cache.to_string_lossy().to_string(),
+            output_dir: None,
+            container_filter: default_container_filter(),
+            exclude_patterns: vec![],
+            folder_watch: false,
+            scan_interval_secs: 3600,
+            paused: false,
+            staging_mode: false,
+            schedule: default_schedule(),
+            health_check_mode: HealthCheckMode::Quick,
+            transcode_profile: TranscodeProfile::default(),
+            flow_id: None,
+            priority: 0,
+            queue_order: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        // 1. Working copy mode edits a cache copy and leaves source untouched
+        let (ptx, _prx) = mpsc::unbounded_channel();
+        let (ltx, _lrx) = mpsc::unbounded_channel();
+        let (_ctx_tx, crx) = watch::channel(false);
+        let out_wc = execute_flow_with_context(
+            "job-wc",
+            &working_copy_graph,
+            &file,
+            &lib,
+            src_size,
+            &caps,
+            &FlowRuntimeContext::default(),
+            ptx,
+            ltx,
+            crx,
+        )
+        .await
+        .unwrap();
+        match out_wc {
+            FlowExecutionOutcome::Replace { cache_file, probe: new_probe, .. } => {
+                assert_ne!(cache_file, src_mkv);
+                assert!(!new_probe.raw_json.to_string().contains("NOISY.RELEASE.TITLE"));
+                // Original source still has its title untouched!
+                let orig_probe = helm_media::probe_file(&src_mkv).await.unwrap();
+                assert!(orig_probe.raw_json.to_string().contains("NOISY.RELEASE.TITLE"));
+                let _ = tokio::fs::remove_file(&cache_file).await;
+            }
+            other => panic!("Expected Replace in working_copy mode, got {other:?}"),
+        }
+
+        // 2. Direct in-place mode refused when allow_in_place_source_edits == false
+        let in_place_graph = FlowGraph {
+            nodes: vec![
+                mk_node("n1", "input_file", json!({})),
+                mk_node(
+                    "n2",
+                    "mkvpropedit_edit",
+                    json!({
+                        "editMode": "in_place_source",
+                        "segmentTitleMode": "delete",
+                        "addTrackStatisticsTags": true
+                    }),
+                ),
+            ],
+            edges: vec![mk_edge("e1", "n1", "out", "n2")],
+        };
+        let (ptx, _prx) = mpsc::unbounded_channel();
+        let (ltx, _lrx) = mpsc::unbounded_channel();
+        let (_ctx_tx, crx) = watch::channel(false);
+        let denied = execute_flow_with_context(
+            "job-ip-denied",
+            &in_place_graph,
+            &file,
+            &lib,
+            src_size,
+            &caps,
+            &FlowRuntimeContext { allow_in_place_source_edits: false, ..Default::default() },
+            ptx,
+            ltx,
+            crx,
+        )
+        .await;
+        assert!(denied.is_err(), "in_place_source must be rejected when allow_in_place_source_edits is false");
+
+        // 3. Direct in-place mode succeeds when allow_in_place_source_edits == true
+        let (ptx, _prx) = mpsc::unbounded_channel();
+        let (ltx, _lrx) = mpsc::unbounded_channel();
+        let (_ctx_tx, crx) = watch::channel(false);
+        let out_ip = execute_flow_with_context(
+            "job-ip-ok",
+            &in_place_graph,
+            &file,
+            &lib,
+            src_size,
+            &caps,
+            &FlowRuntimeContext { allow_in_place_source_edits: true, ..Default::default() },
+            ptx,
+            ltx,
+            crx,
+        )
+        .await
+        .unwrap();
+        match out_ip {
+            FlowExecutionOutcome::InPlaceUpdated { probe: ip_probe, .. } => {
+                assert!(!ip_probe.raw_json.to_string().contains("NOISY.RELEASE.TITLE"));
+                // Source itself was updated directly with zero remux!
+                let live_src = helm_media::probe_file(&src_mkv).await.unwrap();
+                assert!(!live_src.raw_json.to_string().contains("NOISY.RELEASE.TITLE"));
+            }
+            other => panic!("Expected InPlaceUpdated, got {other:?}"),
+        }
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn astra_review_regressions_subflow_isolation_in_place_guards_and_simulator() {
+        // 1. Cross-subflow static guard rejects in_place_source -> stage_for_approval and retry loops
+        let child_in_place = FlowGraph {
+            nodes: vec![
+                mk_node("c1", "input_file", json!({})),
+                mk_node(
+                    "c2",
+                    "mkvpropedit_edit",
+                    json!({"editMode": "in_place_source", "segmentTitleMode": "delete"}),
+                ),
+            ],
+            edges: vec![mk_edge("ce1", "c1", "out", "c2")],
+        };
+        let parent_calls_then_stages = FlowGraph {
+            nodes: vec![
+                mk_node("p1", "input_file", json!({})),
+                mk_node("p2", "sub_flow", json!({"flowId": "child-ip", "inputSource": "working"})),
+                mk_node("p3", "stage_for_approval", json!({})),
+            ],
+            edges: vec![
+                mk_edge("pe1", "p1", "out", "p2"),
+                mk_edge("pe2", "p2", "done", "p3"),
+            ],
+        };
+        let parent_retry_in_place = FlowGraph {
+            nodes: vec![
+                mk_node("r1", "input_file", json!({})),
+                mk_node("r2", "retry_sub_flow", json!({"flowId": "child-ip", "maxAttempts": 2})),
+            ],
+            edges: vec![mk_edge("re1", "r1", "out", "r2")],
+        };
+        let mut all_flows = HashMap::new();
+        all_flows.insert(
+            "child-ip".to_string(),
+            mk_flow_rec("child-ip", "Child In-Place", child_in_place),
+        );
+        assert!(
+            validate_flow_references(None, &parent_calls_then_stages, &all_flows).is_err(),
+            "parent calling in_place_source sub-flow then staging must be rejected"
+        );
+        assert!(
+            validate_flow_references(None, &parent_retry_in_place, &all_flows).is_err(),
+            "retry_sub_flow calling in_place_source sub-flow must be rejected"
+        );
+
+        // 2. Video bitrate check must NOT silently substitute total container bitrate
+        let mut file_no_vbr = sample_file("hevc", "/media/no-vbr.mkv");
+        file_no_vbr.extension = "mkv".into();
+        file_no_vbr.file_name = "no-vbr.mkv".into();
+        file_no_vbr.bitrate_bps = Some(25_000_000); // container total = 25 Mbps
+        file_no_vbr.probe_json = Some(json!({
+            "format": {"bit_rate": "25000000"},
+            "chapters": [],
+            "streams": [{
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "hevc",
+                "width": 1920,
+                "height": 1080
+            }]
+        }));
+        let vbr_graph = FlowGraph {
+            nodes: vec![
+                mk_node("n1", "input_file", json!({})),
+                mk_node("n2", "check_video_properties", json!({"mode": "video_bitrate_gt", "threshold": 20.0})),
+                mk_node("n3", "stop_skip", json!({"reason": "took true"})),
+                mk_node("n4", "fail_flow", json!({"message": "took false"})),
+            ],
+            edges: vec![
+                mk_edge("e1", "n1", "out", "n2"),
+                mk_edge("e2", "n2", "true", "n3"),
+                mk_edge("e3", "n2", "false", "n4"),
+            ],
+        };
+        let sim_vbr = simulate_flow(&vbr_graph, &file_no_vbr, "/tmp", &NodeCapabilities::default()).unwrap();
+        assert_eq!(sim_vbr.final_outcome, "fail", "missing video BPS must NOT fall back to container bitrate");
+        assert!(sim_vbr.warnings.iter().any(|w| w.contains("video stream bitrate metadata is missing")));
+
+        // 3. Simulator predicts `in_place_updated` and warns on downstream checks after mkvpropedit
+        let sim_ip_graph = FlowGraph {
+            nodes: vec![
+                mk_node("n1", "input_file", json!({})),
+                mk_node(
+                    "n2",
+                    "mkvpropedit_edit",
+                    json!({"editMode": "in_place_source", "addTrackStatisticsTags": false, "deleteTrackStatisticsTags": true}),
+                ),
+                mk_node("n3", "check_bitrate", json!({"operator": "gt", "thresholdKbps": 1000})),
+                mk_node("n4", "replace_original", json!({})),
+            ],
+            edges: vec![
+                mk_edge("e1", "n1", "out", "n2"),
+                mk_edge("e2", "n2", "success", "n3"),
+                mk_edge("e3", "n3", "true", "n4"),
+            ],
+        };
+        let sim_ip = simulate_flow(
+            &sim_ip_graph,
+            &file_no_vbr,
+            "/tmp",
+            &NodeCapabilities { mkvpropedit_version: Some("v82.0".into()), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(sim_ip.final_outcome, "in_place_updated");
+        assert!(
+            sim_ip.warnings.iter().any(|w| w.contains("bitrate")),
+            "downstream bitrate check after mkvpropedit must warn: {:?}",
+            sim_ip.warnings
+        );
+
+        // Live MKVPropEdit tests: working-copy isolation on child rollback, Skip accounting, & source identity guard
+        let caps = helm_media::detect_capabilities().await;
+        if caps.ffmpeg_version.is_none() || caps.mkvpropedit_version.is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("helm-astra-propedit-{}", Uuid::new_v4()));
+        let cache = dir.join("cache");
+        tokio::fs::create_dir_all(&cache).await.unwrap();
+        let src_mkv = dir.join("sample.mkv");
+
+        let status = tokio::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f", "lavfi", "-i", "testsrc=duration=1:size=160x120:rate=24",
+                "-metadata", "title=KEEP_PARENT_TITLE",
+                "-c:v", "libx264", "-preset", "ultrafast",
+            ])
+            .arg(&src_mkv)
+            .output()
+            .await
+            .unwrap();
+        assert!(status.status.success());
+
+        let probe = helm_media::probe_file(&src_mkv).await.unwrap();
+        let (src_size, src_mtime) = snapshot_path_identity(&src_mkv).await.unwrap();
+        let mut file = sample_file("h264", &src_mkv.to_string_lossy());
+        file.relative_path = "sample.mkv".into();
+        file.file_name = "sample.mkv".into();
+        file.extension = "mkv".into();
+        file.size_bytes = src_size;
+        file.original_size_bytes = src_size;
+        file.mtime_ms = src_mtime;
+        file.probe_json = Some(probe.raw_json.clone());
+
+        let lib = Library {
+            id: "l1".into(),
+            name: "Lib".into(),
+            source_paths: vec![dir.to_string_lossy().to_string()],
+            cache_dir: cache.to_string_lossy().to_string(),
+            output_dir: None,
+            container_filter: default_container_filter(),
+            exclude_patterns: vec![],
+            folder_watch: false,
+            scan_interval_secs: 3600,
+            paused: false,
+            staging_mode: false,
+            schedule: default_schedule(),
+            health_check_mode: HealthCheckMode::Quick,
+            transcode_profile: TranscodeProfile::default(),
+            flow_id: None,
+            priority: 0,
+            queue_order: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        // 4. Child sub-flow runs working_copy mkvpropedit on parent's cached MKV then skips ->
+        //    parent's cached MKV must remain COMPLETELY UNTOUCHED!
+        let child_strip_then_skip = FlowGraph {
+            nodes: vec![
+                mk_node("c1", "input_file", json!({})),
+                mk_node(
+                    "c2",
+                    "mkvpropedit_edit",
+                    json!({"editMode": "working_copy", "segmentTitleMode": "delete"}),
+                ),
+                mk_node("c3", "stop_skip", json!({"reason": "rollback child"})),
+            ],
+            edges: vec![
+                mk_edge("ce1", "c1", "out", "c2"),
+                mk_edge("ce2", "c2", "success", "c3"),
+            ],
+        };
+        let parent_cached_then_sub = FlowGraph {
+            nodes: vec![
+                mk_node("p1", "input_file", json!({})),
+                mk_node(
+                    "p2",
+                    "mkvpropedit_edit",
+                    json!({"editMode": "working_copy", "segmentTitleMode": "keep", "addTrackStatisticsTags": true}),
+                ),
+                mk_node("p3", "sub_flow", json!({"flowId": "child-skip", "inputSource": "working"})),
+                mk_node("p4", "replace_original", json!({})),
+            ],
+            edges: vec![
+                mk_edge("pe1", "p1", "out", "p2"),
+                mk_edge("pe2", "p2", "success", "p3"),
+                mk_edge("pe3", "p3", "skipped", "p4"),
+            ],
+        };
+        let mut sub_map = HashMap::new();
+        sub_map.insert(
+            "child-skip".to_string(),
+            mk_flow_rec("child-skip", "Child Strip Skip", child_strip_then_skip),
+        );
+        let (ptx, _prx) = mpsc::unbounded_channel();
+        let (ltx, _lrx) = mpsc::unbounded_channel();
+        let (_ctx_tx, crx) = watch::channel(false);
+        let out_parent = execute_flow_with_context(
+            "job-iso",
+            &parent_cached_then_sub,
+            &file,
+            &lib,
+            src_size,
+            &caps,
+            &FlowRuntimeContext {
+                sub_flows: sub_map,
+                ..Default::default()
+            },
+            ptx,
+            ltx,
+            crx,
+        )
+        .await
+        .unwrap();
+        match out_parent {
+            FlowExecutionOutcome::Replace { cache_file, probe: parent_probe, .. } => {
+                assert!(
+                    parent_probe.raw_json.to_string().contains("KEEP_PARENT_TITLE"),
+                    "skipped child working_copy edit must NOT mutate parent's cached MKV!"
+                );
+                let _ = tokio::fs::remove_file(&cache_file).await;
+            }
+            other => panic!("Expected Replace with intact parent cache file, got {other:?}"),
+        }
+
+        // 5. Source identity mismatch refuses direct in-place edit
+        let ip_then_skip = FlowGraph {
+            nodes: vec![
+                mk_node("n1", "input_file", json!({})),
+                mk_node(
+                    "n2",
+                    "mkvpropedit_edit",
+                    json!({"editMode": "in_place_source", "segmentTitleMode": "delete"}),
+                ),
+                mk_node("n3", "stop_skip", json!({"reason": "done after in-place"})),
+            ],
+            edges: vec![
+                mk_edge("e1", "n1", "out", "n2"),
+                mk_edge("e2", "n2", "success", "n3"),
+            ],
+        };
+        let (ptx, _prx) = mpsc::unbounded_channel();
+        let (ltx, _lrx) = mpsc::unbounded_channel();
+        let (_ctx_tx, crx) = watch::channel(false);
+        let stale_err = execute_flow_with_context(
+            "job-stale-id",
+            &ip_then_skip,
+            &file,
+            &lib,
+            src_size,
+            &caps,
+            &FlowRuntimeContext {
+                allow_in_place_source_edits: true,
+                expected_source_identity: Some((src_size + 999, src_mtime)),
+                ..Default::default()
+            },
+            ptx,
+            ltx,
+            crx,
+        )
+        .await;
+        assert!(stale_err.is_err(), "mismatched source identity must abort direct in-place edit");
+        let still_orig = helm_media::probe_file(&src_mkv).await.unwrap();
+        assert!(still_orig.raw_json.to_string().contains("KEEP_PARENT_TITLE"));
+
+        // 6. in_place_source -> stop_skip surfaces `in_place_mutation` for DB reconciliation
+        let (ptx, _prx) = mpsc::unbounded_channel();
+        let (ltx, _lrx) = mpsc::unbounded_channel();
+        let (_ctx_tx, crx) = watch::channel(false);
+        let skip_with_mut = execute_flow_with_context(
+            "job-ip-skip",
+            &ip_then_skip,
+            &file,
+            &lib,
+            src_size,
+            &caps,
+            &FlowRuntimeContext {
+                allow_in_place_source_edits: true,
+                expected_source_identity: Some((src_size, src_mtime)),
+                ..Default::default()
+            },
+            ptx,
+            ltx,
+            crx,
+        )
+        .await
+        .unwrap();
+        match skip_with_mut {
+            FlowExecutionOutcome::Skip { in_place_mutation, .. } => {
+                let m = in_place_mutation.expect("Skip after in-place edit must carry mutation metadata");
+                let p = m.probe.expect("verified post-edit probe must be attached");
+                assert!(!p.raw_json.to_string().contains("KEEP_PARENT_TITLE"));
+            }
+            other => panic!("Expected Skip carrying in_place_mutation, got {other:?}"),
+        }
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

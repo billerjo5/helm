@@ -11,7 +11,7 @@ This guide covers installing prerequisites, building Helm from source, running i
 ### Optional Media & Quality Tools
 - **`vmaf` CLI** — Enables **VMAF NEG** (`vmaf_v0.6.1neg`, `vmaf_4k_v0.6.1neg`) and **CAMBI** banding detection. Helm searches `$VMAF_BIN`, `$PATH`, `~/.local/bin/vmaf`, `/usr/local/bin/vmaf`, and `/usr/bin/vmaf`. *(Pure-Rust **SSIMULACRA2** and FFmpeg **SSIM** work out of the box without installing `vmaf`.)*
 - **`HandBrakeCLI`** — Enables the HandBrakeCLI engine & `handbrake_encode` flow block.
-- **`mkvmerge` / `mkvpropedit`** (`mkvtoolnix`) — Enables lossless Matroska remuxing via `mkvtoolnix_remux`.
+- **`mkvmerge` / `mkvpropedit`** (`mkvtoolnix`) — Enables lossless Matroska remuxing via `mkvtoolnix_remux` and instant zero-remux header/tag/stats updates via `mkvpropedit_edit`.
 - **`python3` / `node`** — Required only if you run Python or Node.js external plugins.
 
 ---

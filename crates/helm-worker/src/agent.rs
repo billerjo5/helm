@@ -943,6 +943,8 @@ async fn execute_local_media_work(
             plugins_dir: None,
             plugins: HashMap::new(),
             sub_flows: assignment.sub_flows.clone(),
+            allow_in_place_source_edits: false,
+            expected_source_identity: None,
         };
 
         let outcome = execute_flow_with_context(
@@ -979,6 +981,7 @@ async fn execute_local_media_work(
             FlowExecutionOutcome::Fail {
                 message,
                 quality_metrics,
+                ..
             } => {
                 let _ = ltx.send(format!("[helm:node] Flow failed: {message}"));
                 Ok(RemoteJobResult::Failed {
@@ -1050,6 +1053,15 @@ async fn execute_local_media_work(
                     &cancel_rx,
                 )
                 .await
+            }
+            FlowExecutionOutcome::InPlaceUpdated { .. } => {
+                let err = "Direct in-place MKVPropEdit is only supported on the embedded node; switch editMode to 'Working Copy in Cache' for remote nodes".to_string();
+                let _ = ltx.send(format!("[helm:node] {err}"));
+                Ok(RemoteJobResult::Failed {
+                    error: err,
+                    cancelled: false,
+                    quality_metrics: None,
+                })
             }
         };
     }

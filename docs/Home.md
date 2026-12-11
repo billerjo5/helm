@@ -12,7 +12,7 @@ Helm is a standalone media transcoding, perceptual quality gating, health-checki
 
 ### Media Processing & Flows
 - **[Libraries & Staging](Libraries-and-Staging.md)** — Library configuration, folder watching, 7×24 schedules, queue priority weights & dispatch ordering, advanced file filtering, quick/thorough health checks, and the Staging Queue safety workflow.
-- **[Flow Studio](Flow-Studio.md)** — Visual DAG authoring, Dry-Run Flow Simulator, complete reference of all 37 built-in blocks, reusable Sub-Flows, bounded quality step-down / retry loops, 1-click Flow Bundle & Quick Profile import/export, starter templates, and Automations.
+- **[Flow Studio](Flow-Studio.md)** — Visual DAG authoring, Dry-Run Flow Simulator, complete reference of all 41 built-in blocks, reusable Sub-Flows, bounded quality step-down / retry loops, HDR/Dolby Vision & `mkvpropedit` zero-remux blocks, 1-click Flow Bundle & Quick Profile import/export, starter templates, and Automations.
 - **[Perceptual Quality Metrics](Perceptual-Quality-Metrics.md)** — Measuring and gating encodes with **VMAF NEG**, pure-Rust **SSIMULACRA2**, **CAMBI**, and **SSIM**.
 - **[Audio, Subtitles & Metadata](Audio-Subtitle-and-Metadata.md)** — Track-level language/commentary/SDH/bitmap filtering, Stereo & 5.1 compatibility audio synthesis, disposition flags, and title cleanup.
 
