@@ -36,6 +36,15 @@ Best for LAN servers sharing fast NAS/SMB/NFS storage:
 
 ---
 
+## Resource limits
+
+Open **Worker Nodes**, find the node and choose **Save limits** after editing its settings. Each limit accepts whole numbers. Zero disables that limit and is the default for new and existing nodes.
+
+- **Download** controls how fast the node receives source media from the server. **Upload** controls how fast it sends encoded results back. Use megabits per second (Mbps). For example, two simultaneous downloads share a 40 Mbps cap, or about 5 MB/s in total. Other nodes have independent limits.
+- These controls appear for HTTP relay nodes. Changes apply to active and future transfers, including resumed downloads. The sender paces media bytes, so network headers and short bursts can affect observed throughput. Upgrade the remote `helm node` agent to enforce upload limits. The server enforces download limits. Mapped storage and heartbeats are unaffected.
+- **Minimum free VRAM** applies to embedded and remote workers. With a minimum of 1024 MiB, a node reporting 900 MiB free waits for a new reading of at least 1024 MiB before accepting GPU transcodes. Running jobs continue. CPU transcodes and health checks remain eligible.
+- The scheduler uses the latest reported GPU reading from the first device Helm monitors. Missing or invalid readings pause new GPU jobs when the minimum is enabled, including after reconnecting. This check does not reserve memory for a job or predict how much it will need.
+
 ## Scheduling, Telemetry & Crash Recovery
 
 - **Per-Node Controls & Scheduled Node Pause:** Configure `transcodeGpu`, `transcodeCpu`, and `healthCheck` slot limits, node `priority`, `allowedLibraryIds`, manual `paused` toggle, and a **per-node 7×24 Active Schedule** (`schedule`, 168 hourly slots with 24/7, Nights, and Off-Peak presets) in **Worker Nodes**. During paused hours, the node displays a **Scheduled Pause** badge and stops claiming new jobs while in-flight jobs complete cleanly; it automatically resumes at the next active hour.

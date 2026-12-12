@@ -210,7 +210,7 @@ export const helmApi = {
     id: string,
     body: {
       name?: string;
-      workerLimits?: WorkerLimits;
+      workerLimits?: Partial<WorkerLimits>;
       pathMappings?: PathMapping[];
       allowedLibraryIds?: string[];
       storageMode?: StorageMode;

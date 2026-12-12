@@ -82,7 +82,7 @@ export function JobReportDrawer({
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-black/65 backdrop-blur-xs">
-      <div className="w-full max-w-3xl bg-[#0b0f17] border-l border-slate-800 flex flex-col h-full shadow-2xl">
+      <div className="w-full max-w-3xl bg-shell border-l border-slate-800 flex flex-col h-full shadow-2xl">
         <div className="flex items-center justify-between gap-3 border-b border-slate-800 px-4 py-3">
           <div className="min-w-0">
             <div className="flex items-center gap-2">
@@ -152,18 +152,18 @@ export function JobReportDrawer({
         </div>
 
         {currentJob.commandPreview && (
-          <div className="border-b border-slate-800/80 bg-[#080b11] px-4 py-2 text-[11px] font-mono text-cyan-300/90 overflow-x-auto whitespace-nowrap">
+          <div className="border-b border-slate-800/80 bg-field px-4 py-2 text-[11px] font-mono text-cyan-300/90 overflow-x-auto whitespace-nowrap">
             {currentJob.commandPreview}
           </div>
         )}
 
         {currentJob.qualityMetrics && (
-          <div className="border-b border-slate-800/80 bg-[#080b11] px-4 py-3">
+          <div className="border-b border-slate-800/80 bg-field px-4 py-3">
             <QualityMetricsCard metrics={currentJob.qualityMetrics} />
           </div>
         )}
 
-        <div className="flex-1 overflow-y-auto p-4 font-mono text-[11.5px] leading-5 bg-[#070a0f]">
+        <div className="flex-1 overflow-y-auto p-4 font-mono text-[11.5px] leading-5 bg-code">
           {lines.length === 0 ? (
             <div className="text-slate-500">No log lines recorded yet…</div>
           ) : (

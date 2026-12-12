@@ -20,7 +20,7 @@ use tokio::fs::{self, OpenOptions};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, watch, RwLock};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use tokio_util::io::ReaderStream;
+use crate::bandwidth::{paced_reader, RelayRate};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
@@ -380,6 +380,10 @@ async fn run_single_ws_session(
         .await?;
 
     // Wait for Welcome or AuthError before spawning writer/heartbeat tasks
+    let http_client = RelayClient {
+        http: http_client,
+        upload: RelayRate::new(0),
+    };
     let mut was_welcomed = false;
     let first_msg = tokio::time::timeout(Duration::from_secs(15), ws_source.next())
         .await
@@ -397,6 +401,7 @@ async fn run_single_ws_session(
                     paused,
                     ..
                 } => {
+                    http_client.upload.set(worker_limits.relay_upload_mbps);
                     was_welcomed = true;
                     if let Some(tok) = node_token {
                         let creds = PersistedCredentials {
@@ -577,6 +582,7 @@ async fn run_single_ws_session(
                                 paused,
                                 ..
                             } => {
+                                http_client.upload.set(worker_limits.relay_upload_mbps);
                                 info!(?worker_limits, ?storage_mode, paused, "Applied server config update");
                             }
                             ServerToNodeMsg::AssignJob { assignment } => {
@@ -683,7 +689,7 @@ async fn execute_remote_assignment(
     http_base: &str,
     node_cache_dir: &Path,
     caps: &NodeCapabilities,
-    http_client: &reqwest::Client,
+    http_client: &RelayClient,
     ws_tx: &mpsc::UnboundedSender<NodeToServerMsg>,
     cancel_rx: watch::Receiver<bool>,
 ) -> RemoteJobResult {
@@ -775,7 +781,7 @@ async fn run_remote_job_inner(
     http_base: &str,
     node_cache_dir: &Path,
     caps: &NodeCapabilities,
-    http_client: &reqwest::Client,
+    http_client: &RelayClient,
     ws_tx: &mpsc::UnboundedSender<NodeToServerMsg>,
     ptx: mpsc::UnboundedSender<helm_media::RunProgress>,
     ltx: mpsc::UnboundedSender<String>,
@@ -844,7 +850,7 @@ async fn run_remote_job_inner(
                     command_preview: None,
                 });
                 pull_relay_source(
-                    http_client,
+                    &http_client.http,
                     http_base,
                     job_id,
                     relay_tok,
@@ -890,7 +896,7 @@ async fn execute_local_media_work(
     local_cache: &Path,
     http_base: &str,
     caps: &NodeCapabilities,
-    http_client: &reqwest::Client,
+    http_client: &RelayClient,
     ws_tx: &mpsc::UnboundedSender<NodeToServerMsg>,
     ptx: mpsc::UnboundedSender<helm_media::RunProgress>,
     ltx: mpsc::UnboundedSender<String>,
@@ -1162,7 +1168,7 @@ async fn deliver_transcode_output(
     quality_metrics: Option<QualityMetricsSummary>,
     post_webhooks: Vec<RemoteWebhook>,
     http_base: &str,
-    http_client: &reqwest::Client,
+    http_client: &RelayClient,
     ws_tx: &mpsc::UnboundedSender<NodeToServerMsg>,
     ltx: &mpsc::UnboundedSender<String>,
     cancel_rx: &watch::Receiver<bool>,
@@ -1435,10 +1441,16 @@ async fn pull_relay_source(
     Err(anyhow!("Relay source download incomplete after retries"))
 }
 
+#[derive(Clone)]
+struct RelayClient {
+    http: reqwest::Client,
+    upload: RelayRate,
+}
+
 /// Stream encoded output file to the server via HTTP PUT without buffering in RAM, actively
 /// watching `cancel_rx` and aborting stalled uploads.
 async fn push_relay_output(
-    client: &reqwest::Client,
+    client: &RelayClient,
     http_base: &str,
     job_id: &str,
     relay_token: &str,
@@ -1459,7 +1471,7 @@ async fn push_relay_output(
         let last_activity_ms = Arc::new(AtomicU64::new(0));
         let activity_ref = last_activity_ms.clone();
 
-        let tracked_stream = ReaderStream::new(file).map(move |chunk| {
+        let tracked_stream = paced_reader(file, client.upload.clone()).map(move |chunk| {
             activity_ref.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
             chunk
         });
@@ -1476,7 +1488,7 @@ async fn push_relay_output(
             }
         };
 
-        let send_fut = client
+        let send_fut = client.http
             .put(&url)
             .header(AUTHORIZATION, format!("Bearer {relay_token}"))
             .header(CONTENT_LENGTH, total_len)

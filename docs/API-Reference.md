@@ -90,6 +90,22 @@ When local authentication is enabled, authenticate using either a session cookie
 | `GET` | `/api/v1/relay/jobs/{job_id}/source` | Resumable `Range` download of source media for HTTP Relay workers. |
 | `PUT` | `/api/v1/relay/jobs/{job_id}/output` | Streaming upload of encoded output from HTTP Relay workers. |
 
+### Updating worker limits
+
+`PATCH /api/v1/nodes/{id}` accepts a partial `workerLimits` object. Omitted fields retain their values. This example keeps the existing CPU, GPU and health check slot counts.
+
+```json
+{
+  "workerLimits": {
+    "relayDownloadMbps": 40,
+    "relayUploadMbps": 10,
+    "minFreeVramMb": 1024
+  }
+}
+```
+
+All three fields are nonnegative integers and default to zero (disabled). Relay rates are shared per node and direction, measured in decimal megabits per second from the worker's perspective. Upload pacing requires an updated worker agent. The VRAM minimum uses MiB, like the reported `gpuVramTotalMb` and `gpuVramUsedMb` fields. When enabled, new GPU work waits for a valid reading at or above the minimum free memory.
+
 ## Plugins & Integrations
 
 | Method | Path | Description |

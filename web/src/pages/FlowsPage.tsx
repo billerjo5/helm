@@ -1014,7 +1014,7 @@ function FlowStudioInner() {
               </div>
             )}
 
-            <pre className="rounded-lg border border-slate-800 bg-[#06090f] p-3 font-mono text-[10.5px] text-slate-300 overflow-x-auto max-h-72 leading-relaxed">
+            <pre className="rounded-lg border border-slate-800 bg-code p-3 font-mono text-[10.5px] text-slate-300 overflow-x-auto max-h-72 leading-relaxed">
               {JSON.stringify(exportModal.bundle, null, 2)}
             </pre>
 
@@ -1112,7 +1112,7 @@ function FlowStudioInner() {
           </div>
 
           {parsedImportPreview.bundle && (
-            <div className="rounded-xl border border-slate-800 bg-[#080b11] p-3 space-y-1.5">
+            <div className="rounded-xl border border-slate-800 bg-field p-3 space-y-1.5">
               <div className="flex items-center gap-2 flex-wrap">
                 <Badge variant="emerald">Valid Bundle Preview</Badge>
                 <span className="font-semibold text-slate-100">
@@ -1218,7 +1218,7 @@ function FlowStudioInner() {
                   className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
                     overviewFilter === tab.id
                       ? 'border-cyan-500/40 bg-cyan-500/15 text-cyan-200'
-                      : 'border-slate-800 bg-[#090d14] text-slate-400 hover:text-slate-200'
+                      : 'border-slate-800 bg-inset text-slate-400 hover:text-slate-200'
                   }`}
                 >
                   {tab.label}
@@ -1279,7 +1279,7 @@ function FlowStudioInner() {
                     <div
                       key={flow.id}
                       onClick={() => openFlowInEditor(flow.id)}
-                      className="group rounded-xl border border-slate-800 bg-[#090d14] hover:border-cyan-500/45 transition-colors p-4 flex flex-col justify-between gap-3 cursor-pointer"
+                      className="group rounded-xl border border-slate-800 bg-inset hover:border-cyan-500/45 transition-colors p-4 flex flex-col justify-between gap-3 cursor-pointer"
                     >
                       <div className="space-y-2">
                         <div className="flex items-start justify-between gap-2">
@@ -1381,7 +1381,7 @@ function FlowStudioInner() {
   return (
     <div className="flex flex-col h-[calc(100vh-5.5rem)] gap-3">
       {/* Top Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-[#0d1119] px-3 py-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-panel px-3 py-2">
         <div className="flex flex-wrap items-center gap-2">
           <Button variant="ghost" size="xs" onClick={backToOverview}>
             <ArrowLeft className="h-3.5 w-3.5" /> All Flows
@@ -1469,7 +1469,7 @@ function FlowStudioInner() {
       {/* Main 3-Pane Workspace */}
       <div className="flex-1 grid grid-cols-12 gap-3 min-h-0">
         {/* Left Palette */}
-        <div className="col-span-3 xl:col-span-2 rounded-xl border border-slate-800 bg-[#0d1119] flex flex-col min-h-0 overflow-hidden">
+        <div className="col-span-3 xl:col-span-2 rounded-xl border border-slate-800 bg-panel flex flex-col min-h-0 overflow-hidden">
           <div className="border-b border-slate-800 p-2.5">
             <div className="relative">
               <Search className="h-3.5 w-3.5 text-slate-500 absolute left-2.5 top-2" />
@@ -1483,7 +1483,7 @@ function FlowStudioInner() {
           </div>
           <div className="flex-1 overflow-y-auto p-2 space-y-3">
             {!canWrite && (
-              <div className="rounded-lg border border-slate-800 bg-[#090d14] p-2 text-[11px] text-slate-400">
+              <div className="rounded-lg border border-slate-800 bg-inset p-2 text-[11px] text-slate-400">
                 Read-only mode — click any node on the canvas to inspect its configuration.
               </div>
             )}
@@ -1502,7 +1502,7 @@ function FlowStudioInner() {
                       disabled={!canWrite}
                       onClick={() => addBlockNode(def)}
                       title={def.description}
-                      className="w-full rounded-lg border border-slate-800/80 bg-[#090d14] px-2.5 py-1.5 text-left hover:border-cyan-500/50 hover:bg-slate-800/60 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:border-slate-800/80 disabled:hover:bg-[#090d14]"
+                      className="w-full rounded-lg border border-slate-800/80 bg-inset px-2.5 py-1.5 text-left hover:border-cyan-500/50 hover:bg-slate-800/60 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:border-slate-800/80 disabled:hover:bg-inset"
                     >
                       <div className="text-[11.5px] font-medium text-slate-200 truncate">
                         + {def.name}
@@ -1516,7 +1516,7 @@ function FlowStudioInner() {
         </div>
 
         {/* Center Canvas */}
-        <div className="col-span-6 xl:col-span-7 rounded-xl border border-slate-800 bg-[#07090e] overflow-hidden relative">
+        <div className="col-span-6 xl:col-span-7 rounded-xl border border-slate-800 bg-canvas overflow-hidden relative">
           <ReactFlow
             nodes={nodes}
             edges={edges}
@@ -1561,14 +1561,14 @@ function FlowStudioInner() {
             fitView
             deleteKeyCode={canWrite ? ['Backspace', 'Delete'] : null}
           >
-            <Background color="#1e293b" gap={20} size={1} />
+            <Background color="var(--color-slate-700)" gap={20} size={1} />
             <Controls />
-            <MiniMap nodeColor="#1e293b" />
+            <MiniMap nodeColor="var(--color-slate-600)" />
           </ReactFlow>
         </div>
 
         {/* Right Panel: Inspector or Simulator */}
-        <div className="col-span-3 rounded-xl border border-slate-800 bg-[#0d1119] flex flex-col min-h-0 overflow-hidden">
+        <div className="col-span-3 rounded-xl border border-slate-800 bg-panel flex flex-col min-h-0 overflow-hidden">
           <div className="flex border-b border-slate-800">
             <button
               onClick={() => setRightTab('inspector')}
@@ -1828,7 +1828,7 @@ function FlowStudioInner() {
                           className={`rounded-lg border p-2 text-[11px] space-y-1 ${
                             st.subFlowName
                               ? 'ml-3 border-violet-500/35 bg-violet-500/5'
-                              : 'border-slate-800 bg-[#090d14]'
+                              : 'border-slate-800 bg-inset'
                           }`}
                         >
                           <div className="flex items-center justify-between gap-1 flex-wrap">
@@ -1847,7 +1847,7 @@ function FlowStudioInner() {
                           </div>
                           <div className="text-slate-400">{st.summary}</div>
                           {st.commandPreview && (
-                            <pre className="mt-1 rounded bg-[#05070b] p-1.5 text-[10px] font-mono text-cyan-300 overflow-x-auto whitespace-pre-wrap break-all">
+                            <pre className="mt-1 rounded bg-code p-1.5 text-[10px] font-mono text-cyan-300 overflow-x-auto whitespace-pre-wrap break-all">
                               {st.commandPreview}
                             </pre>
                           )}

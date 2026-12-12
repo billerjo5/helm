@@ -9,7 +9,7 @@ export function Panel({
 }) {
   return (
     <div
-      className={`rounded-xl border border-slate-800/80 bg-[#0d1119] shadow-[0_1px_0_rgba(255,255,255,0.03)_inset] ${className}`}
+      className={`rounded-xl border border-slate-800/80 bg-panel shadow-[0_1px_0_rgba(255,255,255,0.03)_inset] ${className}`}
     >
       {children}
     </div>
@@ -74,7 +74,7 @@ type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'danger' | 'emerald';
 
 const BTN_CLASSES: Record<ButtonVariant, string> = {
   primary:
-    'bg-cyan-500 text-slate-950 hover:bg-cyan-400 font-semibold border border-cyan-400/50 shadow-sm shadow-cyan-950/50',
+    'bg-cyan-500 text-on-brand hover:bg-brand font-semibold border border-cyan-400/50 shadow-sm shadow-cyan-950/50',
   secondary:
     'bg-slate-800/90 text-slate-200 hover:bg-slate-700/90 border border-slate-700/80',
   ghost: 'bg-transparent text-slate-300 hover:bg-slate-800/70 hover:text-slate-100 border border-transparent',
@@ -115,7 +115,7 @@ export function Input({
   return (
     <input
       {...props}
-      className={`w-full rounded-lg border border-slate-700/80 bg-[#080b11] px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500 outline-none focus:border-cyan-500/70 focus:ring-1 focus:ring-cyan-500/30 transition-colors ${className}`}
+      className={`w-full rounded-lg border border-slate-700/80 bg-field px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500 outline-none focus:border-cyan-500/70 focus:ring-1 focus:ring-cyan-500/30 transition-colors ${className}`}
     />
   );
 }
@@ -127,7 +127,7 @@ export function Textarea({
   return (
     <textarea
       {...props}
-      className={`w-full rounded-lg border border-slate-700/80 bg-[#080b11] px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500 outline-none focus:border-cyan-500/70 focus:ring-1 focus:ring-cyan-500/30 transition-colors ${className}`}
+      className={`w-full rounded-lg border border-slate-700/80 bg-field px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500 outline-none focus:border-cyan-500/70 focus:ring-1 focus:ring-cyan-500/30 transition-colors ${className}`}
     />
   );
 }
@@ -140,7 +140,7 @@ export function Select({
   return (
     <select
       {...props}
-      className={`w-full rounded-lg border border-slate-700/80 bg-[#080b11] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-cyan-500/70 focus:ring-1 focus:ring-cyan-500/30 transition-colors ${className}`}
+      className={`w-full rounded-lg border border-slate-700/80 bg-field px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-cyan-500/70 focus:ring-1 focus:ring-cyan-500/30 transition-colors ${className}`}
     >
       {children}
     </select>
@@ -244,7 +244,7 @@ export function StatCard({
   return (
     <div
       onClick={onClick}
-      className={`rounded-xl border bg-[#0d1119] px-3.5 py-3 transition-colors ${accentRing} ${
+      className={`rounded-xl border bg-panel px-3.5 py-3 transition-colors ${accentRing} ${
         onClick ? 'cursor-pointer' : ''
       }`}
     >
@@ -348,7 +348,7 @@ export function Modal({
         aria-modal="true"
         aria-labelledby={titleId}
         tabIndex={-1}
-        className={`w-full ${maxWidth} max-h-[90vh] flex flex-col rounded-2xl border border-slate-800 bg-[#0d1119] shadow-2xl outline-none`}
+        className={`w-full ${maxWidth} max-h-[90vh] flex flex-col rounded-2xl border border-slate-800 bg-panel shadow-2xl outline-none`}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-3 border-b border-slate-800 px-4 py-3">

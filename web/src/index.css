@@ -1,8 +1,65 @@
 @import "tailwindcss";
 @import "@xyflow/react/dist/style.css";
 
+@theme {
+  --color-canvas: #080a0f;
+  --color-panel: #0d1119;
+  --color-shell: #0b0f17;
+  --color-field: #080b11;
+  --color-inset: #090d14;
+  --color-code: #06090f;
+  --color-raised: #111724;
+  --color-on-brand: #020617;
+  --color-brand: #22d3ee;
+  --color-brand-end: #34d399;
+}
+
+/* Surface and ink tokens are shared by the console, dialogs and sign-in screen. */
+:root.light {
+  color-scheme: light;
+  --color-canvas: #f1f5f9;
+  --color-panel: #ffffff;
+  --color-shell: #f8fafc;
+  --color-field: #ffffff;
+  --color-inset: #f5f8fc;
+  --color-code: #edf2f8;
+  --color-raised: #ffffff;
+  --color-slate-100: #0f172a;
+  --color-slate-200: #1e293b;
+  --color-slate-300: #334155;
+  --color-slate-400: #475569;
+  --color-slate-500: #52627a;
+  --color-slate-600: #899bb4;
+  --color-slate-700: #b6c5d8;
+  --color-slate-800: #d8e2ee;
+  --color-slate-900: #e9eff6;
+  --color-slate-950: #f1f5f9;
+  --color-cyan-950: #a5f3fc;
+  --color-cyan-100: #07566e;
+  --color-cyan-200: #07566e;
+  --color-cyan-300: #07566e;
+  --color-cyan-400: #07566e;
+  --color-emerald-100: #065f46;
+  --color-emerald-200: #065f46;
+  --color-emerald-300: #065f46;
+  --color-emerald-400: #065f46;
+  --color-amber-200: #85400e;
+  --color-amber-300: #85400e;
+  --color-amber-400: #85400e;
+  --color-rose-200: #9f1239;
+  --color-rose-300: #9f1239;
+  --color-rose-400: #9f1239;
+  --color-violet-200: #5b21b6;
+  --color-violet-300: #5b21b6;
+  --color-violet-400: #5b21b6;
+  --color-fuchsia-200: #86198f;
+  --color-fuchsia-300: #86198f;
+  --color-fuchsia-400: #86198f;
+}
+
 @layer base {
   :root {
+    color-scheme: dark;
     --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   }
@@ -12,9 +69,8 @@
   #root {
     height: 100%;
     font-family: var(--font-sans);
-    background-color: #080a0f;
-    color: #e6edf7;
-    color-scheme: dark;
+    background-color: var(--color-canvas);
+    color: var(--color-slate-100);
   }
 
   code,
@@ -34,39 +90,39 @@
   height: 7px;
 }
 ::-webkit-scrollbar-track {
-  background: #0b0e14;
+  background: var(--color-shell);
 }
 ::-webkit-scrollbar-thumb {
-  background: #232c3d;
+  background: var(--color-slate-700);
   border-radius: 4px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #33415a;
+  background: var(--color-slate-600);
 }
 
-/* React Flow dark theme customization */
+/* React Flow */
 .react-flow {
-  --xy-background-color-default: #07090e;
+  --xy-background-color-default: var(--color-canvas);
   --xy-edge-stroke-default: #4b5d7a;
   --xy-edge-stroke-selected-default: #22d3ee;
   --xy-connectionline-stroke-default: #22d3ee;
-  --xy-controls-button-background-color-default: #111621;
-  --xy-controls-button-background-color-hover-default: #1b2435;
-  --xy-controls-button-color-default: #cbd5e1;
-  --xy-controls-button-border-color-default: #232e42;
-  --xy-minimap-background-color-default: #0c1018;
-  --xy-minimap-mask-background-color-default: rgba(8, 10, 15, 0.72);
+  --xy-controls-button-background-color-default: var(--color-raised);
+  --xy-controls-button-background-color-hover-default: var(--color-slate-800);
+  --xy-controls-button-color-default: var(--color-slate-300);
+  --xy-controls-button-border-color-default: var(--color-slate-800);
+  --xy-minimap-background-color-default: var(--color-panel);
+  --xy-minimap-mask-background-color-default: color-mix(in srgb, var(--color-canvas) 72%, transparent);
 }
 
 .react-flow__controls {
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
-  border: 1px solid #232e42;
+  border: 1px solid var(--color-slate-800);
   border-radius: 8px;
   overflow: hidden;
 }
 
 .react-flow__minimap {
-  border: 1px solid #232e42;
+  border: 1px solid var(--color-slate-800);
   border-radius: 8px;
   overflow: hidden;
 }
@@ -74,5 +130,5 @@
 .react-flow__handle {
   width: 11px !important;
   height: 11px !important;
-  border: 2px solid #0b0f17 !important;
+  border: 2px solid var(--color-shell) !important;
 }

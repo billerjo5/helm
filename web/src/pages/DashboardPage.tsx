@@ -216,7 +216,7 @@ export function DashboardPage({
                 return (
                   <div
                     key={job.id}
-                    className="rounded-xl border border-slate-800 bg-[#090d14] p-3.5 space-y-2.5"
+                    className="rounded-xl border border-slate-800 bg-inset p-3.5 space-y-2.5"
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
@@ -297,7 +297,7 @@ export function DashboardPage({
               return (
                 <div
                   key={node.id}
-                  className="rounded-xl border border-slate-800/90 bg-[#090d14] p-3.5 space-y-3"
+                  className="rounded-xl border border-slate-800/90 bg-inset p-3.5 space-y-3"
                 >
                   <div className="flex items-center justify-between gap-2">
                     <div>
@@ -321,19 +321,19 @@ export function DashboardPage({
                   </div>
 
                   <div className="grid grid-cols-3 gap-2.5 text-[11px]">
-                    <div className="rounded-lg bg-[#0d1119] border border-slate-800/80 p-2">
+                    <div className="rounded-lg bg-panel border border-slate-800/80 p-2">
                       <div className="text-slate-400">CPU</div>
                       <div className="mt-0.5 font-mono text-slate-100 font-semibold tabular-nums">
                         {m.cpuUsagePct.toFixed(1)}%
                       </div>
                     </div>
-                    <div className="rounded-lg bg-[#0d1119] border border-slate-800/80 p-2">
+                    <div className="rounded-lg bg-panel border border-slate-800/80 p-2">
                       <div className="text-slate-400">Memory</div>
                       <div className="mt-0.5 font-mono text-slate-100 font-semibold tabular-nums">
                         {ramPct.toFixed(0)}%
                       </div>
                     </div>
-                    <div className="rounded-lg bg-[#0d1119] border border-slate-800/80 p-2">
+                    <div className="rounded-lg bg-panel border border-slate-800/80 p-2">
                       <div className="text-slate-400">GPU</div>
                       <div className="mt-0.5 font-mono text-slate-100 font-semibold tabular-nums">
                         {m.gpuUsagePct != null ? `${m.gpuUsagePct.toFixed(0)}%` : 'N/A'}
@@ -372,7 +372,7 @@ export function DashboardPage({
                   return (
                     <div
                       key={f.id}
-                      className="flex items-center justify-between gap-3 rounded-lg border border-slate-800/90 bg-[#090d14] px-3 py-2"
+                      className="flex items-center justify-between gap-3 rounded-lg border border-slate-800/90 bg-inset px-3 py-2"
                     >
                       <div className="min-w-0">
                         <div className="truncate text-xs font-medium text-slate-100">
@@ -434,7 +434,7 @@ export function DashboardPage({
                 return (
                   <div
                     key={lib.id}
-                    className="flex items-center justify-between gap-3 rounded-lg border border-slate-800/80 bg-[#090d14] px-3 py-2.5"
+                    className="flex items-center justify-between gap-3 rounded-lg border border-slate-800/80 bg-inset px-3 py-2.5"
                   >
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">

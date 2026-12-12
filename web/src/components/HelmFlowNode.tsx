@@ -66,7 +66,7 @@ export function HelmFlowNode({ data, selected }: NodeProps) {
 
   return (
     <div
-      className={`min-w-[210px] max-w-[260px] rounded-xl border-t-2 border bg-[#0f1420] shadow-xl transition-all ${accent} ${
+      className={`min-w-[210px] max-w-[260px] rounded-xl border-t-2 border bg-raised shadow-xl transition-all ${accent} ${
         selected
           ? 'border-cyan-400 ring-2 ring-cyan-400/25'
           : isSimVisited

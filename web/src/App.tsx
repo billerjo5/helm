@@ -20,6 +20,7 @@ import {
 import { helmApi, setUnauthorizedHandler } from './api/helm';
 import { LiveEventsProvider, useLiveEvents } from './hooks/useLiveEvents';
 import { JobReportDrawer } from './components/JobReportDrawer';
+import { ThemeToggle } from './components/ThemeToggle';
 import { LoginScreen } from './components/LoginScreen';
 import { DashboardPage } from './pages/DashboardPage';
 import { FilesPage } from './pages/FilesPage';
@@ -112,11 +113,11 @@ function HelmShell({
   };
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[#080a0f] text-slate-100">
+    <div className="flex h-screen w-screen overflow-hidden bg-canvas text-slate-100">
       {/* Sidebar */}
-      <aside className="w-56 shrink-0 border-r border-slate-800/80 bg-[#0b0f17] flex flex-col">
+      <aside className="w-56 shrink-0 border-r border-slate-800/80 bg-shell flex flex-col">
         <div className="flex items-center gap-2.5 border-b border-slate-800/80 px-4 py-3.5">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-cyan-400 to-emerald-400 text-slate-950 shadow-lg shadow-cyan-950/50">
+          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-brand to-brand-end text-on-brand shadow-lg shadow-cyan-950/50">
             <Compass className="h-5 w-5" />
           </div>
           <div className="min-w-0">
@@ -168,12 +169,13 @@ function HelmShell({
 
       {/* Main Content */}
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
-        <header className="h-12 shrink-0 border-b border-slate-800/80 bg-[#0b0f17]/80 backdrop-blur px-5 flex items-center justify-between">
+        <header className="h-12 shrink-0 border-b border-slate-800/80 bg-shell/80 backdrop-blur px-5 flex items-center justify-between">
           <h1 className="text-sm font-semibold text-slate-100 capitalize">
             {NAV_ITEMS.find((i) => i.key === activeTab)?.label}
           </h1>
           <div className="flex items-center gap-2 text-xs text-slate-400">
             <Badge variant="cyan">Standalone Engine</Badge>
+            <ThemeToggle />
             {authStatus?.authEnabled && authStatus.user && (
               <>
                 <Badge variant="neutral" className="font-mono">
@@ -239,7 +241,7 @@ export default function App() {
 
   if (isLoading) {
     return (
-      <div className="min-h-screen w-screen bg-[#080a0f] text-slate-400 flex items-center justify-center text-xs font-mono">
+      <div className="min-h-screen w-screen bg-canvas text-slate-400 flex items-center justify-center text-xs font-mono">
         Connecting to Helm…
       </div>
     );

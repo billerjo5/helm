@@ -72,13 +72,14 @@ export function AnalyticsPage() {
             <div className="p-4 h-64">
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart data={c.data} margin={{ top: 8, right: 12, left: -12, bottom: 4 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                  <XAxis dataKey="name" stroke="#94a3b8" fontSize={11} />
-                  <YAxis stroke="#94a3b8" fontSize={11} allowDecimals={false} />
+                  <CartesianGrid strokeDasharray="3 3" stroke="var(--color-slate-800)" />
+                  <XAxis dataKey="name" stroke="var(--color-slate-400)" fontSize={11} />
+                  <YAxis stroke="var(--color-slate-400)" fontSize={11} allowDecimals={false} />
                   <Tooltip
+                    itemStyle={{ color: 'var(--color-slate-200)' }}
                     contentStyle={{
-                      backgroundColor: '#0d1119',
-                      border: '1px solid #334155',
+                      backgroundColor: 'var(--color-panel)',
+                      border: '1px solid var(--color-slate-700)',
                       borderRadius: '8px',
                       fontSize: '12px',
                     }}

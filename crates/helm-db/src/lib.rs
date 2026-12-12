@@ -1788,7 +1788,7 @@ impl Database {
             return Ok(None);
         };
         if let Some(v) = req.name { node.name = v; }
-        if let Some(v) = req.worker_limits { node.worker_limits = v; }
+        if let Some(v) = req.worker_limits { v.apply_to(&mut node.worker_limits); }
         if let Some(v) = req.path_mappings { node.path_mappings = v; }
         if let Some(v) = req.allowed_library_ids { node.allowed_library_ids = v; }
         if let Some(v) = req.storage_mode { node.storage_mode = v; }

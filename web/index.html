@@ -1,8 +1,16 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <script>
+      // Apply the saved theme before the first paint, even on the sign-in screen.
+      try {
+        if (localStorage.getItem('helm-theme') === 'light') {
+          document.documentElement.classList.add('light');
+        }
+      } catch {}
+    </script>
     <title>Helm — Media Operations Console</title>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -11,7 +19,7 @@
       rel="stylesheet"
     />
   </head>
-  <body class="bg-[#080a0f] text-slate-100 antialiased selection:bg-cyan-500/30 selection:text-cyan-100">
+  <body class="bg-canvas text-slate-100 antialiased selection:bg-cyan-500/30 selection:text-cyan-100">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

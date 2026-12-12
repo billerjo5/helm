@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Compass, Lock } from 'lucide-react';
 import { helmApi } from '../api/helm';
+import { ThemeToggle } from './ThemeToggle';
 import { Button, Input, Panel } from './ui';
 
 export function LoginScreen({ onAuthenticated }: { onAuthenticated: () => void }) {
@@ -28,10 +29,10 @@ export function LoginScreen({ onAuthenticated }: { onAuthenticated: () => void }
   };
 
   return (
-    <div className="min-h-screen w-screen bg-[#080a0f] text-slate-100 flex items-center justify-center p-4">
+    <div className="min-h-screen w-screen bg-canvas text-slate-100 flex items-center justify-center p-4">
       <Panel className="w-full max-w-sm p-6 space-y-5">
         <div className="flex items-center gap-3">
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-cyan-400 to-emerald-400 text-slate-950 shadow-lg shadow-cyan-950/50">
+          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-brand to-brand-end text-on-brand shadow-lg shadow-cyan-950/50">
             <Compass className="h-5 w-5" />
           </div>
           <div>
@@ -40,6 +41,7 @@ export function LoginScreen({ onAuthenticated }: { onAuthenticated: () => void }
               Media Ops Engine · Sign In
             </div>
           </div>
+          <div className="ml-auto"><ThemeToggle /></div>
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-3.5">

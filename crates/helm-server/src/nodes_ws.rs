@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::fs::{self, File};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-use tokio_util::io::ReaderStream;
+use helm_worker::bandwidth::paced_reader;
 use tracing::{debug, warn};
 
 use crate::{ApiError, AppState};
@@ -307,7 +307,7 @@ pub(crate) async fn relay_download_source(
             "Missing Bearer relay token".to_string(),
         ));
     };
-    let path = state
+    let (path, download) = state
         .workers
         .authorize_relay_source(&job_id, token)
         .await
@@ -333,7 +333,7 @@ pub(crate) async fn relay_download_source(
         let len = end - start + 1;
         file.seek(SeekFrom::Start(start)).await?;
         let limited = file.take(len);
-        let stream = ReaderStream::new(limited);
+        let stream = paced_reader(limited, download);
         return Ok(Response::builder()
             .status(StatusCode::PARTIAL_CONTENT)
             .header(header::ACCEPT_RANGES, "bytes")
@@ -347,7 +347,7 @@ pub(crate) async fn relay_download_source(
             .unwrap());
     }
 
-    let stream = ReaderStream::new(file);
+    let stream = paced_reader(file, download);
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::ACCEPT_RANGES, "bytes")

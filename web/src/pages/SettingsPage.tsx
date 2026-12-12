@@ -294,19 +294,19 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
           }
         />
         <div className="p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
-          <div className="rounded-xl border border-slate-800 bg-[#090d14] p-3">
+          <div className="rounded-xl border border-slate-800 bg-inset p-3">
             <div className="text-slate-400">Version</div>
             <div className="mt-1 font-mono text-sm font-semibold text-slate-100">
               v{health?.version ?? '0.1.0'}
             </div>
           </div>
-          <div className="rounded-xl border border-slate-800 bg-[#090d14] p-3">
+          <div className="rounded-xl border border-slate-800 bg-inset p-3">
             <div className="text-slate-400">Uptime</div>
             <div className="mt-1 font-mono text-sm font-semibold text-slate-100">
               {formatUptime(health?.uptimeSecs)}
             </div>
           </div>
-          <div className="rounded-xl border border-slate-800 bg-[#090d14] p-3 sm:col-span-2">
+          <div className="rounded-xl border border-slate-800 bg-inset p-3 sm:col-span-2">
             <div className="text-slate-400">Data Directory</div>
             <div className="mt-1 font-mono text-xs text-cyan-300 truncate">
               {health?.dataDir ?? '—'}
@@ -368,7 +368,7 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
         />
         <div className="p-4 space-y-4 text-xs">
           {!authStatus?.hasUsers ? (
-            <div className="rounded-xl border border-slate-800 bg-[#090d14] p-4 space-y-3">
+            <div className="rounded-xl border border-slate-800 bg-inset p-4 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <div>
                   <div className="font-semibold text-slate-100">
@@ -403,7 +403,7 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
             <div className="space-y-4">
               {/* Status + Change Password */}
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                <div className="rounded-xl border border-slate-800 bg-[#090d14] p-3.5 space-y-2.5">
+                <div className="rounded-xl border border-slate-800 bg-inset p-3.5 space-y-2.5">
                   <div className="flex items-center justify-between">
                     <span className="font-semibold text-slate-200 flex items-center gap-1.5">
                       <Lock className="h-3.5 w-3.5 text-cyan-400" /> Session Status
@@ -454,7 +454,7 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
 
                 {/* Users Management */}
                 {isAdmin && (
-                  <div className="rounded-xl border border-slate-800 bg-[#090d14] p-3.5 space-y-2.5">
+                  <div className="rounded-xl border border-slate-800 bg-inset p-3.5 space-y-2.5">
                     <div className="font-semibold text-slate-200 flex items-center gap-1.5">
                       <Users className="h-3.5 w-3.5 text-cyan-400" /> Users ({users.length})
                     </div>
@@ -462,7 +462,7 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
                       {users.map((u) => (
                         <div
                           key={u.id}
-                          className="flex items-center justify-between rounded-lg border border-slate-800/80 bg-[#0d1119] px-2.5 py-1.5"
+                          className="flex items-center justify-between rounded-lg border border-slate-800/80 bg-panel px-2.5 py-1.5"
                         >
                           <div className="flex items-center gap-2">
                             <span className="font-mono text-slate-100">{u.username}</span>
@@ -510,7 +510,7 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
 
               {/* Scoped API Keys */}
               {isAdmin && (
-                <div className="rounded-xl border border-slate-800 bg-[#090d14] p-3.5 space-y-3">
+                <div className="rounded-xl border border-slate-800 bg-inset p-3.5 space-y-3">
                   <div className="flex items-center justify-between flex-wrap gap-2">
                     <div className="font-semibold text-slate-200 flex items-center gap-1.5">
                       <KeyRound className="h-3.5 w-3.5 text-amber-400" /> Scoped API Keys (
@@ -575,7 +575,7 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
                       {apiKeys.map((k) => (
                         <div
                           key={k.id}
-                          className="flex items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-[#0d1119] px-3 py-2"
+                          className="flex items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-panel px-3 py-2"
                         >
                           <div className="flex items-center gap-2 flex-wrap">
                             <span className="font-medium text-slate-100">{k.name}</span>
@@ -641,7 +641,7 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
                 {backups.map((b) => (
                   <div
                     key={b.name}
-                    className="flex items-center justify-between gap-3 rounded-lg border border-slate-800 bg-[#090d14] px-3 py-2"
+                    className="flex items-center justify-between gap-3 rounded-lg border border-slate-800 bg-inset px-3 py-2"
                   >
                     <div className="min-w-0 flex items-center gap-3 flex-wrap">
                       <span className="font-mono text-slate-100 truncate">{b.name}</span>
@@ -690,37 +690,37 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
         />
         <div className="p-4 space-y-3 text-xs font-mono">
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-            <div className="rounded-lg border border-slate-800 bg-[#090d14] p-3">
+            <div className="rounded-lg border border-slate-800 bg-inset p-3">
               <div className="text-slate-400 font-sans text-[11px]">FFmpeg</div>
               <div className="text-slate-200 mt-0.5 truncate">
                 {caps?.ffmpegVersion ?? 'Not found'}
               </div>
             </div>
-            <div className="rounded-lg border border-slate-800 bg-[#090d14] p-3">
+            <div className="rounded-lg border border-slate-800 bg-inset p-3">
               <div className="text-slate-400 font-sans text-[11px]">FFprobe</div>
               <div className="text-slate-200 mt-0.5 truncate">
                 {caps?.ffprobeVersion ?? 'Not found'}
               </div>
             </div>
-            <div className="rounded-lg border border-slate-800 bg-[#090d14] p-3">
+            <div className="rounded-lg border border-slate-800 bg-inset p-3">
               <div className="text-slate-400 font-sans text-[11px]">HandBrakeCLI</div>
               <div className="text-slate-200 mt-0.5 truncate">
                 {caps?.handbrakeVersion ?? 'Not installed (optional)'}
               </div>
             </div>
-            <div className="rounded-lg border border-slate-800 bg-[#090d14] p-3">
+            <div className="rounded-lg border border-slate-800 bg-inset p-3">
               <div className="text-slate-400 font-sans text-[11px]">MKVToolNix</div>
               <div className="text-slate-200 mt-0.5 truncate">
                 {caps?.mkvmergeVersion ?? 'Not installed (optional)'}
               </div>
             </div>
-            <div className="rounded-lg border border-slate-800 bg-[#090d14] p-3">
+            <div className="rounded-lg border border-slate-800 bg-inset p-3">
               <div className="text-slate-400 font-sans text-[11px]">VMAF CLI (VMAF NEG / CAMBI)</div>
               <div className="text-slate-200 mt-0.5 truncate">
                 {caps?.vmafVersion ?? 'Not installed (optional)'}
               </div>
             </div>
-            <div className="rounded-lg border border-slate-800 bg-[#090d14] p-3">
+            <div className="rounded-lg border border-slate-800 bg-inset p-3">
               <div className="text-slate-400 font-sans text-[11px]">SSIMULACRA2 &amp; SSIM</div>
               <div className="text-emerald-300 mt-0.5 truncate">
                 Built-in (pure Rust SSIMULACRA2 + FFmpeg/VMAF SSIM)
@@ -728,7 +728,7 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
             </div>
           </div>
 
-          <div className="rounded-lg border border-slate-800 bg-[#090d14] p-3">
+          <div className="rounded-lg border border-slate-800 bg-inset p-3">
             <div className="text-slate-400 font-sans text-[11px] mb-1.5">
               Verified Hardware Encoders
             </div>

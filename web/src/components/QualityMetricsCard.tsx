@@ -130,7 +130,7 @@ export function QualityMetricsCard({
   const secs = (metrics.durationMs / 1000).toFixed(1);
 
   return (
-    <div className="rounded-xl border border-slate-800/90 bg-[#090d14] p-3 space-y-2.5">
+    <div className="rounded-xl border border-slate-800/90 bg-inset p-3 space-y-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-200">
           <Gauge className="h-3.5 w-3.5 text-cyan-400" />

@@ -273,7 +273,7 @@ export function AutomationsPage() {
               return (
                 <div
                   key={a.id}
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-[#090d14] px-4 py-3"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-inset px-4 py-3"
                 >
                   <div className="min-w-0 space-y-1">
                     <div className="flex flex-wrap items-center gap-2">

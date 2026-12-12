@@ -371,7 +371,7 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
     <div className="space-y-4">
       {/* Status Tabs */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-1 rounded-xl border border-slate-800/90 bg-[#0d1119] p-1">
+        <div className="flex flex-wrap items-center gap-1 rounded-xl border border-slate-800/90 bg-panel p-1">
           {STATUS_TABS.map((t) => (
             <button
               key={t.id}
@@ -467,7 +467,7 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
 
       {/* Collapsible Advanced Media Filter Bar */}
       {showFilters && (
-        <div className="rounded-xl border border-slate-800/90 bg-[#0d1119] p-3 flex flex-wrap items-end gap-2.5">
+        <div className="rounded-xl border border-slate-800/90 bg-panel p-3 flex flex-wrap items-end gap-2.5">
           <div>
             <label className="block text-[10px] uppercase tracking-wider text-slate-500 mb-1">
               Video Codec
@@ -609,7 +609,7 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
 
       {/* Live Queue Dispatch Order Banner (on Queued tab or Dispatch Order sort) */}
       {(status === 'queued' || activeSort.sortBy === 'queue_order') && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800/90 bg-[#0d1119] px-3.5 py-2 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800/90 bg-panel px-3.5 py-2 text-xs">
           <div className="flex items-center gap-2 text-slate-300">
             <ListOrdered className="h-4 w-4 text-cyan-400 shrink-0" />
             <span>
@@ -673,7 +673,7 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
-              <thead className="border-b border-slate-800 bg-[#090d14] text-[11px] uppercase tracking-wider text-slate-400">
+              <thead className="border-b border-slate-800 bg-inset text-[11px] uppercase tracking-wider text-slate-400">
                 <tr>
                   <th className="px-3 py-2.5 w-8">
                     <input
@@ -888,7 +888,7 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
       {/* File Inspector Slide-Over */}
       {inspectFile && (
         <div className="fixed inset-0 z-50 flex justify-end bg-black/65 backdrop-blur-xs">
-          <div className="w-full max-w-2xl bg-[#0b0f17] border-l border-slate-800 flex flex-col h-full shadow-2xl">
+          <div className="w-full max-w-2xl bg-shell border-l border-slate-800 flex flex-col h-full shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
               <div className="min-w-0">
                 <h3 className="text-sm font-semibold text-slate-100 truncate">
@@ -1034,7 +1034,7 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
               )}
 
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs">
-                <div className="rounded-lg border border-slate-800 bg-[#090d14] p-2.5">
+                <div className="rounded-lg border border-slate-800 bg-inset p-2.5">
                   <div className="text-[11px] text-slate-400">Video</div>
                   <div className="font-mono text-slate-100 mt-0.5">
                     {inspectFile.videoCodec ?? '—'}{' '}
@@ -1043,32 +1043,32 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                       : ''}
                   </div>
                 </div>
-                <div className="rounded-lg border border-slate-800 bg-[#090d14] p-2.5">
+                <div className="rounded-lg border border-slate-800 bg-inset p-2.5">
                   <div className="text-[11px] text-slate-400">Bit Depth / HDR</div>
                   <div className="font-mono text-slate-100 mt-0.5">
                     {inspectFile.videoBitDepth ? `${inspectFile.videoBitDepth}-bit` : '—'}
                     {inspectFile.hdrFormat ? ` · ${inspectFile.hdrFormat}` : ''}
                   </div>
                 </div>
-                <div className="rounded-lg border border-slate-800 bg-[#090d14] p-2.5">
+                <div className="rounded-lg border border-slate-800 bg-inset p-2.5">
                   <div className="text-[11px] text-slate-400">Duration</div>
                   <div className="font-mono text-slate-100 mt-0.5">
                     {inspectFile.durationSecs ? formatUptime(inspectFile.durationSecs) : '—'}
                   </div>
                 </div>
-                <div className="rounded-lg border border-slate-800 bg-[#090d14] p-2.5">
+                <div className="rounded-lg border border-slate-800 bg-inset p-2.5">
                   <div className="text-[11px] text-slate-400">Current Size</div>
                   <div className="font-mono text-slate-100 mt-0.5">
                     {formatBytes(inspectFile.sizeBytes)}
                   </div>
                 </div>
-                <div className="rounded-lg border border-slate-800 bg-[#090d14] p-2.5">
+                <div className="rounded-lg border border-slate-800 bg-inset p-2.5">
                   <div className="text-[11px] text-slate-400">Audio Codecs</div>
                   <div className="font-mono text-slate-100 mt-0.5 truncate">
                     {inspectFile.audioCodecs.join(', ') || '—'}
                   </div>
                 </div>
-                <div className="rounded-lg border border-slate-800 bg-[#090d14] p-2.5">
+                <div className="rounded-lg border border-slate-800 bg-inset p-2.5">
                   <div className="text-[11px] text-slate-400">Subtitles</div>
                   <div className="font-mono text-slate-100 mt-0.5 truncate">
                     {inspectFile.subtitleCodecs.join(', ') || 'none'}
@@ -1089,7 +1089,7 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                       <button
                         key={j.id}
                         onClick={() => onOpenJobLog(j)}
-                        className="w-full flex items-center justify-between rounded-lg border border-slate-800 bg-[#090d14] px-3 py-2 text-left text-xs hover:border-cyan-500/40 cursor-pointer"
+                        className="w-full flex items-center justify-between rounded-lg border border-slate-800 bg-inset px-3 py-2 text-left text-xs hover:border-cyan-500/40 cursor-pointer"
                       >
                         <div>
                           <span className="font-mono text-cyan-300">{j.engine}</span>
@@ -1123,7 +1123,7 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                     {showRawProbe ? 'Hide' : 'Show'} Raw ffprobe JSON
                   </Button>
                   {showRawProbe && (
-                    <pre className="rounded-lg border border-slate-800 bg-[#070a0f] p-3 text-[11px] font-mono text-slate-300 overflow-x-auto max-h-96">
+                    <pre className="rounded-lg border border-slate-800 bg-code p-3 text-[11px] font-mono text-slate-300 overflow-x-auto max-h-96">
                       {JSON.stringify(inspectFile.probeJson, null, 2)}
                     </pre>
                   )}
