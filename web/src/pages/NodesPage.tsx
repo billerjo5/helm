@@ -38,6 +38,85 @@ import {
 import { useToast } from '../components/Toast';
 import { formatBytes } from '../lib/format';
 
+type LimitField = 'minFreeVramMb' | 'relayDownloadMbps' | 'relayUploadMbps';
+const LIMIT_FIELDS: [LimitField, string][] = [
+  ['minFreeVramMb', 'Minimum free VRAM (MiB)'],
+  ['relayDownloadMbps', 'Download (Mbps)'],
+  ['relayUploadMbps', 'Upload (Mbps)'],
+];
+
+function ResourceLimits({ node, freeVram }: { node: NodeRecord; freeVram: number | null }) {
+  const qc = useQueryClient();
+  const { notify } = useToast();
+  const [draft, setDraft] = useState<Partial<Record<LimitField, string>>>({});
+  const [saving, setSaving] = useState(false);
+  const relay = !node.isEmbedded && node.storageMode === 'relay';
+  const fields = LIMIT_FIELDS.filter(([key]) => relay || key === 'minFreeVramMb');
+  const changes = fields.filter(([key]) =>
+    draft[key] !== undefined && Number(draft[key]) !== node.workerLimits[key],
+  );
+  const minimum = node.workerLimits.minFreeVramMb;
+  const waiting = node.status === 'online' && minimum > 0 && (freeVram == null || freeVram < minimum);
+
+  const save = async () => {
+    setSaving(true);
+    try {
+      const workerLimits = Object.fromEntries(changes.map(([key]) => [key, Number(draft[key])]));
+      await helmApi.updateNode(node.id, { workerLimits });
+      await qc.invalidateQueries({ queryKey: ['nodes'] });
+      setDraft({});
+      notify('success', 'Resource limits saved', node.name);
+    } catch (e) {
+      notify('error', 'Failed to save limits', e instanceof Error ? e.message : undefined);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <form
+      className="rounded-xl border border-slate-800 bg-inset p-3.5 space-y-3 text-xs"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!saving && changes.length) void save();
+      }}
+    >
+      <div className="flex flex-wrap items-center gap-2">
+        <h3 className="font-semibold text-slate-200">Resource limits</h3>
+        {waiting && (
+          <Badge variant="amber">
+            New GPU jobs paused · {freeVram == null ? 'Waiting for VRAM telemetry' : `${freeVram} MiB free of ${minimum} MiB required`}
+          </Badge>
+        )}
+      </div>
+      <div className="flex flex-wrap items-end gap-3">
+        {fields.map(([key, label]) => (
+          <label key={key} className="block space-y-1.5 text-slate-300">
+            <span className="block">{label}</span>
+            <Input
+              type="number"
+              min={0}
+              max={4294967295}
+              step={1}
+              required
+              disabled={saving}
+              value={draft[key] ?? node.workerLimits[key]}
+              onChange={(event) => setDraft({ ...draft, [key]: event.target.value })}
+            />
+          </label>
+        ))}
+        <Button type="submit" variant="primary" disabled={!changes.length || saving}>
+          {saving ? 'Saving…' : 'Save limits'}
+        </Button>
+      </div>
+      <p className="text-[11px] text-slate-400">
+        Set a limit to 0 to disable it. A VRAM minimum requires live readings and only affects new GPU jobs.
+        {relay && ' Relay jobs share each speed limit. Upload limits require an updated agent.'}
+      </p>
+    </form>
+  );
+}
+
 export function NodesPage() {
   const qc = useQueryClient();
   const { notify } = useToast();
@@ -141,7 +220,6 @@ export function NodesPage() {
     delta: number,
   ) => {
     const next = {
-      ...node.workerLimits,
       [field]: Math.max(0, Math.min(32, node.workerLimits[field] + delta)),
     };
     try {
@@ -363,7 +441,7 @@ export function NodesPage() {
                 </Button>
               </div>
               <div className="space-y-2 text-[11px] font-mono">
-                <div className="flex items-center gap-2 rounded-lg bg-[#080c12] border border-slate-800 px-3 py-2">
+                <div className="flex items-center gap-2 rounded-lg bg-inset border border-slate-800 px-3 py-2">
                   <span className="text-slate-500 shrink-0">Linux / macOS:</span>
                   <code className="text-emerald-300 truncate flex-1">{linuxJoinCmd}</code>
                   <Button
@@ -374,7 +452,7 @@ export function NodesPage() {
                     <Copy className="h-3 w-3" /> Copy
                   </Button>
                 </div>
-                <div className="flex items-center gap-2 rounded-lg bg-[#080c12] border border-slate-800 px-3 py-2">
+                <div className="flex items-center gap-2 rounded-lg bg-inset border border-slate-800 px-3 py-2">
                   <span className="text-slate-500 shrink-0">Windows PS:</span>
                   <code className="text-cyan-300 truncate flex-1">{winJoinCmd}</code>
                   <Button
@@ -390,7 +468,7 @@ export function NodesPage() {
           )}
 
           {tokens.length > 0 && (
-            <div className="rounded-xl border border-slate-800 bg-[#090d14] divide-y divide-slate-800/70">
+            <div className="rounded-xl border border-slate-800 bg-inset divide-y divide-slate-800/70">
               {tokens.map((t) => {
                 const exhausted = t.maxUses != null && t.usedCount >= t.maxUses;
                 const expired = t.expiresAt != null && new Date(t.expiresAt).getTime() < Date.now();
@@ -455,6 +533,9 @@ export function NodesPage() {
       {/* Node Cards */}
       {nodes.map((node) => {
         const m = nodeMetrics[node.id] ?? node.metrics;
+        const freeVram =
+          m.gpuVramUsedMb != null && m.gpuVramTotalMb != null && m.gpuVramTotalMb > 0 &&
+          m.gpuVramUsedMb <= m.gpuVramTotalMb ? m.gpuVramTotalMb - m.gpuVramUsedMb : null;
         const ramPct =
           m.memoryTotalBytes > 0 ? (m.memoryUsedBytes / m.memoryTotalBytes) * 100 : 0;
         const isOnline = node.status === 'online';
@@ -538,7 +619,7 @@ export function NodesPage() {
             <div className="p-4 space-y-5">
               {/* Live telemetry */}
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                <div className="rounded-xl border border-slate-800 bg-[#090d14] p-3">
+                <div className="rounded-xl border border-slate-800 bg-inset p-3">
                   <div className="flex justify-between text-xs text-slate-400">
                     <span>CPU Usage</span>
                     <span className="font-mono text-slate-100">{m.cpuUsagePct.toFixed(1)}%</span>
@@ -551,7 +632,7 @@ export function NodesPage() {
                   </div>
                 </div>
 
-                <div className="rounded-xl border border-slate-800 bg-[#090d14] p-3">
+                <div className="rounded-xl border border-slate-800 bg-inset p-3">
                   <div className="flex justify-between text-xs text-slate-400">
                     <span>Memory</span>
                     <span className="font-mono text-slate-100">
@@ -566,13 +647,14 @@ export function NodesPage() {
                   </div>
                 </div>
 
-                <div className="rounded-xl border border-slate-800 bg-[#090d14] p-3">
+                <div className="rounded-xl border border-slate-800 bg-inset p-3">
                   <div className="flex justify-between text-xs text-slate-400">
                     <span>GPU / VRAM</span>
                     <span className="font-mono text-slate-100">
-                      {m.gpuUsagePct != null
-                        ? `${m.gpuUsagePct.toFixed(0)}% · ${m.gpuVramUsedMb ?? 0}/${m.gpuVramTotalMb ?? 0} MB`
-                        : 'No GPU telemetry'}
+                      {[
+                        m.gpuUsagePct != null && `${m.gpuUsagePct.toFixed(0)}%`,
+                        freeVram != null && `${freeVram} / ${m.gpuVramTotalMb} MiB free`,
+                      ].filter(Boolean).join(' · ') || 'No GPU telemetry'}
                     </span>
                   </div>
                   <div className="mt-2 h-2 rounded-full bg-slate-800 overflow-hidden">
@@ -595,7 +677,7 @@ export function NodesPage() {
                 ).map(([field, label]) => (
                   <div
                     key={field}
-                    className="flex items-center justify-between rounded-xl border border-slate-800 bg-[#090d14] px-3.5 py-2.5"
+                    className="flex items-center justify-between rounded-xl border border-slate-800 bg-inset px-3.5 py-2.5"
                   >
                     <span className="text-xs text-slate-300">{label}</span>
                     <div className="flex items-center gap-2">
@@ -620,7 +702,7 @@ export function NodesPage() {
                   </div>
                 ))}
 
-                <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-[#090d14] px-3.5 py-2.5">
+                <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-inset px-3.5 py-2.5">
                   <span className="text-xs text-slate-300">Dispatch Priority</span>
                   <div className="flex items-center gap-2">
                     <Button
@@ -644,8 +726,10 @@ export function NodesPage() {
                 </div>
               </div>
 
+              <ResourceLimits node={node} freeVram={freeVram} />
+
               {/* Library Routing */}
-              <div className="rounded-xl border border-slate-800 bg-[#090d14] p-3.5 space-y-2">
+              <div className="rounded-xl border border-slate-800 bg-inset p-3.5 space-y-2">
                 <div className="flex items-center justify-between text-xs">
                   <span className="font-semibold text-slate-200">Library Routing</span>
                   <span className="text-[11px] text-slate-400">
@@ -687,7 +771,7 @@ export function NodesPage() {
               </div>
 
               {/* Per-Node 7x24 Active Schedule (Scheduled Node Pause) */}
-              <div className="rounded-xl border border-slate-800 bg-[#090d14] p-3.5 space-y-3">
+              <div className="rounded-xl border border-slate-800 bg-inset p-3.5 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
                     <Clock className="h-3.5 w-3.5 text-cyan-400" />
@@ -746,14 +830,14 @@ export function NodesPage() {
                     }
                     currentSlot={serverSlot}
                     timezoneLabel={serverTimezone}
-                    description="Green hours allow this node to claim new transcode & health-check jobs (evaluated in the Helm server timezone); dark hours pause new dispatches while in-flight jobs finish safely."
+                    description="Green hours allow new transcodes and health checks. Gray hours pause new jobs while running jobs finish. Times use the Helm server time zone."
                   />
                 )}
               </div>
 
               {/* Storage Mode & Path Mappings (Remote Nodes) */}
               {!node.isEmbedded && (
-                <div className="rounded-xl border border-slate-800 bg-[#090d14] p-3.5 space-y-3">
+                <div className="rounded-xl border border-slate-800 bg-inset p-3.5 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
                       <FolderSync className="h-3.5 w-3.5 text-cyan-400" />
@@ -871,7 +955,7 @@ export function NodesPage() {
                       </div>
 
                       {mappingTest && (
-                        <div className="mt-2 rounded-lg border border-slate-800 bg-[#06090f] divide-y divide-slate-800/70">
+                        <div className="mt-2 rounded-lg border border-slate-800 bg-code divide-y divide-slate-800/70">
                           {mappingTest.checks.length === 0 ? (
                             <div className="p-2.5 text-xs text-slate-400">
                               No library paths configured yet.
@@ -918,7 +1002,7 @@ export function NodesPage() {
 
               {/* Detected Capabilities */}
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                <div className="rounded-xl border border-slate-800 bg-[#090d14] p-3.5 space-y-2">
+                <div className="rounded-xl border border-slate-800 bg-inset p-3.5 space-y-2">
                   <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
                     <Cpu className="h-3.5 w-3.5 text-cyan-400" />
                     Detected GPUs & Verified HW Encoders
@@ -947,7 +1031,7 @@ export function NodesPage() {
                   </div>
                 </div>
 
-                <div className="rounded-xl border border-slate-800 bg-[#090d14] p-3.5 space-y-1.5 text-[11px] font-mono">
+                <div className="rounded-xl border border-slate-800 bg-inset p-3.5 space-y-1.5 text-[11px] font-mono">
                   <div className="flex items-center gap-2 text-xs font-sans font-semibold text-slate-200 mb-1">
                     <HardDrive className="h-3.5 w-3.5 text-emerald-400" />
                     Installed Media Runners

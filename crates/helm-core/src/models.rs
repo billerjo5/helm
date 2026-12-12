@@ -726,6 +726,12 @@ pub struct WorkerLimits {
     pub transcode_cpu: u32,
     pub transcode_gpu: u32,
     pub health_check: u32,
+    #[serde(default)]
+    pub relay_download_mbps: u32,
+    #[serde(default)]
+    pub relay_upload_mbps: u32,
+    #[serde(default)]
+    pub min_free_vram_mb: u32,
 }
 
 impl Default for WorkerLimits {
@@ -734,7 +740,42 @@ impl Default for WorkerLimits {
             transcode_cpu: 1,
             transcode_gpu: 1,
             health_check: 2,
+            relay_download_mbps: 0,
+            relay_upload_mbps: 0,
+            min_free_vram_mb: 0,
         }
+    }
+}
+
+impl WorkerLimits {
+    pub fn gpu_dispatch_allowed(&self, metrics: &NodeMetrics) -> bool {
+        self.min_free_vram_mb == 0
+            || metrics.gpu_vram_total_mb.zip(metrics.gpu_vram_used_mb)
+                .and_then(|(total, used)| total.checked_sub(used))
+                .is_some_and(|free| free >= u64::from(self.min_free_vram_mb))
+    }
+}
+
+/// Preserve omitted limits, including when an older console edits the worker slots.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerLimitsPatch {
+    pub transcode_cpu: Option<u32>,
+    pub transcode_gpu: Option<u32>,
+    pub health_check: Option<u32>,
+    pub relay_download_mbps: Option<u32>,
+    pub relay_upload_mbps: Option<u32>,
+    pub min_free_vram_mb: Option<u32>,
+}
+
+impl WorkerLimitsPatch {
+    pub fn apply_to(self, limits: &mut WorkerLimits) {
+        limits.transcode_cpu = self.transcode_cpu.unwrap_or(limits.transcode_cpu);
+        limits.transcode_gpu = self.transcode_gpu.unwrap_or(limits.transcode_gpu);
+        limits.health_check = self.health_check.unwrap_or(limits.health_check);
+        limits.relay_download_mbps = self.relay_download_mbps.unwrap_or(limits.relay_download_mbps);
+        limits.relay_upload_mbps = self.relay_upload_mbps.unwrap_or(limits.relay_upload_mbps);
+        limits.min_free_vram_mb = self.min_free_vram_mb.unwrap_or(limits.min_free_vram_mb);
     }
 }
 
@@ -785,7 +826,7 @@ pub struct NodeRecord {
 #[serde(rename_all = "camelCase")]
 pub struct UpdateNodeRequest {
     pub name: Option<String>,
-    pub worker_limits: Option<WorkerLimits>,
+    pub worker_limits: Option<WorkerLimitsPatch>,
     pub path_mappings: Option<Vec<PathMapping>>,
     pub allowed_library_ids: Option<Vec<String>>,
     pub storage_mode: Option<StorageMode>,
@@ -1595,6 +1636,25 @@ pub struct CuratedProfilePreset {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_limits_and_vram_dispatch_boundary() {
+        let mut limits: WorkerLimits = serde_json::from_value(serde_json::json!({
+            "transcodeCpu": 3, "transcodeGpu": 2, "healthCheck": 4
+        })).unwrap();
+        assert_eq!(limits.transcode_cpu, 3);
+        assert_eq!((limits.relay_download_mbps, limits.relay_upload_mbps), (0, 0));
+        let mut metrics = NodeMetrics::default();
+        assert!(limits.gpu_dispatch_allowed(&metrics));
+        limits.min_free_vram_mb = 1024;
+        assert!(!limits.gpu_dispatch_allowed(&metrics));
+        metrics.gpu_vram_total_mb = Some(4096);
+        assert!(!limits.gpu_dispatch_allowed(&metrics));
+        for (used, allowed) in [(5000, false), (3073, false), (3072, true), (0, true)] {
+            metrics.gpu_vram_used_mb = Some(used);
+            assert_eq!(limits.gpu_dispatch_allowed(&metrics), allowed);
+        }
+    }
 
     #[test]
     fn update_library_distinguishes_omitted_and_null_output_dir() {

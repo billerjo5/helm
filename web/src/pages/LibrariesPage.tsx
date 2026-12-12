@@ -349,7 +349,7 @@ export function LibrariesPage() {
                   className={`rounded-xl border p-3 transition-colors cursor-pointer ${
                     active
                       ? 'border-cyan-500/60 bg-cyan-500/10'
-                      : 'border-slate-800/80 bg-[#090d14] hover:border-slate-700'
+                      : 'border-slate-800/80 bg-inset hover:border-slate-700'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
@@ -638,7 +638,7 @@ export function LibrariesPage() {
               </div>
 
               {/* Staged Auto-Expiry & Corrupted File Quarantine */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 rounded-xl border border-slate-800 bg-[#090d14] p-4">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 rounded-xl border border-slate-800 bg-inset p-4">
                 <div className="space-y-3">
                   <div>
                     <div className="text-xs font-semibold text-slate-100">
@@ -749,7 +749,7 @@ export function LibrariesPage() {
               </div>
 
               {/* Flow Assignment */}
-              <div className="rounded-xl border border-slate-800 bg-[#090d14] p-4 space-y-3">
+              <div className="rounded-xl border border-slate-800 bg-inset p-4 space-y-3">
                 <div className="flex items-center justify-between gap-3">
                   <div>
                     <div className="text-xs font-semibold text-slate-100">
@@ -776,7 +776,7 @@ export function LibrariesPage() {
 
               {/* Transcode Profile */}
               <div
-                className={`rounded-xl border border-slate-800 bg-[#090d14] p-4 space-y-4 ${
+                className={`rounded-xl border border-slate-800 bg-inset p-4 space-y-4 ${
                   draft.flowId ? 'opacity-55' : ''
                 }`}
               >
@@ -1062,7 +1062,7 @@ export function LibrariesPage() {
                   {draft.transcodeProfile.targetContainer} · CQ {draft.transcodeProfile.quality}
                 </Badge>
               </div>
-              <pre className="rounded-lg border border-slate-800 bg-[#06090f] p-3 font-mono text-[10.5px] text-slate-300 overflow-x-auto max-h-72 leading-relaxed">
+              <pre className="rounded-lg border border-slate-800 bg-code p-3 font-mono text-[10.5px] text-slate-300 overflow-x-auto max-h-72 leading-relaxed">
                 {jsonText}
               </pre>
               <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">

@@ -59,7 +59,7 @@ export function ReportsPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
-              <thead className="border-b border-slate-800 bg-[#090d14] text-[11px] uppercase tracking-wider text-slate-400">
+              <thead className="border-b border-slate-800 bg-inset text-[11px] uppercase tracking-wider text-slate-400">
                 <tr>
                   <th className="px-3 py-2.5">File</th>
                   <th className="px-3 py-2.5">Type / Engine</th>

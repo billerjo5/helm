@@ -302,7 +302,7 @@ export function IntegrationsPage() {
                 return (
                   <div
                     key={item.id}
-                    className="rounded-xl border border-slate-800 bg-[#090d14] p-4 flex flex-col justify-between gap-3"
+                    className="rounded-xl border border-slate-800 bg-inset p-4 flex flex-col justify-between gap-3"
                   >
                     <div className="space-y-2">
                       <div className="flex items-start justify-between gap-2">
@@ -500,7 +500,7 @@ export function IntegrationsPage() {
                     className={`flex items-center justify-between rounded-lg border px-2.5 py-2 text-left transition-colors cursor-pointer ${
                       checked
                         ? 'border-cyan-500/40 bg-cyan-500/10 text-cyan-200'
-                        : 'border-slate-800 bg-[#090d14] text-slate-400 hover:border-slate-700'
+                        : 'border-slate-800 bg-inset text-slate-400 hover:border-slate-700'
                     }`}
                   >
                     <span>{ev.label}</span>

@@ -65,7 +65,7 @@ export function DirectoryPickerModal({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
-      <div className="w-full max-w-xl rounded-xl border border-slate-700/80 bg-[#0d1119] shadow-2xl overflow-hidden flex flex-col max-h-[80vh]">
+      <div className="w-full max-w-xl rounded-xl border border-slate-700/80 bg-panel shadow-2xl overflow-hidden flex flex-col max-h-[80vh]">
         <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
           <div className="flex items-center gap-2">
             <Folder className="h-4 w-4 text-cyan-400" />
@@ -79,7 +79,7 @@ export function DirectoryPickerModal({
           </button>
         </div>
 
-        <div className="border-b border-slate-800/80 p-3 flex items-center gap-2 bg-[#090c12]">
+        <div className="border-b border-slate-800/80 p-3 flex items-center gap-2 bg-inset">
           <Button
             variant="secondary"
             size="xs"
@@ -136,7 +136,7 @@ export function DirectoryPickerModal({
           )}
         </div>
 
-        <div className="flex items-center justify-between border-t border-slate-800 px-4 py-3 bg-[#090c12]">
+        <div className="flex items-center justify-between border-t border-slate-800 px-4 py-3 bg-inset">
           <span className="text-[11px] font-mono text-slate-400 truncate max-w-[65%]">
             {loadedPath ?? 'No valid directory loaded'}
           </span>

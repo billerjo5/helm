@@ -1781,6 +1781,8 @@ async fn update_node(
             ));
         }
     }
+    // Serialize read-modify-write patches and delivery with registration and dispatch.
+    let _guard = state.workers.lock_state().await;
     let node = state
         .db
         .update_node(&id, req)
@@ -2221,7 +2223,7 @@ mod tests {
             .await
             .unwrap();
 
-        workers.start_background_loops();
+        let mut events = events_tx.subscribe();
         let watchers = FolderWatchManager::new(db.clone(), events_tx.clone(), Arc::new(|| {}), workers.clone());
         let state = AppState {
             db: db.clone(),
@@ -2266,7 +2268,26 @@ mod tests {
             },
         ));
 
-        // Poll until the remote node enrolls, pulls via HTTP Relay, transcodes, uploads, and stages!
+        // Apply both caps through the live control plane before starting dispatch.
+        // CPU work must remain eligible even with an unreachable GPU minimum.
+        let remote_id = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let LiveEvent::NodeStatusChanged { node_id, status } = events.recv().await.unwrap() {
+                    if node_id != helm_worker::EMBEDDED_NODE_ID && status == "online" {
+                        break node_id;
+                    }
+                }
+            }
+        }).await.expect("relay node did not enroll");
+        http.patch(format!("{server_url}/api/v1/nodes/{remote_id}"))
+            .json(&json!({"workerLimits": {
+                "relayDownloadMbps": 2, "relayUploadMbps": 1, "minFreeVramMb": 1000000
+            }}))
+            .send().await.unwrap().error_for_status().unwrap();
+        let started = Instant::now();
+        workers.start_background_loops();
+
+        // Poll until the remote node pulls via HTTP Relay, transcodes, uploads, and stages.
         let mut staged_file: Option<MediaFile> = None;
         for _ in 0..80 {
             tokio::time::sleep(Duration::from_millis(250)).await;
@@ -2292,6 +2313,12 @@ mod tests {
         let staged = staged_file.expect("Remote relay node did not finish staging within timeout");
         assert!(staged.staged_cache_path.is_some());
         assert!(Path::new(staged.staged_cache_path.as_deref().unwrap()).exists());
+
+        // Sequential media transfers cannot finish faster than their combined budgets.
+        let input_bytes = std::fs::metadata(&src_file).unwrap().len();
+        let output_bytes = std::fs::metadata(staged.staged_cache_path.as_ref().unwrap()).unwrap().len();
+        let minimum_secs = input_bytes as f64 / 250_000.0 + output_bytes as f64 / 125_000.0;
+        assert!(started.elapsed().as_secs_f64() >= minimum_secs - 0.01);
 
         // Verify persistent node credentials were saved and node is online
         assert!(node_data.join("node-credentials.json").exists());
@@ -2550,7 +2577,7 @@ mod tests {
         let tok = db
             .create_enrollment_token(CreateEnrollmentTokenRequest {
                 label: "ToolsTest".into(),
-                max_uses: Some(2),
+                max_uses: Some(3),
                 expires_in_hours: Some(1),
             })
             .await
@@ -2585,8 +2612,37 @@ mod tests {
         .await
         .unwrap();
 
+        // A capable GPU worker with too little free VRAM must leave the job queued.
+        let gpu_caps = NodeCapabilities {
+            ffmpeg_version: Some("ffmpeg 6.1".into()),
+            ffprobe_version: Some("ffprobe 6.1".into()),
+            handbrake_version: Some("HandBrake 1.7.2".into()),
+            hw_encoders: vec!["hevc_nvenc".into()],
+            ..Default::default()
+        };
+        let (low, _, mut low_rx, _, low_session) = workers
+            .authenticate_and_register_remote_node(
+                None, "Low VRAM".into(), tok.token.clone(), "linux".into(),
+                "x86_64".into(), "test".into(), StorageMode::Relay, gpu_caps.clone(),
+            ).await.unwrap();
+        let threshold = WorkerLimitsPatch {
+            min_free_vram_mb: Some(1024),
+            ..Default::default()
+        };
+        db.update_node(&low.id, UpdateNodeRequest {
+            priority: Some(40),
+            worker_limits: Some(threshold.clone()),
+            ..Default::default()
+        }).await.unwrap();
+        let mut metrics = NodeMetrics {
+            gpu_vram_used_mb: Some(3073),
+            gpu_vram_total_mb: Some(4096),
+            ..Default::default()
+        };
+        workers.handle_remote_heartbeat(&low.id, low_session, metrics.clone(), vec![]).await;
+
         // Lower-priority node WITH HandBrakeCLI
-        let (hb_node, _, mut hb_rx, _, _) = workers
+        let (hb_node, _, mut hb_rx, _, hb_session) = workers
             .authenticate_and_register_remote_node(
                 None,
                 "Has-HandBrake".into(),
@@ -2595,12 +2651,7 @@ mod tests {
                 "x86_64".into(),
                 "0.1.0".into(),
                 StorageMode::Relay,
-                NodeCapabilities {
-                    ffmpeg_version: Some("ffmpeg 6.1".into()),
-                    ffprobe_version: Some("ffprobe 6.1".into()),
-                    handbrake_version: Some("HandBrake 1.7.2".into()),
-                    ..Default::default()
-                },
+                gpu_caps,
             )
             .await
             .unwrap();
@@ -2608,12 +2659,15 @@ mod tests {
             &hb_node.id,
             UpdateNodeRequest {
                 priority: Some(10),
+                worker_limits: Some(threshold),
                 ..Default::default()
             },
         )
         .await
         .unwrap();
 
+        metrics.gpu_vram_used_mb = Some(3072);
+        workers.handle_remote_heartbeat(&hb_node.id, hb_session, metrics, vec![]).await;
         workers.start_background_loops();
 
         let assigned = tokio::time::timeout(Duration::from_secs(5), hb_rx.recv())
@@ -2621,6 +2675,7 @@ mod tests {
             .expect("capable HandBrake node should receive job")
             .expect("channel closed");
         assert!(matches!(assigned, ServerToNodeMsg::AssignJob { .. }));
+        assert!(low_rx.try_recv().is_err(), "low VRAM must block GPU dispatch");
         assert!(
             no_hb_rx.try_recv().is_err(),
             "worker missing HandBrakeCLI must not claim a HandBrake job"
@@ -3082,7 +3137,7 @@ mod tests {
         let watchers = FolderWatchManager::new(db.clone(), events_tx.clone(), Arc::new(|| {}), workers.clone());
         let state = AppState {
             db: db.clone(),
-            workers,
+            workers: workers.clone(),
             watchers,
             events: events_tx,
             data_dir: data_dir.clone(),
@@ -3290,6 +3345,19 @@ mod tests {
         assert_eq!(test_res.message, "hi from plugin");
 
         // 7. Create backup, delete plugin, restore backup -> plugin comes back live AND auth stays intact!
+        let token = db.create_enrollment_token(CreateEnrollmentTokenRequest {
+            label: "Restore limits".into(), max_uses: Some(1), expires_in_hours: None,
+        }).await.unwrap();
+        let (remote, _, mut rx, _, session_id) = workers.authenticate_and_register_remote_node(
+            None, "Restore test".into(), token.token, "linux".into(), "x86_64".into(),
+            "test".into(), StorageMode::Relay, NodeCapabilities::default(),
+        ).await.unwrap();
+        // Heartbeats must remain independent of slow operations holding the scheduler lock.
+        let lock = workers.lock_state().await;
+        tokio::time::timeout(Duration::from_secs(2), workers.handle_remote_heartbeat(
+            &remote.id, session_id, NodeMetrics::default(), vec![],
+        )).await.expect("heartbeat blocked on scheduler");
+        drop(lock);
         let bk: serde_json::Value = client
             .post(format!("{base}/api/v1/system/backup"))
             .header(header::COOKIE, &cookie_pair)
@@ -3300,6 +3368,14 @@ mod tests {
             .await
             .unwrap();
         let bk_name = bk["name"].as_str().unwrap().to_string();
+
+        client.patch(format!("{base}/api/v1/nodes/{}", remote.id))
+            .header(header::COOKIE, &cookie_pair)
+            .json(&json!({"workerLimits": {"relayUploadMbps": 8}}))
+            .send().await.unwrap().error_for_status().unwrap();
+        assert!(matches!(rx.try_recv(), Ok(ServerToNodeMsg::ConfigUpdate {
+            worker_limits, ..
+        }) if worker_limits.relay_upload_mbps == 8));
 
         let del = client
             .delete(format!("{base}/api/v1/plugins/{}", plugin.id))
@@ -3317,6 +3393,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(restore.status(), StatusCode::OK);
+        assert!(matches!(rx.try_recv(), Ok(ServerToNodeMsg::ConfigUpdate {
+            worker_limits, ..
+        }) if worker_limits.relay_upload_mbps == 0));
         assert!(db.get_plugin(&plugin.id).await.unwrap().is_some());
         assert!(db.is_auth_enabled().await.unwrap());
 
@@ -4005,6 +4084,24 @@ mod tests {
         let missing = client.post(format!("{base}/api/v1/files/missing/quarantine"))
             .send().await.unwrap();
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        let node_url = format!("{base}/api/v1/nodes/{}", helm_worker::EMBEDDED_NODE_ID);
+        for limits in [
+            json!({"relayDownloadMbps": 15, "relayUploadMbps": 5, "minFreeVramMb": 512}),
+            json!({"transcodeGpu": 2, "transcodeCpu": 1, "healthCheck": 2}),
+            json!({"relayUploadMbps": 0}),
+        ] {
+            client.patch(&node_url).json(&json!({"workerLimits": limits}))
+                .send().await.unwrap().error_for_status().unwrap();
+        }
+        let limits = db.get_node(helm_worker::EMBEDDED_NODE_ID).await.unwrap().unwrap().worker_limits;
+        assert_eq!(limits.transcode_gpu, 2);
+        assert_eq!(limits.relay_download_mbps, 15);
+        assert_eq!(limits.relay_upload_mbps, 0);
+        assert_eq!(limits.min_free_vram_mb, 512);
+        let invalid = client.patch(&node_url).json(&json!({"workerLimits": {"minFreeVramMb": -1}}))
+            .send().await.unwrap();
+        assert!(invalid.status().is_client_error());
 
         // 1. Per-node 7x24 schedule validation & persistence
         let bad_sched = client

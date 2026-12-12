@@ -61,7 +61,7 @@ export function TrackInventoryPanel({
   if (audio.length === 0 && subs.length === 0 && !containerTitle) return null;
 
   return (
-    <div className="rounded-xl border border-slate-800/90 bg-[#090d14] p-3 space-y-3">
+    <div className="rounded-xl border border-slate-800/90 bg-inset p-3 space-y-3">
       {containerTitle && (
         <div className="flex items-center gap-2 text-[11px] text-slate-300 border-b border-slate-800/80 pb-2">
           <Tag className="h-3.5 w-3.5 text-amber-400 shrink-0" />
@@ -91,7 +91,7 @@ export function TrackInventoryPanel({
               return (
                 <div
                   key={s.index ?? idx}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800/70 bg-[#070a0f] px-2.5 py-1.5 text-[11px]"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800/70 bg-code px-2.5 py-1.5 text-[11px]"
                 >
                   <div className="flex items-center gap-2 min-w-0 font-mono">
                     <span className="text-slate-500">#{s.index ?? idx}</span>
@@ -142,7 +142,7 @@ export function TrackInventoryPanel({
               return (
                 <div
                   key={s.index ?? idx}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800/70 bg-[#070a0f] px-2.5 py-1.5 text-[11px]"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800/70 bg-code px-2.5 py-1.5 text-[11px]"
                 >
                   <div className="flex items-center gap-2 min-w-0 font-mono">
                     <span className="text-slate-500">#{s.index ?? idx}</span>

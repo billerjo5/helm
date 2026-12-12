@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod bandwidth;
 pub mod telemetry;
 
 use std::collections::{HashMap, HashSet};
@@ -104,6 +105,7 @@ struct ActiveJob {
 }
 
 struct RemoteNodeSession {
+    download: bandwidth::RelayRate,
     session_id: u64,
     tx: mpsc::UnboundedSender<ServerToNodeMsg>,
     shutdown_tx: watch::Sender<bool>,
@@ -135,6 +137,8 @@ pub struct WorkerManager {
     version: String,
     active_jobs: Arc<RwLock<HashMap<String, ActiveJob>>>,
     remote_nodes: Arc<RwLock<HashMap<String, RemoteNodeSession>>>,
+    // Keep old heartbeat writes out of session replacement without waiting on dispatch I/O.
+    session_metrics: Arc<RwLock<()>>,
     next_session_id: Arc<AtomicU64>,
     busy_files: Arc<StdMutex<HashMap<String, String>>>,
     state_lock: Arc<Mutex<()>>,
@@ -210,6 +214,7 @@ impl WorkerManager {
             version,
             active_jobs: Arc::new(RwLock::new(HashMap::new())),
             remote_nodes: Arc::new(RwLock::new(HashMap::new())),
+            session_metrics: Arc::new(RwLock::new(())),
             next_session_id: Arc::new(AtomicU64::new(1)),
             busy_files: Arc::new(StdMutex::new(HashMap::new())),
             state_lock: Arc::new(Mutex::new(())),
@@ -527,6 +532,7 @@ impl WorkerManager {
             return;
         }
         if let Some(session) = self.remote_nodes.read().await.get(&node.id) {
+            session.download.set(node.worker_limits.relay_download_mbps);
             let _ = session.tx.send(ServerToNodeMsg::ConfigUpdate {
                 worker_limits: node.worker_limits.clone(),
                 path_mappings: node.path_mappings.clone(),
@@ -1012,7 +1018,10 @@ impl WorkerManager {
                 }
             }
 
-            while running_gpu < node.worker_limits.transcode_gpu && !gpu_libs.is_empty() {
+            while running_gpu < node.worker_limits.transcode_gpu
+                && !gpu_libs.is_empty()
+                && node.worker_limits.gpu_dispatch_allowed(&node.metrics)
+            {
                 let exclude = self.locked_file_ids().await;
                 let Some(file) = self
                     .db
@@ -2948,6 +2957,8 @@ impl WorkerManager {
         let tok_hash = hash_secret_token(trimmed_tok);
         let mut issued_node_token: Option<String> = None;
 
+        let registration = self.lock_state().await;
+        let metrics_guard = self.session_metrics.write().await;
         // 1. Check if this token matches an already-enrolled remote node's persistent auth token.
         let node = if let Some(mut existing) = self.db.find_node_by_token_hash(&tok_hash).await? {
             if let Some(req_id) = requested_node_id.as_deref() {
@@ -2958,6 +2969,8 @@ impl WorkerManager {
                 }
             }
             existing.status = "online".to_string();
+            // Wait for this session's first heartbeat before trusting free VRAM.
+            existing.metrics = NodeMetrics::default();
             existing.os = os;
             existing.arch = arch;
             existing.version = version;
@@ -2990,9 +3003,8 @@ impl WorkerManager {
                 storage_mode: requested_storage_mode,
                 capabilities,
                 worker_limits: WorkerLimits {
-                    transcode_cpu: 1,
                     transcode_gpu: if has_gpu { 1 } else { 0 },
-                    health_check: 2,
+                    ..WorkerLimits::default()
                 },
                 path_mappings: Vec::new(),
                 allowed_library_ids: Vec::new(),
@@ -3022,6 +3034,7 @@ impl WorkerManager {
             sessions.insert(
                 node.id.clone(),
                 RemoteNodeSession {
+                    download: bandwidth::RelayRate::new(node.worker_limits.relay_download_mbps),
                     session_id,
                     tx,
                     shutdown_tx,
@@ -3031,6 +3044,9 @@ impl WorkerManager {
                 },
             )
         };
+
+        drop(metrics_guard);
+        drop(registration);
 
         // Actively terminate the superseded WebSocket and reap any orphaned jobs from it
         if let Some(old_sess) = replaced_old {
@@ -3202,6 +3218,11 @@ impl WorkerManager {
             let _ = self.db.renew_job_leases(&renewed_ids, &db_exp).await;
         }
 
+        // An old heartbeat can finish renewing leases after a replacement session connects.
+        let _guard = self.session_metrics.read().await;
+        if !self.remote_nodes.read().await.get(node_id).is_some_and(|s| s.session_id == session_id) {
+            return;
+        }
         let _ = self.db.update_node_metrics(node_id, &metrics).await;
         let _ = self.events.send(LiveEvent::NodeMetrics {
             node_id: node_id.to_string(),
@@ -3341,7 +3362,11 @@ impl WorkerManager {
         }
     }
 
-    pub async fn authorize_relay_source(&self, job_id: &str, bearer_token: &str) -> Result<PathBuf> {
+    pub async fn authorize_relay_source(
+        &self,
+        job_id: &str,
+        bearer_token: &str,
+    ) -> Result<(PathBuf, bandwidth::RelayRate)> {
         let token_hash = hash_secret_token(bearer_token.trim());
         let guard = self.active_jobs.read().await;
         let job = guard
@@ -3354,10 +3379,19 @@ impl WorkerManager {
             JobControl::Remote {
                 storage_mode: StorageMode::Relay,
                 relay_token_hash: Some(expected),
+                session_id,
                 file,
                 ..
             } if constant_time_eq(expected.as_bytes(), token_hash.as_bytes()) => {
-                Ok(PathBuf::from(&file.abs_path))
+                let path = PathBuf::from(&file.abs_path);
+                let node_id = job.node_id.clone();
+                let session_id = *session_id;
+                drop(guard);
+                let sessions = self.remote_nodes.read().await;
+                let session = sessions.get(&node_id)
+                    .filter(|s| s.session_id == session_id)
+                    .ok_or_else(|| anyhow!("Relay session expired"))?;
+                Ok((path, session.download.clone()))
             }
             _ => Err(anyhow!("Unauthorized relay token for job")),
         }

@@ -2,6 +2,10 @@
 
 This guide covers installing prerequisites, building Helm from source, running it via systemd or Docker Compose, and verifying hardware acceleration.
 
+## Console appearance
+
+Helm starts in dark mode. Use the sun or moon button in the console header or on the sign-in screen to switch between light and dark themes. The browser saves the choice for this Helm address. When browser storage is blocked, the change lasts until reload.
+
 ## Prerequisites
 
 ### Required

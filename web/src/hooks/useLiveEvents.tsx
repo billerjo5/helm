@@ -56,6 +56,7 @@ export function LiveEventsProvider({ children }: { children: React.ReactNode }) 
 
       es.onerror = () => {
         setConnected(false);
+        setNodeMetrics({});
         es?.close();
         if (!disposed) {
           retryTimer = window.setTimeout(connect, 2500);
@@ -150,6 +151,11 @@ export function LiveEventsProvider({ children }: { children: React.ReactNode }) 
               }));
               break;
             case 'node_status_changed':
+              setNodeMetrics((prev) => {
+                const next = { ...prev };
+                delete next[ev.node_id];
+                return next;
+              });
               qc.invalidateQueries({ queryKey: ['nodes'] });
               qc.invalidateQueries({ queryKey: ['dashboard'] });
               break;

@@ -184,6 +184,9 @@ export interface WorkerLimits {
   transcodeCpu: number;
   transcodeGpu: number;
   healthCheck: number;
+  relayDownloadMbps: number;
+  relayUploadMbps: number;
+  minFreeVramMb: number;
 }
 
 export interface PathMapping {

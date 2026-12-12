@@ -480,7 +480,7 @@ export function PluginsPage() {
               className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
                 activeTab === 'installed'
                   ? 'border-fuchsia-500/50 bg-fuchsia-500/15 text-fuchsia-200'
-                  : 'border-slate-800 bg-[#090d14] text-slate-400 hover:text-slate-200'
+                  : 'border-slate-800 bg-inset text-slate-400 hover:text-slate-200'
               }`}
             >
               <Puzzle className="h-3.5 w-3.5" />
@@ -492,7 +492,7 @@ export function PluginsPage() {
               className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
                 activeTab === 'registry'
                   ? 'border-cyan-500/50 bg-cyan-500/15 text-cyan-200'
-                  : 'border-slate-800 bg-[#090d14] text-slate-400 hover:text-slate-200'
+                  : 'border-slate-800 bg-inset text-slate-400 hover:text-slate-200'
               }`}
             >
               <Sparkles className="h-3.5 w-3.5" />
@@ -536,7 +536,7 @@ export function PluginsPage() {
                     className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium capitalize transition-colors cursor-pointer ${
                       registryCategory === cat
                         ? 'border-cyan-500/40 bg-cyan-500/15 text-cyan-200'
-                        : 'border-slate-800 bg-[#090d14] text-slate-400 hover:text-slate-200'
+                        : 'border-slate-800 bg-inset text-slate-400 hover:text-slate-200'
                     }`}
                   >
                     {cat}
@@ -558,7 +558,7 @@ export function PluginsPage() {
                   return (
                     <div
                       key={entry.slug}
-                      className="rounded-xl border border-slate-800 bg-[#090d14] p-4 flex flex-col justify-between gap-3"
+                      className="rounded-xl border border-slate-800 bg-inset p-4 flex flex-col justify-between gap-3"
                     >
                       <div className="space-y-2">
                         <div className="flex items-start justify-between gap-2">
@@ -602,7 +602,7 @@ export function PluginsPage() {
                           ))}
                         </div>
 
-                        <div className="rounded-lg border border-slate-800/80 bg-[#06090f] px-2.5 py-1.5 text-[10.5px] font-mono text-slate-400 overflow-x-auto">
+                        <div className="rounded-lg border border-slate-800/80 bg-code px-2.5 py-1.5 text-[10.5px] font-mono text-slate-400 overflow-x-auto">
                           <span className="text-slate-500">config: </span>
                           <span className="text-cyan-300/90">
                             {JSON.stringify(entry.sampleConfig)}
@@ -702,7 +702,7 @@ export function PluginsPage() {
               {plugins.map((p) => (
                 <div
                   key={p.id}
-                  className="rounded-xl border border-slate-800 bg-[#090d14] p-4 flex flex-col justify-between gap-3"
+                  className="rounded-xl border border-slate-800 bg-inset p-4 flex flex-col justify-between gap-3"
                 >
                   <div className="space-y-1.5">
                     <div className="flex items-start justify-between gap-2">
@@ -932,7 +932,7 @@ export function PluginsPage() {
           </div>
 
           {testResult && (
-            <div className="rounded-xl border border-slate-800 bg-[#080b11] p-3.5 space-y-2.5 font-mono text-[11px]">
+            <div className="rounded-xl border border-slate-800 bg-field p-3.5 space-y-2.5 font-mono text-[11px]">
               <div className="flex items-center justify-between flex-wrap gap-2">
                 <div className="flex items-center gap-2">
                   <Badge variant={testResult.ok ? 'emerald' : 'rose'}>
@@ -1019,14 +1019,14 @@ export function PluginsPage() {
 
             <div>
               <div className="text-[11px] text-slate-400 mb-1">Sample Config JSON (for Flow Studio)</div>
-              <pre className="rounded-lg border border-slate-800 bg-[#06090f] p-2.5 font-mono text-[11px] text-cyan-300 overflow-x-auto">
+              <pre className="rounded-lg border border-slate-800 bg-code p-2.5 font-mono text-[11px] text-cyan-300 overflow-x-auto">
                 {JSON.stringify(inspectEntry.sampleConfig, null, 2)}
               </pre>
             </div>
 
             <div>
               <div className="text-[11px] text-slate-400 mb-1">Plugin Source Code</div>
-              <pre className="rounded-lg border border-slate-800 bg-[#06090f] p-3 font-mono text-[11px] text-slate-200 overflow-x-auto max-h-80 leading-relaxed">
+              <pre className="rounded-lg border border-slate-800 bg-code p-3 font-mono text-[11px] text-slate-200 overflow-x-auto max-h-80 leading-relaxed">
                 {inspectEntry.script}
               </pre>
             </div>

@@ -685,8 +685,14 @@ pub async fn restore_backup(
     // Reconcile any in-flight jobs/files/remote nodes captured in a hot snapshot so restored
     // records are never stranded in `processing` / `running` state.
     let recovered_jobs = state.db.recover_stale_processing().await?;
-    let _ = state.db.mark_all_remote_nodes_offline().await;
     let _ = state.watchers.sync_watchers().await;
+    state.db.mark_all_remote_nodes_offline().await?;
+    // A snapshot's VRAM reading cannot authorize new work. Remote nodes must
+    // send another heartbeat, and the local sampler will refresh on its next tick.
+    state.db.update_node_metrics(helm_worker::EMBEDDED_NODE_ID, &NodeMetrics::default()).await?;
+    for node in state.db.list_nodes().await? {
+        state.workers.push_node_config_update(&node).await;
+    }
 
     drop(_scan_guard);
     drop(_state_guard);
