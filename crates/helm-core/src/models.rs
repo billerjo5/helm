@@ -393,6 +393,37 @@ pub fn default_schedule() -> Vec<bool> {
     vec![true; 168]
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StagingExpireAction {
+    #[default]
+    Reject,
+    Approve,
+}
+
+impl StagingExpireAction {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Reject => "reject",
+            Self::Approve => "approve",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "approve" => Self::Approve,
+            _ => Self::Reject,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuarantineFileRequest {
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Library {
@@ -407,6 +438,14 @@ pub struct Library {
     pub scan_interval_secs: u64,
     pub paused: bool,
     pub staging_mode: bool,
+    #[serde(default)]
+    pub staging_auto_expire_hours: u32,
+    #[serde(default)]
+    pub staging_expire_action: StagingExpireAction,
+    #[serde(default)]
+    pub quarantine_dir: Option<String>,
+    #[serde(default)]
+    pub auto_quarantine_corrupted: bool,
     pub schedule: Vec<bool>,
     pub health_check_mode: HealthCheckMode,
     pub transcode_profile: TranscodeProfile,
@@ -438,6 +477,14 @@ pub struct CreateLibraryRequest {
     pub paused: bool,
     #[serde(default = "default_true")]
     pub staging_mode: bool,
+    #[serde(default)]
+    pub staging_auto_expire_hours: u32,
+    #[serde(default)]
+    pub staging_expire_action: StagingExpireAction,
+    #[serde(default)]
+    pub quarantine_dir: Option<String>,
+    #[serde(default)]
+    pub auto_quarantine_corrupted: bool,
     #[serde(default = "default_schedule")]
     pub schedule: Vec<bool>,
     #[serde(default = "default_health_mode")]
@@ -485,6 +532,11 @@ pub struct UpdateLibraryRequest {
     pub scan_interval_secs: Option<u64>,
     pub paused: Option<bool>,
     pub staging_mode: Option<bool>,
+    pub staging_auto_expire_hours: Option<u32>,
+    pub staging_expire_action: Option<StagingExpireAction>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub quarantine_dir: Option<Option<String>>,
+    pub auto_quarantine_corrupted: Option<bool>,
     pub schedule: Option<Vec<bool>>,
     pub health_check_mode: Option<HealthCheckMode>,
     pub transcode_profile: Option<TranscodeProfile>,
@@ -525,7 +577,15 @@ pub struct MediaFile {
     pub staged_source_size_bytes: Option<i64>,
     pub staged_source_mtime_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staged_quality_metrics: Option<QualityMetricsSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantined_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantined_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantine_reason: Option<String>,
     pub output_path: Option<String>,
     pub last_error: Option<String>,
     pub created_at: String,
@@ -714,6 +774,8 @@ pub struct NodeRecord {
     #[serde(default)]
     pub allowed_library_ids: Vec<String>,
     pub paused: bool,
+    #[serde(default = "default_schedule")]
+    pub schedule: Vec<bool>,
     pub priority: i32,
     pub last_seen_at: String,
     pub metrics: NodeMetrics,
@@ -728,6 +790,7 @@ pub struct UpdateNodeRequest {
     pub allowed_library_ids: Option<Vec<String>>,
     pub storage_mode: Option<StorageMode>,
     pub paused: Option<bool>,
+    pub schedule: Option<Vec<bool>>,
     pub priority: Option<i32>,
 }
 
@@ -946,6 +1009,8 @@ pub struct DashboardSummary {
     pub health_queued: i64,
     pub healthy: i64,
     pub health_errors: i64,
+    #[serde(default)]
+    pub quarantined: i64,
     pub total_size_bytes: i64,
     pub original_size_bytes: i64,
     pub space_saved_bytes: i64,

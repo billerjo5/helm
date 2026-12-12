@@ -10,8 +10,8 @@ use helm_core::*;
 use helm_db::hash_secret_token;
 use helm_flow::{execute_flow_with_context, FlowExecutionOutcome, FlowRuntimeContext};
 use helm_media::{
-    build_transcode_command, detect_capabilities, run_health_check, run_transcode,
-    verify_output_file,
+    build_transcode_command, detect_capabilities, is_confirmed_health_corruption,
+    is_health_check_cancelled, run_health_check, run_transcode, verify_output_file,
 };
 use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, RANGE};
 use serde::{Deserialize, Serialize};
@@ -914,14 +914,20 @@ async fn execute_local_media_work(
             Ok(()) => Ok(RemoteJobResult::HealthOk),
             Err(err) => {
                 let msg = err.to_string();
-                if msg.contains("cancelled") {
+                if is_health_check_cancelled(&err) {
                     Ok(RemoteJobResult::Failed {
                         error: msg,
                         cancelled: true,
                         quality_metrics: None,
                     })
+                } else if is_confirmed_health_corruption(&err) {
+                    Ok(RemoteJobResult::HealthCorrupted { error: msg, confirmed: true })
                 } else {
-                    Ok(RemoteJobResult::HealthCorrupted { error: msg })
+                    Ok(RemoteJobResult::Failed {
+                        error: msg,
+                        cancelled: false,
+                        quality_metrics: None,
+                    })
                 }
             }
         };

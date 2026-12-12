@@ -20,11 +20,24 @@ pub struct MediaProbeSummary {
     pub raw_json: serde_json::Value,
 }
 
+/// ffprobe reported AVERROR_INVALIDDATA, as distinct from an unavailable tool or media path.
+#[derive(Debug)]
+pub struct InvalidMediaData;
+
+impl std::fmt::Display for InvalidMediaData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Invalid media data")
+    }
+}
+
+impl std::error::Error for InvalidMediaData {}
+
 pub async fn probe_file(path: &Path) -> Result<MediaProbeSummary> {
     let output = Command::new("ffprobe")
         .args([
             "-v",
-            "quiet",
+            "error",
+            "-show_error",
             "-print_format",
             "json",
             "-show_format",
@@ -37,6 +50,14 @@ pub async fn probe_file(path: &Path) -> Result<MediaProbeSummary> {
         .with_context(|| format!("failed to spawn ffprobe for {}", path.display()))?;
 
     if !output.status.success() {
+        // FFmpeg defines AVERROR_INVALIDDATA as FFERRTAG('I', 'N', 'D', 'A').
+        const INVALID_DATA: i64 = -(u32::from_le_bytes(*b"INDA") as i64);
+        if serde_json::from_slice::<serde_json::Value>(&output.stdout)
+            .ok()
+            .and_then(|v| v["error"]["code"].as_i64()) == Some(INVALID_DATA)
+        {
+            return Err(InvalidMediaData).with_context(|| format!("ffprobe detected invalid media data in {}", path.display()));
+        }
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(anyhow!(
             "ffprobe failed ({}) for {}: {}",

@@ -13,5 +13,8 @@ tempfile.workspace = true
 tokio.workspace = true
 y4m.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
 tempfile.workspace = true

@@ -344,6 +344,355 @@ pub async fn replace_file_safely(
     Ok(destination_path.to_path_buf())
 }
 
+// Pin the parent during the operation. On Linux, walk from / with O_NOFOLLOW on
+// each directory, so replacing an ancestor with a symlink cannot redirect the move.
+#[cfg(target_os = "linux")]
+fn pin_dir(dir: &Path, create: bool) -> Result<(std::os::fd::OwnedFd, PathBuf)> {
+    use rustix::fs::{mkdirat, open, openat, Mode, OFlags};
+    use std::os::fd::AsRawFd;
+    let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::RDONLY;
+    let mut fd = open("/", flags, Mode::empty())?;
+    for comp in dir.components() {
+        let seg = match comp {
+            Component::RootDir => continue,
+            Component::Normal(seg) => seg,
+            _ => return Err(anyhow!("Refusing unsafe directory {}", dir.display())),
+        };
+        fd = match openat(&fd, seg, flags, Mode::empty()) {
+            Err(rustix::io::Errno::NOENT) if create => {
+                match mkdirat(&fd, seg, Mode::from_raw_mode(0o755)) {
+                    Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                    Err(e) => return Err(e.into()),
+                }
+                openat(&fd, seg, flags, Mode::empty())?
+            }
+            other => other.with_context(|| format!("Refusing inaccessible or symlinked directory {}", dir.display()))?,
+        };
+    }
+    let pinned = PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()));
+    Ok((fd, pinned))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pin_dir(dir: &Path, create: bool) -> Result<((), PathBuf)> {
+    if create {
+        std::fs::create_dir_all(dir)?;
+    }
+    if std::fs::canonicalize(dir)? != dir {
+        return Err(anyhow!("Refusing symlinked directory {}", dir.display()));
+    }
+    Ok(((), dir.to_path_buf()))
+}
+
+fn pinned_file(path: &Path) -> Result<(impl Sized, PathBuf)> {
+    let (guard, dir) = pin_dir(path.parent().context("Missing parent")?, false)?;
+    Ok((guard, dir.join(path.file_name().context("Missing filename")?)))
+}
+
+/// Never remove the original until the destination is committed without replacement.
+/// This same primitive is used for compensating moves after database errors.
+async fn move_file_non_overwriting(source: &Path, destination: &Path) -> Result<()> {
+    let source = source.to_owned();
+    let destination = destination.to_owned();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let _reservation = DestinationReservation::acquire(&destination)?;
+        let (_src_guard, src) = pinned_file(&source)?;
+        let (_dst_guard, dst) = pinned_file(&destination)?;
+        let src_dir = src.parent().unwrap();
+        let dst_dir = dst.parent().unwrap();
+        let meta = std::fs::symlink_metadata(&src)?;
+        if !meta.is_file() {
+            return Err(anyhow!("Refusing non-regular file or symlink"));
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::{renameat_with, RenameFlags, CWD};
+            use rustix::io::Errno;
+            match renameat_with(CWD, &src, CWD, &dst, RenameFlags::NOREPLACE) {
+                Ok(()) => {
+                    let _ = sync_parent_dir(dst_dir);
+                    let _ = sync_parent_dir(src_dir);
+                    return Ok(());
+                }
+                Err(Errno::EXIST) => return Err(anyhow!("Destination already exists: {}", destination.display())),
+                Err(Errno::XDEV | Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {}
+                Err(e) => return Err(std::io::Error::from(e).into()),
+            }
+        }
+
+        // Cross-volume (or no atomic rename support). Keep a private temp file in
+        // the destination directory until it is fully copied and synced.
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+        }
+        let mut input = options.open(&src)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dst_dir)?;
+        if std::io::copy(&mut input, tmp.as_file_mut())? != meta.len() {
+            return Err(anyhow!("Source size changed during quarantine move"));
+        }
+        tmp.as_file().set_permissions(meta.permissions())?;
+        tmp.as_file().set_modified(meta.modified()?)?;
+        tmp.as_file().sync_all()?;
+        let current = std::fs::symlink_metadata(&src)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if current.ino() != meta.ino() || current.dev() != meta.dev() {
+                return Err(anyhow!("Source replaced during quarantine move"));
+            }
+        }
+        if !current.is_file() || current.len() != meta.len() || current.modified()? != meta.modified()? {
+            return Err(anyhow!("Source changed during quarantine move"));
+        }
+        drop(input);
+        tmp.persist_noclobber(&dst).map_err(|e| e.error)?;
+        if let Err(err) = sync_parent_dir(dst_dir).and_then(|_| Ok(std::fs::remove_file(&src)?)) {
+            std::fs::remove_file(&dst).with_context(|| format!(
+                "Move failed ({err}) and recovery copy remains at {}", destination.display()
+            ))?;
+            return Err(err);
+        }
+        let _ = sync_parent_dir(src_dir);
+        Ok(())
+    }).await?
+}
+
+/// Walk and create `relative_parent` subdirectories under `root`, rejecting any existing symlink
+/// or non-directory component so destinations can never escape `root` via symlinked subfolders.
+fn ensure_safe_subdir_under_root(root: &Path, relative_parent: Option<&Path>) -> Result<PathBuf> {
+    std::fs::create_dir_all(root)
+        .with_context(|| format!("create root directory {}", root.display()))?;
+    let canon_root = std::fs::canonicalize(root)
+        .with_context(|| format!("canonicalize root directory {}", root.display()))?;
+    let mut cur = canon_root.clone();
+    if let Some(rel) = relative_parent {
+        for comp in rel.components() {
+            let Component::Normal(seg) = comp else {
+                return Err(anyhow!("Refusing unsafe relative directory {}", rel.display()));
+            };
+            cur.push(seg);
+            #[cfg(not(target_os = "linux"))]
+            if std::fs::symlink_metadata(&cur).is_ok_and(|m| !m.is_dir()) {
+                return Err(anyhow!("Refusing symlinked subdirectory {}", cur.display()));
+            }
+        }
+    }
+    let _guard = pin_dir(&cur, true)?;
+    let canon_cur = std::fs::canonicalize(&cur)
+        .with_context(|| format!("canonicalize destination directory {}", cur.display()))?;
+    if !canon_cur.starts_with(&canon_root) {
+        return Err(anyhow!(
+            "Destination directory {} escapes root {}",
+            canon_cur.display(),
+            canon_root.display()
+        ));
+    }
+    Ok(canon_cur)
+}
+
+/// Move a corrupted library source file into `quarantine_root`, preserving sanitized relative
+/// subdirectories (with symlink-escape protection) and picking a collision-safe unique name if a
+/// file with the same name already exists in quarantine.
+pub async fn move_file_to_quarantine(
+    source_path: &Path,
+    relative_path: &str,
+    quarantine_root: &Path,
+) -> Result<PathBuf> {
+    let src_meta = fs::symlink_metadata(source_path)
+        .await
+        .with_context(|| format!("source file missing at {}", source_path.display()))?;
+    if src_meta.file_type().is_symlink() || !src_meta.is_file() {
+        return Err(anyhow!(
+            "Refusing to quarantine non-regular file or symlink: {}",
+            source_path.display()
+        ));
+    }
+
+    let qr = quarantine_root.to_path_buf();
+    let rel_parent = Path::new(relative_path).parent().map(Path::to_path_buf);
+    let dest_dir = tokio::task::spawn_blocking(move || {
+        ensure_safe_subdir_under_root(&qr, rel_parent.as_deref())
+    })
+    .await??;
+
+    let file_name = source_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow!("source path has no valid filename"))?;
+    let stem = source_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_name);
+    let ext = source_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+
+    let mut candidate = dest_dir.join(file_name);
+    if fs::symlink_metadata(&candidate).await.is_ok() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let unique = if ext.is_empty() {
+            format!("{stem}.{nonce}")
+        } else {
+            format!("{stem}.{nonce}.{ext}")
+        };
+        candidate = dest_dir.join(unique);
+    }
+
+    let source = fs::canonicalize(source_path).await?;
+    move_file_non_overwriting(&source, &candidate).await?;
+    Ok(candidate)
+}
+
+fn verify_path_contained_in_root(target: &Path, root: &Path) -> Result<PathBuf> {
+    let canon_root = std::fs::canonicalize(root)
+        .with_context(|| format!("quarantine root does not exist: {}", root.display()))?;
+    let meta = std::fs::symlink_metadata(target)
+        .with_context(|| format!("quarantined file missing: {}", target.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(anyhow!(
+            "Refusing to operate on non-regular file or symlink inside quarantine: {}",
+            target.display()
+        ));
+    }
+    let canon_target = std::fs::canonicalize(target)
+        .with_context(|| format!("failed to canonicalize {}", target.display()))?;
+    if !canon_target.starts_with(&canon_root) || canon_target == canon_root {
+        return Err(anyhow!(
+            "Path {} is outside configured quarantine directory {}",
+            target.display(),
+            root.display()
+        ));
+    }
+    Ok(canon_target)
+}
+
+/// Verify that `restore_destination`'s parent directory chain contains no symlinks escaping
+/// `allowed_source_roots`, creating missing subdirectories safely inside the matched root.
+fn ensure_safe_restore_destination(
+    restore_destination: &Path,
+    allowed_source_roots: &[PathBuf],
+) -> Result<PathBuf> {
+    let file_name = restore_destination
+        .file_name()
+        .ok_or_else(|| anyhow!("restore destination has no filename"))?;
+    let dest_parent = restore_destination
+        .parent()
+        .ok_or_else(|| anyhow!("restore destination has no parent"))?;
+
+    if allowed_source_roots.is_empty() {
+        return Err(anyhow!("Refusing restore without configured source roots"));
+    }
+
+    for root in allowed_source_roots {
+        let Ok(canon_root) = std::fs::canonicalize(root) else {
+            continue;
+        };
+        if let Ok(rel_parent) = dest_parent
+            .strip_prefix(root)
+            .or_else(|_| dest_parent.strip_prefix(&canon_root))
+        {
+            let safe_parent = ensure_safe_subdir_under_root(&canon_root, Some(rel_parent))?;
+            return Ok(safe_parent.join(file_name));
+        }
+    }
+
+    Err(anyhow!(
+        "Restore destination {} is outside the library's configured source paths",
+        restore_destination.display()
+    ))
+}
+
+/// Restore a quarantined file back to its original library path, verifying containment inside
+/// `quarantine_root`, symlink-safe destination containment inside `allowed_source_roots`, and
+/// refusing to overwrite any existing file at `restore_destination`.
+pub async fn restore_file_from_quarantine(
+    quarantined_path: &Path,
+    quarantine_root: &Path,
+    restore_destination: &Path,
+    allowed_source_roots: &[PathBuf],
+) -> Result<()> {
+    let qp = quarantined_path.to_path_buf();
+    let qr = quarantine_root.to_path_buf();
+    let rd = restore_destination.to_path_buf();
+    let roots = allowed_source_roots.to_vec();
+    let (verified_src, safe_dst) = tokio::task::spawn_blocking(move || -> Result<(PathBuf, PathBuf)> {
+        let src = verify_path_contained_in_root(&qp, &qr)?;
+        let dst = ensure_safe_restore_destination(&rd, &roots)?;
+        Ok((src, dst))
+    })
+    .await??;
+    move_file_non_overwriting(&verified_src, &safe_dst).await
+}
+
+/// Compensating rollback used when `restore_file_from_quarantine` succeeded on disk but the
+/// subsequent database update failed: moves the file back to its exact original quarantine path
+/// inside `quarantine_root` without overwriting any file.
+pub async fn rollback_restored_file_to_quarantine(
+    restored_path: &Path,
+    original_quarantined_path: &Path,
+    quarantine_root: &Path,
+) -> Result<()> {
+    let rp = restored_path.to_path_buf();
+    let qp = original_quarantined_path.to_path_buf();
+    let qr = quarantine_root.to_path_buf();
+    let safe_dst = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+        let canon_root = std::fs::canonicalize(&qr)
+            .with_context(|| format!("quarantine root does not exist: {}", qr.display()))?;
+        let file_name = qp
+            .file_name()
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| anyhow!("Invalid original quarantine path: {}", qp.display()))?;
+        let q_parent = qp
+            .parent()
+            .ok_or_else(|| anyhow!("Invalid original quarantine parent: {}", qp.display()))?;
+        let rel_parent = q_parent
+            .strip_prefix(&qr)
+            .or_else(|_| q_parent.strip_prefix(&canon_root))
+            .map_err(|_| {
+                anyhow!(
+                    "Rollback quarantine destination {} is outside {}",
+                    qp.display(),
+                    canon_root.display()
+                )
+            })?;
+        let safe_parent = ensure_safe_subdir_under_root(&canon_root, Some(rel_parent))?;
+        Ok(safe_parent.join(file_name))
+    })
+    .await??;
+    move_file_non_overwriting(&fs::canonicalize(rp).await?, &safe_dst).await
+}
+
+/// Permanently delete a quarantined file after verifying it is a regular file strictly inside
+/// `quarantine_root`. Succeeds idempotently if the file was already removed from disk.
+pub async fn delete_quarantined_file(
+    quarantined_path: &Path,
+    quarantine_root: &Path,
+) -> Result<()> {
+    match fs::symlink_metadata(quarantined_path).await {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+        Ok(_) => {}
+    }
+    let qp = quarantined_path.to_path_buf();
+    let qr = quarantine_root.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let verified = verify_path_contained_in_root(&qp, &qr)?;
+        let (_guard, path) = pinned_file(&verified)?;
+        std::fs::remove_file(path)
+            .with_context(|| format!("remove quarantined file {}", verified.display()))?;
+        Ok(())
+    }).await?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -531,5 +880,104 @@ mod tests {
         assert!(final_path.exists());
         assert!(!src.exists());
         assert!(!cache.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn quarantine_across_filesystems_preserves_data_and_refuses_overwrite() {
+        use std::os::unix::fs::MetadataExt;
+        let media = TempDir::new().unwrap();
+        let Ok(quarantine) = TempDir::new_in("/dev/shm") else { return };
+        if media.path().metadata().unwrap().dev() == quarantine.path().metadata().unwrap().dev() {
+            return;
+        }
+        let src = media.path().join("sample.mkv");
+        std::fs::write(&src, b"original").unwrap();
+        let moved = move_file_to_quarantine(&src, "sample.mkv", quarantine.path()).await.unwrap();
+        assert!(!src.exists());
+        assert_eq!(std::fs::read(&moved).unwrap(), b"original");
+        let roots = [media.path().to_owned()];
+        std::fs::write(&src, b"other").unwrap();
+        assert!(restore_file_from_quarantine(&moved, quarantine.path(), &src, &roots).await.is_err());
+        assert_eq!(std::fs::read(&src).unwrap(), b"other");
+        std::fs::remove_file(&src).unwrap();
+        restore_file_from_quarantine(&moved, quarantine.path(), &src, &roots).await.unwrap();
+        assert_eq!(std::fs::read(&src).unwrap(), b"original");
+        assert!(!moved.exists());
+    }
+
+    #[tokio::test]
+    async fn quarantine_move_collision_restore_and_containment_guards() {
+        let tmp = TempDir::new().unwrap();
+        let media_dir = tmp.path().join("media/Show");
+        let q_dir = tmp.path().join("quarantine");
+        let outside_dir = tmp.path().join("outside");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::create_dir_all(&q_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let src1 = media_dir.join("ep01.mkv");
+        std::fs::write(&src1, b"corrupt-payload-1").unwrap();
+
+        // 1. Move to quarantine preserves relative subdirectory
+        let canon_q_dir = std::fs::canonicalize(&q_dir).unwrap();
+        let q1 = move_file_to_quarantine(&src1, "Show/ep01.mkv", &q_dir)
+            .await
+            .unwrap();
+        assert_eq!(q1, canon_q_dir.join("Show/ep01.mkv"));
+        assert!(q1.exists());
+        assert!(!src1.exists());
+
+        // 2. Collision avoidance when same relative path is quarantined again
+        std::fs::write(&src1, b"corrupt-payload-2").unwrap();
+        let q2 = move_file_to_quarantine(&src1, "Show/ep01.mkv", &q_dir)
+            .await
+            .unwrap();
+        assert_ne!(q2, q1);
+        assert!(q2.starts_with(canon_q_dir.join("Show")));
+        assert_eq!(std::fs::read(&q1).unwrap(), b"corrupt-payload-1");
+        assert_eq!(std::fs::read(&q2).unwrap(), b"corrupt-payload-2");
+
+        // 3. Restore refuses to overwrite an existing file at destination
+        let allowed_roots = vec![tmp.path().join("media")];
+        std::fs::write(&src1, b"fresh-good-copy").unwrap();
+        assert!(restore_file_from_quarantine(&q1, &q_dir, &src1, &allowed_roots).await.is_err());
+        assert_eq!(std::fs::read(&src1).unwrap(), b"fresh-good-copy");
+        assert!(q1.exists());
+
+        // 4. Restore succeeds when destination is clear
+        std::fs::remove_file(&src1).unwrap();
+        restore_file_from_quarantine(&q1, &q_dir, &src1, &allowed_roots).await.unwrap();
+        assert_eq!(std::fs::read(&src1).unwrap(), b"corrupt-payload-1");
+        assert!(!q1.exists());
+
+        // 5. Symlinked subdirectory inside quarantine_root must be rejected (no escape)
+        #[cfg(unix)]
+        {
+            let escape_link = q_dir.join("EscapeShow");
+            std::os::unix::fs::symlink(&outside_dir, &escape_link).unwrap();
+            let esc_src = tmp.path().join("media/EscapeShow/bad.mkv");
+            std::fs::create_dir_all(esc_src.parent().unwrap()).unwrap();
+            std::fs::write(&esc_src, b"do-not-escape").unwrap();
+            assert!(
+                move_file_to_quarantine(&esc_src, "EscapeShow/bad.mkv", &q_dir)
+                    .await
+                    .is_err(),
+                "symlinked subdirectory inside quarantine must be rejected"
+            );
+            assert!(esc_src.exists(), "source must remain untouched when symlink escape is blocked");
+            assert!(!outside_dir.join("bad.mkv").exists());
+        }
+
+        // 5. Containment check refuses deleting or restoring files outside quarantine_root
+        let outside_file = outside_dir.join("important.mkv");
+        std::fs::write(&outside_file, b"keep-me").unwrap();
+        assert!(delete_quarantined_file(&outside_file, &q_dir).await.is_err());
+        assert!(outside_file.exists());
+
+        // 6. Verified permanent delete removes quarantined file and is idempotent on missing
+        delete_quarantined_file(&q2, &q_dir).await.unwrap();
+        assert!(!q2.exists());
+        delete_quarantined_file(&q2, &q_dir).await.unwrap();
     }
 }

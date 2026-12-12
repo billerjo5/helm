@@ -863,6 +863,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "helm-core",
+ "rustix",
  "serde",
  "serde_json",
  "ssimulacra2",

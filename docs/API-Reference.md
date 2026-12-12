@@ -10,7 +10,7 @@ When local authentication is enabled, authenticate using either a session cookie
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/health` | Unauthenticated server health check (`ok`, `version`, `uptimeSecs`, `authEnabled`, `dataDir`). |
+| `GET` | `/health` | Unauthenticated server health check (`ok`, `version`, `uptimeSecs`, `authEnabled`, `serverScheduleSlot`, `serverTimezone`, and `dataDir` when permitted). |
 | `GET` | `/api/v1/events` | Server-Sent Events (SSE) stream of live `LiveEvent` updates. |
 | `GET` | `/api/v1/dashboard` | Summary counters, space saved, online nodes, and active jobs. |
 | `GET` | `/api/v1/analytics` | Breakdown buckets by video codec, container, resolution, and status. |
@@ -21,9 +21,9 @@ When local authentication is enabled, authenticate using either a session cookie
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/api/v1/libraries` | List all configured libraries. |
-| `POST` | `/api/v1/libraries` | Create a new library (supports `priority` `-1000..=1000` and optional `queueOrder` override). |
+| `POST` | `/api/v1/libraries` | Create a new library (supports `priority` `-1000..=1000`, `queueOrder`, `stagingAutoExpireHours`/`stagingExpireAction`, and `quarantineDir`/`autoQuarantineCorrupted`). |
 | `GET` | `/api/v1/libraries/{id}` | Get a single library. |
-| `PATCH` | `/api/v1/libraries/{id}` | Update library settings, schedule, transcode profile, `priority`, `queueOrder` (`null` to inherit global), or `flowId`. |
+| `PATCH` | `/api/v1/libraries/{id}` | Update library settings, schedule, transcode profile, `priority`, `queueOrder`, staging auto-expiry, quarantine settings, or `flowId`. |
 | `DELETE` | `/api/v1/libraries/{id}` | Delete a library record and its indexed file rows (never deletes media on disk). |
 | `POST` | `/api/v1/libraries/{id}/scan` | Trigger an immediate background scan. |
 
@@ -31,14 +31,17 @@ When local authentication is enabled, authenticate using either a session cookie
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/api/v1/files` | Paginated file query (`status`, `healthStatus`, `libraryId`, `search`, `videoCodec`, `container`, `hdr`, `minHeight`, `maxHeight`, `minSizeMb`, `maxSizeMb`, `pathPrefix`, `sortBy`, `sortDir`, `limit`, `offset`). `sortBy=queue_order` previews worker dispatch priority and per-library queue order across matching libraries. |
+| `GET` | `/api/v1/files` | Paginated file query (`status`, `healthStatus`, `quarantined`, `libraryId`, `search`, `videoCodec`, `container`, `hdr`, `minHeight`, `maxHeight`, `minSizeMb`, `maxSizeMb`, `pathPrefix`, `sortBy`, `sortDir`, `limit`, `offset`). `sortBy=queue_order` previews worker dispatch priority and per-library queue order across matching libraries. |
 | `POST` | `/api/v1/files/bulk` | Bulk action (`requeue`, `health_check`, `hold`, `skip`, `delete`) over `{ ids, action }`. |
-| `GET` | `/api/v1/files/{id}` | Get file record including `probeJson` and `stagedQualityMetrics`. |
-| `DELETE` | `/api/v1/files/{id}` | Remove file record from database. |
+| `GET` | `/api/v1/files/{id}` | Get file record including `probeJson`, `stagedQualityMetrics`, `stagedAt`, and quarantine metadata. |
+| `DELETE` | `/api/v1/files/{id}` | Remove file record from database (blocked while quarantined so disk files are not orphaned). |
 | `POST` | `/api/v1/files/{id}/requeue` | Requeue a file for transcoding. |
 | `POST` | `/api/v1/files/{id}/health-check` | Queue a file for health check. |
 | `POST` | `/api/v1/files/{id}/rescan` | Re-run `ffprobe` on a single file and update metadata. |
 | `POST` | `/api/v1/files/{id}/verdict` | Approve or reject a staged output (`{ approve: true | false }`). |
+| `POST` | `/api/v1/files/{id}/quarantine` | Move a file into its library's `quarantineDir` (`{ reason? }`) and place in `hold`. |
+| `POST` | `/api/v1/files/{id}/quarantine/restore` | Restore a quarantined file back to its original path (refuses overwrite, sets `hold` + `unscanned`). |
+| `DELETE` | `/api/v1/files/{id}/quarantine` | Permanently delete a verified quarantined file from disk and remove its DB record. |
 
 ## Jobs & Reports
 
@@ -76,7 +79,7 @@ When local authentication is enabled, authenticate using either a session cookie
 |---|---|---|
 | `GET` | `/api/v1/nodes` | List embedded and remote worker nodes with capabilities & telemetry. |
 | `GET` | `/api/v1/nodes/ws` | WebSocket control plane for `helm node` agents. |
-| `PATCH` | `/api/v1/nodes/{id}` | Update node name, worker limits, priority, allowed libraries, path mappings, storage mode, or pause state. |
+| `PATCH` | `/api/v1/nodes/{id}` | Update node name, worker limits, priority, allowed libraries, path mappings, storage mode, manual `paused`, or 168-hour `schedule`. |
 | `DELETE` | `/api/v1/nodes/{id}` | Remove a remote worker node. |
 | `POST` | `/api/v1/nodes/{id}/redetect` | Re-detect binaries & GPU encoders on a node. |
 | `POST` | `/api/v1/nodes/{id}/test-mappings` | Run path mapping existence/read/write checks on a remote worker. |

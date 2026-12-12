@@ -8,6 +8,7 @@ use anyhow::Result;
 use helm_core::{FileStatus, HealthCheckMode, HealthStatus, Library, LiveEvent, ScanResult};
 use helm_db::{Database, UpsertScannedFile};
 use helm_media::probe_file;
+use helm_worker::WorkerManager;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::{broadcast, mpsc, RwLock, Semaphore};
 use tracing::{info, warn};
@@ -15,10 +16,18 @@ use walkdir::WalkDir;
 
 fn collect_excluded_dirs(all_libraries: &[Library], current_lib: &Library) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    // Always exclude every library's cache_dir so transcode temp/staged files are never indexed.
+    // Always exclude every library's cache_dir and quarantine_dir so transcode temp/staged
+    // files and isolated corrupted files are never indexed.
     for l in all_libraries {
         if !l.cache_dir.trim().is_empty() {
             let p = PathBuf::from(l.cache_dir.trim());
+            if let Ok(canon) = std::fs::canonicalize(&p) {
+                out.push(canon);
+            }
+            out.push(p);
+        }
+        if let Some(q_dir) = l.quarantine_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let p = PathBuf::from(q_dir);
             if let Ok(canon) = std::fs::canonicalize(&p) {
                 out.push(canon);
             }
@@ -57,6 +66,16 @@ pub async fn scan_library(
     events: &broadcast::Sender<LiveEvent>,
     lib: &Library,
     fresh: bool,
+) -> Result<ScanResult> {
+    scan_library_with_workers(db, events, lib, fresh, None).await
+}
+
+pub async fn scan_library_with_workers(
+    db: &Database,
+    events: &broadcast::Sender<LiveEvent>,
+    lib: &Library,
+    fresh: bool,
+    workers: Option<&WorkerManager>,
 ) -> Result<ScanResult> {
     let _ = events.send(LiveEvent::ScanStatus {
         library_id: lib.id.clone(),
@@ -185,9 +204,9 @@ pub async fn scan_library(
         .await?;
 
     let existing_rows = db.list_library_file_paths(&lib.id).await?;
-    let existing_map: HashMap<String, (String, i64, i64)> = existing_rows
+    let existing_map: HashMap<String, (String, i64, i64, bool)> = existing_rows
         .into_iter()
-        .map(|(id, p, sz, mt)| (p, (id, sz, mt)))
+        .map(|(id, p, sz, mt, is_q)| (p, (id, sz, mt, is_q)))
         .collect();
 
     let mut seen_paths = HashSet::new();
@@ -198,7 +217,11 @@ pub async fn scan_library(
         seen_paths.insert(abs.clone());
         let needs_probe = match existing_map.get(&abs) {
             None => true,
-            Some((_, old_sz, old_mt)) => fresh || *old_sz != *size || *old_mt != *mtime_ms,
+            Some((_, _, _, true)) => {
+                // Record is currently quarantined; do not overwrite its quarantine metadata.
+                false
+            }
+            Some((_, old_sz, old_mt, false)) => fresh || *old_sz != *size || *old_mt != *mtime_ms,
         };
         if needs_probe {
             to_probe.push((path.clone(), abs, rel.clone(), *size, *mtime_ms));
@@ -206,15 +229,29 @@ pub async fn scan_library(
     }
 
     // ONLY delete unseen DB records whose paths belong to roots that completed an error-free walk.
-    // This prevents storage/NAS outages from wiping job history and staged links.
+    // Never prune quarantined records, files currently leased/active in a worker, or rows that
+    // transitioned to processing/quarantined concurrently (`delete_file_if_idle`).
     let mut removed = 0usize;
-    for (abs_path, (id, _, _)) in &existing_map {
-        if !seen_paths.contains(abs_path) {
-            let p = Path::new(abs_path);
-            let under_healthy_root = healthy_roots.iter().any(|r| p.starts_with(r));
-            if under_healthy_root && db.delete_file(id).await.unwrap_or(false) {
-                removed += 1;
-            }
+    for (abs_path, (id, _, _, is_quarantined)) in &existing_map {
+        if *is_quarantined {
+            continue;
+        }
+        let path = Path::new(abs_path);
+        if seen_paths.contains(abs_path) || !healthy_roots.iter().any(|r| path.starts_with(r)) {
+            continue;
+        }
+        // A move or restore may have finished since the walk. Keep the lease through
+        // the conditional delete and check the actual path again under that lease.
+        let _lease = if let Some(workers) = workers {
+            let Ok(lease) = workers.acquire_file_lease(id).await else { continue };
+            Some(lease)
+        } else {
+            None
+        };
+        if matches!(tokio::fs::symlink_metadata(path).await, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            && db.delete_file_if_idle(id, abs_path).await?
+        {
+            removed += 1;
         }
     }
 
@@ -377,6 +414,7 @@ pub struct FolderWatchManager {
     db: Database,
     events: broadcast::Sender<LiveEvent>,
     on_scan_done: Arc<dyn Fn() + Send + Sync>,
+    workers: WorkerManager,
 }
 
 impl FolderWatchManager {
@@ -384,6 +422,7 @@ impl FolderWatchManager {
         db: Database,
         events: broadcast::Sender<LiveEvent>,
         on_scan_done: Arc<dyn Fn() + Send + Sync>,
+        workers: WorkerManager,
     ) -> Arc<Self> {
         Arc::new(Self {
             state: RwLock::new(WatcherGeneration {
@@ -394,6 +433,7 @@ impl FolderWatchManager {
             db,
             events,
             on_scan_done,
+            workers,
         })
     }
 
@@ -407,7 +447,14 @@ impl FolderWatchManager {
             .get_library(library_id)
             .await?
             .ok_or_else(|| anyhow::anyhow!("Library not found"))?;
-        scan_library(&self.db, &self.events, &lib, fresh).await
+        scan_library_with_workers(
+            &self.db,
+            &self.events,
+            &lib,
+            fresh,
+            Some(&self.workers),
+        )
+        .await
     }
 
     /// Stop all active folder watchers and acquire the exclusive scan barrier so every in-flight
@@ -468,6 +515,7 @@ impl FolderWatchManager {
                 let db_c = self.db.clone();
                 let ev_c = self.events.clone();
                 let cb = self.on_scan_done.clone();
+                let workers = self.workers.clone();
                 let barrier = self.scan_barrier.clone();
                 let stopped = gen_stopped.clone();
                 let lib_id = lib.id.clone();
@@ -484,7 +532,15 @@ impl FolderWatchManager {
                         }
                         if let Ok(Some(fresh_lib)) = db_c.get_library(&lib_id).await {
                             if !fresh_lib.paused && fresh_lib.folder_watch {
-                                if let Ok(res) = scan_library(&db_c, &ev_c, &fresh_lib, false).await {
+                                if let Ok(res) = scan_library_with_workers(
+                                    &db_c,
+                                    &ev_c,
+                                    &fresh_lib,
+                                    false,
+                                    Some(&workers),
+                                )
+                                .await
+                                {
                                     if res.added > 0 || res.updated > 0 {
                                         (cb)();
                                     }
@@ -531,6 +587,10 @@ mod tests {
                 scan_interval_secs: 3600,
                 paused: false,
                 staging_mode: true,
+                staging_auto_expire_hours: 0,
+                staging_expire_action: helm_core::StagingExpireAction::Reject,
+                quarantine_dir: None,
+                auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
                 transcode_profile: TranscodeProfile::default(),
@@ -634,6 +694,10 @@ mod tests {
                 scan_interval_secs: 3600,
                 paused: false,
                 staging_mode: true,
+                staging_auto_expire_hours: 0,
+                staging_expire_action: helm_core::StagingExpireAction::Reject,
+                quarantine_dir: None,
+                auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
                 transcode_profile: TranscodeProfile::default(),
@@ -657,6 +721,10 @@ mod tests {
                 scan_interval_secs: 3600,
                 paused: false,
                 staging_mode: true,
+                staging_auto_expire_hours: 0,
+                staging_expire_action: helm_core::StagingExpireAction::Reject,
+                quarantine_dir: None,
+                auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
                 transcode_profile: TranscodeProfile::default(),

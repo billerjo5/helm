@@ -149,8 +149,8 @@ export function DashboardPage({
         <StatCard
           label="Health Status"
           value={summary?.healthy ?? 0}
-          sub={`${summary?.healthQueued ?? 0} queued · ${summary?.healthErrors ?? 0} issues`}
-          accent={(summary?.healthErrors ?? 0) > 0 ? 'rose' : 'emerald'}
+          sub={`${summary?.healthQueued ?? 0} queued · ${summary?.healthErrors ?? 0} issues${(summary?.quarantined ?? 0) > 0 ? ` · ${summary?.quarantined} quarantined` : ''}`}
+          accent={(summary?.healthErrors ?? 0) > 0 || (summary?.quarantined ?? 0) > 0 ? 'rose' : 'emerald'}
           icon={<ShieldCheck className="h-4 w-4" />}
           onClick={() => onNavigate('files')}
         />

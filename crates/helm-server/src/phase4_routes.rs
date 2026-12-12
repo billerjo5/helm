@@ -209,7 +209,11 @@ pub async fn test_plugin(
             staged_size_bytes: None,
             staged_source_size_bytes: None,
             staged_source_mtime_ms: None,
+            staged_at: None,
             staged_quality_metrics: None,
+            quarantined_path: None,
+            quarantined_at: None,
+            quarantine_reason: None,
             output_path: None,
             last_error: None,
             created_at: Utc::now().to_rfc3339(),
@@ -636,8 +640,9 @@ pub async fn restore_backup(
     // stopping all folder watchers and draining any in-flight scans) across activity checks,
     // pre-restore safety snapshot, transactional SQLite restore, and recovery so neither workers
     // nor scans/watchers can mutate the DB during or right after restore.
-    let _state_guard = state.workers.lock_state().await;
+    // Scans acquire file leases while holding the shared scan barrier.
     let _scan_guard = state.watchers.drain_and_lock_scans().await;
+    let _state_guard = state.workers.lock_state().await;
 
     let active = state.workers.active_job_count().await;
     let locked = state.workers.locked_file_ids().await.len();

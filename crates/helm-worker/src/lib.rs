@@ -19,8 +19,11 @@ use helm_flow::{
     FlowRuntimeContext, PendingIntegration, PendingWebhook,
 };
 use helm_media::{
-    build_transcode_command, compute_destination_path, detect_capabilities, probe_file,
-    profile_uses_gpu, replace_file_safely, run_health_check, run_transcode, verify_output_file,
+    build_transcode_command, compute_destination_path, delete_quarantined_file,
+    detect_capabilities, is_confirmed_health_corruption, is_health_check_cancelled,
+    move_file_to_quarantine, probe_file, profile_uses_gpu, replace_file_safely,
+    restore_file_from_quarantine, rollback_restored_file_to_quarantine, run_health_check,
+    run_transcode, verify_output_file,
 };
 use sysinfo::System;
 use tokio::fs::{self, OpenOptions};
@@ -34,6 +37,41 @@ use crate::telemetry::query_gpu_metrics;
 pub const EMBEDDED_NODE_ID: &str = "embedded-local";
 pub const REMOTE_JOB_LEASE_SECS: u64 = 60;
 pub const REMOTE_NODE_STALE_SECS: u64 = 35;
+
+/// Typed error returned by worker-coordinated file operations so HTTP routes can map
+/// missing records, invalid configuration, conflicts, and I/O failures to exact status codes.
+#[derive(Debug)]
+pub enum WorkerOpError {
+    NotFound(String),
+    BadRequest(String),
+    Conflict(String),
+    Internal(anyhow::Error),
+}
+
+impl std::fmt::Display for WorkerOpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(msg) | Self::BadRequest(msg) | Self::Conflict(msg) => {
+                write!(f, "{msg}")
+            }
+            Self::Internal(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for WorkerOpError {}
+
+impl From<anyhow::Error> for WorkerOpError {
+    fn from(value: anyhow::Error) -> Self {
+        Self::Internal(value)
+    }
+}
+
+impl From<std::io::Error> for WorkerOpError {
+    fn from(value: std::io::Error) -> Self {
+        Self::Internal(value.into())
+    }
+}
 
 enum JobControl {
     Embedded {
@@ -148,6 +186,10 @@ impl WorkerManager {
                 .map(|n| n.allowed_library_ids.clone())
                 .unwrap_or_default(),
             paused: existing.as_ref().map(|n| n.paused).unwrap_or(false),
+            schedule: existing
+                .as_ref()
+                .map(|n| n.schedule.clone())
+                .unwrap_or_else(default_schedule),
             priority: existing.as_ref().map(|n| n.priority).unwrap_or(10),
             last_seen_at: Utc::now().to_rfc3339(),
             metrics: NodeMetrics::default(),
@@ -204,28 +246,25 @@ impl WorkerManager {
             .unwrap_or(false)
     }
 
-    pub async fn acquire_file_lease(&self, file_id: &str) -> Result<FileLeaseGuard> {
+    pub async fn acquire_file_lease(&self, file_id: &str) -> Result<FileLeaseGuard, WorkerOpError> {
         let _guard = self.state_lock.lock().await;
         if self.is_file_active(file_id).await {
-            return Err(anyhow!(
-                "File is currently owned by an active worker or operation; try again once it finishes"
+            return Err(WorkerOpError::Conflict(
+                "File is currently owned by an active worker or operation; try again once it finishes".into()
             ));
         }
-        let mut library_id = String::new();
-        if let Some(f) = self.db.get_file(file_id).await? {
-            if f.status == FileStatus::Processing {
-                return Err(anyhow!(
-                    "File is currently being processed by an active worker"
-                ));
-            }
-            library_id = f.library_id;
+        let f = self.db.get_file(file_id).await?
+            .ok_or_else(|| WorkerOpError::NotFound("File not found".into()))?;
+        if f.status == FileStatus::Processing {
+            return Err(WorkerOpError::Conflict("File is currently being processed by an active worker".into()));
         }
+        let library_id = f.library_id;
         let mut busy = self
             .busy_files
             .lock()
             .map_err(|_| anyhow!("busy_files lock poisoned"))?;
         if busy.contains_key(file_id) {
-            return Err(anyhow!("File is currently locked by another operation"));
+            return Err(WorkerOpError::Conflict("File is currently locked by another operation".into()));
         }
         busy.insert(file_id.to_string(), library_id);
         Ok(FileLeaseGuard {
@@ -547,6 +586,25 @@ impl WorkerManager {
         tokio::spawn(async move {
             mgr_reap.lease_reaper_loop().await;
         });
+
+        let mgr_maint = self.clone();
+        tokio::spawn(async move {
+            mgr_maint.maintenance_loop().await;
+        });
+    }
+
+    async fn maintenance_loop(&self) {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            if let Err(err) = self.process_expired_staged_files().await {
+                warn!(error = %err, "staged auto-expiry sweep failed");
+            }
+            if let Err(err) = self.cleanup_orphan_staged_cache_files().await {
+                warn!(error = %err, "orphan staged cache cleanup failed");
+            }
+        }
     }
 
     async fn telemetry_loop(&self) {
@@ -797,7 +855,7 @@ impl WorkerManager {
         let embedded_caps = self.capabilities.read().await.clone();
 
         for node in nodes {
-            if node.paused || node.status != "online" {
+            if node.paused || !is_within_schedule(&node.schedule) || node.status != "online" {
                 continue;
             }
             if !node.is_embedded && !self.remote_nodes.read().await.contains_key(&node.id) {
@@ -1144,6 +1202,7 @@ impl WorkerManager {
             }
         });
 
+        let checked_source = snapshot_source_identity(Path::new(&file.abs_path)).await.ok();
         let result = run_health_check(
             Path::new(&file.abs_path),
             lib.health_check_mode,
@@ -1157,6 +1216,7 @@ impl WorkerManager {
         let _ = prog_task.await;
         let _ = log_task.await;
 
+        let mut auto_quarantine_reason: Option<String> = None;
         match result {
             Ok(()) => {
                 let _ = self
@@ -1177,17 +1237,22 @@ impl WorkerManager {
             }
             Err(err) => {
                 let msg = err.to_string();
-                let cancelled = msg.contains("cancelled");
+                let cancelled = is_health_check_cancelled(&err);
+                let confirmed_corrupted = is_confirmed_health_corruption(&err);
                 let status = if cancelled {
                     JobStatus::Cancelled
                 } else {
                     JobStatus::Failed
                 };
-                // Leave cancelled health checks unscanned (stopped) so they do not auto-restart
+                // Leave cancelled health checks unscanned (stopped) so they do not auto-restart;
+                // classify storage/spawn/IO failures as Error rather than Corrupted so healthy
+                // media is never auto-quarantined on transient outages.
                 let health = if cancelled {
                     HealthStatus::Unscanned
-                } else {
+                } else if confirmed_corrupted {
                     HealthStatus::Corrupted
+                } else {
+                    HealthStatus::Error
                 };
                 let _ = self
                     .db
@@ -1199,16 +1264,31 @@ impl WorkerManager {
                     file_id: file.id.clone(),
                     status,
                     output_size_bytes: None,
-                    error_summary: Some(msg),
+                    error_summary: Some(msg.clone()),
                 });
+                if confirmed_corrupted {
+                    auto_quarantine_reason = Some(msg);
+                }
             }
         }
 
         let _ = self.events.send(LiveEvent::FileUpdated {
-            file_id: file.id,
-            library_id: lib.id,
+            file_id: file.id.clone(),
+            library_id: lib.id.clone(),
         });
-        self.active_jobs.write().await.remove(&job_id);
+        let quarantine_lease = {
+            let _state_guard = self.state_lock.lock().await;
+            self.active_jobs.write().await.remove(&job_id);
+            if auto_quarantine_reason.is_some() {
+                self.try_reserve_busy_file_locked(&file.id, &lib.id).await
+            } else {
+                None
+            }
+        };
+        if let (Some(reason), Some(lease)) = (auto_quarantine_reason, quarantine_lease) {
+            self.maybe_auto_quarantine_with_lease(&file, checked_source, &reason, lease)
+                .await;
+        }
         self.notify_work();
     }
 
@@ -1837,7 +1917,10 @@ impl WorkerManager {
 
     pub async fn apply_staging_verdict(&self, file_id: &str, approve: bool) -> Result<MediaFile> {
         let _lease = self.acquire_file_lease(file_id).await?;
+        self.apply_staging_verdict_with_lease(file_id, approve).await
+    }
 
+    async fn apply_staging_verdict_with_lease(&self, file_id: &str, approve: bool) -> Result<MediaFile> {
         let file = self
             .db
             .get_file(file_id)
@@ -1859,15 +1942,19 @@ impl WorkerManager {
         let cache_path = PathBuf::from(cache_str);
 
         if !approve {
-            if fs::metadata(&cache_path).await.is_ok() {
-                let _ = fs::remove_file(&cache_path).await;
-            }
-            self.db.clear_file_staged(&file.id, FileStatus::Skipped).await?;
+            let cleared_cache = remove_file_if_exists(&cache_path).await;
+            self.db
+                .clear_file_staged(&file.id, FileStatus::Skipped, None, cleared_cache)
+                .await?;
             let _ = self.events.send(LiveEvent::FileUpdated {
                 file_id: file.id.clone(),
                 library_id: lib.id.clone(),
             });
-            return Ok(self.db.get_file(&file.id).await?.unwrap());
+            return self
+                .db
+                .get_file(&file.id)
+                .await?
+                .ok_or_else(|| anyhow!("File record disappeared after staging rejection"));
         }
 
         let meta = fs::metadata(&cache_path)
@@ -1899,7 +1986,452 @@ impl WorkerManager {
             file_id: file.id.clone(),
             library_id: lib.id.clone(),
         });
-        Ok(self.db.get_file(&file.id).await?.unwrap())
+        self.db.get_file(&file.id).await?.ok_or_else(|| anyhow!("Staged file disappeared"))
+    }
+
+    /// Sweep all libraries with `staging_auto_expire_hours > 0` and apply each library's
+    /// configured `staging_expire_action` (`Reject` or `Approve`) to expired staged outputs.
+    pub async fn process_expired_staged_files(&self) -> Result<usize> {
+        let libraries = self.db.list_libraries().await?;
+        let mut processed = 0usize;
+
+        for lib in libraries {
+            if lib.staging_auto_expire_hours == 0 {
+                continue;
+            }
+            let cutoff = (Utc::now()
+                - ChronoDuration::hours(lib.staging_auto_expire_hours as i64))
+            .to_rfc3339();
+            let expired = self.db.list_expired_staged_files(&lib.id, &cutoff).await?;
+            if expired.is_empty() {
+                continue;
+            }
+            let approve = lib.staging_expire_action == StagingExpireAction::Approve;
+            for file in expired {
+                // Never act on a new staged output or a changed policy from a stale sweep.
+                let Ok(_lease) = self.acquire_file_lease(&file.id).await else { continue };
+                let Some(current) = self.db.get_file(&file.id).await? else { continue };
+                if current.status != FileStatus::Staged || current.staged_at != file.staged_at
+                    || current.staged_cache_path != file.staged_cache_path
+                    || current.library_id != lib.id
+                {
+                    continue;
+                }
+                let Some(policy) = self.db.get_library(&lib.id).await? else { break };
+                if policy.staging_auto_expire_hours != lib.staging_auto_expire_hours
+                    || policy.staging_expire_action != lib.staging_expire_action
+                {
+                    break;
+                }
+                match self.apply_staging_verdict_with_lease(&file.id, approve).await {
+                    Ok(_) => {
+                        info!(
+                            file_id = %file.id,
+                            file = %file.file_name,
+                            library = %lib.name,
+                            action = lib.staging_expire_action.as_str(),
+                            hours = lib.staging_auto_expire_hours,
+                            "Auto-expired staged output"
+                        );
+                        processed += 1;
+                    }
+                    Err(err) => {
+                        warn!(
+                            file_id = %file.id,
+                            file = %file.file_name,
+                            library = %lib.name,
+                            action = lib.staging_expire_action.as_str(),
+                            error = %err,
+                            "Staged auto-expiry failed"
+                        );
+                        // If auto-approve failed (e.g. source changed on disk or cache missing),
+                        // clean up the stale cache file and transition to Error so we do not
+                        // loop indefinitely every minute or leak cache disk space.
+                        if approve {
+                            let cleared = match current.staged_cache_path.as_deref() {
+                                Some(cp) => remove_file_if_exists(Path::new(cp)).await,
+                                None => true,
+                            };
+                            let msg = format!(
+                                "Staged auto-approve after {}h failed: {err}",
+                                lib.staging_auto_expire_hours
+                            );
+                            self.db.clear_file_staged(
+                                &file.id, FileStatus::Error, Some(&msg), cleared,
+                            ).await?;
+                            let _ = self.events.send(LiveEvent::FileUpdated {
+                                file_id: file.id.clone(),
+                                library_id: lib.id.clone(),
+                            });
+                            processed += 1;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(processed)
+    }
+
+    /// Retry deleting any staged cache files left behind after a previous unlink failure
+    /// (e.g. transient permission or busy-handle errors during reject, auto-expiry, or quarantine).
+    pub async fn cleanup_orphan_staged_cache_files(&self) -> Result<usize> {
+        let orphans = self.db.list_orphan_staged_cache_files().await?;
+        let mut cleaned = 0usize;
+        for (file_id, cache_path) in orphans {
+            let Ok(_lease) = self.acquire_file_lease(&file_id).await else { continue };
+            let Some(current) = self.db.get_file(&file_id).await? else { continue };
+            if current.status != FileStatus::Staged
+                && current.staged_cache_path.as_deref() == Some(cache_path.as_str())
+                && remove_file_if_exists(Path::new(&cache_path)).await
+            {
+                self.db.clear_orphan_staged_cache_path(&file_id).await?;
+                cleaned += 1;
+            }
+        }
+        Ok(cleaned)
+    }
+
+    async fn try_reserve_busy_file_locked(
+        &self,
+        file_id: &str,
+        library_id: &str,
+    ) -> Option<FileLeaseGuard> {
+        if self.is_file_active(file_id).await {
+            return None;
+        }
+        let f = self.db.get_file(file_id).await.ok()??;
+        if f.status == FileStatus::Processing || f.quarantined_path.is_some() {
+            return None;
+        }
+        let mut busy = self.busy_files.lock().ok()?;
+        if busy.contains_key(file_id) {
+            return None;
+        }
+        busy.insert(file_id.to_string(), library_id.to_string());
+        Some(FileLeaseGuard {
+            file_id: file_id.to_string(),
+            busy_files: self.busy_files.clone(),
+        })
+    }
+
+    async fn maybe_auto_quarantine_with_lease(
+        &self,
+        file: &MediaFile,
+        checked_source: Option<(i64, i64)>,
+        reason: &str,
+        _lease: FileLeaseGuard,
+    ) {
+        let file_id = &file.id;
+        let Ok(Some(lib)) = self.db.get_library(&file.library_id).await else {
+            return;
+        };
+        if !lib.auto_quarantine_corrupted {
+            return;
+        }
+        if lib
+            .quarantine_dir
+            .as_deref()
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true)
+        {
+            return;
+        }
+        if checked_source.is_none()
+            || snapshot_source_identity(Path::new(&file.abs_path)).await.ok() != checked_source
+        {
+            warn!(%file_id, "Source changed during health check, skipping quarantine");
+            return;
+        }
+        match self.quarantine_file_with_lease(file_id, Some(reason)).await {
+            Ok(updated) => {
+                info!(
+                    file_id = %updated.id,
+                    file = %updated.file_name,
+                    quarantined_path = ?updated.quarantined_path,
+                    "Auto-quarantined corrupted media file"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    file_id = %file_id,
+                    error = %err,
+                    "Auto-quarantine of corrupted file failed; leaving file marked Corrupted"
+                );
+            }
+        }
+    }
+
+    async fn quarantine_file_with_lease(
+        &self,
+        file_id: &str,
+        reason: Option<&str>,
+    ) -> std::result::Result<MediaFile, WorkerOpError> {
+        let file = self
+            .db
+            .get_file(file_id)
+            .await?
+            .ok_or_else(|| WorkerOpError::NotFound("File not found".into()))?;
+        if file.quarantined_path.is_some() {
+            return Err(WorkerOpError::Conflict("File is already quarantined".into()));
+        }
+        if file.status == FileStatus::Processing {
+            return Err(WorkerOpError::Conflict(
+                "Cannot quarantine a file that is currently processing".into(),
+            ));
+        }
+        let lib = self
+            .db
+            .get_library(&file.library_id)
+            .await?
+            .ok_or_else(|| WorkerOpError::NotFound("Library not found".into()))?;
+        let q_dir = lib
+            .quarantine_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                WorkerOpError::BadRequest(format!(
+                    "Library '{}' has no Quarantine Directory configured",
+                    lib.name
+                ))
+            })?;
+        let allowed_source_roots: Vec<PathBuf> =
+            lib.source_paths.iter().map(PathBuf::from).collect();
+
+        // Check source existence up front for accurate 404 reporting
+        match fs::symlink_metadata(&file.abs_path).await {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(WorkerOpError::NotFound(format!(
+                    "Source file no longer exists on disk: {}",
+                    file.abs_path
+                )));
+            }
+            Err(e) => return Err(WorkerOpError::Internal(e.into())),
+            Ok(_) => {}
+        }
+
+        if !verify_existing_regular_file_under_roots(Path::new(&file.abs_path), &allowed_source_roots).await {
+            return Err(WorkerOpError::BadRequest("Refusing to quarantine outside library source paths".into()));
+        }
+        let moved_path = move_file_to_quarantine(
+            Path::new(&file.abs_path),
+            &file.relative_path,
+            Path::new(q_dir),
+        )
+        .await
+        .map_err(classify_quarantine_fs_err)?;
+
+        let cleaned_reason = reason
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(file.last_error.as_deref());
+        // Preserve `staged_cache_path` until the cache file unlink is verified so a failed unlink
+        // is retried by the orphan cache sweep instead of leaking disk space.
+        match self
+            .db
+            .set_file_quarantined(
+                &file.id,
+                &moved_path.to_string_lossy(),
+                cleaned_reason,
+            )
+            .await
+        {
+            Ok(true) => {}
+            outcome => {
+                let cause = match outcome {
+                    Err(err) => WorkerOpError::Internal(err),
+                    _ => WorkerOpError::Conflict("File record changed during quarantine".into()),
+                };
+                if let Err(rollback) = restore_file_from_quarantine(
+                    &moved_path,
+                    Path::new(q_dir),
+                    Path::new(&file.abs_path),
+                    &allowed_source_roots,
+                ).await {
+                    return Err(WorkerOpError::Internal(anyhow!(
+                        "{cause}. Rollback failed ({rollback}). Recover the file from {}",
+                        moved_path.display()
+                    )));
+                }
+                return Err(cause);
+            }
+        }
+
+        if let Some(staged_cache) = file.staged_cache_path.as_deref() {
+            if remove_file_if_exists(Path::new(staged_cache)).await {
+                let _ = self.db.clear_orphan_staged_cache_path(&file.id).await;
+            }
+        }
+
+        let _ = self.events.send(LiveEvent::FileUpdated {
+            file_id: file.id.clone(),
+            library_id: lib.id.clone(),
+        });
+        self.db
+            .get_file(&file.id)
+            .await?
+            .ok_or_else(|| WorkerOpError::NotFound("File record disappeared after quarantine".into()))
+    }
+
+    pub async fn quarantine_file(
+        &self,
+        file_id: &str,
+        reason: Option<&str>,
+    ) -> std::result::Result<MediaFile, WorkerOpError> {
+        let _lease = self.acquire_file_lease(file_id).await?;
+        self.quarantine_file_with_lease(file_id, reason).await
+    }
+
+    pub async fn restore_quarantined_file(
+        &self,
+        file_id: &str,
+    ) -> std::result::Result<MediaFile, WorkerOpError> {
+        let _lease = self.acquire_file_lease(file_id).await?;
+        let file = self
+            .db
+            .get_file(file_id)
+            .await?
+            .ok_or_else(|| WorkerOpError::NotFound("File not found".into()))?;
+        let q_path = file
+            .quarantined_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| WorkerOpError::Conflict("File is not currently quarantined".into()))?;
+        let lib = self
+            .db
+            .get_library(&file.library_id)
+            .await?
+            .ok_or_else(|| WorkerOpError::NotFound("Library not found".into()))?;
+        let q_dir = lib
+            .quarantine_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                WorkerOpError::BadRequest(format!(
+                    "Library '{}' has no Quarantine Directory configured; cannot verify quarantine root for restore",
+                    lib.name
+                ))
+            })?;
+        let allowed_source_roots: Vec<PathBuf> =
+            lib.source_paths.iter().map(PathBuf::from).collect();
+
+        // Support crash/DB-failure reconciliation: if the quarantined file is already absent from
+        // `quarantine_dir` AND a regular file is already present at `file.abs_path` strictly under
+        // `lib.source_paths`, reconcile the DB record cleanly instead of trapping the user.
+        let mut moved_from_quarantine = false;
+        match fs::symlink_metadata(q_path).await {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let already_at_source =
+                    verify_existing_regular_file_under_roots(Path::new(&file.abs_path), &allowed_source_roots)
+                        .await;
+                if !already_at_source {
+                    return Err(WorkerOpError::NotFound(format!(
+                        "Quarantined file is missing on disk: {q_path}"
+                    )));
+                }
+                info!(
+                    file_id = %file.id,
+                    path = %file.abs_path,
+                    "Reconciling quarantined file already restored to its source path"
+                );
+            }
+            Err(e) => return Err(WorkerOpError::Internal(e.into())),
+            Ok(_) => {
+                restore_file_from_quarantine(
+                    Path::new(q_path),
+                    Path::new(q_dir),
+                    Path::new(&file.abs_path),
+                    &allowed_source_roots,
+                )
+                .await
+                .map_err(classify_quarantine_fs_err)?;
+                moved_from_quarantine = true;
+            }
+        }
+
+        // Restore into Hold + Unscanned so the user can inspect or explicitly requeue without
+        // immediately triggering auto-quarantine again.
+        if let Err(err) = self
+            .db
+            .clear_file_quarantined(&file.id, FileStatus::Hold, HealthStatus::Unscanned)
+            .await
+        {
+            if moved_from_quarantine {
+                if let Err(rb_err) = rollback_restored_file_to_quarantine(
+                    Path::new(&file.abs_path),
+                    Path::new(q_path),
+                    Path::new(q_dir),
+                )
+                .await
+                {
+                    warn!(
+                        file_id = %file.id,
+                        error = %rb_err,
+                        "Failed to roll back restored file after DB update error; retry restore to reconcile"
+                    );
+                }
+            }
+            return Err(WorkerOpError::Internal(err));
+        }
+
+        let _ = self.events.send(LiveEvent::FileUpdated {
+            file_id: file.id.clone(),
+            library_id: lib.id.clone(),
+        });
+        self.db
+            .get_file(&file.id)
+            .await?
+            .ok_or_else(|| WorkerOpError::NotFound("File record disappeared after restore".into()))
+    }
+
+    pub async fn delete_quarantined_file_permanently(
+        &self,
+        file_id: &str,
+    ) -> std::result::Result<(), WorkerOpError> {
+        let _lease = self.acquire_file_lease(file_id).await?;
+        let file = self
+            .db
+            .get_file(file_id)
+            .await?
+            .ok_or_else(|| WorkerOpError::NotFound("File not found".into()))?;
+        let q_path = file
+            .quarantined_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| WorkerOpError::Conflict("File is not currently quarantined".into()))?;
+        let lib = self
+            .db
+            .get_library(&file.library_id)
+            .await?
+            .ok_or_else(|| WorkerOpError::NotFound("Library not found".into()))?;
+        let q_dir = lib
+            .quarantine_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                WorkerOpError::BadRequest(format!(
+                    "Library '{}' has no Quarantine Directory configured; refusing to delete outside verified quarantine root",
+                    lib.name
+                ))
+            })?;
+
+        if let Some(cache) = file.staged_cache_path.as_deref() {
+            if !remove_file_if_exists(Path::new(cache)).await {
+                return Err(WorkerOpError::Internal(anyhow!("Could not remove pending staged cache file")));
+            }
+        }
+        delete_quarantined_file(Path::new(q_path), Path::new(q_dir))
+            .await
+            .map_err(classify_quarantine_fs_err)?;
+        self.db.delete_file(&file.id).await?;
+
+        let _ = self.events.send(LiveEvent::FileUpdated {
+            file_id: file.id.clone(),
+            library_id: lib.id.clone(),
+        });
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2456,6 +2988,7 @@ impl WorkerManager {
                 path_mappings: Vec::new(),
                 allowed_library_ids: Vec::new(),
                 paused: false,
+                schedule: default_schedule(),
                 priority: 15,
                 last_seen_at: Utc::now().to_rfc3339(),
                 metrics: NodeMetrics::default(),
@@ -3018,6 +3551,7 @@ impl WorkerManager {
             }
         });
 
+        let mut remote_corrupted_reason: Option<String> = None;
         let final_outcome: Result<(JobStatus, Option<i64>)> = match (job_type, result) {
             (JobType::HealthCheck, RemoteJobResult::HealthOk) => {
                 let _ = self
@@ -3026,18 +3560,23 @@ impl WorkerManager {
                     .await;
                 Ok((JobStatus::Completed, None))
             }
-            (JobType::HealthCheck, RemoteJobResult::HealthCorrupted { error }) => {
+            (JobType::HealthCheck, RemoteJobResult::HealthCorrupted { error, confirmed }) => {
                 let _ = self
                     .db
                     .update_file_health(&file.id, HealthStatus::Corrupted, Some(&error))
                     .await;
+                if confirmed {
+                    remote_corrupted_reason = Some(error.clone());
+                }
                 Err(anyhow!(error))
             }
             (JobType::HealthCheck, RemoteJobResult::Failed { error, cancelled, .. }) => {
+                // Operational remote health-check failures (unreachable mount, missing binary,
+                // relay failure) mark HealthStatus::Error and NEVER auto-quarantine the media.
                 let health = if cancelled {
                     HealthStatus::Unscanned
                 } else {
-                    HealthStatus::Corrupted
+                    HealthStatus::Error
                 };
                 let _ = self
                     .db
@@ -3191,10 +3730,19 @@ impl WorkerManager {
         }
 
         let _ = self.events.send(LiveEvent::FileUpdated {
-            file_id: file.id,
-            library_id: lib.id,
+            file_id: file.id.clone(),
+            library_id: lib.id.clone(),
         });
-        let removed_job = self.active_jobs.write().await.remove(&job_id);
+        let (removed_job, quarantine_lease) = {
+            let _state_guard = self.state_lock.lock().await;
+            let removed = self.active_jobs.write().await.remove(&job_id);
+            let lease = if remote_corrupted_reason.is_some() {
+                self.try_reserve_busy_file_locked(&file.id, &lib.id).await
+            } else {
+                None
+            };
+            (removed, lease)
+        };
         if let Some(ActiveJob {
             control: JobControl::Remote {
                 in_flight_relay_parts,
@@ -3206,6 +3754,10 @@ impl WorkerManager {
             for (_, part) in in_flight_relay_parts {
                 let _ = fs::remove_file(&part).await;
             }
+        }
+        if let (Some(reason), Some(lease)) = (remote_corrupted_reason, quarantine_lease) {
+            self.maybe_auto_quarantine_with_lease(&file, Some((source_size, source_mtime_ms)), &reason, lease)
+                .await;
         }
         self.notify_work();
     }
@@ -3606,14 +4158,70 @@ fn compute_relative_path(path: &Path, roots: &[String]) -> String {
         .to_string()
 }
 
+async fn remove_file_if_exists(path: &Path) -> bool {
+    match fs::remove_file(path).await {
+        Ok(()) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(err) => {
+            warn!(
+                path = %path.display(),
+                error = %err,
+                "Failed to remove cached file; keeping DB reference for retry"
+            );
+            false
+        }
+    }
+}
+
+async fn verify_existing_regular_file_under_roots(path: &Path, roots: &[PathBuf]) -> bool {
+    let p = path.to_path_buf();
+    let allowed = roots.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return false;
+        }
+        let Ok(canon_file) = std::fs::canonicalize(&p) else {
+            return false;
+        };
+        allowed.iter().any(|r| {
+            std::fs::canonicalize(r)
+                .map(|cr| canon_file.starts_with(&cr))
+                .unwrap_or(false)
+        })
+    })
+    .await
+    .unwrap_or(false)
+}
+
+fn classify_quarantine_fs_err(err: anyhow::Error) -> WorkerOpError {
+    let msg = err.to_string();
+    if msg.contains("already exists") {
+        WorkerOpError::Conflict(msg)
+    } else if msg.contains("missing at") || msg.contains("No such file") {
+        WorkerOpError::NotFound(msg)
+    } else if msg.contains("outside") || msg.contains("symlink") || msg.contains("Refusing") {
+        WorkerOpError::BadRequest(msg)
+    } else {
+        WorkerOpError::Internal(err)
+    }
+}
+
+pub fn current_schedule_slot_and_tz() -> (usize, String) {
+    let now = chrono::Local::now();
+    let day = now.weekday().num_days_from_sunday() as usize;
+    let hour = now.hour() as usize;
+    let tz = now.format("UTC%:z").to_string();
+    (day * 24 + hour, tz)
+}
+
 pub fn is_within_schedule(schedule: &[bool]) -> bool {
     if schedule.len() != 168 {
         return true;
     }
-    let now = chrono::Local::now();
-    let day = now.weekday().num_days_from_sunday() as usize;
-    let hour = now.hour() as usize;
-    let idx = day * 24 + hour;
+    let (idx, _) = current_schedule_slot_and_tz();
     schedule.get(idx).copied().unwrap_or(true)
 }
 

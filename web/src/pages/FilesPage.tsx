@@ -9,14 +9,16 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  ShieldAlert,
   ShieldCheck,
   SkipForward,
   Trash2,
+  Undo2,
   X,
   XCircle,
 } from 'lucide-react';
 import { helmApi } from '../api/helm';
-import type { Job, MediaFile, QueueOrder } from '../types/helm';
+import type { Job, Library, MediaFile, QueueOrder } from '../types/helm';
 import { Badge, Button, EmptyState, Input, Panel, Select } from '../components/ui';
 import { QualityMetricBadges, QualityMetricsCard } from '../components/QualityMetricsCard';
 import { TrackInventoryPanel } from '../components/TrackInventoryPanel';
@@ -26,6 +28,7 @@ import { formatBytes, formatUptime } from '../lib/format';
 const STATUS_TABS = [
   { id: 'all', label: 'All' },
   { id: 'staged', label: 'Staged' },
+  { id: 'quarantined', label: 'Quarantined' },
   { id: 'queued', label: 'Queued' },
   { id: 'processing', label: 'Processing' },
   { id: 'completed', label: 'Completed' },
@@ -33,6 +36,22 @@ const STATUS_TABS = [
   { id: 'error', label: 'Errors' },
   { id: 'hold', label: 'Hold' },
 ];
+
+function formatStagedExpiry(file: MediaFile, lib?: Library): string | null {
+  if (file.status !== 'staged' || !lib || !lib.stagingAutoExpireHours) return null;
+  const baseTs = Date.parse(file.stagedAt ?? file.updatedAt);
+  if (!Number.isFinite(baseTs)) return null;
+  const actionLabel = lib.stagingExpireAction === 'approve' ? 'Auto-Approve' : 'Auto-Reject';
+  const remainingMs = baseTs + lib.stagingAutoExpireHours * 3_600_000 - Date.now();
+  if (remainingMs <= 0) return `${actionLabel} due`;
+  const totalMins = Math.ceil(remainingMs / 60_000);
+  const days = Math.floor(totalMins / (60 * 24));
+  const hours = Math.floor((totalMins % (60 * 24)) / 60);
+  const mins = totalMins % 60;
+  const span =
+    days > 0 ? `${days}d ${hours}h` : hours > 0 ? `${hours}h ${mins}m` : `${mins}m`;
+  return `${actionLabel} in ${span}`;
+}
 
 const QUEUE_ORDER_OPTIONS: { value: QueueOrder; label: string }[] = [
   { value: 'oldest_first', label: 'Oldest Added (FIFO)' },
@@ -198,7 +217,8 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
     ],
     queryFn: () =>
       helmApi.listFiles({
-        status,
+        status: status === 'quarantined' ? undefined : status,
+        quarantined: status === 'quarantined' ? true : undefined,
         healthStatus,
         libraryId: libraryId || undefined,
         search: search || undefined,
@@ -281,6 +301,52 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
       qc.invalidateQueries({ queryKey: ['dashboard'] });
     } catch (e) {
       notify('error', 'Verdict failed', e instanceof Error ? e.message : undefined);
+    }
+  };
+
+  const handleQuarantine = async (file: MediaFile) => {
+    try {
+      const updated = await helmApi.quarantineFile(
+        file.id,
+        file.lastError || 'Manually quarantined from Files view',
+      );
+      notify('info', 'Moved file to Quarantine', file.fileName);
+      if (inspectFile?.id === file.id) setInspectFile(updated);
+      qc.invalidateQueries({ queryKey: ['files'] });
+      qc.invalidateQueries({ queryKey: ['dashboard'] });
+    } catch (e) {
+      notify('error', 'Quarantine failed', e instanceof Error ? e.message : undefined);
+    }
+  };
+
+  const handleRestoreQuarantined = async (file: MediaFile) => {
+    try {
+      const updated = await helmApi.restoreQuarantinedFile(file.id);
+      notify('success', 'Restored file from Quarantine (placed in Hold)', file.fileName);
+      if (inspectFile?.id === file.id) setInspectFile(updated);
+      qc.invalidateQueries({ queryKey: ['files'] });
+      qc.invalidateQueries({ queryKey: ['dashboard'] });
+    } catch (e) {
+      notify('error', 'Restore failed', e instanceof Error ? e.message : undefined);
+    }
+  };
+
+  const handleDeleteQuarantined = async (file: MediaFile) => {
+    if (
+      !window.confirm(
+        `Permanently delete quarantined file "${file.fileName}" from disk?\n\nPath: ${file.quarantinedPath ?? file.absPath}\n\nThis cannot be undone.`,
+      )
+    ) {
+      return;
+    }
+    try {
+      await helmApi.deleteQuarantinedFile(file.id);
+      notify('info', 'Permanently deleted quarantined file', file.fileName);
+      if (inspectFile?.id === file.id) setInspectFile(null);
+      qc.invalidateQueries({ queryKey: ['files'] });
+      qc.invalidateQueries({ queryKey: ['dashboard'] });
+    } catch (e) {
+      notify('error', 'Permanent delete failed', e instanceof Error ? e.message : undefined);
     }
   };
 
@@ -670,6 +736,19 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                       {f.status === 'staged' && f.stagedQualityMetrics && (
                         <QualityMetricBadges metrics={f.stagedQualityMetrics} />
                       )}
+                      {(() => {
+                        const expiryText = formatStagedExpiry(f, libraryMap.get(f.libraryId));
+                        return expiryText ? (
+                          <div className="mt-0.5 text-[10.5px] font-mono text-amber-300/90">
+                            {expiryText}
+                          </div>
+                        ) : null;
+                      })()}
+                      {f.quarantinedPath && (
+                        <div className="mt-0.5 text-[10.5px] font-mono text-rose-300/90 truncate">
+                          Quarantined: {f.quarantineReason || f.quarantinedPath}
+                        </div>
+                      )}
                     </td>
                     <td className="px-3 py-2 font-mono text-[11px] text-slate-300 whitespace-nowrap">
                       {f.videoCodec ?? '—'}{' '}
@@ -685,7 +764,13 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                         <div className="text-amber-300">→ {formatBytes(f.stagedSizeBytes)}</div>
                       )}
                     </td>
-                    <td className="px-3 py-2 whitespace-nowrap">{statusBadge(f.status)}</td>
+                    <td className="px-3 py-2 whitespace-nowrap">
+                      {f.quarantinedPath ? (
+                        <Badge variant="rose">quarantined</Badge>
+                      ) : (
+                        statusBadge(f.status)
+                      )}
+                    </td>
                     <td className="px-3 py-2 whitespace-nowrap">
                       <Badge
                         variant={
@@ -701,7 +786,26 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                     </td>
                     <td className="px-3 py-2 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1">
-                        {f.status === 'staged' ? (
+                        {f.quarantinedPath ? (
+                          <>
+                            <Button
+                              variant="emerald"
+                              size="xs"
+                              title="Restore file from Quarantine"
+                              onClick={() => handleRestoreQuarantined(f)}
+                            >
+                              <Undo2 className="h-3.5 w-3.5" />
+                            </Button>
+                            <Button
+                              variant="danger"
+                              size="xs"
+                              title="Permanently delete quarantined file from disk"
+                              onClick={() => handleDeleteQuarantined(f)}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </Button>
+                          </>
+                        ) : f.status === 'staged' ? (
                           <>
                             <Button
                               variant="emerald"
@@ -719,18 +823,31 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                             </Button>
                           </>
                         ) : (
-                          <Button
-                            variant="ghost"
-                            size="xs"
-                            title="Requeue transcode"
-                            onClick={async () => {
-                              await helmApi.requeueFile(f.id);
-                              notify('info', 'Requeued for transcode', f.fileName);
-                              qc.invalidateQueries({ queryKey: ['files'] });
-                            }}
-                          >
-                            <RotateCcw className="h-3.5 w-3.5" />
-                          </Button>
+                          <>
+                            {f.healthStatus === 'corrupted' &&
+                              libraryMap.get(f.libraryId)?.quarantineDir && (
+                                <Button
+                                  variant="danger"
+                                  size="xs"
+                                  title="Move corrupted file to Quarantine"
+                                  onClick={() => handleQuarantine(f)}
+                                >
+                                  <ShieldAlert className="h-3.5 w-3.5" />
+                                </Button>
+                              )}
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              title="Requeue transcode"
+                              onClick={async () => {
+                                await helmApi.requeueFile(f.id);
+                                notify('info', 'Requeued for transcode', f.fileName);
+                                qc.invalidateQueries({ queryKey: ['files'] });
+                              }}
+                            >
+                              <RotateCcw className="h-3.5 w-3.5" />
+                            </Button>
+                          </>
                         )}
                       </div>
                     </td>
@@ -829,13 +946,68 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                 >
                   <ShieldCheck className="h-3.5 w-3.5" /> Health Check
                 </Button>
+                {!inspectFile.quarantinedPath &&
+                  libraryMap.get(inspectFile.libraryId)?.quarantineDir && (
+                    <Button
+                      variant="danger"
+                      size="xs"
+                      onClick={() => handleQuarantine(inspectFile)}
+                    >
+                      <ShieldAlert className="h-3.5 w-3.5" /> Quarantine
+                    </Button>
+                  )}
               </div>
+
+              {inspectFile.quarantinedPath && (
+                <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs text-rose-200 font-semibold">
+                      File is isolated in Quarantine
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        variant="emerald"
+                        size="xs"
+                        onClick={() => handleRestoreQuarantined(inspectFile)}
+                      >
+                        <Undo2 className="h-3.5 w-3.5" /> Restore Original
+                      </Button>
+                      <Button
+                        variant="danger"
+                        size="xs"
+                        onClick={() => handleDeleteQuarantined(inspectFile)}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" /> Delete Permanently
+                      </Button>
+                    </div>
+                  </div>
+                  <div className="text-[11px] font-mono text-rose-200/80 break-all">
+                    Quarantine Path: {inspectFile.quarantinedPath}
+                  </div>
+                  {inspectFile.quarantineReason && (
+                    <div className="text-[11px] text-rose-200/90 break-words">
+                      Reason: {inspectFile.quarantineReason}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {inspectFile.status === 'staged' && (
                 <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 flex items-center justify-between gap-3">
                   <div className="text-xs text-amber-200">
                     Staged output ready: <strong>{formatBytes(inspectFile.stagedSizeBytes)}</strong>{' '}
                     (original {formatBytes(inspectFile.sizeBytes)})
+                    {(() => {
+                      const expiryText = formatStagedExpiry(
+                        inspectFile,
+                        libraryMap.get(inspectFile.libraryId),
+                      );
+                      return expiryText ? (
+                        <div className="mt-0.5 text-[11px] font-mono text-amber-300">
+                          {expiryText}
+                        </div>
+                      ) : null;
+                    })()}
                   </div>
                   <div className="flex items-center gap-2">
                     <Button variant="emerald" size="xs" onClick={() => handleVerdict(inspectFile, true)}>

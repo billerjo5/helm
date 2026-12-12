@@ -648,6 +648,56 @@ pub async fn run_transcode(
     })
 }
 
+/// Typed health-check error distinguishing confirmed media corruption from operational/storage
+/// errors (such as missing files, unreadable mounts, or missing binaries) and cancellation.
+#[derive(Debug)]
+pub enum HealthCheckError {
+    Corrupted(String),
+    Operational(String),
+    Cancelled,
+}
+
+impl std::fmt::Display for HealthCheckError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Corrupted(msg) => write!(f, "{msg}"),
+            Self::Operational(msg) => write!(f, "{msg}"),
+            Self::Cancelled => write!(f, "Health check cancelled by user"),
+        }
+    }
+}
+
+impl std::error::Error for HealthCheckError {}
+
+/// Returns `true` only when a health-check failure represents confirmed stream/container
+/// corruption (never for spawn failures, storage/mount errors, or cancellation).
+pub fn is_confirmed_health_corruption(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<HealthCheckError>(),
+        Some(HealthCheckError::Corrupted(_))
+    )
+}
+
+/// Returns `true` when a health-check failure was caused by user cancellation.
+pub fn is_health_check_cancelled(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<HealthCheckError>(),
+        Some(HealthCheckError::Cancelled)
+    )
+}
+
+// Unknown process failures (including unsupported codecs) must never trigger a move.
+fn has_decode_corruption(summary: &str) -> bool {
+    let msg = summary.to_ascii_lowercase();
+    !["input/output error", "no such file", "permission denied", "stale file handle",
+      "transport endpoint", "cannot allocate memory", "decoder not found"]
+        .iter().any(|s| msg.contains(s))
+        && ["invalid data found when processing input", "corrupt decoded frame",
+            "packet corrupt", "invalid nal unit", "error while decoding mb", "crc mismatch",
+            "file ended prematurely", "invalid frame header"]
+            .iter().any(|s| msg.contains(s))
+}
+
 pub async fn run_health_check(
     input: &Path,
     mode: HealthCheckMode,
@@ -662,9 +712,35 @@ pub async fn run_health_check(
         input.display()
     ));
 
-    let probe = probe_file(input).await?;
+    // Verify file accessibility before probing so storage/mount outages are classified as
+    // operational errors rather than media corruption.
+    if let Err(err) = tokio::fs::File::open(input).await {
+        return Err(HealthCheckError::Operational(format!(
+            "Source file inaccessible for health check ({}): {err}",
+            input.display()
+        ))
+        .into());
+    }
+
+    let probed = probe_file(input).await;
+    if *cancel_rx.borrow() {
+        return Err(HealthCheckError::Cancelled.into());
+    }
+    let probe = match probed {
+        Ok(p) => p,
+        Err(err) => {
+            let msg = err.to_string();
+            if err.is::<crate::probe::InvalidMediaData>() {
+                return Err(HealthCheckError::Corrupted(msg).into());
+            }
+            return Err(HealthCheckError::Operational(msg).into());
+        }
+    };
     if probe.video_codec.is_none() && probe.audio_codecs.is_empty() {
-        return Err(anyhow!("No playable video or audio streams found"));
+        return Err(HealthCheckError::Corrupted(
+            "No playable video or audio streams found".to_string(),
+        )
+        .into());
     }
 
     if matches!(mode, HealthCheckMode::Quick | HealthCheckMode::Off) {
@@ -701,7 +777,11 @@ pub async fn run_health_check(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("failed to spawn ffmpeg for thorough health check")?;
+        .map_err(|e| {
+            anyhow::Error::from(HealthCheckError::Operational(format!(
+                "failed to spawn ffmpeg for thorough health check: {e}"
+            )))
+        })?;
 
     let stdout = child.stdout.take().expect("stdout piped");
     let stderr = child.stderr.take().expect("stderr piped");
@@ -733,13 +813,15 @@ pub async fn run_health_check(
     });
 
     let status = tokio::select! {
-        res = child.wait() => res?,
+        res = child.wait() => res.map_err(|e| {
+            anyhow::Error::from(HealthCheckError::Operational(format!("wait on ffmpeg failed: {e}")))
+        })?,
         _ = wait_for_cancel(&mut cancel_rx) => {
             let _ = child.kill().await;
             let _ = child.wait().await;
             let _ = stdout_task.await;
             let _ = stderr_task.await;
-            return Err(anyhow!("Health check cancelled by user"));
+            return Err(HealthCheckError::Cancelled.into());
         }
     };
 
@@ -752,7 +834,17 @@ pub async fn run_health_check(
         } else {
             errors.join(" | ")
         };
-        return Err(anyhow!("Health check failed: {summary}"));
+        if status.code().is_none() || !has_decode_corruption(&summary)
+            || tokio::fs::File::open(input).await.is_err()
+        {
+            return Err(HealthCheckError::Operational(format!(
+                "Could not complete health check: {summary}"
+            )).into());
+        }
+        return Err(HealthCheckError::Corrupted(format!(
+            "Health check failed: {summary}"
+        ))
+        .into());
     }
 
     let _ = log_tx.send("[helm] Thorough health check passed with zero decode errors".to_string());
@@ -875,6 +967,25 @@ fn shell_join(args: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn health_check_distinguishes_bad_input_from_operational_failures() {
+        assert!(!has_decode_corruption("ffmpeg exited with 1"));
+        assert!(!has_decode_corruption("Decoder not found"));
+        assert!(!has_decode_corruption("Input/output error | Packet corrupt"));
+        assert!(has_decode_corruption("Packet corrupt"));
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("broken.mkv");
+        for exists in [false, true] {
+            if exists {
+                std::fs::write(&path, b"not a video").unwrap();
+            }
+            let (_tx, rx) = watch::channel(false);
+            let err = run_health_check(&path, HealthCheckMode::Quick, None,
+                mpsc::unbounded_channel().0, mpsc::unbounded_channel().0, rx).await.unwrap_err();
+            assert_eq!(is_confirmed_health_corruption(&err), exists, "{err}");
+        }
+    }
 
     #[test]
     fn resolves_nvenc_over_cpu_when_available() {

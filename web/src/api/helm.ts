@@ -83,6 +83,8 @@ export const helmApi = {
       uptimeSecs: number;
       dataDir?: string;
       authEnabled?: boolean;
+      serverScheduleSlot?: number;
+      serverTimezone?: string;
     }>('/health'),
   dashboard: () => apiFetch<DashboardSummary>('/api/v1/dashboard'),
   analytics: () => apiFetch<AnalyticsSummary>('/api/v1/analytics'),
@@ -120,6 +122,7 @@ export const helmApi = {
     minSizeMb?: number;
     maxSizeMb?: number;
     pathPrefix?: string;
+    quarantined?: boolean;
     sortBy?: string;
     sortDir?: 'asc' | 'desc';
     limit?: number;
@@ -143,6 +146,7 @@ export const helmApi = {
     if (params.maxSizeMb !== undefined && params.maxSizeMb >= 0)
       qs.set('maxSizeMb', String(params.maxSizeMb));
     if (params.pathPrefix) qs.set('pathPrefix', params.pathPrefix);
+    if (params.quarantined !== undefined) qs.set('quarantined', String(params.quarantined));
     if (params.sortBy) qs.set('sortBy', params.sortBy);
     if (params.sortDir) qs.set('sortDir', params.sortDir);
     if (params.limit) qs.set('limit', String(params.limit));
@@ -164,6 +168,19 @@ export const helmApi = {
     apiFetch<MediaFile>(`/api/v1/files/${encodeURIComponent(id)}/verdict`, {
       method: 'POST',
       body: JSON.stringify({ approve }),
+    }),
+  quarantineFile: (id: string, reason?: string) =>
+    apiFetch<MediaFile>(`/api/v1/files/${encodeURIComponent(id)}/quarantine`, {
+      method: 'POST',
+      body: JSON.stringify(reason ? { reason } : {}),
+    }),
+  restoreQuarantinedFile: (id: string) =>
+    apiFetch<MediaFile>(`/api/v1/files/${encodeURIComponent(id)}/quarantine/restore`, {
+      method: 'POST',
+    }),
+  deleteQuarantinedFile: (id: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/v1/files/${encodeURIComponent(id)}/quarantine`, {
+      method: 'DELETE',
     }),
   bulkFiles: (fileIds: string[], action: string) =>
     apiFetch<{ affected: number; skippedActive?: number }>('/api/v1/files/bulk', {
@@ -198,6 +215,7 @@ export const helmApi = {
       allowedLibraryIds?: string[];
       storageMode?: StorageMode;
       paused?: boolean;
+      schedule?: boolean[];
       priority?: number;
     },
   ) =>

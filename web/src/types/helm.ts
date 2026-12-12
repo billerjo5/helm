@@ -34,6 +34,8 @@ export interface TranscodeProfile {
   mkvKeepLanguages: string[];
 }
 
+export type StagingExpireAction = 'reject' | 'approve';
+
 export interface Library {
   id: string;
   name: string;
@@ -46,6 +48,10 @@ export interface Library {
   scanIntervalSecs: number;
   paused: boolean;
   stagingMode: boolean;
+  stagingAutoExpireHours: number;
+  stagingExpireAction: StagingExpireAction;
+  quarantineDir: string | null;
+  autoQuarantineCorrupted: boolean;
   schedule: boolean[];
   healthCheckMode: HealthCheckMode;
   transcodeProfile: TranscodeProfile;
@@ -67,6 +73,10 @@ export interface CreateLibraryRequest {
   scanIntervalSecs?: number;
   paused?: boolean;
   stagingMode?: boolean;
+  stagingAutoExpireHours?: number;
+  stagingExpireAction?: StagingExpireAction;
+  quarantineDir?: string | null;
+  autoQuarantineCorrupted?: boolean;
   schedule?: boolean[];
   healthCheckMode?: HealthCheckMode;
   transcodeProfile?: TranscodeProfile;
@@ -120,7 +130,11 @@ export interface MediaFile {
   probeJson: Record<string, unknown> | null;
   stagedCachePath: string | null;
   stagedSizeBytes: number | null;
+  stagedAt?: string | null;
   stagedQualityMetrics?: QualityMetricsSummary | null;
+  quarantinedPath?: string | null;
+  quarantinedAt?: string | null;
+  quarantineReason?: string | null;
   outputPath?: string | null;
   lastError: string | null;
   createdAt: string;
@@ -201,6 +215,7 @@ export interface NodeRecord {
   pathMappings: PathMapping[];
   allowedLibraryIds: string[];
   paused: boolean;
+  schedule: boolean[];
   priority: number;
   lastSeenAt: string;
   metrics: NodeMetrics;
@@ -248,6 +263,7 @@ export interface DashboardSummary {
   healthQueued: number;
   healthy: number;
   healthErrors: number;
+  quarantined: number;
   totalSizeBytes: number;
   originalSizeBytes: number;
   spaceSavedBytes: number;
