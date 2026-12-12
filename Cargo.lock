@@ -869,6 +869,7 @@ dependencies = [
  "ssimulacra2",
  "tempfile",
  "tokio",
+ "uuid",
  "y4m",
 ]
 

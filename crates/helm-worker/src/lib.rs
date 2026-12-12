@@ -21,8 +21,8 @@ use helm_flow::{
 use helm_media::{
     build_transcode_command, compute_destination_path, delete_quarantined_file,
     detect_capabilities, is_confirmed_health_corruption, is_health_check_cancelled,
-    move_file_to_quarantine, probe_file, profile_uses_gpu, replace_file_safely,
-    restore_file_from_quarantine, rollback_restored_file_to_quarantine, run_health_check,
+    plan_quarantine, plan_restore, probe_file, profile_uses_gpu, replace_file_safely,
+    QuarantineMove, run_health_check,
     run_transcode, verify_output_file,
 };
 use sysinfo::System;
@@ -203,7 +203,7 @@ impl WorkerManager {
             "Embedded worker initialized"
         );
 
-        Ok(Self {
+        let manager = Self {
             db,
             events,
             data_dir,
@@ -215,7 +215,9 @@ impl WorkerManager {
             state_lock: Arc::new(Mutex::new(())),
             capabilities: Arc::new(RwLock::new(caps)),
             wake: Arc::new(Notify::new()),
-        })
+        };
+        manager.recover_quarantine_moves().await?;
+        Ok(manager)
     }
 
     pub fn notify_work(&self) {
@@ -598,6 +600,9 @@ impl WorkerManager {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
+            if let Err(err) = self.recover_quarantine_moves().await {
+                warn!(error = %err, "quarantine recovery sweep failed");
+            }
             if let Err(err) = self.process_expired_staged_files().await {
                 warn!(error = %err, "staged auto-expiry sweep failed");
             }
@@ -1926,7 +1931,7 @@ impl WorkerManager {
             .get_file(file_id)
             .await?
             .ok_or_else(|| anyhow!("File not found"))?;
-        if file.status != FileStatus::Staged {
+        if file.status != FileStatus::Staged || file.quarantined_path.is_some() {
             return Err(anyhow!("File is not currently staged for approval"));
         }
         let lib = self
@@ -2011,7 +2016,8 @@ impl WorkerManager {
                 // Never act on a new staged output or a changed policy from a stale sweep.
                 let Ok(_lease) = self.acquire_file_lease(&file.id).await else { continue };
                 let Some(current) = self.db.get_file(&file.id).await? else { continue };
-                if current.status != FileStatus::Staged || current.staged_at != file.staged_at
+                if current.status != FileStatus::Staged || current.quarantined_path.is_some()
+                    || current.staged_at != file.staged_at
                     || current.staged_cache_path != file.staged_cache_path
                     || current.library_id != lib.id
                 {
@@ -2161,6 +2167,74 @@ impl WorkerManager {
         }
     }
 
+    async fn execute_quarantine_move(
+        &self, file: &MediaFile, plan: QuarantineMove, reason: Option<&str>,
+    ) -> Result<(), WorkerOpError> {
+        let journal = serde_json::to_string(&plan).map_err(anyhow::Error::from)?;
+        let path = plan.quarantine_path().to_str()
+            .ok_or_else(|| WorkerOpError::BadRequest("Invalid quarantine path".into()))?;
+        if !self.db.begin_quarantine_move(&file.id, path, reason, plan.restoring, &journal).await? {
+            return Err(WorkerOpError::Conflict("File changed or another move is pending".into()));
+        }
+        let operation = plan.clone();
+        let result = tokio::task::spawn_blocking(move || operation.publish())
+            .await.map_err(anyhow::Error::from)?;
+        if let Err(err) = result {
+            let operation = plan.clone();
+            // If the original name is occupied, leave the reservation and journal
+            // intact. Recovery will retry without unlinking the new occupant.
+            tokio::task::spawn_blocking(move || operation.rollback())
+                .await.map_err(anyhow::Error::from)??;
+            self.db.finish_quarantine_move(&file.id, &journal, plan.restoring, false).await?;
+            return Err(classify_quarantine_fs_err(err));
+        }
+        self.complete_published_move(&file.id, &journal, plan).await?;
+        Ok(())
+    }
+
+    async fn complete_published_move(
+        &self, id: &str, journal: &str, plan: QuarantineMove,
+    ) -> Result<()> {
+        // Persist publication before dropping the private source. Both the cleanup
+        // and the marker are idempotent if the process exits before finalization.
+        let sync = plan.clone();
+        tokio::task::spawn_blocking(move || sync.sync_destination()).await??;
+        self.db.mark_move_published(id, journal).await?;
+        let restoring = plan.restoring;
+        tokio::task::spawn_blocking(move || plan.cleanup()).await??;
+        self.db.finish_quarantine_move(id, journal, restoring, true).await
+    }
+
+    pub async fn recover_quarantine_moves(&self) -> Result<()> {
+        for id in self.db.pending_move_ids().await? {
+            let Ok(_lease) = self.acquire_file_lease(&id).await else { continue };
+            // Re-read under the lease. A live operation may have completed since listing.
+            let Some((journal, published)) = self.db.pending_move(&id).await? else { continue };
+            let result: Result<()> = async {
+                let plan: QuarantineMove = serde_json::from_str(&journal)?;
+                let op = plan.clone();
+                let committed = tokio::task::spawn_blocking(move || {
+                    if published { op.verify_published() } else { op.recover() }
+                }).await??;
+                if committed {
+                    self.complete_published_move(&id, &journal, plan).await?;
+                } else {
+                    self.db.finish_quarantine_move(&id, &journal, plan.restoring, false).await?;
+                }
+                Ok(())
+            }.await;
+            if let Err(err) = result {
+                warn!(file_id = %id, error = %err, "Move recovery deferred, preserving quarantine record");
+            } else if let Some(file) = self.db.get_file(&id).await? {
+                let _ = self.events.send(LiveEvent::FileUpdated {
+                    file_id: id,
+                    library_id: file.library_id,
+                });
+            }
+        }
+        Ok(())
+    }
+
     async fn quarantine_file_with_lease(
         &self,
         file_id: &str,
@@ -2213,7 +2287,7 @@ impl WorkerManager {
         if !verify_existing_regular_file_under_roots(Path::new(&file.abs_path), &allowed_source_roots).await {
             return Err(WorkerOpError::BadRequest("Refusing to quarantine outside library source paths".into()));
         }
-        let moved_path = move_file_to_quarantine(
+        let plan = plan_quarantine(
             Path::new(&file.abs_path),
             &file.relative_path,
             Path::new(q_dir),
@@ -2225,37 +2299,7 @@ impl WorkerManager {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .or(file.last_error.as_deref());
-        // Preserve `staged_cache_path` until the cache file unlink is verified so a failed unlink
-        // is retried by the orphan cache sweep instead of leaking disk space.
-        match self
-            .db
-            .set_file_quarantined(
-                &file.id,
-                &moved_path.to_string_lossy(),
-                cleaned_reason,
-            )
-            .await
-        {
-            Ok(true) => {}
-            outcome => {
-                let cause = match outcome {
-                    Err(err) => WorkerOpError::Internal(err),
-                    _ => WorkerOpError::Conflict("File record changed during quarantine".into()),
-                };
-                if let Err(rollback) = restore_file_from_quarantine(
-                    &moved_path,
-                    Path::new(q_dir),
-                    Path::new(&file.abs_path),
-                    &allowed_source_roots,
-                ).await {
-                    return Err(WorkerOpError::Internal(anyhow!(
-                        "{cause}. Rollback failed ({rollback}). Recover the file from {}",
-                        moved_path.display()
-                    )));
-                }
-                return Err(cause);
-            }
-        }
+        self.execute_quarantine_move(&file, plan, cleaned_reason).await?;
 
         if let Some(staged_cache) = file.staged_cache_path.as_deref() {
             if remove_file_if_exists(Path::new(staged_cache)).await {
@@ -2278,15 +2322,31 @@ impl WorkerManager {
         file_id: &str,
         reason: Option<&str>,
     ) -> std::result::Result<MediaFile, WorkerOpError> {
-        let _lease = self.acquire_file_lease(file_id).await?;
-        self.quarantine_file_with_lease(file_id, reason).await
+        // A disconnected HTTP client must not drop the lease while a blocking copy runs.
+        let manager = self.clone();
+        let id = file_id.to_owned();
+        let reason = reason.map(str::to_owned);
+        tokio::spawn(async move {
+            let _lease = manager.acquire_file_lease(&id).await?;
+            manager.quarantine_file_with_lease(&id, reason.as_deref()).await
+        }).await.map_err(anyhow::Error::from)?
     }
 
     pub async fn restore_quarantined_file(
-        &self,
-        file_id: &str,
-    ) -> std::result::Result<MediaFile, WorkerOpError> {
-        let _lease = self.acquire_file_lease(file_id).await?;
+        &self, file_id: &str,
+    ) -> Result<MediaFile, WorkerOpError> {
+        let manager = self.clone();
+        let id = file_id.to_owned();
+        tokio::spawn(async move {
+            let _lease = manager.acquire_file_lease(&id).await?;
+            manager.restore_with_lease(&id).await
+        }).await.map_err(anyhow::Error::from)?
+    }
+
+    async fn restore_with_lease(&self, file_id: &str) -> Result<MediaFile, WorkerOpError> {
+        if self.db.pending_move(file_id).await?.is_some() {
+            return Err(WorkerOpError::Conflict("File move awaiting recovery".into()));
+        }
         let file = self
             .db
             .get_file(file_id)
@@ -2316,64 +2376,10 @@ impl WorkerManager {
         let allowed_source_roots: Vec<PathBuf> =
             lib.source_paths.iter().map(PathBuf::from).collect();
 
-        // Support crash/DB-failure reconciliation: if the quarantined file is already absent from
-        // `quarantine_dir` AND a regular file is already present at `file.abs_path` strictly under
-        // `lib.source_paths`, reconcile the DB record cleanly instead of trapping the user.
-        let mut moved_from_quarantine = false;
-        match fs::symlink_metadata(q_path).await {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let already_at_source =
-                    verify_existing_regular_file_under_roots(Path::new(&file.abs_path), &allowed_source_roots)
-                        .await;
-                if !already_at_source {
-                    return Err(WorkerOpError::NotFound(format!(
-                        "Quarantined file is missing on disk: {q_path}"
-                    )));
-                }
-                info!(
-                    file_id = %file.id,
-                    path = %file.abs_path,
-                    "Reconciling quarantined file already restored to its source path"
-                );
-            }
-            Err(e) => return Err(WorkerOpError::Internal(e.into())),
-            Ok(_) => {
-                restore_file_from_quarantine(
-                    Path::new(q_path),
-                    Path::new(q_dir),
-                    Path::new(&file.abs_path),
-                    &allowed_source_roots,
-                )
-                .await
-                .map_err(classify_quarantine_fs_err)?;
-                moved_from_quarantine = true;
-            }
-        }
-
-        // Restore into Hold + Unscanned so the user can inspect or explicitly requeue without
-        // immediately triggering auto-quarantine again.
-        if let Err(err) = self
-            .db
-            .clear_file_quarantined(&file.id, FileStatus::Hold, HealthStatus::Unscanned)
-            .await
-        {
-            if moved_from_quarantine {
-                if let Err(rb_err) = rollback_restored_file_to_quarantine(
-                    Path::new(&file.abs_path),
-                    Path::new(q_path),
-                    Path::new(q_dir),
-                )
-                .await
-                {
-                    warn!(
-                        file_id = %file.id,
-                        error = %rb_err,
-                        "Failed to roll back restored file after DB update error; retry restore to reconcile"
-                    );
-                }
-            }
-            return Err(WorkerOpError::Internal(err));
-        }
+        let plan = plan_restore(
+            Path::new(q_path), Path::new(q_dir), Path::new(&file.abs_path), &allowed_source_roots,
+        ).await.map_err(classify_quarantine_fs_err)?;
+        self.execute_quarantine_move(&file, plan, None).await?;
 
         let _ = self.events.send(LiveEvent::FileUpdated {
             file_id: file.id.clone(),
@@ -2390,6 +2396,9 @@ impl WorkerManager {
         file_id: &str,
     ) -> std::result::Result<(), WorkerOpError> {
         let _lease = self.acquire_file_lease(file_id).await?;
+        if self.db.pending_move(file_id).await?.is_some() {
+            return Err(WorkerOpError::Conflict("File move awaiting recovery".into()));
+        }
         let file = self
             .db
             .get_file(file_id)

@@ -389,77 +389,227 @@ fn pinned_file(path: &Path) -> Result<(impl Sized, PathBuf)> {
     Ok((guard, dir.join(path.file_name().context("Missing filename")?)))
 }
 
-/// Never remove the original until the destination is committed without replacement.
-/// This same primitive is used for compensating moves after database errors.
-async fn move_file_non_overwriting(source: &Path, destination: &Path) -> Result<()> {
-    let source = source.to_owned();
-    let destination = destination.to_owned();
-    tokio::task::spawn_blocking(move || -> Result<()> {
-        let _reservation = DestinationReservation::acquire(&destination)?;
-        let (_src_guard, src) = pinned_file(&source)?;
-        let (_dst_guard, dst) = pinned_file(&destination)?;
-        let src_dir = src.parent().unwrap();
-        let dst_dir = dst.parent().unwrap();
-        let meta = std::fs::symlink_metadata(&src)?;
-        if !meta.is_file() {
-            return Err(anyhow!("Refusing non-regular file or symlink"));
-        }
+/// Paths are chosen once and journaled before the public source name is vacated.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct QuarantineMove {
+    pub source: PathBuf,
+    pub destination: PathBuf,
+    pub restoring: bool,
+    token: String,
+}
 
-        #[cfg(target_os = "linux")]
-        {
-            use rustix::fs::{renameat_with, RenameFlags, CWD};
-            use rustix::io::Errno;
-            match renameat_with(CWD, &src, CWD, &dst, RenameFlags::NOREPLACE) {
-                Ok(()) => {
-                    let _ = sync_parent_dir(dst_dir);
-                    let _ = sync_parent_dir(src_dir);
-                    return Ok(());
-                }
-                Err(Errno::EXIST) => return Err(anyhow!("Destination already exists: {}", destination.display())),
-                Err(Errno::XDEV | Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {}
-                Err(e) => return Err(std::io::Error::from(e).into()),
+impl QuarantineMove {
+    fn new(source: PathBuf, destination: PathBuf, restoring: bool) -> Self {
+        Self { source, destination, restoring, token: uuid::Uuid::new_v4().simple().to_string() }
+    }
+
+    pub fn quarantine_path(&self) -> &Path {
+        if self.restoring { &self.source } else { &self.destination }
+    }
+
+    fn with_paths<T>(&self, op: impl FnOnce(&MovePaths) -> Result<T>) -> Result<T> {
+        uuid::Uuid::parse_str(&self.token)?;
+        let (_src_guard, source) = pinned_file(&self.source)?;
+        let (_dst_guard, destination) = pinned_file(&self.destination)?;
+        let private = source.parent().unwrap().join(format!(".helm-move-{}", self.token));
+        let partial = destination.parent().unwrap().join(format!(".helm-copy-{}", self.token));
+        op(&MovePaths { source, destination, private, partial })
+    }
+
+    /// A new move claims the source via rename into a newly created private directory.
+    /// The original path is never unlinked, even if a replacement appears during copy.
+    pub fn publish(&self) -> Result<()> {
+        let _reservation = DestinationReservation::acquire(&self.destination)?;
+        self.with_paths(|paths| {
+            if exists(&paths.destination)? {
+                return Err(anyhow!("Destination already exists: {}", self.destination.display()));
             }
-        }
+            paths.claim()?;
+            paths.publish()
+        })
+    }
 
-        // Cross-volume (or no atomic rename support). Keep a private temp file in
-        // the destination directory until it is fully copied and synced.
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    /// A crash before publication usually rolls back. If another file took the
+    /// source name, finish the move instead. Never overwrite either public path.
+    pub fn recover(&self) -> Result<bool> {
+        self.with_paths(|paths| {
+            let payload = paths.payload()?;
+            if !exists(&payload)? {
+                anyhow::ensure!(regular(&paths.source)?, "Missing source and reserved payload");
+                paths.remove_empty_dir()?;
+                return Ok(false);
+            }
+            anyhow::ensure!(regular(&payload)?, "Invalid reserved payload");
+            if exists(&paths.partial)? {
+                std::fs::remove_file(&paths.partial)?;
+            }
+            if exists(&paths.destination)? {
+                // The process may have stopped after publication but before the
+                // SQLite marker. Never adopt an unrelated colliding destination.
+                if same_contents(&payload, &paths.destination)? {
+                    return Ok(true);
+                }
+            } else if !exists(&paths.source)? {
+                paths.rollback()?;
+                return Ok(false);
+            } else {
+                paths.publish()?;
+                return Ok(true);
+            }
+            paths.rollback()?;
+            Ok(false)
+        })
+    }
+
+    pub fn rollback(&self) -> Result<()> {
+        self.with_paths(MovePaths::rollback)
+    }
+
+    // After a restart, either the private payload has already been removed or
+    // the published destination must still match it before cleanup may proceed.
+    pub fn verify_published(&self) -> Result<bool> {
+        self.with_paths(|paths| {
+            let payload = paths.payload()?;
+            anyhow::ensure!(!exists(&payload)? || same_contents(&payload, &paths.destination)?,
+                "Published file changed while the move was interrupted");
+            Ok(true)
+        })
+    }
+
+    pub fn sync_destination(&self) -> Result<()> {
+        self.with_paths(|paths| {
+            anyhow::ensure!(regular(&paths.destination)?, "Missing move destination");
+            sync_parent_dir(paths.destination.parent().unwrap())
+        })
+    }
+
+    /// Called only after SQLite has recorded the successful publication.
+    pub fn cleanup(&self) -> Result<()> {
+        self.with_paths(|paths| {
+            anyhow::ensure!(regular(&paths.destination)?, "Published destination is missing");
+            let payload = paths.payload()?;
+            if exists(&payload)? {
+                std::fs::remove_file(&payload)?;
+            }
+            paths.remove_empty_dir()
+        })
+    }
+}
+
+fn exists(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn regular(path: &Path) -> Result<bool> {
+    Ok(std::fs::symlink_metadata(path)?.is_file())
+}
+
+fn same_contents(a: &Path, b: &Path) -> Result<bool> {
+    use std::io::Read;
+    let left = std::fs::symlink_metadata(a)?;
+    let right = std::fs::symlink_metadata(b)?;
+    if !left.is_file() || !right.is_file() || left.len() != right.len() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if left.dev() == right.dev() && left.ino() == right.ino() {
+            return Ok(true);
         }
-        let mut input = options.open(&src)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(dst_dir)?;
-        if std::io::copy(&mut input, tmp.as_file_mut())? != meta.len() {
-            return Err(anyhow!("Source size changed during quarantine move"));
+    }
+    let mut left = std::fs::File::open(a)?;
+    let mut right = std::fs::File::open(b)?;
+    let mut x = vec![0; 65536];
+    let mut y = vec![0; 65536];
+    loop {
+        let n = left.read(&mut x)?;
+        if n == 0 { return Ok(right.read(&mut y)? == 0); }
+        right.read_exact(&mut y[..n])?;
+        if x[..n] != y[..n] { return Ok(false); }
+    }
+}
+
+struct MovePaths {
+    source: PathBuf,
+    destination: PathBuf,
+    private: PathBuf,
+    partial: PathBuf,
+}
+
+impl MovePaths {
+    fn payload(&self) -> Result<PathBuf> {
+        if exists(&self.private)? {
+            anyhow::ensure!(std::fs::symlink_metadata(&self.private)?.is_dir(), "Refusing symlinked reservation");
         }
-        tmp.as_file().set_permissions(meta.permissions())?;
-        tmp.as_file().set_modified(meta.modified()?)?;
-        tmp.as_file().sync_all()?;
-        let current = std::fs::symlink_metadata(&src)?;
+        Ok(self.private.join("payload"))
+    }
+
+    fn claim(&self) -> Result<()> {
+        let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt;
-            if current.ino() != meta.ino() || current.dev() != meta.dev() {
-                return Err(anyhow!("Source replaced during quarantine move"));
-            }
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
         }
-        if !current.is_file() || current.len() != meta.len() || current.modified()? != meta.modified()? {
-            return Err(anyhow!("Source changed during quarantine move"));
+        builder.create(&self.private)?;
+        let payload = self.payload()?;
+        std::fs::rename(&self.source, &payload)?;
+        anyhow::ensure!(regular(&payload)?, "Refusing non-regular file or symlink");
+        sync_parent_dir(&self.private)?;
+        sync_parent_dir(self.source.parent().unwrap())
+    }
+
+    fn publish(&self) -> Result<()> {
+        let payload = self.payload()?;
+        match std::fs::hard_link(&payload, &self.destination) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+            Err(_) => self.copy_payload(&payload)?,
         }
-        drop(input);
-        tmp.persist_noclobber(&dst).map_err(|e| e.error)?;
-        if let Err(err) = sync_parent_dir(dst_dir).and_then(|_| Ok(std::fs::remove_file(&src)?)) {
-            std::fs::remove_file(&dst).with_context(|| format!(
-                "Move failed ({err}) and recovery copy remains at {}", destination.display()
-            ))?;
-            return Err(err);
-        }
-        let _ = sync_parent_dir(src_dir);
         Ok(())
-    }).await?
+    }
+
+    fn copy_payload(&self, payload: &Path) -> Result<()> {
+        let mut input = std::fs::File::open(payload)?;
+        let meta = input.metadata()?;
+        let mut output = std::fs::File::create_new(&self.partial)?;
+        let tmp = tempfile::TempPath::try_from_path(self.partial.clone())?;
+        let bytes = std::io::copy(&mut input, &mut output)?;
+        let current = input.metadata()?;
+        anyhow::ensure!(bytes == meta.len() && current.len() == bytes
+            && current.modified()? == meta.modified()?, "Source changed during quarantine move");
+        output.set_modified(meta.modified()?)?;
+        output.set_permissions(meta.permissions())?;
+        output.sync_all()?;
+        drop(output);
+        tmp.persist_noclobber(&self.destination).map_err(|e| e.error)?;
+        Ok(())
+    }
+
+    fn rollback(&self) -> Result<()> {
+        let payload = self.payload()?;
+        if exists(&payload)? {
+            let mut reserved = tempfile::TempPath::try_from_path(payload)?;
+            // On collision, retain the reserved bytes for recovery, including on Drop.
+            reserved.disable_cleanup(true);
+            reserved.persist_noclobber(&self.source).map_err(|e| e.error)?;
+        } else {
+            anyhow::ensure!(regular(&self.source)?, "Source missing during rollback");
+        }
+        self.remove_empty_dir()
+    }
+
+    fn remove_empty_dir(&self) -> Result<()> {
+        if exists(&self.private)? {
+            std::fs::remove_dir(&self.private)?;
+        }
+        sync_parent_dir(self.source.parent().unwrap())
+    }
 }
 
 /// Walk and create `relative_parent` subdirectories under `root`, rejecting any existing symlink
@@ -495,14 +645,14 @@ fn ensure_safe_subdir_under_root(root: &Path, relative_parent: Option<&Path>) ->
     Ok(canon_cur)
 }
 
-/// Move a corrupted library source file into `quarantine_root`, preserving sanitized relative
+/// Plan a move of a corrupted library source file into `quarantine_root`, preserving sanitized relative
 /// subdirectories (with symlink-escape protection) and picking a collision-safe unique name if a
 /// file with the same name already exists in quarantine.
-pub async fn move_file_to_quarantine(
+pub async fn plan_quarantine(
     source_path: &Path,
     relative_path: &str,
     quarantine_root: &Path,
-) -> Result<PathBuf> {
+) -> Result<QuarantineMove> {
     let src_meta = fs::symlink_metadata(source_path)
         .await
         .with_context(|| format!("source file missing at {}", source_path.display()))?;
@@ -548,8 +698,7 @@ pub async fn move_file_to_quarantine(
     }
 
     let source = fs::canonicalize(source_path).await?;
-    move_file_non_overwriting(&source, &candidate).await?;
-    Ok(candidate)
+    Ok(QuarantineMove::new(source, candidate, false))
 }
 
 fn verify_path_contained_in_root(target: &Path, root: &Path) -> Result<PathBuf> {
@@ -611,15 +760,15 @@ fn ensure_safe_restore_destination(
     ))
 }
 
-/// Restore a quarantined file back to its original library path, verifying containment inside
+/// Plan a restore of a quarantined file back to its original library path, verifying containment inside
 /// `quarantine_root`, symlink-safe destination containment inside `allowed_source_roots`, and
 /// refusing to overwrite any existing file at `restore_destination`.
-pub async fn restore_file_from_quarantine(
+pub async fn plan_restore(
     quarantined_path: &Path,
     quarantine_root: &Path,
     restore_destination: &Path,
     allowed_source_roots: &[PathBuf],
-) -> Result<()> {
+) -> Result<QuarantineMove> {
     let qp = quarantined_path.to_path_buf();
     let qr = quarantine_root.to_path_buf();
     let rd = restore_destination.to_path_buf();
@@ -630,45 +779,7 @@ pub async fn restore_file_from_quarantine(
         Ok((src, dst))
     })
     .await??;
-    move_file_non_overwriting(&verified_src, &safe_dst).await
-}
-
-/// Compensating rollback used when `restore_file_from_quarantine` succeeded on disk but the
-/// subsequent database update failed: moves the file back to its exact original quarantine path
-/// inside `quarantine_root` without overwriting any file.
-pub async fn rollback_restored_file_to_quarantine(
-    restored_path: &Path,
-    original_quarantined_path: &Path,
-    quarantine_root: &Path,
-) -> Result<()> {
-    let rp = restored_path.to_path_buf();
-    let qp = original_quarantined_path.to_path_buf();
-    let qr = quarantine_root.to_path_buf();
-    let safe_dst = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
-        let canon_root = std::fs::canonicalize(&qr)
-            .with_context(|| format!("quarantine root does not exist: {}", qr.display()))?;
-        let file_name = qp
-            .file_name()
-            .filter(|n| !n.is_empty())
-            .ok_or_else(|| anyhow!("Invalid original quarantine path: {}", qp.display()))?;
-        let q_parent = qp
-            .parent()
-            .ok_or_else(|| anyhow!("Invalid original quarantine parent: {}", qp.display()))?;
-        let rel_parent = q_parent
-            .strip_prefix(&qr)
-            .or_else(|_| q_parent.strip_prefix(&canon_root))
-            .map_err(|_| {
-                anyhow!(
-                    "Rollback quarantine destination {} is outside {}",
-                    qp.display(),
-                    canon_root.display()
-                )
-            })?;
-        let safe_parent = ensure_safe_subdir_under_root(&canon_root, Some(rel_parent))?;
-        Ok(safe_parent.join(file_name))
-    })
-    .await??;
-    move_file_non_overwriting(&fs::canonicalize(rp).await?, &safe_dst).await
+    Ok(QuarantineMove::new(verified_src, safe_dst, true))
 }
 
 /// Permanently delete a quarantined file after verifying it is a regular file strictly inside
@@ -880,6 +991,66 @@ mod tests {
         assert!(final_path.exists());
         assert!(!src.exists());
         assert!(!cache.exists());
+    }
+
+    async fn move_file_to_quarantine(source: &Path, rel: &str, root: &Path) -> Result<PathBuf> {
+        let plan = plan_quarantine(source, rel, root).await?;
+        plan.publish()?;
+        plan.cleanup()?;
+        Ok(plan.destination)
+    }
+
+    async fn restore_file_from_quarantine(q: &Path, root: &Path, dest: &Path, roots: &[PathBuf]) -> Result<()> {
+        let plan = plan_restore(q, root, dest, roots).await?;
+        plan.publish()?;
+        plan.cleanup()
+    }
+
+    #[tokio::test]
+    async fn replacement_survives_copy_and_cleanup_in_both_directions() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("movie.mkv");
+        let q = tmp.path().join("quarantine");
+        std::fs::write(&src, b"original").unwrap();
+        let plan = plan_quarantine(&src, "movie.mkv", &q).await.unwrap();
+        for restoring in [false, true] {
+            let op = if restoring {
+                plan_restore(&plan.destination, &q, &src, &[tmp.path().to_owned()]).await.unwrap()
+            } else { plan.clone() };
+            op.with_paths(|paths| {
+                paths.claim()?;
+                std::fs::write(&op.source, b"new file")?;
+                paths.copy_payload(&paths.payload()?)
+            }).unwrap();
+            assert!(op.recover().unwrap());
+            op.cleanup().unwrap();
+            assert_eq!(std::fs::read(&op.source).unwrap(), b"new file");
+            assert_eq!(std::fs::read(&op.destination).unwrap(), b"original");
+            std::fs::remove_file(&op.source).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_copy_rolls_back_without_clobbering_replacements() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("movie.mkv");
+        let q = tmp.path().join("quarantine");
+        std::fs::write(&src, b"original").unwrap();
+        let plan = plan_quarantine(&src, "movie.mkv", &q).await.unwrap();
+        plan.with_paths(|paths| {
+            paths.claim()?;
+            std::fs::write(&paths.partial, b"incomplete")?;
+            Ok(())
+        }).unwrap();
+        assert!(!plan.recover().unwrap());
+        assert_eq!(std::fs::read(&src).unwrap(), b"original");
+        plan.with_paths(|paths| paths.claim()).unwrap();
+        std::fs::write(&src, b"replacement").unwrap();
+        assert!(plan.rollback().is_err());
+        assert!(plan.recover().unwrap());
+        plan.cleanup().unwrap();
+        assert_eq!(std::fs::read(&src).unwrap(), b"replacement");
+        assert_eq!(std::fs::read(&plan.destination).unwrap(), b"original");
     }
 
     #[cfg(target_os = "linux")]

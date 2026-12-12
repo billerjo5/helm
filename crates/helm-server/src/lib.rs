@@ -4193,15 +4193,16 @@ mod tests {
             .contains("Staged auto-approve"));
 
         // 5. Quarantine -> scanner preservation -> conflict guards -> Restore -> Delete Permanently
-        let q_resp: MediaFile = client
+        let response = client
             .post(format!("{base}/api/v1/files/{}/quarantine", file_a.id))
             .json(&json!({ "reason": "Corrupted stream header" }))
             .send()
             .await
-            .unwrap()
-            .json()
-            .await
             .unwrap();
+        let status = response.status();
+        let body = response.text().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let q_resp: MediaFile = serde_json::from_str(&body).unwrap();
         assert!(q_resp.quarantined_path.is_some());
         assert_eq!(q_resp.status, FileStatus::Hold);
         assert_eq!(q_resp.health_status, HealthStatus::Corrupted);
@@ -4284,6 +4285,49 @@ mod tests {
         assert_eq!(restored.status, FileStatus::Hold);
         assert_eq!(restored.health_status, HealthStatus::Unscanned);
         assert!(src_a.exists());
+
+        // Simulate process exit after a collision-safe publish, before the SQLite
+        // success marker. Open a new pool and manager as a real restart would.
+        let collision = quarantine_dir.join("clip_a.mkv");
+        std::fs::write(&collision, b"unrelated").unwrap();
+        let plan = helm_media::plan_quarantine(&src_a, "clip_a.mkv", &quarantine_dir)
+            .await.unwrap();
+        assert_ne!(plan.destination, collision);
+        let journal = serde_json::to_string(&plan).unwrap();
+        assert!(db.begin_quarantine_move(
+            &file_a.id, plan.destination.to_str().unwrap(), Some("interrupted"), false, &journal,
+        ).await.unwrap());
+        plan.publish().unwrap();
+        assert!(!src_a.exists());
+        assert!(!db.delete_file_if_idle(&file_a.id, &file_a.abs_path).await.unwrap());
+        assert!(workers.delete_quarantined_file_permanently(&file_a.id).await.is_err());
+        let reopened = Database::connect(&dir.path().join("helm.db")).await.unwrap();
+        let restarted = WorkerManager::new(
+            reopened.clone(), events.clone(), dir.path().to_owned(), "test".into(),
+        ).await.unwrap();
+        assert!(reopened.pending_move_ids().await.unwrap().is_empty());
+        let recovered = reopened.get_file(&file_a.id).await.unwrap().unwrap();
+        assert_eq!(recovered.quarantined_path.as_deref(), plan.destination.to_str());
+        assert_eq!(recovered.quarantine_reason.as_deref(), Some("interrupted"));
+        assert_eq!(recovered.status, FileStatus::Hold);
+        assert_eq!(std::fs::read(&collision).unwrap(), b"unrelated");
+        assert_eq!(std::fs::read(&plan.destination).unwrap(), b"original-a");
+
+        // Crash again after restore cleanup, before finalizing the row.
+        let restore = helm_media::plan_restore(
+            &plan.destination, &quarantine_dir, &src_a, &[media_dir.clone()],
+        ).await.unwrap();
+        let journal = serde_json::to_string(&restore).unwrap();
+        assert!(reopened.begin_quarantine_move(
+            &file_a.id, plan.destination.to_str().unwrap(), None, true, &journal,
+        ).await.unwrap());
+        restore.publish().unwrap();
+        reopened.mark_move_published(&file_a.id, &journal).await.unwrap();
+        restore.cleanup().unwrap();
+        restarted.recover_quarantine_moves().await.unwrap();
+        assert!(reopened.pending_move_ids().await.unwrap().is_empty());
+        assert!(reopened.get_file(&file_a.id).await.unwrap().unwrap().quarantined_path.is_none());
+        assert_eq!(std::fs::read(&src_a).unwrap(), b"original-a");
 
         // Re-quarantine and permanently delete from disk + DB
         let q2: MediaFile = client

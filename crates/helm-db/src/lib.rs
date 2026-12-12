@@ -1368,60 +1368,65 @@ impl Database {
         rows.iter().map(row_to_file).collect()
     }
 
-    pub async fn set_file_quarantined(
-        &self,
-        id: &str,
-        quarantined_path: &str,
-        reason: Option<&str>,
+    /// Record the exact destination before the first rename. Preserve the old status
+    /// and any staged output until publication so an aborted move can be undone.
+    pub async fn begin_quarantine_move(
+        &self, id: &str, path: &str, reason: Option<&str>, restoring: bool, journal: &str,
     ) -> Result<bool> {
-        let now = Utc::now().to_rfc3339();
-        // Keep staged_cache_path until removal is confirmed, including after a restart.
         let res = sqlx::query(
-            r#"UPDATE media_files SET
-                status = 'hold', health_status = 'corrupted',
-                quarantined_path = ?, quarantined_at = ?, quarantine_reason = ?,
-                staged_size_bytes = NULL, staged_source_size_bytes = NULL,
-                staged_source_mtime_ms = NULL, staged_at = NULL,
-                staged_quality_metrics_json = NULL, updated_at = ?
-            WHERE id = ? AND status != 'processing' AND quarantined_path IS NULL"#,
+            r#"UPDATE media_files SET pending_move_json = ?, move_published = 0,
+                quarantined_path = ?, quarantine_reason = CASE WHEN ? THEN quarantine_reason ELSE ? END
+            WHERE id = ? AND status != 'processing' AND pending_move_json IS NULL
+                AND ((? AND quarantined_path = ?) OR (NOT ? AND quarantined_path IS NULL))"#,
         )
-        .bind(quarantined_path)
-        .bind(&now)
-        .bind(reason)
-        .bind(&now)
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
+        .bind(journal).bind(path).bind(restoring).bind(reason).bind(id)
+        .bind(restoring).bind(path).bind(restoring)
+        .execute(&self.pool).await?;
         Ok(res.rows_affected() == 1)
     }
 
-    pub async fn clear_file_quarantined(
-        &self,
-        id: &str,
-        next_status: FileStatus,
-        next_health: HealthStatus,
+    pub async fn pending_move_ids(&self) -> Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT id FROM media_files WHERE pending_move_json IS NOT NULL",
+        ).fetch_all(&self.pool).await?)
+    }
+
+    pub async fn pending_move(&self, id: &str) -> Result<Option<(String, bool)>> {
+        Ok(sqlx::query_as(
+            "SELECT pending_move_json, move_published FROM media_files WHERE id = ? AND pending_move_json IS NOT NULL",
+        ).bind(id).fetch_optional(&self.pool).await?)
+    }
+
+    pub async fn mark_move_published(&self, id: &str, journal: &str) -> Result<()> {
+        let res = sqlx::query(
+            "UPDATE media_files SET move_published = 1 WHERE id = ? AND pending_move_json = ?",
+        ).bind(id).bind(journal).execute(&self.pool).await?;
+        anyhow::ensure!(res.rows_affected() == 1, "Quarantine journal changed during publication");
+        Ok(())
+    }
+
+    pub async fn finish_quarantine_move(
+        &self, id: &str, journal: &str, restoring: bool, published: bool,
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
-        let res = sqlx::query(
-            r#"
-            UPDATE media_files SET
-                quarantined_path = NULL,
-                quarantined_at = NULL,
-                quarantine_reason = NULL,
-                status = ?,
-                health_status = ?,
-                last_error = NULL,
-                updated_at = ?
-            WHERE id = ? AND quarantined_path IS NOT NULL
-            "#,
-        )
-        .bind(next_status.as_str())
-        .bind(next_health.as_str())
-        .bind(&now)
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
-        anyhow::ensure!(res.rows_affected() == 1, "Quarantine record changed during restore");
+        let changes = match (restoring, published) {
+            // Leave staged_cache_path for the cleanup sweep if interrupted after commit.
+            (false, true) => r#"status = 'hold', health_status = 'corrupted',
+                quarantined_at = ?1, updated_at = ?1, staged_size_bytes = NULL, staged_source_size_bytes = NULL,
+                staged_source_mtime_ms = NULL, staged_at = NULL, staged_quality_metrics_json = NULL"#,
+            (true, true) => r#"quarantined_path = NULL, quarantined_at = NULL,
+                quarantine_reason = NULL, status = 'hold', health_status = 'unscanned',
+                last_error = NULL, updated_at = ?1"#,
+            (false, false) => "quarantined_path = NULL, quarantine_reason = NULL, updated_at = ?1",
+            (true, false) => "updated_at = ?1",
+        };
+        let sql = format!(
+            "UPDATE media_files SET {changes}, pending_move_json = NULL, move_published = 0
+             WHERE id = ?2 AND pending_move_json = ?3 AND move_published = ?4"
+        );
+        let res = sqlx::query(&sql).bind(now).bind(id).bind(journal).bind(published)
+            .execute(&self.pool).await?;
+        anyhow::ensure!(res.rows_affected() == 1, "Quarantine journal changed during finalization");
         Ok(())
     }
 

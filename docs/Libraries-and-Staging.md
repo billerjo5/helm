@@ -63,6 +63,7 @@ Configure a **Quarantine Directory** (`quarantineDir`) on a library to isolate u
 
 - Enable **Auto-quarantine files with confirmed corruption** to move files after a health check detects invalid media data or a recognized decode failure. Missing tools, storage failures, cancellations and unclassified errors leave files in place. Update remote agents to enable confirmed corruption reports. Older agents can flag files for manual review.
 - In **Files**, you can also move a file manually. Helm preserves relative directories and chooses a new name on collision. Across filesystems, it copies and syncs the file before removing the source. Scans skip quarantine directories and preserve the original record.
+- Before a quarantine or restore, Helm records the exact paths in SQLite and reserves the original file under a private name. If another application creates a replacement, Helm leaves it in place. After an interruption Helm finishes or rolls back pending moves at startup. If storage is unavailable, the record stays protected and Helm retries every minute.
 - In **Files → Quarantined**, inspect the reason and path. **Restore Original** leaves the file on hold and unscanned, and refuses to overwrite an existing replacement. **Delete Permanently** removes the isolated file from disk and deletes its record.
 - Restore or delete quarantined files before changing source or quarantine paths or deleting a library. Helm blocks these changes while the library has quarantined files or active operations.
 
