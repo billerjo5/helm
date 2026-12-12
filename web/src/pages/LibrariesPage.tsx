@@ -1,3 +1,4 @@
+import { ScheduleGrid } from '../components/ScheduleGrid';
 import { useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -22,6 +23,7 @@ import type {
   MediaEngine,
   ProfileBundle,
   QueueOrder,
+  StagingExpireAction,
   TranscodeProfile,
 } from '../types/helm';
 import {
@@ -39,7 +41,7 @@ import {
 import { DirectoryPickerModal } from '../components/DirectoryPickerModal';
 import { useToast } from '../components/Toast';
 
-const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
 
 const DEFAULT_PROFILE: TranscodeProfile = {
   enabled: true,
@@ -82,6 +84,10 @@ interface LibraryDraft {
   scanIntervalSecs: number;
   paused: boolean;
   stagingMode: boolean;
+  stagingAutoExpireHoursText: string;
+  stagingExpireAction: StagingExpireAction;
+  quarantineDir: string;
+  autoQuarantineCorrupted: boolean;
   schedule: boolean[];
   healthCheckMode: HealthCheckMode;
   transcodeProfile: TranscodeProfile;
@@ -107,6 +113,10 @@ function toDraft(lib?: Library): LibraryDraft {
       scanIntervalSecs: 3600,
       paused: false,
       stagingMode: true,
+      stagingAutoExpireHoursText: '0',
+      stagingExpireAction: 'reject',
+      quarantineDir: '',
+      autoQuarantineCorrupted: false,
       schedule: Array(168).fill(true),
       healthCheckMode: 'quick',
       transcodeProfile: { ...DEFAULT_PROFILE },
@@ -127,6 +137,10 @@ function toDraft(lib?: Library): LibraryDraft {
     scanIntervalSecs: lib.scanIntervalSecs,
     paused: lib.paused,
     stagingMode: lib.stagingMode,
+    stagingAutoExpireHoursText: String(lib.stagingAutoExpireHours ?? 0),
+    stagingExpireAction: lib.stagingExpireAction ?? 'reject',
+    quarantineDir: lib.quarantineDir ?? '',
+    autoQuarantineCorrupted: Boolean(lib.autoQuarantineCorrupted),
     schedule: lib.schedule.length === 168 ? [...lib.schedule] : Array(168).fill(true),
     healthCheckMode: lib.healthCheckMode,
     transcodeProfile: { ...DEFAULT_PROFILE, ...lib.transcodeProfile },
@@ -141,6 +155,11 @@ export function LibrariesPage() {
   const { notify } = useToast();
   const { scanStates } = useLiveEvents();
 
+  const { data: health } = useQuery({
+    queryKey: ['health'],
+    queryFn: helmApi.health,
+    refetchInterval: 30000,
+  });
   const { data: libraries = [] } = useQuery({
     queryKey: ['libraries'],
     queryFn: helmApi.listLibraries,
@@ -185,6 +204,7 @@ export function LibrariesPage() {
     | { kind: 'source'; idx: number; initial?: string }
     | { kind: 'cache'; initial?: string }
     | { kind: 'output'; initial?: string }
+    | { kind: 'quarantine'; initial?: string }
     | null
   >(null);
 
@@ -203,6 +223,20 @@ export function LibrariesPage() {
       return;
     }
     const parsedPriority = rawPriority === '' ? 0 : clampPriority(Number.parseInt(rawPriority, 10));
+    const rawExpire = draft.stagingAutoExpireHoursText.trim();
+    if (rawExpire !== '' && !/^\d+$/.test(rawExpire)) {
+      notify('error', 'Staged auto-expiry hours must be a whole number (0–8760)');
+      return;
+    }
+    const parsedExpireHours = rawExpire === '' ? 0 : Number.parseInt(rawExpire, 10);
+    if (parsedExpireHours > 8760) {
+      notify('error', 'Staged auto-expiry hours cannot exceed 8760 (1 year)');
+      return;
+    }
+    if (draft.autoQuarantineCorrupted && !draft.quarantineDir.trim()) {
+      notify('error', 'Set a Quarantine Directory before enabling Auto-Quarantine');
+      return;
+    }
     setSaving(true);
     try {
       const payload = {
@@ -222,6 +256,10 @@ export function LibrariesPage() {
         scanIntervalSecs: draft.scanIntervalSecs,
         paused: draft.paused,
         stagingMode: draft.stagingMode,
+        stagingAutoExpireHours: parsedExpireHours,
+        stagingExpireAction: draft.stagingExpireAction,
+        quarantineDir: draft.quarantineDir.trim() || null,
+        autoQuarantineCorrupted: draft.autoQuarantineCorrupted,
         schedule: draft.schedule,
         healthCheckMode: draft.healthCheckMode,
         transcodeProfile: draft.transcodeProfile,
@@ -599,6 +637,117 @@ export function LibrariesPage() {
                 />
               </div>
 
+              {/* Staged Auto-Expiry & Corrupted File Quarantine */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 rounded-xl border border-slate-800 bg-[#090d14] p-4">
+                <div className="space-y-3">
+                  <div>
+                    <div className="text-xs font-semibold text-slate-100">
+                      Staged Auto-Expiry
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      Automatically clean up or commit staged outputs after a waiting period so cache storage stays bounded.
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-400 mb-1">
+                        Expire After (Hours, 0 = Never)
+                      </label>
+                      <Input
+                        type="number"
+                        min={0}
+                        max={8760}
+                        value={draft.stagingAutoExpireHoursText}
+                        onChange={(e) =>
+                          setDraft({ ...draft, stagingAutoExpireHoursText: e.target.value })
+                        }
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-400 mb-1">
+                        Action on Expiry
+                      </label>
+                      <Select
+                        value={draft.stagingExpireAction}
+                        onChange={(e) =>
+                          setDraft({
+                            ...draft,
+                            stagingExpireAction: e.target.value as StagingExpireAction,
+                          })
+                        }
+                      >
+                        <option value="reject">Auto-Reject (Reclaim Cache)</option>
+                        <option value="approve">Auto-Approve (Commit Output)</option>
+                      </Select>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5 text-[11px]">
+                    {[
+                      { label: 'Off', val: '0' },
+                      { label: '24h', val: '24' },
+                      { label: '72h', val: '72' },
+                      { label: '7d', val: '168' },
+                    ].map((p) => (
+                      <button
+                        key={p.val}
+                        type="button"
+                        onClick={() =>
+                          setDraft({ ...draft, stagingAutoExpireHoursText: p.val })
+                        }
+                        className={`rounded border px-2 py-0.5 font-mono transition ${
+                          draft.stagingAutoExpireHoursText === p.val
+                            ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-200'
+                            : 'border-slate-700 bg-slate-800/70 text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-3">
+                  <div>
+                    <div className="text-xs font-semibold text-slate-100">
+                      Corrupted File Quarantine
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      Isolate corrupted media files out of source folders (with 1-click Restore or Permanent Delete from Files).
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-400 mb-1">
+                      Quarantine Directory (optional)
+                    </label>
+                    <div className="flex gap-2">
+                      <Input
+                        className="font-mono"
+                        placeholder="/media/.helm-quarantine"
+                        value={draft.quarantineDir}
+                        onChange={(e) => setDraft({ ...draft, quarantineDir: e.target.value })}
+                      />
+                      <Button
+                        variant="secondary"
+                        size="xs"
+                        onClick={() =>
+                          setPickerTarget({
+                            kind: 'quarantine',
+                            initial: draft.quarantineDir || '/',
+                          })
+                        }
+                      >
+                        <Folder className="h-3.5 w-3.5" />
+                      </Button>
+                    </div>
+                  </div>
+                  <Switch
+                    checked={draft.autoQuarantineCorrupted}
+                    onChange={(v) => setDraft({ ...draft, autoQuarantineCorrupted: v })}
+                    label="Auto-quarantine files with confirmed corruption"
+                  />
+                </div>
+              </div>
+
               {/* Flow Assignment */}
               <div className="rounded-xl border border-slate-800 bg-[#090d14] p-4 space-y-3">
                 <div className="flex items-center justify-between gap-3">
@@ -852,70 +1001,14 @@ export function LibrariesPage() {
                 </div>
               </div>
 
-              {/* 7x24 Schedule */}
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <label className="text-[11px] font-medium text-slate-400">
-                    Active Schedule (7 × 24 hours — cyan = active)
-                  </label>
-                  <div className="flex gap-1.5">
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      onClick={() => setDraft({ ...draft, schedule: Array(168).fill(true) })}
-                    >
-                      Always On
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      onClick={() =>
-                        setDraft({
-                          ...draft,
-                          schedule: Array.from({ length: 168 }, (_, i) => {
-                            const h = i % 24;
-                            return h >= 22 || h < 7;
-                          }),
-                        })
-                      }
-                    >
-                      Overnight (22–07)
-                    </Button>
-                  </div>
-                </div>
-                <div className="overflow-x-auto rounded-lg border border-slate-800 bg-[#080b11] p-2.5">
-                  <div className="min-w-[520px] space-y-1">
-                    {DAYS.map((day, dIdx) => (
-                      <div key={day} className="flex items-center gap-1">
-                        <span className="w-8 text-[10px] font-mono text-slate-400">{day}</span>
-                        <div className="grid grid-cols-24 gap-0.5 flex-1">
-                          {Array.from({ length: 24 }, (_, h) => {
-                            const idx = dIdx * 24 + h;
-                            const on = draft.schedule[idx];
-                            return (
-                              <button
-                                key={h}
-                                type="button"
-                                title={`${day} ${String(h).padStart(2, '0')}:00`}
-                                onClick={() => {
-                                  const next = [...draft.schedule];
-                                  next[idx] = !next[idx];
-                                  setDraft({ ...draft, schedule: next });
-                                }}
-                                className={`h-4 rounded-[3px] transition-colors cursor-pointer ${
-                                  on
-                                    ? 'bg-cyan-500/75 hover:bg-cyan-400'
-                                    : 'bg-slate-800/80 hover:bg-slate-700'
-                                }`}
-                              />
-                            );
-                          })}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              </div>
+              <ScheduleGrid
+                title="Library Active Schedule"
+                description="Green hours allow new jobs when a node is also available."
+                value={draft.schedule}
+                onChange={(schedule) => setDraft({ ...draft, schedule })}
+                currentSlot={health?.serverScheduleSlot}
+                timezoneLabel={health?.serverTimezone}
+              />
             </div>
           </Panel>
         )}
@@ -933,6 +1026,8 @@ export function LibrariesPage() {
             setDraft({ ...draft, sourcePaths: next });
           } else if (pickerTarget.kind === 'cache') {
             setDraft({ ...draft, cacheDir: selected });
+          } else if (pickerTarget.kind === 'quarantine') {
+            setDraft({ ...draft, quarantineDir: selected });
           } else {
             setDraft({ ...draft, outputDir: selected });
           }

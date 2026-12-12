@@ -17,6 +17,8 @@ Each library in **Libraries** defines an independent processing policy:
 | **Queue Priority** | Integer weight from `-1000` to `1000` (default `0`). Workers always drain queued transcode and health-check jobs from higher-priority libraries before lower-priority libraries. |
 | **Queue Dispatch Order** | Optional per-library ordering strategy (`oldest_first`, `newest_first`, `largest_first`, `smallest_first`, `path_asc`, `path_desc`, `bitrate_desc`, `modified_newest`). When unset (`null`), the library inherits the global default from **Settings → Queue & Scheduling Defaults**. |
 | **Staging Mode** | Holds completed outputs in cache (`status = staged`) for manual inspection and Approve/Reject before replacing the original. |
+| **Staged Auto-Expiry** | Optional per-library expiration timer (`stagingAutoExpireHours`, `0` = disabled, up to `8760`) with configurable `stagingExpireAction`: **Auto-Reject** (`reject`, default — deletes the staged cache file and marks the item `skipped` to reclaim space) or **Auto-Approve** (`approve` — atomically commits the staged output after the waiting period using the full source-identity safety guard). |
+| **Corrupted File Quarantine** | Optional isolated `quarantineDir` and opt-in `autoQuarantineCorrupted` toggle. Automatically (or manually from **Files**) moves corrupted files out of source folders while preserving subfolder structure, with 1-click **Restore** or **Permanent Delete**. |
 | **Assigned Flow vs Quick Profile** | Assign a visual DAG Flow from **Flows**, or fall back to the library's built-in Quick Transcode Profile. |
 
 ---
@@ -47,7 +49,23 @@ When **Staging Mode** is enabled (or a Flow terminates at **Hold in Staging Queu
    - Atomically replaces the original file (handling container changes like `.mp4` → `.mkv` cleanly and deleting the old file only after the new file is safely synced in place), or writes into `output_dir`.
    - Clears `staged_cache_path` and `staged_quality_metrics_json` and updates the indexed metadata from the new file's `ffprobe` summary.
 4. **Reject:**
-   - Deletes the staged cache file, clears staged metadata, and moves the file to `hold` (leaving the original untouched).
+   - Deletes the staged cache file, clears staged metadata, and marks the file `skipped` (leaving the original untouched).
+5. **Staged Auto-Expiry:**
+   - When `stagingAutoExpireHours > 0`, Helm's background sweep checks `staged_at` every minute and displays live countdown timers in **Files → Staged**.
+   - **Auto-Reject** safely deletes expired cache files and marks items `skipped` to prevent unbounded cache growth.
+   - **Auto-Approve** runs the exact same guarded atomic commit pipeline (re-verifying original file `(size_bytes, mtime_ms)` and probing the staged file). If auto-approve fails (e.g., original changed externally), the stale cache file is cleaned up and the item transitions to `error` with details instead of retrying indefinitely.
+
+---
+
+## Corrupted File Quarantine
+
+Configure a **Quarantine Directory** (`quarantineDir`) on a library to isolate unreadable or corrupted media out of active media folders:
+
+- Enable **Auto-quarantine files with confirmed corruption** to move files after a health check detects invalid media data or a recognized decode failure. Missing tools, storage failures, cancellations and unclassified errors leave files in place. Update remote agents to enable confirmed corruption reports. Older agents can flag files for manual review.
+- In **Files**, you can also move a file manually. Helm preserves relative directories and chooses a new name on collision. Across filesystems, it copies and syncs the file before removing the source. Scans skip quarantine directories and preserve the original record.
+- Before a quarantine or restore, Helm records the exact paths in SQLite and reserves the original file under a private name. If another application creates a replacement, Helm leaves it in place. After an interruption Helm finishes or rolls back pending moves at startup. If storage is unavailable, the record stays protected and Helm retries every minute.
+- In **Files → Quarantined**, inspect the reason and path. **Restore Original** leaves the file on hold and unscanned, and refuses to overwrite an existing replacement. **Delete Permanently** removes the isolated file from disk and deletes its record.
+- Restore or delete quarantined files before changing source or quarantine paths or deleting a library. Helm blocks these changes while the library has quarantined files or active operations.
 
 ---
 

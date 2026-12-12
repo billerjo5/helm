@@ -46,6 +46,7 @@ pub struct FileQuery {
     pub min_size_bytes: Option<i64>,
     pub max_size_bytes: Option<i64>,
     pub path_prefix: Option<String>,
+    pub quarantined: Option<bool>,
     pub sort_by: Option<String>,
     pub sort_dir: Option<String>,
     pub limit: i64,
@@ -256,6 +257,13 @@ impl Database {
             scan_interval_secs: req.scan_interval_secs,
             paused: req.paused,
             staging_mode: req.staging_mode,
+            staging_auto_expire_hours: req.staging_auto_expire_hours.min(8760),
+            staging_expire_action: req.staging_expire_action,
+            quarantine_dir: req
+                .quarantine_dir
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            auto_quarantine_corrupted: req.auto_quarantine_corrupted,
             schedule,
             health_check_mode: req.health_check_mode,
             transcode_profile: req.transcode_profile,
@@ -272,9 +280,11 @@ impl Database {
                 id, name, source_paths_json, cache_dir, output_dir,
                 container_filter_json, exclude_patterns_json,
                 folder_watch, scan_interval_secs, paused, staging_mode,
+                staging_auto_expire_hours, staging_expire_action,
+                quarantine_dir, auto_quarantine_corrupted,
                 schedule_json, health_check_mode, transcode_profile_json, flow_id,
                 priority, queue_order, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&lib.id)
@@ -288,6 +298,10 @@ impl Database {
         .bind(lib.scan_interval_secs as i64)
         .bind(if lib.paused { 1i64 } else { 0i64 })
         .bind(if lib.staging_mode { 1i64 } else { 0i64 })
+        .bind(lib.staging_auto_expire_hours as i64)
+        .bind(lib.staging_expire_action.as_str())
+        .bind(&lib.quarantine_dir)
+        .bind(if lib.auto_quarantine_corrupted { 1i64 } else { 0i64 })
         .bind(serde_json::to_string(&lib.schedule)?)
         .bind(lib.health_check_mode.as_str())
         .bind(serde_json::to_string(&lib.transcode_profile)?)
@@ -317,6 +331,18 @@ impl Database {
         if let Some(v) = req.scan_interval_secs { lib.scan_interval_secs = v; }
         if let Some(v) = req.paused { lib.paused = v; }
         if let Some(v) = req.staging_mode { lib.staging_mode = v; }
+        if let Some(v) = req.staging_auto_expire_hours {
+            lib.staging_auto_expire_hours = v.min(8760);
+        }
+        if let Some(v) = req.staging_expire_action {
+            lib.staging_expire_action = v;
+        }
+        if let Some(v) = req.quarantine_dir {
+            lib.quarantine_dir = v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        }
+        if let Some(v) = req.auto_quarantine_corrupted {
+            lib.auto_quarantine_corrupted = v;
+        }
         if let Some(v) = req.schedule {
             if v.len() == 168 {
                 lib.schedule = v;
@@ -335,6 +361,8 @@ impl Database {
                 name = ?, source_paths_json = ?, cache_dir = ?, output_dir = ?,
                 container_filter_json = ?, exclude_patterns_json = ?,
                 folder_watch = ?, scan_interval_secs = ?, paused = ?, staging_mode = ?,
+                staging_auto_expire_hours = ?, staging_expire_action = ?,
+                quarantine_dir = ?, auto_quarantine_corrupted = ?,
                 schedule_json = ?, health_check_mode = ?, transcode_profile_json = ?,
                 flow_id = ?, priority = ?, queue_order = ?, updated_at = ?
             WHERE id = ?
@@ -350,6 +378,10 @@ impl Database {
         .bind(lib.scan_interval_secs as i64)
         .bind(if lib.paused { 1i64 } else { 0i64 })
         .bind(if lib.staging_mode { 1i64 } else { 0i64 })
+        .bind(lib.staging_auto_expire_hours as i64)
+        .bind(lib.staging_expire_action.as_str())
+        .bind(&lib.quarantine_dir)
+        .bind(if lib.auto_quarantine_corrupted { 1i64 } else { 0i64 })
         .bind(serde_json::to_string(&lib.schedule)?)
         .bind(lib.health_check_mode.as_str())
         .bind(serde_json::to_string(&lib.transcode_profile)?)
@@ -362,6 +394,15 @@ impl Database {
         .await?;
 
         Ok(Some(lib))
+    }
+
+    pub async fn has_quarantined_files(&self, library_id: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM media_files WHERE library_id = ? AND quarantined_path IS NOT NULL)",
+        )
+        .bind(library_id)
+        .fetch_one(&self.pool)
+        .await?)
     }
 
     pub async fn delete_library(&self, id: &str) -> Result<bool> {
@@ -425,7 +466,7 @@ impl Database {
                     audio_codecs_json = ?, subtitle_codecs_json = ?,
                     duration_secs = ?, bitrate_bps = ?, probe_json = ?,
                     updated_at = ?
-                WHERE id = ? AND status != 'processing'
+                WHERE id = ? AND status != 'processing' AND quarantined_path IS NULL
                 "#,
             )
             .bind(&input.relative_path)
@@ -511,16 +552,19 @@ impl Database {
         Ok((created, true))
     }
 
-    pub async fn list_library_file_paths(&self, library_id: &str) -> Result<Vec<(String, String, i64, i64)>> {
+    pub async fn list_library_file_paths(
+        &self,
+        library_id: &str,
+    ) -> Result<Vec<(String, String, i64, i64, bool)>> {
         let rows = sqlx::query(
-            "SELECT id, abs_path, size_bytes, mtime_ms FROM media_files WHERE library_id = ?",
+            "SELECT id, abs_path, size_bytes, mtime_ms, (quarantined_path IS NOT NULL) FROM media_files WHERE library_id = ?",
         )
         .bind(library_id)
         .fetch_all(&self.pool)
         .await?;
         Ok(rows
             .into_iter()
-            .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
+            .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get::<i64, _>(4) != 0))
             .collect())
     }
 
@@ -532,11 +576,14 @@ impl Database {
         Ok(res.rows_affected() > 0)
     }
 
-    pub async fn delete_file_if_idle(&self, id: &str) -> Result<bool> {
-        let res = sqlx::query("DELETE FROM media_files WHERE id = ? AND status != 'processing'")
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
+    pub async fn delete_file_if_idle(&self, id: &str, path: &str) -> Result<bool> {
+        let res = sqlx::query(
+            "DELETE FROM media_files WHERE id = ? AND abs_path = ? AND status != 'processing' AND quarantined_path IS NULL",
+        )
+        .bind(id)
+        .bind(path)
+        .execute(&self.pool)
+        .await?;
         Ok(res.rows_affected() > 0)
     }
 
@@ -571,9 +618,10 @@ impl Database {
 
     pub async fn has_other_file_using_path(&self, file_id: &str, path: &str) -> Result<bool> {
         let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM media_files WHERE id != ? AND (abs_path = ? OR output_path = ?)",
+            "SELECT COUNT(*) FROM media_files WHERE id != ? AND (abs_path = ? OR output_path = ? OR quarantined_path = ?)",
         )
         .bind(file_id)
+        .bind(path)
         .bind(path)
         .bind(path)
         .fetch_one(&self.pool)
@@ -682,6 +730,13 @@ impl Database {
                 _ => {}
             }
         }
+        if let Some(q) = query.quarantined {
+            if q {
+                where_clauses.push("f.quarantined_path IS NOT NULL".into());
+            } else {
+                where_clauses.push("f.quarantined_path IS NULL".into());
+            }
+        }
         if let Some(min_h) = query.min_height {
             where_clauses.push("f.video_height IS NOT NULL AND f.video_height >= ?".into());
             binds.push(SqlBind::Int(min_h));
@@ -773,6 +828,8 @@ impl Database {
                 dir("DESC")
             ),
             "mtime_ms" => format!("f.mtime_ms {}, f.id ASC", dir("DESC")),
+            "staged_at" => format!("COALESCE(f.staged_at, f.updated_at) {}, f.id ASC", dir("ASC")),
+            "quarantined_at" => format!("COALESCE(f.quarantined_at, f.updated_at) {}, f.id ASC", dir("DESC")),
             _ => format!("f.updated_at {}, f.id ASC", dir("DESC")),
         };
 
@@ -1048,6 +1105,7 @@ impl Database {
                 staged_size_bytes = ?,
                 staged_source_size_bytes = ?,
                 staged_source_mtime_ms = ?,
+                staged_at = ?,
                 staged_quality_metrics_json = NULL,
                 last_error = NULL,
                 updated_at = ?
@@ -1059,9 +1117,19 @@ impl Database {
         .bind(source_size_bytes)
         .bind(source_mtime_ms)
         .bind(&now)
+        .bind(&now)
         .bind(id)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    pub async fn set_file_staged_at(&self, id: &str, staged_at: &str) -> Result<()> {
+        sqlx::query("UPDATE media_files SET staged_at = ? WHERE id = ?")
+            .bind(staged_at)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -1113,6 +1181,7 @@ impl Database {
                 status = 'completed',
                 staged_cache_path = NULL, staged_size_bytes = NULL,
                 staged_source_size_bytes = NULL, staged_source_mtime_ms = NULL,
+                staged_at = NULL,
                 staged_quality_metrics_json = NULL,
                 output_path = NULL,
                 last_error = NULL,
@@ -1229,16 +1298,135 @@ impl Database {
         Ok(())
     }
 
-    pub async fn clear_file_staged(&self, id: &str, next_status: FileStatus) -> Result<()> {
-        let now = Utc::now().to_rfc3339();
+    pub async fn clear_file_staged(
+        &self,
+        id: &str,
+        next_status: FileStatus,
+        error: Option<&str>,
+        clear_cache_path: bool,
+    ) -> Result<()> {
         sqlx::query(
-            "UPDATE media_files SET status = ?, staged_cache_path = NULL, staged_size_bytes = NULL, staged_source_size_bytes = NULL, staged_source_mtime_ms = NULL, staged_quality_metrics_json = NULL, updated_at = ? WHERE id = ?",
+            r#"UPDATE media_files SET
+                status = ?, last_error = COALESCE(?, last_error),
+                staged_cache_path = CASE WHEN ? THEN NULL ELSE staged_cache_path END,
+                staged_size_bytes = NULL, staged_source_size_bytes = NULL,
+                staged_source_mtime_ms = NULL, staged_at = NULL,
+                staged_quality_metrics_json = NULL, updated_at = ?
+            WHERE id = ? AND status = 'staged'"#,
         )
         .bind(next_status.as_str())
-        .bind(&now)
+        .bind(error)
+        .bind(clear_cache_path)
+        .bind(Utc::now().to_rfc3339())
         .bind(id)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    /// List non-staged files that still carry a `staged_cache_path` after a transient cache
+    /// deletion failure so the background cleanup task can retry removing them.
+    pub async fn list_orphan_staged_cache_files(&self) -> Result<Vec<(String, String)>> {
+        let rows = sqlx::query(
+            "SELECT id, staged_cache_path FROM media_files WHERE status != 'staged' AND staged_cache_path IS NOT NULL LIMIT 100",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|r| (r.get(0), r.get(1))).collect())
+    }
+
+    pub async fn clear_orphan_staged_cache_path(&self, id: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE media_files SET staged_cache_path = NULL WHERE id = ? AND status != 'staged'",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_expired_staged_files(
+        &self,
+        library_id: &str,
+        cutoff_rfc3339: &str,
+    ) -> Result<Vec<MediaFile>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT * FROM media_files
+            WHERE library_id = ?
+              AND status = 'staged'
+              AND quarantined_path IS NULL
+              AND COALESCE(staged_at, updated_at) <= ?
+            ORDER BY COALESCE(staged_at, updated_at) ASC, id ASC
+            LIMIT 100
+            "#,
+        )
+        .bind(library_id)
+        .bind(cutoff_rfc3339)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(row_to_file).collect()
+    }
+
+    /// Record the exact destination before the first rename. Preserve the old status
+    /// and any staged output until publication so an aborted move can be undone.
+    pub async fn begin_quarantine_move(
+        &self, id: &str, path: &str, reason: Option<&str>, restoring: bool, journal: &str,
+    ) -> Result<bool> {
+        let res = sqlx::query(
+            r#"UPDATE media_files SET pending_move_json = ?, move_published = 0,
+                quarantined_path = ?, quarantine_reason = CASE WHEN ? THEN quarantine_reason ELSE ? END
+            WHERE id = ? AND status != 'processing' AND pending_move_json IS NULL
+                AND ((? AND quarantined_path = ?) OR (NOT ? AND quarantined_path IS NULL))"#,
+        )
+        .bind(journal).bind(path).bind(restoring).bind(reason).bind(id)
+        .bind(restoring).bind(path).bind(restoring)
+        .execute(&self.pool).await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    pub async fn pending_move_ids(&self) -> Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT id FROM media_files WHERE pending_move_json IS NOT NULL",
+        ).fetch_all(&self.pool).await?)
+    }
+
+    pub async fn pending_move(&self, id: &str) -> Result<Option<(String, bool)>> {
+        Ok(sqlx::query_as(
+            "SELECT pending_move_json, move_published FROM media_files WHERE id = ? AND pending_move_json IS NOT NULL",
+        ).bind(id).fetch_optional(&self.pool).await?)
+    }
+
+    pub async fn mark_move_published(&self, id: &str, journal: &str) -> Result<()> {
+        let res = sqlx::query(
+            "UPDATE media_files SET move_published = 1 WHERE id = ? AND pending_move_json = ?",
+        ).bind(id).bind(journal).execute(&self.pool).await?;
+        anyhow::ensure!(res.rows_affected() == 1, "Quarantine journal changed during publication");
+        Ok(())
+    }
+
+    pub async fn finish_quarantine_move(
+        &self, id: &str, journal: &str, restoring: bool, published: bool,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let changes = match (restoring, published) {
+            // Leave staged_cache_path for the cleanup sweep if interrupted after commit.
+            (false, true) => r#"status = 'hold', health_status = 'corrupted',
+                quarantined_at = ?1, updated_at = ?1, staged_size_bytes = NULL, staged_source_size_bytes = NULL,
+                staged_source_mtime_ms = NULL, staged_at = NULL, staged_quality_metrics_json = NULL"#,
+            (true, true) => r#"quarantined_path = NULL, quarantined_at = NULL,
+                quarantine_reason = NULL, status = 'hold', health_status = 'unscanned',
+                last_error = NULL, updated_at = ?1"#,
+            (false, false) => "quarantined_path = NULL, quarantine_reason = NULL, updated_at = ?1",
+            (true, false) => "updated_at = ?1",
+        };
+        let sql = format!(
+            "UPDATE media_files SET {changes}, pending_move_json = NULL, move_published = 0
+             WHERE id = ?2 AND pending_move_json = ?3 AND move_published = ?4"
+        );
+        let res = sqlx::query(&sql).bind(now).bind(id).bind(journal).bind(published)
+            .execute(&self.pool).await?;
+        anyhow::ensure!(res.rows_affected() == 1, "Quarantine journal changed during finalization");
         Ok(())
     }
 
@@ -1313,9 +1501,9 @@ impl Database {
             format!(" AND id NOT IN ({ex_ph})")
         };
         let status_filter = if is_health {
-            "health_status = 'queued' AND status != 'processing'"
+            "health_status = 'queued' AND status != 'processing' AND quarantined_path IS NULL"
         } else {
-            "status = 'queued'"
+            "status = 'queued' AND quarantined_path IS NULL"
         };
 
         for (_prio, order_groups) in tiers {
@@ -1536,13 +1724,18 @@ impl Database {
     // ─── Nodes ───────────────────────────────────────────────────────────────
 
     pub async fn upsert_node(&self, node: &NodeRecord) -> Result<()> {
+        let sched = if node.schedule.len() == 168 {
+            &node.schedule
+        } else {
+            &default_schedule()
+        };
         sqlx::query(
             r#"
             INSERT INTO nodes (
                 id, name, is_embedded, status, os, arch, version, storage_mode,
                 capabilities_json, worker_limits_json, path_mappings_json,
-                allowed_library_ids_json, paused, priority, last_seen_at, metrics_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                allowed_library_ids_json, paused, schedule_json, priority, last_seen_at, metrics_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 status = excluded.status,
                 os = excluded.os,
@@ -1566,6 +1759,7 @@ impl Database {
         .bind(serde_json::to_string(&node.path_mappings)?)
         .bind(serde_json::to_string(&node.allowed_library_ids)?)
         .bind(if node.paused { 1i64 } else { 0i64 })
+        .bind(serde_json::to_string(sched)?)
         .bind(node.priority)
         .bind(&node.last_seen_at)
         .bind(serde_json::to_string(&node.metrics)?)
@@ -1599,13 +1793,19 @@ impl Database {
         if let Some(v) = req.allowed_library_ids { node.allowed_library_ids = v; }
         if let Some(v) = req.storage_mode { node.storage_mode = v; }
         if let Some(v) = req.paused { node.paused = v; }
+        if let Some(v) = req.schedule {
+            if v.len() == 168 {
+                node.schedule = v;
+            }
+        }
         if let Some(v) = req.priority { node.priority = v; }
 
         sqlx::query(
             r#"
             UPDATE nodes SET
                 name = ?, worker_limits_json = ?, path_mappings_json = ?,
-                allowed_library_ids_json = ?, storage_mode = ?, paused = ?, priority = ?
+                allowed_library_ids_json = ?, storage_mode = ?, paused = ?,
+                schedule_json = ?, priority = ?
             WHERE id = ?
             "#,
         )
@@ -1615,6 +1815,7 @@ impl Database {
         .bind(serde_json::to_string(&node.allowed_library_ids)?)
         .bind(node.storage_mode.as_str())
         .bind(if node.paused { 1i64 } else { 0i64 })
+        .bind(serde_json::to_string(&node.schedule)?)
         .bind(node.priority)
         .bind(&node.id)
         .execute(&self.pool)
@@ -2203,6 +2404,7 @@ impl Database {
                 COALESCE(SUM(CASE WHEN health_status = 'queued' THEN 1 ELSE 0 END), 0) as health_queued,
                 COALESCE(SUM(CASE WHEN health_status = 'healthy' THEN 1 ELSE 0 END), 0) as healthy,
                 COALESCE(SUM(CASE WHEN health_status IN ('corrupted', 'error') THEN 1 ELSE 0 END), 0) as health_errors,
+                COALESCE(SUM(CASE WHEN quarantined_path IS NOT NULL THEN 1 ELSE 0 END), 0) as quarantined,
                 COALESCE(SUM(size_bytes), 0) as total_size_bytes,
                 COALESCE(SUM(original_size_bytes), 0) as original_size_bytes
             FROM media_files
@@ -2240,6 +2442,7 @@ impl Database {
             health_queued: row.get("health_queued"),
             healthy: row.get("healthy"),
             health_errors: row.get("health_errors"),
+            quarantined: row.get("quarantined"),
             total_size_bytes,
             original_size_bytes,
             space_saved_bytes,
@@ -2342,6 +2545,23 @@ fn row_to_library(r: &sqlx::sqlite::SqliteRow) -> Result<Library> {
         scan_interval_secs: r.get::<i64, _>("scan_interval_secs").max(0) as u64,
         paused: r.get::<i64, _>("paused") != 0,
         staging_mode: r.get::<i64, _>("staging_mode") != 0,
+        staging_auto_expire_hours: r
+            .try_get::<i64, _>("staging_auto_expire_hours")
+            .unwrap_or(0)
+            .clamp(0, 8760) as u32,
+        staging_expire_action: r
+            .try_get::<String, _>("staging_expire_action")
+            .map(|s| StagingExpireAction::from_str_lossy(&s))
+            .unwrap_or_default(),
+        quarantine_dir: r
+            .try_get::<Option<String>, _>("quarantine_dir")
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty()),
+        auto_quarantine_corrupted: r
+            .try_get::<i64, _>("auto_quarantine_corrupted")
+            .unwrap_or(0)
+            != 0,
         schedule,
         health_check_mode: HealthCheckMode::from_str_lossy(r.get("health_check_mode")),
         transcode_profile,
@@ -2396,7 +2616,20 @@ fn row_to_file(r: &sqlx::sqlite::SqliteRow) -> Result<MediaFile> {
         staged_size_bytes: r.get("staged_size_bytes"),
         staged_source_size_bytes: r.get("staged_source_size_bytes"),
         staged_source_mtime_ms: r.get("staged_source_mtime_ms"),
+        staged_at: r.try_get::<Option<String>, _>("staged_at").ok().flatten(),
         staged_quality_metrics,
+        quarantined_path: r
+            .try_get::<Option<String>, _>("quarantined_path")
+            .ok()
+            .flatten(),
+        quarantined_at: r
+            .try_get::<Option<String>, _>("quarantined_at")
+            .ok()
+            .flatten(),
+        quarantine_reason: r
+            .try_get::<Option<String>, _>("quarantine_reason")
+            .ok()
+            .flatten(),
         output_path: r.get("output_path"),
         last_error: r.get("last_error"),
         created_at: r.get("created_at"),
@@ -2451,6 +2684,14 @@ fn row_to_node(r: &sqlx::sqlite::SqliteRow) -> Result<NodeRecord> {
         .unwrap_or_default();
     let metrics: NodeMetrics = serde_json::from_str(r.get("metrics_json")).unwrap_or_default();
 
+    let schedule: Vec<bool> = r
+        .try_get::<Option<String>, _>("schedule_json")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<Vec<bool>>(&s).ok())
+        .filter(|v| v.len() == 168)
+        .unwrap_or_else(default_schedule);
+
     Ok(NodeRecord {
         id: r.get("id"),
         name: r.get("name"),
@@ -2465,6 +2706,7 @@ fn row_to_node(r: &sqlx::sqlite::SqliteRow) -> Result<NodeRecord> {
         path_mappings,
         allowed_library_ids,
         paused: r.get::<i64, _>("paused") != 0,
+        schedule,
         priority: r.get("priority"),
         last_seen_at: r.get("last_seen_at"),
         metrics,
@@ -2542,6 +2784,10 @@ mod tests {
                 scan_interval_secs: 3600,
                 paused: false,
                 staging_mode: true,
+                staging_auto_expire_hours: 0,
+                staging_expire_action: StagingExpireAction::Reject,
+                quarantine_dir: None,
+                auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
                 transcode_profile: TranscodeProfile::default(),
@@ -2644,6 +2890,10 @@ mod tests {
                 scan_interval_secs: 3600,
                 paused: false,
                 staging_mode: true,
+                staging_auto_expire_hours: 0,
+                staging_expire_action: StagingExpireAction::Reject,
+                quarantine_dir: None,
+                auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Thorough,
                 transcode_profile: TranscodeProfile::default(),
@@ -2799,6 +3049,7 @@ mod tests {
             path_mappings: vec![],
             allowed_library_ids: vec!["lib-1".into()],
             paused: false,
+            schedule: default_schedule(),
             priority: 20,
             last_seen_at: Utc::now().to_rfc3339(),
             metrics: NodeMetrics::default(),
@@ -2829,6 +3080,10 @@ mod tests {
                 scan_interval_secs: 3600,
                 paused: false,
                 staging_mode: true,
+                staging_auto_expire_hours: 0,
+                staging_expire_action: StagingExpireAction::Reject,
+                quarantine_dir: None,
+                auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
                 transcode_profile: TranscodeProfile::default(),
@@ -2851,6 +3106,10 @@ mod tests {
                 scan_interval_secs: 3600,
                 paused: false,
                 staging_mode: true,
+                staging_auto_expire_hours: 0,
+                staging_expire_action: StagingExpireAction::Reject,
+                quarantine_dir: None,
+                auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
                 transcode_profile: TranscodeProfile::default(),
@@ -3000,6 +3259,10 @@ mod tests {
                 scan_interval_secs: 3600,
                 paused: false,
                 staging_mode: true,
+                staging_auto_expire_hours: 0,
+                staging_expire_action: StagingExpireAction::Reject,
+                quarantine_dir: None,
+                auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
                 transcode_profile: TranscodeProfile::default(),
@@ -3022,6 +3285,10 @@ mod tests {
                 scan_interval_secs: 3600,
                 paused: false,
                 staging_mode: true,
+                staging_auto_expire_hours: 0,
+                staging_expire_action: StagingExpireAction::Reject,
+                quarantine_dir: None,
+                auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
                 transcode_profile: TranscodeProfile::default(),
@@ -3045,6 +3312,10 @@ mod tests {
                 scan_interval_secs: 3600,
                 paused: false,
                 staging_mode: true,
+                staging_auto_expire_hours: 0,
+                staging_expire_action: StagingExpireAction::Reject,
+                quarantine_dir: None,
+                auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
                 transcode_profile: TranscodeProfile::default(),

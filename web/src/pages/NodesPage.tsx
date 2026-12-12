@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   CheckCircle2,
+  Clock,
   Copy,
   Cpu,
   FolderSync,
@@ -28,6 +29,12 @@ import type {
   TestPathMappingsResponse,
 } from '../types/helm';
 import { Badge, Button, Input, Panel, PanelHeader } from '../components/ui';
+import {
+  countActiveHours,
+  defaultSchedule,
+  isWithinSchedule,
+  ScheduleGrid,
+} from '../components/ScheduleGrid';
 import { useToast } from '../components/Toast';
 import { formatBytes } from '../lib/format';
 
@@ -48,6 +55,9 @@ export function NodesPage() {
   const [testingNodeId, setTestingNodeId] = useState<string | null>(null);
   const [mappingResults, setMappingResults] = useState<Record<string, TestPathMappingsResponse>>({});
   const [redetectingId, setRedetectingId] = useState<string | null>(null);
+  const [openScheduleNodeId, setOpenScheduleNodeId] = useState<string | null>(null);
+  const [scheduleDrafts, setScheduleDrafts] = useState<Record<string, boolean[]>>({});
+  const [savingScheduleId, setSavingScheduleId] = useState<string | null>(null);
 
   const { data: nodes = [] } = useQuery({
     queryKey: ['nodes'],
@@ -66,6 +76,14 @@ export function NodesPage() {
     refetchInterval: 15000,
   });
 
+  const { data: health } = useQuery({
+    queryKey: ['health'],
+    queryFn: helmApi.health,
+    refetchInterval: 30000,
+  });
+  const serverSlot = health?.serverScheduleSlot;
+  const serverTimezone = health?.serverTimezone;
+
   const serverOrigin =
     typeof window !== 'undefined' ? window.location.origin : 'http://<helm-host>:8484';
 
@@ -75,6 +93,25 @@ export function NodesPage() {
       notify('success', `Copied ${label}`);
     } catch {
       notify('error', 'Clipboard write failed');
+    }
+  };
+
+  const handleSaveNodeSchedule = async (node: NodeRecord) => {
+    const draft = scheduleDrafts[node.id] ?? node.schedule ?? defaultSchedule();
+    setSavingScheduleId(node.id);
+    try {
+      await helmApi.updateNode(node.id, { schedule: draft });
+      qc.invalidateQueries({ queryKey: ['nodes'] });
+      setScheduleDrafts((prev) => {
+        const next = { ...prev };
+        if (next[node.id] === draft) delete next[node.id];
+        return next;
+      });
+      notify('success', `Saved active schedule for ${node.name}`);
+    } catch (e) {
+      notify('error', 'Failed to save node schedule', e instanceof Error ? e.message : undefined);
+    } finally {
+      setSavingScheduleId(null);
     }
   };
 
@@ -441,6 +478,12 @@ export function NodesPage() {
                     </Badge>
                   )}
                   {node.paused && <Badge variant="amber">Paused</Badge>}
+                  {!node.paused && isOnline && !isWithinSchedule(node.schedule, serverSlot) && (
+                    <Badge variant="amber">Scheduled Pause</Badge>
+                  )}
+                  {countActiveHours(node.schedule) < 168 && (
+                    <Badge variant="neutral">{countActiveHours(node.schedule)}/168h</Badge>
+                  )}
                   {m.activeWorkers > 0 && (
                     <Badge variant="cyan">{m.activeWorkers} active</Badge>
                   )}
@@ -641,6 +684,71 @@ export function NodesPage() {
                     );
                   })}
                 </div>
+              </div>
+
+              {/* Per-Node 7x24 Active Schedule (Scheduled Node Pause) */}
+              <div className="rounded-xl border border-slate-800 bg-[#090d14] p-3.5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
+                    <Clock className="h-3.5 w-3.5 text-cyan-400" />
+                    Node Active Schedule (7×24)
+                    <span className="font-mono text-[11px] font-normal text-slate-400">
+                      ({countActiveHours(node.schedule)}/168h active
+                      {!isWithinSchedule(node.schedule, serverSlot)
+                        ? ' · currently paused by schedule'
+                        : ''}
+                      {serverTimezone ? ` · Server ${serverTimezone}` : ''})
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {openScheduleNodeId === node.id && scheduleDrafts[node.id] && (
+                      <Button
+                        variant="primary"
+                        size="xs"
+                        disabled={savingScheduleId === node.id}
+                        onClick={() => handleSaveNodeSchedule(node)}
+                      >
+                        {savingScheduleId === node.id ? 'Saving...' : 'Save Schedule'}
+                      </Button>
+                    )}
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      onClick={() => {
+                        if (openScheduleNodeId === node.id) {
+                          setOpenScheduleNodeId(null);
+                        } else {
+                          setScheduleDrafts((prev) => ({
+                            ...prev,
+                            [node.id]:
+                              prev[node.id] ??
+                              (node.schedule?.length === 168 ? [...node.schedule] : defaultSchedule()),
+                          }));
+                          setOpenScheduleNodeId(node.id);
+                        }
+                      }}
+                    >
+                      {openScheduleNodeId === node.id ? 'Hide Grid' : 'Edit Schedule'}
+                    </Button>
+                  </div>
+                </div>
+                {openScheduleNodeId === node.id && (
+                  <ScheduleGrid
+                    value={
+                      scheduleDrafts[node.id] ??
+                      (node.schedule?.length === 168 ? node.schedule : defaultSchedule())
+                    }
+                    onChange={(next) =>
+                      setScheduleDrafts((prev) => ({
+                        ...prev,
+                        [node.id]: next,
+                      }))
+                    }
+                    currentSlot={serverSlot}
+                    timezoneLabel={serverTimezone}
+                    description="Green hours allow this node to claim new transcode & health-check jobs (evaluated in the Helm server timezone); dark hours pause new dispatches while in-flight jobs finish safely."
+                  />
+                )}
               </div>
 
               {/* Storage Mode & Path Mappings (Remote Nodes) */}

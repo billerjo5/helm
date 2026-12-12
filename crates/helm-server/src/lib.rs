@@ -98,6 +98,7 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
         db.clone(),
         events_tx.clone(),
         Arc::new(move || wake_workers.notify_work()),
+        workers.clone(),
     );
     let _ = watchers.sync_watchers().await;
 
@@ -177,6 +178,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/files/{id}/health-check", post(queue_health_check))
         .route("/files/{id}/rescan", post(rescan_file))
         .route("/files/{id}/verdict", post(file_staging_verdict))
+        .route(
+            "/files/{id}/quarantine",
+            post(quarantine_file_handler).delete(delete_quarantined_file_handler),
+        )
+        .route(
+            "/files/{id}/quarantine/restore",
+            post(restore_quarantined_file_handler),
+        )
         .route("/jobs", get(list_jobs))
         .route("/jobs/{id}", get(get_job))
         .route("/jobs/{id}/log", get(get_job_log))
@@ -309,6 +318,18 @@ impl ApiError {
     }
 }
 
+impl From<helm_worker::WorkerOpError> for ApiError {
+    fn from(err: helm_worker::WorkerOpError) -> Self {
+        use helm_worker::WorkerOpError::*;
+        match err {
+            NotFound(msg) => Self::not_found(msg),
+            BadRequest(msg) => Self::bad_request(msg),
+            Conflict(msg) => Self::conflict(msg),
+            Internal(err) => err.into(),
+        }
+    }
+}
+
 impl From<anyhow::Error> for ApiError {
     fn from(value: anyhow::Error) -> Self {
         Self(StatusCode::INTERNAL_SERVER_ERROR, value.to_string())
@@ -342,7 +363,10 @@ async fn health(State(state): State<AppState>, headers: HeaderMap) -> Json<serde
             .flatten()
             .is_some()
     };
+    let (slot, timezone) = helm_worker::current_schedule_slot_and_tz();
     let mut obj = json!({
+        "serverScheduleSlot": slot,
+        "serverTimezone": timezone,
         "ok": true,
         "name": "helm",
         "version": state.version,
@@ -411,12 +435,32 @@ fn validate_library_paths(
     source_paths: &[String],
     cache_dir: &str,
     output_dir: Option<&str>,
+    quarantine_dir: Option<&str>,
 ) -> Result<(), ApiError> {
     let cache = normalize_path_for_compare(cache_dir);
     let out = output_dir
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(normalize_path_for_compare);
+    let quarantine = quarantine_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_path_for_compare);
+
+    if let Some(q_p) = &quarantine {
+        if *q_p == cache || q_p.starts_with(&cache) || cache.starts_with(q_p) {
+            return Err(ApiError::bad_request(
+                "Quarantine directory cannot overlap the library's cache directory",
+            ));
+        }
+        if let Some(out_p) = &out {
+            if q_p == out_p || q_p.starts_with(out_p) || out_p.starts_with(q_p) {
+                return Err(ApiError::bad_request(
+                    "Quarantine directory cannot overlap the library's output directory",
+                ));
+            }
+        }
+    }
 
     for src_raw in source_paths {
         let src = normalize_path_for_compare(src_raw);
@@ -429,6 +473,13 @@ fn validate_library_paths(
             if src == *out_p || src.starts_with(out_p) {
                 return Err(ApiError::bad_request(
                     "Source path cannot equal or be inside the library's own output directory",
+                ));
+            }
+        }
+        if let Some(q_p) = &quarantine {
+            if src == *q_p || src.starts_with(q_p) {
+                return Err(ApiError::bad_request(
+                    "Source path cannot equal or be inside the library's quarantine directory",
                 ));
             }
         }
@@ -454,7 +505,28 @@ async fn create_library(
             "Library priority must be between -1000 and 1000",
         ));
     }
-    validate_library_paths(&req.source_paths, &req.cache_dir, req.output_dir.as_deref())?;
+    if req.staging_auto_expire_hours > 8760 {
+        return Err(ApiError::bad_request(
+            "Staged auto-expiry hours must be between 0 and 8760",
+        ));
+    }
+    if req.auto_quarantine_corrupted
+        && req
+            .quarantine_dir
+            .as_deref()
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true)
+    {
+        return Err(ApiError::bad_request(
+            "A Quarantine Directory is required when Auto-Quarantine Corrupted Files is enabled",
+        ));
+    }
+    validate_library_paths(
+        &req.source_paths,
+        &req.cache_dir,
+        req.output_dir.as_deref(),
+        req.quarantine_dir.as_deref(),
+    )?;
     if let Err(msg) = req.transcode_profile.validate() {
         return Err(ApiError::bad_request(msg));
     }
@@ -475,6 +547,7 @@ async fn update_library(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<UpdateLibraryRequest>,
 ) -> ApiResult<Library> {
+    let guard = state.workers.lock_state().await;
     let existing = state
         .db
         .get_library(&id)
@@ -486,7 +559,47 @@ async fn update_library(
         Some(opt) => opt.as_deref(),
         None => existing.output_dir.as_deref(),
     };
-    validate_library_paths(next_sources, next_cache, next_out)?;
+    let next_quarantine: Option<&str> = match &req.quarantine_dir {
+        Some(opt) => opt.as_deref(),
+        None => existing.quarantine_dir.as_deref(),
+    };
+    let next_auto_quarantine = req
+        .auto_quarantine_corrupted
+        .unwrap_or(existing.auto_quarantine_corrupted);
+    if let Some(hours) = req.staging_auto_expire_hours {
+        if hours > 8760 {
+            return Err(ApiError::bad_request(
+                "Staged auto-expiry hours must be between 0 and 8760",
+            ));
+        }
+    }
+    if next_auto_quarantine
+        && next_quarantine
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true)
+    {
+        return Err(ApiError::bad_request(
+            "A Quarantine Directory is required when Auto-Quarantine Corrupted Files is enabled",
+        ));
+    }
+    validate_library_paths(next_sources, next_cache, next_out, next_quarantine)?;
+
+    // Do not allow changing or clearing quarantine_dir while files are still quarantined in it
+    let quarantine_changed = req.quarantine_dir.is_some()
+        && next_quarantine.map(str::trim).filter(|s| !s.is_empty())
+            != existing
+                .quarantine_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+    if quarantine_changed || next_sources != existing.source_paths {
+        if state.workers.is_library_active(&id).await {
+            return Err(ApiError::conflict("Cannot change source or quarantine paths during active file operations"));
+        }
+        if state.db.has_quarantined_files(&id).await? {
+            return Err(ApiError::conflict("Restore or permanently delete quarantined files before changing source or quarantine paths"));
+        }
+    }
 
     if let Some(prio) = req.priority {
         if !(-1000..=1000).contains(&prio) {
@@ -501,7 +614,6 @@ async fn update_library(
         }
     }
     let lib = {
-        let _guard = state.workers.lock_state().await;
         if let Some(Some(fid)) = &req.flow_id {
             if !fid.trim().is_empty() && state.db.get_flow(fid).await?.is_none() {
                 return Err(ApiError::bad_request(format!("Flow '{fid}' does not exist")));
@@ -513,6 +625,7 @@ async fn update_library(
             .await?
             .ok_or_else(|| ApiError::not_found("Library not found"))?
     };
+    drop(guard);
     let _ = state.watchers.sync_watchers().await;
     state.workers.notify_work();
     Ok(Json(lib))
@@ -528,6 +641,9 @@ async fn delete_library(
             return Err(ApiError::conflict(
                 "Cannot delete library while jobs are actively running in it; cancel active jobs first",
             ));
+        }
+        if state.db.has_quarantined_files(&id).await? {
+            return Err(ApiError::conflict("Restore or permanently delete quarantined files before deleting this library"));
         }
         let deleted = state.db.delete_library(&id).await?;
         if !deleted {
@@ -576,6 +692,7 @@ struct FilesQueryParams {
     min_size_mb: Option<f64>,
     max_size_mb: Option<f64>,
     path_prefix: Option<String>,
+    quarantined: Option<bool>,
     sort_by: Option<String>,
     sort_dir: Option<String>,
     #[serde(default = "default_limit")]
@@ -622,6 +739,8 @@ async fn list_files(
                 | "bitrate_bps"
                 | "video_height"
                 | "mtime_ms"
+                | "staged_at"
+                | "quarantined_at"
                 | "queue_order"
         ) {
             return Err(ApiError::bad_request(format!(
@@ -685,6 +804,7 @@ async fn list_files(
             min_size_bytes,
             max_size_bytes,
             path_prefix: q.path_prefix,
+            quarantined: q.quarantined,
             sort_by: q.sort_by,
             sort_dir: q.sort_dir,
             limit: q.limit,
@@ -717,8 +837,13 @@ async fn delete_file(
         .await?
         .ok_or_else(|| ApiError::not_found("File not found"))?;
     ensure_file_not_active(&state, &file).await?;
+    if file.quarantined_path.is_some() {
+        return Err(ApiError::conflict(
+            "File is currently quarantined; restore it or permanently delete it from Quarantine instead",
+        ));
+    }
 
-    let deleted = state.db.delete_file_if_idle(&id).await?;
+    let deleted = state.db.delete_file_if_idle(&id, &file.abs_path).await?;
     if !deleted {
         return Err(ApiError::conflict(
             "File is currently owned by an active worker; cancel the running job before deleting it",
@@ -739,6 +864,11 @@ async fn requeue_file(
             .await?
             .ok_or_else(|| ApiError::not_found("File not found"))?;
         ensure_file_not_active(&state, &file).await?;
+        if file.quarantined_path.is_some() {
+            return Err(ApiError::conflict(
+                "File is currently quarantined; restore it from Quarantine before requeuing",
+            ));
+        }
 
         if !state
             .db
@@ -765,6 +895,11 @@ async fn queue_health_check(
             .await?
             .ok_or_else(|| ApiError::not_found("File not found"))?;
         ensure_file_not_active(&state, &file).await?;
+        if file.quarantined_path.is_some() {
+            return Err(ApiError::conflict(
+                "File is currently quarantined; restore it from Quarantine before running a health check",
+            ));
+        }
 
         state
             .db
@@ -784,15 +919,18 @@ async fn rescan_file(
     // mutation can race with this rescan.
     let _lease = state
         .workers
-        .acquire_file_lease(&id)
-        .await
-        .map_err(ApiError::conflict)?;
+        .acquire_file_lease(&id).await?;
 
     let file = state
         .db
         .get_file(&id)
         .await?
         .ok_or_else(|| ApiError::not_found("File not found"))?;
+    if file.quarantined_path.is_some() {
+        return Err(ApiError::conflict(
+            "File is currently quarantined; restore it from Quarantine before rescanning",
+        ));
+    }
 
     let path = Path::new(&file.abs_path);
     let meta = fs::metadata(path)
@@ -847,6 +985,41 @@ async fn file_staging_verdict(
     Ok(Json(updated))
 }
 
+async fn quarantine_file_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<QuarantineFileRequest>>,
+) -> ApiResult<MediaFile> {
+    let reason = body.and_then(|Json(r)| r.reason);
+    let updated = state
+        .workers
+        .quarantine_file(&id, reason.as_deref())
+        .await?;
+    Ok(Json(updated))
+}
+
+async fn restore_quarantined_file_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<MediaFile> {
+    let updated = state
+        .workers
+        .restore_quarantined_file(&id)
+        .await?;
+    Ok(Json(updated))
+}
+
+async fn delete_quarantined_file_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<serde_json::Value> {
+    state
+        .workers
+        .delete_quarantined_file_permanently(&id)
+        .await?;
+    Ok(Json(json!({ "deleted": true })))
+}
+
 async fn bulk_file_action(
     State(state): State<AppState>,
     Json(req): Json<BulkFileActionRequest>,
@@ -869,22 +1042,25 @@ async fn bulk_file_action(
         let mut eligible = Vec::with_capacity(req.file_ids.len());
         for id in &req.file_ids {
             if let Some(f) = state.db.get_file(id).await? {
-                if f.status == FileStatus::Processing || state.workers.is_file_active(id).await {
+                if f.status == FileStatus::Processing
+                    || state.workers.is_file_active(id).await
+                    || f.quarantined_path.is_some()
+                {
                     active_count += 1;
                 } else {
-                    eligible.push(id.clone());
+                    eligible.push((id.clone(), f.abs_path));
                 }
             }
         }
 
         if active_count > 0 && eligible.is_empty() {
             return Err(ApiError::conflict(format!(
-                "All {active_count} selected file(s) are currently being processed by active workers"
+                "All {active_count} selected file(s) are busy or quarantined"
             )));
         }
 
         let mut affected = 0usize;
-        for id in &eligible {
+        for (id, path) in &eligible {
             match req.action.as_str() {
                 "requeue" => {
                     if state
@@ -921,7 +1097,7 @@ async fn bulk_file_action(
                     affected += 1;
                 }
                 "delete" => {
-                    if state.db.delete_file_if_idle(id).await? {
+                    if state.db.delete_file_if_idle(id, path).await? {
                         affected += 1;
                     }
                 }
@@ -1598,6 +1774,13 @@ async fn update_node(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<UpdateNodeRequest>,
 ) -> ApiResult<NodeRecord> {
+    if let Some(ref sched) = req.schedule {
+        if sched.len() != 168 {
+            return Err(ApiError::bad_request(
+                "Node schedule must contain exactly 168 hourly booleans (7 days x 24 hours)",
+            ));
+        }
+    }
     let node = state
         .db
         .update_node(&id, req)
@@ -2012,6 +2195,10 @@ mod tests {
                 scan_interval_secs: 0,
                 paused: false,
                 staging_mode: true,
+                staging_auto_expire_hours: 0,
+                staging_expire_action: StagingExpireAction::Reject,
+                quarantine_dir: None,
+                auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Off,
                 transcode_profile: profile,
@@ -2035,7 +2222,7 @@ mod tests {
             .unwrap();
 
         workers.start_background_loops();
-        let watchers = FolderWatchManager::new(db.clone(), events_tx.clone(), Arc::new(|| {}));
+        let watchers = FolderWatchManager::new(db.clone(), events_tx.clone(), Arc::new(|| {}), workers.clone());
         let state = AppState {
             db: db.clone(),
             workers: workers.clone(),
@@ -2180,6 +2367,10 @@ mod tests {
                 scan_interval_secs: 0,
                 paused: false,
                 staging_mode: true,
+                staging_auto_expire_hours: 0,
+                staging_expire_action: StagingExpireAction::Reject,
+                quarantine_dir: None,
+                auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Off,
                 transcode_profile: TranscodeProfile::default(),
@@ -2317,6 +2508,10 @@ mod tests {
                 scan_interval_secs: 0,
                 paused: false,
                 staging_mode: true,
+                staging_auto_expire_hours: 0,
+                staging_expire_action: StagingExpireAction::Reject,
+                quarantine_dir: None,
+                auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Off,
                 transcode_profile: hb_profile,
@@ -2549,6 +2744,10 @@ mod tests {
                 scan_interval_secs: 0,
                 paused: false,
                 staging_mode: true,
+                staging_auto_expire_hours: 0,
+                staging_expire_action: StagingExpireAction::Reject,
+                quarantine_dir: None,
+                auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Off,
                 transcode_profile: quick_mkv,
@@ -2770,6 +2969,10 @@ mod tests {
                 scan_interval_secs: 0,
                 paused: false,
                 staging_mode: true,
+                staging_auto_expire_hours: 0,
+                staging_expire_action: StagingExpireAction::Reject,
+                quarantine_dir: None,
+                auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Off,
                 transcode_profile: TranscodeProfile::default(),
@@ -2876,7 +3079,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let watchers = FolderWatchManager::new(db.clone(), events_tx.clone(), Arc::new(|| {}));
+        let watchers = FolderWatchManager::new(db.clone(), events_tx.clone(), Arc::new(|| {}), workers.clone());
         let state = AppState {
             db: db.clone(),
             workers,
@@ -3128,7 +3331,7 @@ mod tests {
         let workers = WorkerManager::new(db.clone(), events.clone(), dir.path().to_path_buf(), "test".into())
             .await
             .unwrap();
-        let watchers = FolderWatchManager::new(db.clone(), events.clone(), Arc::new(|| {}));
+        let watchers = FolderWatchManager::new(db.clone(), events.clone(), Arc::new(|| {}), workers.clone());
         let state = AppState {
             db: db.clone(),
             workers,
@@ -3263,7 +3466,7 @@ mod tests {
         let workers = WorkerManager::new(db.clone(), events.clone(), dir.path().to_path_buf(), "test".into())
             .await
             .unwrap();
-        let watchers = FolderWatchManager::new(db.clone(), events.clone(), Arc::new(|| {}));
+        let watchers = FolderWatchManager::new(db.clone(), events.clone(), Arc::new(|| {}), workers.clone());
         let state = AppState {
             db: db.clone(),
             workers,
@@ -3463,7 +3666,7 @@ mod tests {
         let workers = WorkerManager::new(db.clone(), events.clone(), dir.path().to_path_buf(), "test".into())
             .await
             .unwrap();
-        let watchers = FolderWatchManager::new(db.clone(), events.clone(), Arc::new(|| {}));
+        let watchers = FolderWatchManager::new(db.clone(), events.clone(), Arc::new(|| {}), workers.clone());
         let state = AppState {
             db: db.clone(),
             workers,
@@ -3750,6 +3953,403 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad_prof.status(), StatusCode::BAD_REQUEST);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn node_schedules_staged_auto_expiry_and_quarantine_end_to_end() {
+        let dir = TempDir::new().unwrap();
+        let media_dir = dir.path().join("media");
+        let cache_dir = dir.path().join("cache");
+        let quarantine_dir = dir.path().join("quarantine");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&quarantine_dir).unwrap();
+
+        let db = Database::connect(&dir.path().join("helm.db")).await.unwrap();
+        let (events, _) = broadcast::channel(64);
+        let workers = WorkerManager::new(
+            db.clone(),
+            events.clone(),
+            dir.path().to_path_buf(),
+            "test".into(),
+        )
+        .await
+        .unwrap();
+        let watchers = FolderWatchManager::new(db.clone(), events.clone(), Arc::new(|| {}), workers.clone());
+        let state = AppState {
+            db: db.clone(),
+            workers: workers.clone(),
+            watchers,
+            events: events.clone(),
+            data_dir: dir.path().to_path_buf(),
+            web_dir: None,
+            started_at: Instant::now(),
+            version: "test".into(),
+            login_limiter: auth::LoginRateLimiter::default(),
+        };
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::new();
+
+        let health: serde_json::Value = client.get(format!("{base}/health"))
+            .send().await.unwrap().json().await.unwrap();
+        assert!(health["serverScheduleSlot"].as_u64().unwrap() < 168);
+        assert!(health["serverTimezone"].as_str().unwrap().starts_with("UTC"));
+        let missing = client.post(format!("{base}/api/v1/files/missing/quarantine"))
+            .send().await.unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        // 1. Per-node 7x24 schedule validation & persistence
+        let bad_sched = client
+            .patch(format!("{base}/api/v1/nodes/{}", helm_worker::EMBEDDED_NODE_ID))
+            .json(&json!({ "schedule": [true, false] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_sched.status(), StatusCode::BAD_REQUEST);
+
+        let all_paused = vec![false; 168];
+        let patched_node: NodeRecord = client
+            .patch(format!("{base}/api/v1/nodes/{}", helm_worker::EMBEDDED_NODE_ID))
+            .json(&json!({ "schedule": all_paused }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(patched_node.schedule.len(), 168);
+        assert!(!helm_worker::is_within_schedule(&patched_node.schedule));
+
+        // 2. Library validation for quarantine_dir & auto_quarantine_corrupted
+        let bad_lib = client
+            .post(format!("{base}/api/v1/libraries"))
+            .json(&json!({
+                "name": "Bad AutoQ",
+                "sourcePaths": [media_dir.to_string_lossy()],
+                "cacheDir": cache_dir.to_string_lossy(),
+                "autoQuarantineCorrupted": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_lib.status(), StatusCode::BAD_REQUEST);
+
+        let overlap_lib = client
+            .post(format!("{base}/api/v1/libraries"))
+            .json(&json!({
+                "name": "Overlap Q",
+                "sourcePaths": [media_dir.to_string_lossy()],
+                "cacheDir": cache_dir.to_string_lossy(),
+                "quarantineDir": cache_dir.to_string_lossy()
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(overlap_lib.status(), StatusCode::BAD_REQUEST);
+
+        // Create valid library with Staged Auto-Expiry (1h, Reject) + Quarantine Dir
+        let lib: Library = client
+            .post(format!("{base}/api/v1/libraries"))
+            .json(&json!({
+                "name": "Movies",
+                "sourcePaths": [media_dir.to_string_lossy()],
+                "cacheDir": cache_dir.to_string_lossy(),
+                "stagingMode": true,
+                "stagingAutoExpireHours": 1,
+                "stagingExpireAction": "reject",
+                "quarantineDir": quarantine_dir.to_string_lossy(),
+                "autoQuarantineCorrupted": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(lib.staging_auto_expire_hours, 1);
+        assert_eq!(lib.staging_expire_action, StagingExpireAction::Reject);
+        assert!(lib.auto_quarantine_corrupted);
+
+        // 3. Staged Auto-Expiry (Reject) reclaims cache file & transitions to Skipped
+        let src_a = media_dir.join("clip_a.mkv");
+        let staged_cache_a = cache_dir.join("staged_a.mkv");
+        std::fs::write(&src_a, b"original-a").unwrap();
+        std::fs::write(&staged_cache_a, b"encoded-a").unwrap();
+        let (file_a, _) = db
+            .upsert_scanned_file(helm_db::UpsertScannedFile {
+                library_id: lib.id.clone(),
+                abs_path: src_a.to_string_lossy().to_string(),
+                relative_path: "clip_a.mkv".into(),
+                file_name: "clip_a.mkv".into(),
+                extension: "mkv".into(),
+                size_bytes: 10,
+                mtime_ms: 1000,
+                initial_status: FileStatus::Queued,
+                initial_health_status: HealthStatus::Healthy,
+                container: Some("matroska".into()),
+                video_codec: Some("h264".into()),
+                video_width: Some(1920),
+                video_height: Some(1080),
+                video_bit_depth: Some(8),
+                hdr_format: None,
+                audio_codecs: vec![],
+                subtitle_codecs: vec![],
+                duration_secs: Some(10.0),
+                bitrate_bps: Some(1000),
+                probe_json: None,
+            })
+            .await
+            .unwrap();
+        db.set_file_staged(
+            &file_a.id,
+            &staged_cache_a.to_string_lossy(),
+            9,
+            10,
+            1000,
+        )
+        .await
+        .unwrap();
+        // Backdate staged_at by 2 hours so it exceeds the 1-hour expiry threshold
+        let two_hours_ago = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+        db.set_file_staged_at(&file_a.id, &two_hours_ago)
+            .await
+            .unwrap();
+
+        // Simulate a scan during a move (source absent before the DB records its new path).
+        let lease = workers.acquire_file_lease(&file_a.id).await.unwrap();
+        let parked = dir.path().join("parked.mkv");
+        std::fs::rename(&src_a, &parked).unwrap();
+        let scan = scanner::scan_library_with_workers(&db, &events, &lib, false, Some(&workers))
+            .await.unwrap();
+        assert_eq!(scan.removed, 0);
+        let patch = client.patch(format!("{base}/api/v1/libraries/{}", lib.id))
+            .json(&json!({ "quarantineDir": dir.path().join("other") }))
+            .send().await.unwrap();
+        assert_eq!(patch.status(), StatusCode::CONFLICT);
+        assert_eq!(workers.process_expired_staged_files().await.unwrap(), 0);
+        assert!(staged_cache_a.exists());
+        std::fs::rename(&parked, &src_a).unwrap();
+        drop(lease);
+
+        let expired_count = workers.process_expired_staged_files().await.unwrap();
+        assert_eq!(expired_count, 1);
+        assert!(!staged_cache_a.exists(), "expired staged cache must be deleted");
+        assert!(src_a.exists(), "auto-reject must leave original untouched");
+        let after_a = db.get_file(&file_a.id).await.unwrap().unwrap();
+        assert_eq!(after_a.status, FileStatus::Skipped);
+        assert!(after_a.staged_at.is_none());
+
+        // A directory in place of a cache file forces an unlink error even as root.
+        std::fs::create_dir(&staged_cache_a).unwrap();
+        db.set_file_staged(&file_a.id, &staged_cache_a.to_string_lossy(), 9, 10, 1000)
+            .await.unwrap();
+        assert_eq!(workers.process_expired_staged_files().await.unwrap(), 0);
+        let rejected = workers.apply_staging_verdict(&file_a.id, false).await.unwrap();
+        assert!(rejected.staged_cache_path.is_some());
+        std::fs::remove_dir(&staged_cache_a).unwrap();
+        std::fs::write(&staged_cache_a, b"retry").unwrap();
+        assert_eq!(workers.cleanup_orphan_staged_cache_files().await.unwrap(), 1);
+        assert!(!staged_cache_a.exists());
+        assert!(db.get_file(&file_a.id).await.unwrap().unwrap().staged_cache_path.is_none());
+
+        // 4. Staged Auto-Expiry (Approve) failure on changed source cleans up cache & marks Error
+        client
+            .patch(format!("{base}/api/v1/libraries/{}", lib.id))
+            .json(&json!({ "stagingExpireAction": "approve" }))
+            .send()
+            .await
+            .unwrap();
+        let staged_cache_b = cache_dir.join("staged_b.mkv");
+        std::fs::write(&staged_cache_b, b"not-a-valid-mkv").unwrap();
+        db.set_file_staged(
+            &file_a.id,
+            &staged_cache_b.to_string_lossy(),
+            15,
+            999_999, // mismatched source size
+            1000,
+        )
+        .await
+        .unwrap();
+        db.set_file_staged_at(&file_a.id, &two_hours_ago)
+            .await
+            .unwrap();
+        let failed_auto_approve = workers.process_expired_staged_files().await.unwrap();
+        assert_eq!(failed_auto_approve, 1);
+        assert!(!staged_cache_b.exists(), "stale cache must be removed on failed auto-approve");
+        let after_fail = db.get_file(&file_a.id).await.unwrap().unwrap();
+        assert_eq!(after_fail.status, FileStatus::Error);
+        assert!(after_fail
+            .last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Staged auto-approve"));
+
+        // 5. Quarantine -> scanner preservation -> conflict guards -> Restore -> Delete Permanently
+        let response = client
+            .post(format!("{base}/api/v1/files/{}/quarantine", file_a.id))
+            .json(&json!({ "reason": "Corrupted stream header" }))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.text().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let q_resp: MediaFile = serde_json::from_str(&body).unwrap();
+        assert!(q_resp.quarantined_path.is_some());
+        assert_eq!(q_resp.status, FileStatus::Hold);
+        assert_eq!(q_resp.health_status, HealthStatus::Corrupted);
+        assert!(!src_a.exists());
+        assert!(std::path::Path::new(q_resp.quarantined_path.as_deref().unwrap()).exists());
+
+        let delete_lib = client.delete(format!("{base}/api/v1/libraries/{}", lib.id))
+            .send().await.unwrap();
+        assert_eq!(delete_lib.status(), StatusCode::CONFLICT);
+
+        // Cannot clear quarantine_dir while files remain quarantined
+        let clear_q_dir = client
+            .patch(format!("{base}/api/v1/libraries/{}", lib.id))
+            .json(&json!({ "quarantineDir": null, "autoQuarantineCorrupted": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(clear_q_dir.status(), StatusCode::CONFLICT);
+
+        // Requeue and DB-only delete are blocked while quarantined
+        let rq = client
+            .post(format!("{base}/api/v1/files/{}/requeue", file_a.id))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rq.status(), StatusCode::CONFLICT);
+        let del_db = client
+            .delete(format!("{base}/api/v1/files/{}", file_a.id))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_db.status(), StatusCode::CONFLICT);
+
+        // Quarantined filter & dashboard count
+        let q_list: PagedResult<MediaFile> = client
+            .get(format!("{base}/api/v1/files?quarantined=true"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(q_list.total, 1);
+        let dash: DashboardSummary = client
+            .get(format!("{base}/api/v1/dashboard"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(dash.quarantined, 1);
+
+        // Rescanning library MUST NOT prune quarantined DB row or re-index quarantine_dir
+        let fresh_lib = db.get_library(&lib.id).await.unwrap().unwrap();
+        let scan_res = scanner::scan_library(&db, &events, &fresh_lib, false)
+            .await
+            .unwrap();
+        assert_eq!(scan_res.removed, 0);
+        assert_eq!(scan_res.scanned, 0);
+        assert!(db.get_file(&file_a.id).await.unwrap().is_some());
+
+        std::fs::write(&src_a, b"replacement").unwrap();
+        let conflict = client.post(format!("{base}/api/v1/files/{}/quarantine/restore", file_a.id))
+            .send().await.unwrap();
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        assert_eq!(std::fs::read(&src_a).unwrap(), b"replacement");
+        std::fs::remove_file(&src_a).unwrap();
+
+        // Restore moves file back to original path into Hold + Unscanned
+        let restored: MediaFile = client
+            .post(format!("{base}/api/v1/files/{}/quarantine/restore", file_a.id))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(restored.quarantined_path.is_none());
+        assert_eq!(restored.status, FileStatus::Hold);
+        assert_eq!(restored.health_status, HealthStatus::Unscanned);
+        assert!(src_a.exists());
+
+        // Simulate process exit after a collision-safe publish, before the SQLite
+        // success marker. Open a new pool and manager as a real restart would.
+        let collision = quarantine_dir.join("clip_a.mkv");
+        std::fs::write(&collision, b"unrelated").unwrap();
+        let plan = helm_media::plan_quarantine(&src_a, "clip_a.mkv", &quarantine_dir)
+            .await.unwrap();
+        assert_ne!(plan.destination, collision);
+        let journal = serde_json::to_string(&plan).unwrap();
+        assert!(db.begin_quarantine_move(
+            &file_a.id, plan.destination.to_str().unwrap(), Some("interrupted"), false, &journal,
+        ).await.unwrap());
+        plan.publish().unwrap();
+        assert!(!src_a.exists());
+        assert!(!db.delete_file_if_idle(&file_a.id, &file_a.abs_path).await.unwrap());
+        assert!(workers.delete_quarantined_file_permanently(&file_a.id).await.is_err());
+        let reopened = Database::connect(&dir.path().join("helm.db")).await.unwrap();
+        let restarted = WorkerManager::new(
+            reopened.clone(), events.clone(), dir.path().to_owned(), "test".into(),
+        ).await.unwrap();
+        assert!(reopened.pending_move_ids().await.unwrap().is_empty());
+        let recovered = reopened.get_file(&file_a.id).await.unwrap().unwrap();
+        assert_eq!(recovered.quarantined_path.as_deref(), plan.destination.to_str());
+        assert_eq!(recovered.quarantine_reason.as_deref(), Some("interrupted"));
+        assert_eq!(recovered.status, FileStatus::Hold);
+        assert_eq!(std::fs::read(&collision).unwrap(), b"unrelated");
+        assert_eq!(std::fs::read(&plan.destination).unwrap(), b"original-a");
+
+        // Crash again after restore cleanup, before finalizing the row.
+        let restore = helm_media::plan_restore(
+            &plan.destination, &quarantine_dir, &src_a, &[media_dir.clone()],
+        ).await.unwrap();
+        let journal = serde_json::to_string(&restore).unwrap();
+        assert!(reopened.begin_quarantine_move(
+            &file_a.id, plan.destination.to_str().unwrap(), None, true, &journal,
+        ).await.unwrap());
+        restore.publish().unwrap();
+        reopened.mark_move_published(&file_a.id, &journal).await.unwrap();
+        restore.cleanup().unwrap();
+        restarted.recover_quarantine_moves().await.unwrap();
+        assert!(reopened.pending_move_ids().await.unwrap().is_empty());
+        assert!(reopened.get_file(&file_a.id).await.unwrap().unwrap().quarantined_path.is_none());
+        assert_eq!(std::fs::read(&src_a).unwrap(), b"original-a");
+
+        // Re-quarantine and permanently delete from disk + DB
+        let q2: MediaFile = client
+            .post(format!("{base}/api/v1/files/{}/quarantine", file_a.id))
+            .json(&json!({ "reason": "Confirmed bad" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let q2_path = PathBuf::from(q2.quarantined_path.unwrap());
+        assert!(q2_path.exists());
+
+        let del_q = client
+            .delete(format!("{base}/api/v1/files/{}/quarantine", file_a.id))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_q.status(), StatusCode::OK);
+        assert!(!q2_path.exists());
+        assert!(db.get_file(&file_a.id).await.unwrap().is_none());
 
         server_task.abort();
     }

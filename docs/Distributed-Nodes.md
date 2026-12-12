@@ -38,8 +38,8 @@ Best for LAN servers sharing fast NAS/SMB/NFS storage:
 
 ## Scheduling, Telemetry & Crash Recovery
 
-- **Per-Node Controls:** Configure `transcodeGpu`, `transcodeCpu`, and `healthCheck` slot limits, node `priority`, `allowedLibraryIds`, and `paused` toggle in **Worker Nodes**.
-- **Capability Routing:** Nodes report detected `ffmpeg`, `ffprobe`, `vmaf`, `HandBrakeCLI`, `mkvmerge`, verified GPU encoders, CPU cores, and RAM. Jobs are only dispatched to nodes possessing all tools required by the Flow.
+- **Per-Node Controls & Scheduled Node Pause:** Configure `transcodeGpu`, `transcodeCpu`, and `healthCheck` slot limits, node `priority`, `allowedLibraryIds`, manual `paused` toggle, and a **per-node 7×24 Active Schedule** (`schedule`, 168 hourly slots with 24/7, Nights, and Off-Peak presets) in **Worker Nodes**. During paused hours, the node displays a **Scheduled Pause** badge and stops claiming new jobs while in-flight jobs complete cleanly; it automatically resumes at the next active hour.
+- **Capability Routing:** Nodes report detected `ffmpeg`, `ffprobe`, `vmaf`, `HandBrakeCLI`, `mkvmerge`, `mkvpropedit`, verified GPU encoders, CPU cores, and RAM. Jobs are only dispatched to nodes possessing all tools required by the Flow.
 - **Server-Local Flows:** Flows containing `external_plugin` or `notify_integration` blocks automatically stay on the embedded server node so secrets and plugin scripts never leave the server.
 - **Live Telemetry:** Agents stream CPU usage, memory usage, active workers, and NVIDIA GPU / VRAM utilization (`nvidia-smi` or Linux sysfs) over WebSocket heartbeats.
 - **Lease Recovery:** Remote jobs maintain rolling server leases; if a worker crashes or disconnects mid-job, the server automatically reaps the lease, cleans up partial relay files, and returns the media file to `queued`.

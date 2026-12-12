@@ -94,6 +94,9 @@ pub enum RemoteJobResult {
     HealthOk,
     HealthCorrupted {
         error: String,
+        // Older agents used this outcome for operational failures too.
+        #[serde(default)]
+        confirmed: bool,
     },
     Skipped {
         reason: String,
