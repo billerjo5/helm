@@ -13,6 +13,10 @@ Each library in **Libraries** defines an independent processing policy:
 | **Exclude Patterns** | Substring / path exclusions skipped during scanning (e.g. `.trickplay`, `@eaDir`, `extras`). |
 | **Folder Watch** | Real-time filesystem watcher (`notify`) that detects new or modified files without waiting for a full scan. |
 | **Scan Interval** | Periodic background rescan interval in seconds (`0` disables periodic rescans). |
+| **Scan on server start** | Scan this library when the server starts, unless the library is paused. Off by default. |
+| **Parallel probes** | Limit concurrent probes in this library to 1–32. The default is 4. |
+| **Stable time** | Wait up to 30 days for a file to stay unchanged before probing it. Enter the interval in seconds. The default of 0 disables the delay. |
+| **Skip hardlinked files** | Defer files with more than one hardlink, including links outside the library. Off by default. |
 | **7×24 Weekly Schedule** | 168-slot hourly schedule grid controlling exactly when workers may dispatch jobs for this library. |
 | **Queue Priority** | Integer weight from `-1000` to `1000` (default `0`). Workers always drain queued transcode and health-check jobs from higher-priority libraries before lower-priority libraries. |
 | **Queue Dispatch Order** | Optional per-library ordering strategy (`oldest_first`, `newest_first`, `largest_first`, `smallest_first`, `path_asc`, `path_desc`, `bitrate_desc`, `modified_newest`). When unset (`null`), the library inherits the global default from **Settings → Queue & Scheduling Defaults**. |
@@ -22,6 +26,16 @@ Each library in **Libraries** defines an independent processing policy:
 | **Assigned Flow vs Quick Profile** | Assign a visual DAG Flow from **Flows**, or fall back to the library's built-in Quick Transcode Profile. |
 
 ---
+
+## Waiting for incoming files
+
+If a downloader or another program writes directly into a source folder, try a **Stable time** of 120 seconds. Helm starts the timer when it first sees the file. Each observed change in size or modification time restarts the timer. A pause longer than the interval can look like a finished copy, so choose an interval longer than typical pauses.
+
+Open **Queues & Files → Intake** to see why a file is waiting and when Helm will check again. The wait survives server restarts and blocks probing, transcoding and health checks. Helm rechecks pending files even with folder watch and periodic scans disabled. Workers check the source again before starting a job when either intake option is enabled.
+
+- **Check again** checks the file immediately. Helm also checks hardlinked files on scans and every five minutes. Removing the extra links allows processing once the stable time has elapsed. If a source check fails, verify the path and library filters. Helm retries after 30 seconds.
+- **Release timer now** skips the remaining delay for a finished copy. Helm checks the file again and retains the hold if it changed or still has multiple links under the hardlink policy.
+- **Hold** pauses both queues independently of intake. Requeue releases a manual hold. It leaves any remaining intake wait in place.
 
 ## Health Checks
 
@@ -97,7 +111,7 @@ Workers dispatch both transcode and health-check jobs using a two-level determin
 In **Files**, select any rows and apply bulk actions:
 - **Requeue** — Resets eligible files to `queued` for transcoding.
 - **Health Check** — Queues selected files for health verification.
-- **Hold** — Pauses selected files so workers skip them.
+- **Hold** — Pauses both transcodes and health checks until you release the hold.
 - **Skip** — Marks selected files `skipped`.
 - **Remove DB** — Removes records from Helm's database (never deletes media files from disk).
 

@@ -657,6 +657,7 @@ mod tests {
             duration_secs: Some(120.0),
             bitrate_bps: Some(5_000_000),
             probe_json: None,
+            intake: None,
             staged_cache_path: None,
             staged_size_bytes: None,
             staged_source_size_bytes: None,

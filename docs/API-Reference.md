@@ -27,17 +27,22 @@ When local authentication is enabled, authenticate using either a session cookie
 | `DELETE` | `/api/v1/libraries/{id}` | Delete a library record and its indexed file rows (never deletes media on disk). |
 | `POST` | `/api/v1/libraries/{id}/scan` | Trigger an immediate background scan. |
 
+Library creation and updates accept `intakeDelaySecs` (0–2592000, default 0), `skipHardlinks` (default false), `scanOnStart` (default false) and `scannerThreads` (1–32, default 4). Set `scanIntervalSecs` to 0 to disable periodic scans. Intake rechecks run independently.
+
 ## Files & Staging Queue
+
+Use `status=intake` to list files waiting for a stable source or a single hardlink. The optional `intake` object contains `sinceMs` and `checkAtMs` in Unix milliseconds, a nullable `hardlinks` count and a `retry` flag for unsuccessful source checks. Queue intent stays in `status` and `healthStatus`. Both queue filters exclude files awaiting intake. A manual `hold` also blocks both queues until released.
 
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/api/v1/files` | Paginated file query (`status`, `healthStatus`, `quarantined`, `libraryId`, `search`, `videoCodec`, `container`, `hdr`, `minHeight`, `maxHeight`, `minSizeMb`, `maxSizeMb`, `pathPrefix`, `sortBy`, `sortDir`, `limit`, `offset`). `sortBy=queue_order` previews worker dispatch priority and per-library queue order across matching libraries. |
-| `POST` | `/api/v1/files/bulk` | Bulk action (`requeue`, `health_check`, `hold`, `skip`, `delete`) over `{ ids, action }`. |
+| `POST` | `/api/v1/files/bulk` | Bulk action (`requeue`, `health_check`, `hold`, `skip`, `delete`) over `{ fileIds, action }`. |
 | `GET` | `/api/v1/files/{id}` | Get file record including `probeJson`, `stagedQualityMetrics`, `stagedAt`, and quarantine metadata. |
 | `DELETE` | `/api/v1/files/{id}` | Remove file record from database (blocked while quarantined so disk files are not orphaned). |
 | `POST` | `/api/v1/files/{id}/requeue` | Requeue a file for transcoding. |
 | `POST` | `/api/v1/files/{id}/health-check` | Queue a file for health check. |
-| `POST` | `/api/v1/files/{id}/rescan` | Re-run `ffprobe` on a single file and update metadata. |
+| `POST` | `/api/v1/files/{id}/rescan` | Recheck intake and probe the file if eligible. |
+| `POST` | `/api/v1/files/{id}/release-intake` | Skip the remaining stable time and return the refreshed file. A changed or blocked source returns HTTP 409. Manual holds remain in place. |
 | `POST` | `/api/v1/files/{id}/verdict` | Approve or reject a staged output (`{ approve: true | false }`). |
 | `POST` | `/api/v1/files/{id}/quarantine` | Move a file into its library's `quarantineDir` (`{ reason? }`) and place in `hold`. |
 | `POST` | `/api/v1/files/{id}/quarantine/restore` | Restore a quarantined file back to its original path (refuses overwrite, sets `hold` + `unscanned`). |

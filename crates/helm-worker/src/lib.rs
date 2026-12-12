@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod bandwidth;
+pub mod intake;
 pub mod telemetry;
 
 use std::collections::{HashMap, HashSet};
@@ -815,6 +816,9 @@ impl WorkerManager {
         // can NEVER race with a worker claiming a file or library.
         let _state_guard = self.state_lock.lock().await;
 
+        // Bound the time spent deferring a large backlog under the scheduler lock.
+        let mut deferred = 0;
+        let started = Instant::now();
         let libraries = self.db.list_libraries().await?;
         let active_libs: HashMap<String, Library> = libraries
             .into_iter()
@@ -959,6 +963,13 @@ impl WorkerManager {
                     break;
                 };
                 if let Some(lib) = active_libs.get(&file.library_id).cloned() {
+                    if !self.intake_ready(&file, &lib, JobType::HealthCheck).await? {
+                        deferred += 1;
+                        if deferred >= 16 || started.elapsed() >= Duration::from_millis(500) {
+                            return Ok(());
+                        }
+                        continue;
+                    }
                     if node.is_embedded {
                         self.spawn_health_job(file, lib).await?;
                         running_health += 1;
@@ -1031,6 +1042,13 @@ impl WorkerManager {
                     break;
                 };
                 if let Some(lib) = active_libs.get(&file.library_id).cloned() {
+                    if !self.intake_ready(&file, &lib, JobType::Transcode).await? {
+                        deferred += 1;
+                        if deferred >= 16 || started.elapsed() >= Duration::from_millis(500) {
+                            return Ok(());
+                        }
+                        continue;
+                    }
                     let (flow_snap, sub_flows) = match flow_snapshots.get(&lib.id).cloned() {
                         Some((f, subs)) => (Some(f), subs),
                         None => (None, HashMap::new()),
@@ -1067,6 +1085,13 @@ impl WorkerManager {
                     break;
                 };
                 if let Some(lib) = active_libs.get(&file.library_id).cloned() {
+                    if !self.intake_ready(&file, &lib, JobType::Transcode).await? {
+                        deferred += 1;
+                        if deferred >= 16 || started.elapsed() >= Duration::from_millis(500) {
+                            return Ok(());
+                        }
+                        continue;
+                    }
                     let (flow_snap, sub_flows) = match flow_snapshots.get(&lib.id).cloned() {
                         Some((f, subs)) => (Some(f), subs),
                         None => (None, HashMap::new()),
@@ -1971,6 +1996,12 @@ impl WorkerManager {
                 .ok_or_else(|| anyhow!("File record disappeared after staging rejection"));
         }
 
+        if file.intake.is_some() {
+            return Err(anyhow!(
+                "Source is awaiting intake. Check the source before approving."
+            ));
+        }
+
         let meta = fs::metadata(&cache_path)
             .await
             .map_err(|_| anyhow!("Staged cache file no longer exists on disk"))?;
@@ -2516,6 +2547,18 @@ impl WorkerManager {
             }
             _ => false,
         };
+
+        // A link can be added after dispatch or while staged without changing size or mtime.
+        if lib.skip_hardlinks
+            && intake::SourceStamp::read(orig_path, true)
+                .await?
+                .hardlinks
+                .is_some()
+        {
+            return Err(anyhow!(
+                "Source has multiple hardlinks. Refusing to commit output."
+            ));
+        }
 
         let final_path = replace_file_safely(
             orig_path,

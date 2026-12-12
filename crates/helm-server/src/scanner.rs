@@ -4,13 +4,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
-use anyhow::Result;
-use helm_core::{FileStatus, HealthCheckMode, HealthStatus, Library, LiveEvent, ScanResult};
+use anyhow::{ensure, Context, Result};
+use chrono::Utc;
+use futures_util::{stream, StreamExt};
+use helm_core::{
+    FileStatus, HealthCheckMode, HealthStatus, Library, LiveEvent, MediaFile, ScanResult,
+};
 use helm_db::{Database, UpsertScannedFile};
 use helm_media::probe_file;
+use helm_worker::intake::SourceStamp;
 use helm_worker::WorkerManager;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use tokio::sync::{broadcast, mpsc, RwLock, Semaphore};
+use tokio::sync::{broadcast, mpsc, Mutex, RwLock};
 use tracing::{info, warn};
 use walkdir::WalkDir;
 
@@ -61,6 +66,232 @@ fn is_under_any_dir(path: &Path, dirs: &[PathBuf]) -> bool {
     false
 }
 
+struct ScanFilter {
+    excluded_dirs: Vec<PathBuf>,
+    exts: HashSet<String>,
+    excludes: Vec<String>,
+}
+
+impl ScanFilter {
+    fn new(libraries: &[Library], lib: &Library) -> Self {
+        let exts: HashSet<String> = lib
+            .container_filter
+            .iter()
+            .map(|e| e.trim().trim_start_matches('.').to_lowercase())
+            .filter(|e| !e.is_empty())
+            .collect();
+        let excludes: Vec<String> = lib
+            .exclude_patterns
+            .iter()
+            .map(|p| p.trim().to_lowercase())
+            .filter(|p| !p.is_empty())
+            .collect();
+        Self {
+            excluded_dirs: collect_excluded_dirs(libraries, lib),
+            exts,
+            excludes,
+        }
+    }
+
+    fn includes(&self, path: &Path) -> bool {
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase();
+        let ext = path
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase();
+        let full = path.to_string_lossy().to_lowercase();
+        !name.starts_with('.')
+            && !name.ends_with(".helm.tmp")
+            && (self.exts.is_empty() || self.exts.contains(&ext))
+            && !self.excludes.iter().any(|pat| full.contains(pat))
+            && !is_under_any_dir(path, &self.excluded_dirs)
+    }
+
+    // A delayed check has no directory walk to enforce the current roots or reject symlinks.
+    async fn validate_indexed(&self, lib: &Library, path: &Path, relative: &str) -> Result<()> {
+        let root = lib
+            .source_paths
+            .iter()
+            .map(Path::new)
+            .find(|root| {
+                path.strip_prefix(root)
+                    .is_ok_and(|p| p == Path::new(relative))
+            })
+            .context("File is outside the configured source paths")?;
+        let expected = tokio::fs::canonicalize(root).await?.join(relative);
+        ensure!(
+            tokio::fs::canonicalize(path).await? == expected && self.includes(path),
+            "Source is excluded or reached through a symlink"
+        );
+        Ok(())
+    }
+}
+
+enum ScanMode<'a> {
+    Library {
+        fresh: bool,
+    },
+    Due(&'a MediaFile, &'a ScanFilter),
+    Manual {
+        expected: &'a MediaFile,
+        filter: &'a ScanFilter,
+        release: bool,
+    },
+}
+
+// One path through the intake policy for manual, scheduled, watched and delayed scans.
+// Existing rows are leased while probing. No worker lock is held over ffprobe.
+async fn scan_one(
+    db: &Database,
+    workers: Option<&WorkerManager>,
+    lib: &Library,
+    path: &Path,
+    relative_path: &str,
+    mode: ScanMode<'_>,
+) -> Result<(MediaFile, bool, bool)> {
+    let abs = path.to_string_lossy().to_string();
+    let prior = db.get_file_by_path(&abs).await?;
+    let _lease = match (workers, &prior) {
+        (Some(w), Some(file)) => Some(w.acquire_file_lease(&file.id).await?),
+        _ => None,
+    };
+    let current = match &prior {
+        Some(f) => {
+            let row = db
+                .get_file(&f.id)
+                .await?
+                .context("File removed during scan")?;
+            ensure!(
+                row.abs_path == abs && row.library_id == lib.id && row.quarantined_path.is_none(),
+                "File moved or belongs to another library"
+            );
+            Some(row)
+        }
+        None => None,
+    };
+    let release = matches!(mode, ScanMode::Manual { release: true, .. });
+    if let ScanMode::Due(expected, filter)
+    | ScanMode::Manual {
+        expected, filter, ..
+    } = mode
+    {
+        let row = current.as_ref().context("File removed")?;
+        ensure!(row.id == expected.id, "File replaced");
+        if release || matches!(mode, ScanMode::Due(..)) {
+            ensure!(row.intake.is_some(), "File is not awaiting intake");
+        }
+        if release {
+            ensure!(
+                row.size_bytes == expected.size_bytes
+                    && row.mtime_ms == expected.mtime_ms
+                    && row.intake.map(|h| h.since_ms) == expected.intake.map(|h| h.since_ms),
+                "Source changed while waiting to release the timer"
+            );
+        }
+        filter.validate_indexed(lib, path, relative_path).await?;
+    }
+    let mut stamp = SourceStamp::read(path, lib.skip_hardlinks).await?;
+    let now = Utc::now().timestamp_millis();
+    let mut hold = stamp.wait(current.as_ref(), lib.intake_delay_secs, now);
+    if let Some(file) = current.as_ref() {
+        if stamp.matches(file) && stamp.hardlinks.is_none() {
+            if release {
+                hold = None;
+            } else if file.intake.is_none() && matches!(mode, ScanMode::Library { fresh: false }) {
+                return Ok((file.clone(), false, false));
+            }
+        }
+    }
+
+    let mut failed = false;
+    let mut probe = None;
+    if hold.is_none() {
+        let result = probe_file(path).await;
+        if lib.intake_delay_secs > 0
+            || lib.skip_hardlinks
+            || current.as_ref().is_some_and(|f| f.intake.is_some())
+        {
+            let after = SourceStamp::read(path, lib.skip_hardlinks).await?;
+            if after != stamp {
+                stamp = after;
+                let now = Utc::now().timestamp_millis();
+                hold = stamp.wait(None, lib.intake_delay_secs.max(1), now);
+            }
+        }
+        if hold.is_none() {
+            match result {
+                Ok(p) => probe = Some(p),
+                Err(err) if matches!(mode, ScanMode::Manual { .. }) => {
+                    return Err(err).context("Could not probe media");
+                }
+                Err(err) => {
+                    warn!(path = %path.display(), error = %err, "ffprobe failed during scan");
+                    failed = true;
+                }
+            }
+        }
+    }
+    let initial_status = if failed {
+        FileStatus::Error
+    } else if lib.transcode_profile.enabled
+        || lib.flow_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+    {
+        FileStatus::Queued
+    } else {
+        FileStatus::Skipped
+    };
+    let initial_health_status = if failed {
+        HealthStatus::Error
+    } else if lib.health_check_mode == HealthCheckMode::Off {
+        HealthStatus::Unscanned
+    } else {
+        HealthStatus::Queued
+    };
+    let probed = probe.is_some();
+    let probe = probe.unwrap_or_default();
+    let (file, inserted) = db
+        .save_scan(
+            UpsertScannedFile {
+                library_id: lib.id.clone(),
+                abs_path: abs,
+                relative_path: relative_path.to_string(),
+                file_name: path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                extension: path
+                    .extension()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_lowercase(),
+                size_bytes: stamp.size,
+                mtime_ms: stamp.mtime_ms,
+                initial_status,
+                initial_health_status,
+                container: probe.container,
+                video_codec: probe.video_codec,
+                video_width: probe.video_width,
+                video_height: probe.video_height,
+                video_bit_depth: probe.video_bit_depth,
+                hdr_format: probe.hdr_format,
+                audio_codecs: probe.audio_codecs,
+                subtitle_codecs: probe.subtitle_codecs,
+                duration_secs: probe.duration_secs,
+                bitrate_bps: probe.bitrate_bps,
+                probe_json: probed.then_some(probe.raw_json),
+            },
+            hold,
+        )
+        .await?;
+    Ok((file, inserted, failed))
+}
+
 pub async fn scan_library(
     db: &Database,
     events: &broadcast::Sender<LiveEvent>,
@@ -85,25 +316,11 @@ pub async fn scan_library_with_workers(
         message: format!("Scanning {}...", lib.name),
     });
 
-    // Exclude all libraries' cache_dir paths and only this library's own output_dir.
-    let all_libs = db.list_libraries().await.unwrap_or_else(|_| vec![lib.clone()]);
-    let excluded_dirs = collect_excluded_dirs(&all_libs, lib);
-
-    let exts: HashSet<String> = lib
-        .container_filter
-        .iter()
-        .map(|e| e.trim().trim_start_matches('.').to_lowercase())
-        .filter(|e| !e.is_empty())
-        .collect();
-    let excludes: Vec<String> = lib
-        .exclude_patterns
-        .iter()
-        .map(|p| p.trim().to_lowercase())
-        .filter(|p| !p.is_empty())
-        .collect();
+    let filter = ScanFilter::new(&db.list_libraries().await?, lib);
     let source_paths = lib.source_paths.clone();
+    let skip_links = lib.skip_hardlinks;
 
-    let (discovered, healthy_roots): (Vec<(PathBuf, String, i64, i64)>, Vec<PathBuf>) =
+    let (discovered, healthy_roots): (Vec<(PathBuf, String, i64, i64, bool)>, Vec<PathBuf>) =
         tokio::task::spawn_blocking(move || {
             let mut out = Vec::new();
             let mut healthy = Vec::new();
@@ -117,7 +334,7 @@ pub async fn scan_library_with_workers(
                     );
                     continue;
                 }
-                if is_under_any_dir(&root, &excluded_dirs) {
+                if is_under_any_dir(&root, &filter.excluded_dirs) {
                     warn!(
                         root = %root.display(),
                         "Source root overlaps an excluded cache/output directory; skipping without deleting existing DB records"
@@ -129,7 +346,7 @@ pub async fn scan_library_with_workers(
                 let walker = WalkDir::new(&root).follow_links(false).into_iter();
                 let filtered = walker.filter_entry(|entry| {
                     // Never descend into any library's cache_dir or output_dir
-                    if entry.depth() > 0 && is_under_any_dir(entry.path(), &excluded_dirs) {
+                    if entry.depth() > 0 && is_under_any_dir(entry.path(), &filter.excluded_dirs) {
                         return false;
                     }
                     true
@@ -149,27 +366,7 @@ pub async fn scan_library_with_workers(
                         continue;
                     }
                     let path = entry.path();
-                    if is_under_any_dir(path, &excluded_dirs) {
-                        continue;
-                    }
-                    let name_lower = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("")
-                        .to_lowercase();
-                    if name_lower.starts_with('.') || name_lower.ends_with(".helm.tmp") {
-                        continue;
-                    }
-                    let ext = path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("")
-                        .to_lowercase();
-                    if !exts.is_empty() && !exts.contains(&ext) {
-                        continue;
-                    }
-                    let full_lower = path.to_string_lossy().to_lowercase();
-                    if excludes.iter().any(|pat| full_lower.contains(pat)) {
+                    if !filter.includes(path) {
                         continue;
                     }
                     let Ok(meta) = entry.metadata() else {
@@ -186,8 +383,12 @@ pub async fn scan_library_with_workers(
                     let rel = path
                         .strip_prefix(&root)
                         .map(|p| p.to_string_lossy().to_string())
-                        .unwrap_or_else(|_| name_lower.clone());
-                    out.push((path.to_path_buf(), rel, size, mtime_ms));
+                        .unwrap_or_else(|_| entry.file_name().to_string_lossy().into_owned());
+                    #[cfg(unix)]
+                    let check_links = skip_links && std::os::unix::fs::MetadataExt::nlink(&meta) > 1;
+                    #[cfg(not(unix))]
+                    let check_links = skip_links;
+                    out.push((path.to_path_buf(), rel, size, mtime_ms, check_links));
                 }
 
                 if !had_walk_error {
@@ -204,27 +405,31 @@ pub async fn scan_library_with_workers(
         .await?;
 
     let existing_rows = db.list_library_file_paths(&lib.id).await?;
-    let existing_map: HashMap<String, (String, i64, i64, bool)> = existing_rows
+    let existing_map: HashMap<String, (String, i64, i64, bool, bool)> = existing_rows
         .into_iter()
-        .map(|(id, p, sz, mt, is_q)| (p, (id, sz, mt, is_q)))
+        .map(|(id, p, sz, mt, is_q, pending)| (p, (id, sz, mt, is_q, pending)))
         .collect();
 
     let mut seen_paths = HashSet::new();
     let mut to_probe = Vec::new();
 
-    for (path, rel, size, mtime_ms) in &discovered {
+    for (path, rel, size, mtime_ms, check_links) in &discovered {
         let abs = path.to_string_lossy().to_string();
-        seen_paths.insert(abs.clone());
+        if !seen_paths.insert(abs.clone()) {
+            continue;
+        }
         let needs_probe = match existing_map.get(&abs) {
             None => true,
-            Some((_, _, _, true)) => {
+            Some((_, _, _, true, _)) => {
                 // Record is currently quarantined; do not overwrite its quarantine metadata.
                 false
             }
-            Some((_, old_sz, old_mt, false)) => fresh || *old_sz != *size || *old_mt != *mtime_ms,
+            Some((_, old_sz, old_mt, false, pending)) => {
+                fresh || *pending || *check_links || *old_sz != *size || *old_mt != *mtime_ms
+            }
         };
         if needs_probe {
-            to_probe.push((path.clone(), abs, rel.clone(), *size, *mtime_ms));
+            to_probe.push((path.clone(), rel.clone()));
         }
     }
 
@@ -232,7 +437,7 @@ pub async fn scan_library_with_workers(
     // Never prune quarantined records, files currently leased/active in a worker, or rows that
     // transitioned to processing/quarantined concurrently (`delete_file_if_idle`).
     let mut removed = 0usize;
-    for (abs_path, (id, _, _, is_quarantined)) in &existing_map {
+    for (abs_path, (id, _, _, is_quarantined, _)) in &existing_map {
         if *is_quarantined {
             continue;
         }
@@ -255,115 +460,20 @@ pub async fn scan_library_with_workers(
         }
     }
 
-    let sem = Arc::new(Semaphore::new(4));
-    let mut handles = Vec::new();
-    let initial_status = if lib.transcode_profile.enabled
-        || lib.flow_id.as_deref().is_some_and(|s| !s.trim().is_empty())
-    {
-        FileStatus::Queued
-    } else {
-        FileStatus::Skipped
-    };
-    let initial_health = if lib.health_check_mode == HealthCheckMode::Off {
-        HealthStatus::Unscanned
-    } else {
-        HealthStatus::Queued
-    };
-
-    for (path, abs, rel, size, mtime_ms) in to_probe {
-        let permit = sem.clone().acquire_owned().await?;
-        let db_c = db.clone();
-        let lib_id = lib.id.clone();
-        handles.push(tokio::spawn(async move {
-            let _permit = permit;
-            let file_name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("")
-                .to_string();
-            let extension = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_lowercase();
-
-            match probe_file(&path).await {
-                Ok(p) => {
-                    let res = db_c
-                        .upsert_scanned_file(UpsertScannedFile {
-                            library_id: lib_id,
-                            abs_path: abs,
-                            relative_path: rel,
-                            file_name,
-                            extension,
-                            size_bytes: size,
-                            mtime_ms,
-                            initial_status,
-                            initial_health_status: initial_health,
-                            container: p.container,
-                            video_codec: p.video_codec,
-                            video_width: p.video_width,
-                            video_height: p.video_height,
-                            video_bit_depth: p.video_bit_depth,
-                            hdr_format: p.hdr_format,
-                            audio_codecs: p.audio_codecs,
-                            subtitle_codecs: p.subtitle_codecs,
-                            duration_secs: p.duration_secs,
-                            bitrate_bps: p.bitrate_bps,
-                            probe_json: Some(p.raw_json),
-                        })
-                        .await;
-                    match res {
-                        Ok((_, inserted)) => (inserted, true, false),
-                        Err(err) => {
-                            warn!(error = %err, "db upsert failed during scan");
-                            (false, false, true)
-                        }
-                    }
-                }
-                Err(err) => {
-                    warn!(path = %path.display(), error = %err, "ffprobe failed during scan");
-                    let _ = db_c
-                        .upsert_scanned_file(UpsertScannedFile {
-                            library_id: lib_id,
-                            abs_path: abs,
-                            relative_path: rel,
-                            file_name,
-                            extension,
-                            size_bytes: size,
-                            mtime_ms,
-                            initial_status: FileStatus::Error,
-                            initial_health_status: HealthStatus::Error,
-                            container: None,
-                            video_codec: None,
-                            video_width: None,
-                            video_height: None,
-                            video_bit_depth: None,
-                            hdr_format: None,
-                            audio_codecs: vec![],
-                            subtitle_codecs: vec![],
-                            duration_secs: None,
-                            bitrate_bps: None,
-                            probe_json: None,
-                        })
-                        .await;
-                    (false, false, true)
-                }
-            }
-        }));
-    }
-
-    let mut added = 0usize;
-    let mut updated = 0usize;
-    let mut errors = 0usize;
-    for h in handles {
-        if let Ok((ins, ok, is_err)) = h.await {
-            if is_err {
+    let mut probes = stream::iter(to_probe)
+        .map(|(path, rel)| async move {
+            scan_one(db, workers, lib, &path, &rel, ScanMode::Library { fresh }).await
+        })
+        .buffer_unordered(lib.scanner_threads as usize);
+    let (mut added, mut updated, mut errors) = (0, 0, 0);
+    while let Some(result) = probes.next().await {
+        match result {
+            Ok((_, _, true)) => errors += 1,
+            Ok((_, true, false)) => added += 1,
+            Ok((_, false, false)) => updated += 1,
+            Err(err) => {
+                warn!(%err, "Could not refresh scanned file");
                 errors += 1;
-            } else if ins {
-                added += 1;
-            } else if ok {
-                updated += 1;
             }
         }
     }
@@ -411,6 +521,7 @@ pub struct FolderWatchManager {
     /// Shared/exclusive barrier synchronizing all library scans (manual, periodic, automation,
     /// and folder-watcher triggered) against live database restore.
     scan_barrier: Arc<RwLock<()>>,
+    scan_locks: Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
     db: Database,
     events: broadcast::Sender<LiveEvent>,
     on_scan_done: Arc<dyn Fn() + Send + Sync>,
@@ -430,6 +541,7 @@ impl FolderWatchManager {
                 stopped: Arc::new(AtomicBool::new(false)),
             }),
             scan_barrier: Arc::new(RwLock::new(())),
+            scan_locks: Mutex::new(HashMap::new()),
             db,
             events,
             on_scan_done,
@@ -437,10 +549,93 @@ impl FolderWatchManager {
         })
     }
 
+    pub async fn library_lock(&self, id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.scan_locks.lock().await;
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(id).and_then(std::sync::Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(id.to_string(), Arc::downgrade(&lock));
+        lock
+    }
+
+    pub async fn rescan(&self, file: &MediaFile, release: bool) -> Result<MediaFile> {
+        let _lock = self.library_lock(&file.library_id).await.lock_owned().await;
+        let _barrier = self.scan_barrier.read().await;
+        let lib = self
+            .db
+            .get_library(&file.library_id)
+            .await?
+            .context("Library removed")?;
+        let filter = ScanFilter::new(&self.db.list_libraries().await?, &lib);
+        let (updated, _, _) = scan_one(
+            &self.db,
+            Some(&self.workers),
+            &lib,
+            Path::new(&file.abs_path),
+            &file.relative_path,
+            ScanMode::Manual {
+                expected: file,
+                filter: &filter,
+                release,
+            },
+        )
+        .await?;
+        (self.on_scan_done)();
+        Ok(updated)
+    }
+
+    /// Only revisit indexed candidates, even if folder watching and periodic scans are off.
+    pub async fn process_intake(&self) -> Result<()> {
+        let _barrier = self.scan_barrier.read().await;
+        let mut groups: HashMap<String, Vec<MediaFile>> = HashMap::new();
+        for f in self.db.due_intake_files().await? {
+            groups.entry(f.library_id.clone()).or_default().push(f);
+        }
+        for (id, files) in groups {
+            let Ok(_lock) = self.library_lock(&id).await.try_lock_owned() else {
+                continue;
+            };
+            let Some(lib) = self.db.get_library(&id).await? else {
+                continue;
+            };
+            let lib = &lib;
+            let filter = &ScanFilter::new(&self.db.list_libraries().await?, lib);
+            let mut checks = stream::iter(files)
+                .map(|f| async move {
+                    let id = f.id.clone();
+                    let result = scan_one(
+                        &self.db,
+                        Some(&self.workers),
+                        lib,
+                        Path::new(&f.abs_path),
+                        &f.relative_path,
+                        ScanMode::Due(&f, filter),
+                    )
+                    .await;
+                    (id, result)
+                })
+                .buffer_unordered(lib.scanner_threads as usize);
+            while let Some((id, result)) = checks.next().await {
+                match result {
+                    Ok((file, _, _)) if file.intake.is_none() => (self.on_scan_done)(),
+                    Ok(_) => {}
+                    Err(err) => {
+                        warn!(file_id = %id, %err, "Intake check deferred");
+                        self.db.retry_intake_later(&id).await?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Execute a library scan under the shared scan barrier, re-reading the latest library
     /// definition from SQLite once the barrier is acquired so scans queued behind a live restore
     /// never write using stale pre-restore library settings.
     pub async fn scan_library(&self, library_id: &str, fresh: bool) -> Result<ScanResult> {
+        let _lock = self.library_lock(library_id).await.lock_owned().await;
         let _scan_guard = self.scan_barrier.read().await;
         let lib = self
             .db
@@ -516,6 +711,7 @@ impl FolderWatchManager {
                 let ev_c = self.events.clone();
                 let cb = self.on_scan_done.clone();
                 let workers = self.workers.clone();
+                let manager = Arc::downgrade(self);
                 let barrier = self.scan_barrier.clone();
                 let stopped = gen_stopped.clone();
                 let lib_id = lib.id.clone();
@@ -526,6 +722,10 @@ impl FolderWatchManager {
                         if stopped.load(Ordering::SeqCst) {
                             break;
                         }
+                        let Some(manager) = manager.upgrade() else {
+                            break;
+                        };
+                        let _lock = manager.library_lock(&lib_id).await.lock_owned().await;
                         let _scan_guard = barrier.read().await;
                         if stopped.load(Ordering::SeqCst) {
                             break;
@@ -562,6 +762,265 @@ mod tests {
     use helm_core::{default_container_filter, default_schedule, CreateLibraryRequest, TranscodeProfile};
     use tempfile::TempDir;
 
+    async fn intake_manager(root: &Path) -> Arc<FolderWatchManager> {
+        let db = Database::connect(&root.join("helm.db")).await.unwrap();
+        let (events, _) = broadcast::channel(32);
+        let workers =
+            WorkerManager::new(db.clone(), events.clone(), root.to_owned(), "test".into())
+                .await
+                .unwrap();
+        FolderWatchManager::new(db, events, Arc::new(|| {}), workers)
+    }
+
+    async fn intake_fixture(delay: u32) -> (TempDir, Arc<FolderWatchManager>, Library, PathBuf) {
+        let dir = TempDir::new().unwrap();
+        let media = dir.path().join("media");
+        std::fs::create_dir(&media).unwrap();
+        let manager = intake_manager(dir.path()).await;
+        let lib = manager
+            .db
+            .create_library(
+                serde_json::from_value(serde_json::json!({
+                    "name": "Intake", "sourcePaths": [media], "cacheDir": dir.path().join("cache"),
+                    "folderWatch": false, "scanIntervalSecs": 0, "healthCheckMode": "quick",
+                    "intakeDelaySecs": delay, "skipHardlinks": true
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let file = media.join("clip.mp4");
+        (dir, manager, lib, file)
+    }
+
+    fn write_clip(path: &Path) {
+        assert!(std::process::Command::new("ffmpeg")
+            .args([
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=size=32x32:duration=0.2",
+                "-c:v",
+                "mpeg4"
+            ])
+            .arg(path)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    async fn assert_blocked(db: &Database, lib: &Library) {
+        let ids = std::slice::from_ref(&lib.id);
+        assert!(db.claim_next_health_file(ids, &[]).await.unwrap().is_none());
+        assert!(db
+            .claim_next_transcode_file(ids, &[])
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn growing_source_survives_restart_and_manual_hold_outlasts_release() {
+        let (dir, manager, lib, path) = intake_fixture(300).await;
+        std::fs::write(&path, b"incomplete").unwrap();
+        manager.scan_library(&lib.id, false).await.unwrap();
+        let f = manager
+            .db
+            .get_file_by_path(path.to_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(f.probe_json.is_none());
+        assert_eq!(f.status, FileStatus::Queued);
+        assert_eq!(f.health_status, HealthStatus::Queued);
+        assert_blocked(&manager.db, &lib).await;
+        let deadline = f.intake.unwrap().check_at_ms;
+        drop(manager);
+
+        let manager = intake_manager(dir.path()).await;
+        manager.scan_library(&lib.id, true).await.unwrap();
+        let db = &manager.db;
+        assert_eq!(
+            db.get_file(&f.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .intake
+                .unwrap()
+                .check_at_ms,
+            deadline
+        );
+        write_clip(&path);
+        let grown = manager.rescan(&f, true).await.unwrap();
+        assert!(grown.intake.unwrap().check_at_ms > deadline);
+        // A release that was waiting for a scan cannot override that scan's newer timer.
+        assert!(manager.rescan(&f, true).await.is_err());
+        assert_blocked(db, &lib).await;
+        assert!(db
+            .update_file_status_if_idle(&f.id, FileStatus::Hold, None)
+            .await
+            .unwrap());
+        let released = manager.rescan(&grown, true).await.unwrap();
+        assert!(released.probe_json.is_some() && released.intake.is_none());
+        assert_eq!(released.original_size_bytes, released.size_bytes);
+        assert_eq!(released.status, FileStatus::Hold);
+        assert_blocked(db, &lib).await;
+        assert!(db
+            .update_file_status_if_idle(&f.id, FileStatus::Queued, None)
+            .await
+            .unwrap());
+        let ids = std::slice::from_ref(&lib.id);
+        assert!(db.claim_next_health_file(ids, &[]).await.unwrap().is_some());
+        assert!(db
+            .claim_next_transcode_file(ids, &[])
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn timer_rechecks_without_scans_and_never_recreates_removed_rows() {
+        let (_dir, manager, lib, path) = intake_fixture(5).await;
+        write_clip(&path);
+        manager.scan_library(&lib.id, false).await.unwrap();
+        let db = &manager.db;
+        let f = db
+            .get_file_by_path(path.to_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut elapsed = f.intake.unwrap();
+        elapsed.since_ms -= 10_000;
+        elapsed.check_at_ms -= 10_000;
+        db.defer_intake(&f.id, f.size_bytes, f.mtime_ms, elapsed, None)
+            .await
+            .unwrap();
+        manager.process_intake().await.unwrap();
+        let ready = db.get_file(&f.id).await.unwrap().unwrap();
+        assert!(ready.intake.is_none() && ready.probe_json.is_some());
+        assert!(db.delete_file_if_idle(&f.id, &f.abs_path).await.unwrap());
+        assert!(scan_one(
+            db,
+            Some(&manager.workers),
+            &lib,
+            &path,
+            &f.relative_path,
+            ScanMode::Due(&f, &ScanFilter::new(std::slice::from_ref(&lib), &lib))
+        )
+        .await
+        .is_err());
+        assert!(db.get_file_by_path(&f.abs_path).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn intake_respects_updated_roots_and_exclusions() {
+        let (dir, manager, lib, path) = intake_fixture(300).await;
+        write_clip(&path);
+        manager.scan_library(&lib.id, false).await.unwrap();
+        let db = &manager.db;
+        let f = db
+            .get_file_by_path(path.to_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        for change in [
+            serde_json::json!({ "excludePatterns": ["clip.mp4"], "intakeDelaySecs": 0 }),
+            serde_json::json!({ "excludePatterns": [], "sourcePaths": [dir.path().join("other")] }),
+        ] {
+            db.update_library(&lib.id, serde_json::from_value(change).unwrap())
+                .await
+                .unwrap();
+            manager.process_intake().await.unwrap();
+            assert!(manager.rescan(&f, true).await.is_err());
+            assert_blocked(db, &lib).await;
+            assert!(db
+                .get_file(&f.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .probe_json
+                .is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn link_added_after_staging_prevents_approval_but_allows_rejection() {
+        let (dir, manager, lib, path) = intake_fixture(0).await;
+        write_clip(&path);
+        manager.scan_library(&lib.id, false).await.unwrap();
+        let db = &manager.db;
+        let f = db
+            .get_file_by_path(path.to_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let cache = dir.path().join("output.mp4");
+        std::fs::copy(&path, &cache).unwrap();
+        db.set_file_staged(
+            &f.id,
+            cache.to_str().unwrap(),
+            f.size_bytes,
+            f.size_bytes,
+            f.mtime_ms,
+        )
+        .await
+        .unwrap();
+        let other = dir.path().join("other.mp4");
+        std::fs::hard_link(&path, &other).unwrap();
+        let workers = &manager.workers;
+        let err = workers
+            .apply_staging_verdict(&f.id, true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("hardlinks"));
+        manager.scan_library(&lib.id, false).await.unwrap();
+        std::fs::remove_file(&other).unwrap();
+        let err = workers
+            .apply_staging_verdict(&f.id, true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("intake"));
+        assert!(cache.exists());
+        workers.apply_staging_verdict(&f.id, false).await.unwrap();
+        assert!(path.exists() && !cache.exists());
+    }
+
+    #[tokio::test]
+    async fn hardlink_blocks_release_and_removal_preserves_unrelated_errors() {
+        let (dir, manager, lib, path) = intake_fixture(0).await;
+        write_clip(&path);
+        let other = dir.path().join("other.mp4");
+        std::fs::hard_link(&path, &other).unwrap();
+        manager.scan_library(&lib.id, false).await.unwrap();
+        let db = &manager.db;
+        let f = db
+            .get_file_by_path(path.to_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(f.intake.unwrap().hardlinks, Some(2));
+        assert!(f.probe_json.is_none());
+        assert!(manager.rescan(&f, true).await.unwrap().intake.is_some());
+        assert_blocked(db, &lib).await;
+        std::fs::remove_file(&other).unwrap();
+        let ready = manager.rescan(&f, false).await.unwrap();
+        assert!(ready.intake.is_none() && ready.probe_json.is_some());
+
+        db.update_file_status_if_idle(&f.id, FileStatus::Error, Some("encoder"))
+            .await
+            .unwrap();
+        std::fs::hard_link(&path, &other).unwrap();
+        manager.scan_library(&lib.id, false).await.unwrap();
+        assert_blocked(db, &lib).await;
+        std::fs::remove_file(&other).unwrap();
+        let unchanged = manager.rescan(&ready, false).await.unwrap();
+        assert_eq!(unchanged.status, FileStatus::Error);
+        assert_eq!(unchanged.last_error.as_deref(), Some("encoder"));
+    }
+
     #[tokio::test]
     async fn scan_skips_nested_cache_and_preserves_files_on_missing_root() {
         let tmp = TempDir::new().unwrap();
@@ -585,6 +1044,10 @@ mod tests {
                 exclude_patterns: vec![],
                 folder_watch: false,
                 scan_interval_secs: 3600,
+                intake_delay_secs: 0,
+                skip_hardlinks: false,
+                scan_on_start: false,
+                scanner_threads: 4,
                 paused: false,
                 staging_mode: true,
                 staging_auto_expire_hours: 0,
@@ -692,6 +1155,10 @@ mod tests {
                 exclude_patterns: vec![],
                 folder_watch: false,
                 scan_interval_secs: 3600,
+                intake_delay_secs: 0,
+                skip_hardlinks: false,
+                scan_on_start: false,
+                scanner_threads: 4,
                 paused: false,
                 staging_mode: true,
                 staging_auto_expire_hours: 0,
@@ -719,6 +1186,10 @@ mod tests {
                 exclude_patterns: vec![],
                 folder_watch: false,
                 scan_interval_secs: 3600,
+                intake_delay_secs: 0,
+                skip_hardlinks: false,
+                scan_on_start: false,
+                scanner_threads: 4,
                 paused: false,
                 staging_mode: true,
                 staging_auto_expire_hours: 0,

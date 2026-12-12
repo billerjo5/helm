@@ -205,6 +205,7 @@ pub async fn test_plugin(
             duration_secs: Some(5400.0),
             bitrate_bps: Some(3_700_000),
             probe_json: None,
+            intake: None,
             staged_cache_path: None,
             staged_size_bytes: None,
             staged_source_size_bytes: None,
