@@ -2,7 +2,7 @@
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-use anyhow::{ensure, Result};
+use anyhow::Result;
 use chrono::Utc;
 use helm_core::{IntakeHold, JobType, Library, MediaFile};
 
@@ -17,23 +17,7 @@ pub struct SourceStamp {
 
 impl SourceStamp {
     pub async fn read(path: &Path, check_links: bool) -> Result<Self> {
-        let meta = tokio::fs::symlink_metadata(path).await?;
-        ensure!(meta.is_file(), "Source is no longer a regular file");
-        let hardlinks = if check_links {
-            #[cfg(unix)]
-            let count = std::os::unix::fs::MetadataExt::nlink(&meta);
-            #[cfg(windows)]
-            let count = {
-                let file = tokio::fs::File::open(path).await?.into_std().await;
-                winapi_util::file::information(&file)?.number_of_links()
-            };
-            #[cfg(not(any(unix, windows)))]
-            let count = 0u64;
-            ensure!(count > 0, "Could not determine source link count");
-            (count > 1).then_some(count as i64)
-        } else {
-            None
-        };
+        let (meta, hardlinks) = helm_media::source_metadata(path, check_links).await?;
         Ok(Self {
             size: meta.len() as i64,
             mtime_ms: meta

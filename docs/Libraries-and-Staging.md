@@ -31,9 +31,9 @@ Each library in **Libraries** defines an independent processing policy:
 
 If a downloader or another program writes directly into a source folder, try a **Stable time** of 120 seconds. Helm starts the timer when it first sees the file. Each observed change in size or modification time restarts the timer. A pause longer than the interval can look like a finished copy, so choose an interval longer than typical pauses.
 
-Open **Queues & Files → Intake** to see why a file is waiting and when Helm will check again. The wait survives server restarts and blocks probing, transcoding and health checks. Helm rechecks pending files even with folder watch and periodic scans disabled. Workers check the source again before starting a job when either intake option is enabled.
+Open **Queues & Files → Intake** to see why a file is waiting and when Helm will check again. The wait survives server restarts and blocks probing, transcoding and health checks. Helm rechecks pending files even with folder watch and periodic scans disabled. Workers check the source again before starting a job when either intake option is enabled. With **Skip hardlinked files** enabled, Helm also rechecks the link count before committing cached output and immediately before each direct MKV header edit.
 
-- **Check again** checks the file immediately. Helm also checks hardlinked files on scans and every five minutes. Removing the extra links allows processing once the stable time has elapsed. If a source check fails, verify the path and library filters. Helm retries after 30 seconds.
+- **Check again** checks the file immediately. Helm also checks hardlinked files on scans and every five minutes. Removing the extra links allows processing once the stable time has elapsed. If a scheduled intake check fails or takes longer than 30 seconds, Helm keeps both queues blocked for that file and schedules a retry in 30 seconds. Check the source mount and library filters if this persists.
 - **Release timer now** skips the remaining delay for a finished copy. Helm checks the file again and retains the hold if it changed or still has multiple links under the hardlink policy.
 - **Hold** pauses both queues independently of intake. Requeue releases a manual hold. It leaves any remaining intake wait in place.
 

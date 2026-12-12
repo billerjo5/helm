@@ -19,37 +19,38 @@ use tokio::sync::{broadcast, mpsc, Mutex, RwLock};
 use tracing::{info, warn};
 use walkdir::WalkDir;
 
-fn collect_excluded_dirs(all_libraries: &[Library], current_lib: &Library) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    // Always exclude every library's cache_dir and quarantine_dir so transcode temp/staged
-    // files and isolated corrupted files are never indexed.
-    for l in all_libraries {
-        if !l.cache_dir.trim().is_empty() {
-            let p = PathBuf::from(l.cache_dir.trim());
-            if let Ok(canon) = std::fs::canonicalize(&p) {
-                out.push(canon);
-            }
-            out.push(p);
+const INTAKE_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn collect_excluded_dirs(all_libraries: &[Library], current_lib: &Library) -> Vec<PathBuf> {
+    // Cache and quarantine paths are global. Only exclude this library's output, since
+    // downstream libraries can explicitly use another library's output as their input.
+    let dirs: HashSet<PathBuf> = all_libraries
+        .iter()
+        .flat_map(|lib| [Some(lib.cache_dir.as_str()), lib.quarantine_dir.as_deref()])
+        .chain([current_lib.output_dir.as_deref()])
+        .flatten()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .collect();
+
+    // Always keep the configured paths. Resolve aliases best-effort, without allowing an
+    // unreachable mount to block the async runtime or every other library's filter setup.
+    let mut out = Vec::with_capacity(dirs.len() * 2);
+    let mut resolving = stream::iter(dirs)
+        .map(|path| async move {
+            let resolved = tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio::fs::canonicalize(&path),
+            ).await;
+            (path, resolved)
+        })
+        .buffer_unordered(8);
+    while let Some((path, resolved)) = resolving.next().await {
+        if let Ok(Ok(canon)) = resolved {
+            out.push(canon);
         }
-        if let Some(q_dir) = l.quarantine_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let p = PathBuf::from(q_dir);
-            if let Ok(canon) = std::fs::canonicalize(&p) {
-                out.push(canon);
-            }
-            out.push(p);
-        }
-    }
-    // Only exclude THIS library's own output_dir (if nested inside its own source_paths).
-    // Never exclude another library's output_dir, since a downstream library may explicitly
-    // use that folder as its source_path.
-    if let Some(out_dir) = &current_lib.output_dir {
-        if !out_dir.trim().is_empty() {
-            let p = PathBuf::from(out_dir.trim());
-            if let Ok(canon) = std::fs::canonicalize(&p) {
-                out.push(canon);
-            }
-            out.push(p);
-        }
+        out.push(path);
     }
     out
 }
@@ -73,7 +74,7 @@ struct ScanFilter {
 }
 
 impl ScanFilter {
-    fn new(libraries: &[Library], lib: &Library) -> Self {
+    async fn new(libraries: &[Library], lib: &Library) -> Self {
         let exts: HashSet<String> = lib
             .container_filter
             .iter()
@@ -87,7 +88,7 @@ impl ScanFilter {
             .filter(|p| !p.is_empty())
             .collect();
         Self {
-            excluded_dirs: collect_excluded_dirs(libraries, lib),
+            excluded_dirs: collect_excluded_dirs(libraries, lib).await,
             exts,
             excludes,
         }
@@ -109,7 +110,7 @@ impl ScanFilter {
             && !name.ends_with(".helm.tmp")
             && (self.exts.is_empty() || self.exts.contains(&ext))
             && !self.excludes.iter().any(|pat| full.contains(pat))
-            && !is_under_any_dir(path, &self.excluded_dirs)
+            && !self.excluded_dirs.iter().any(|dir| path.starts_with(dir))
     }
 
     // A delayed check has no directory walk to enforce the current roots or reject symlinks.
@@ -125,7 +126,9 @@ impl ScanFilter {
             .context("File is outside the configured source paths")?;
         let expected = tokio::fs::canonicalize(root).await?.join(relative);
         ensure!(
-            tokio::fs::canonicalize(path).await? == expected && self.includes(path),
+            tokio::fs::canonicalize(path).await? == expected
+                && self.includes(path)
+                && !self.excluded_dirs.iter().any(|dir| expected.starts_with(dir)),
             "Source is excluded or reached through a symlink"
         );
         Ok(())
@@ -316,7 +319,7 @@ pub async fn scan_library_with_workers(
         message: format!("Scanning {}...", lib.name),
     });
 
-    let filter = ScanFilter::new(&db.list_libraries().await?, lib);
+    let filter = ScanFilter::new(&db.list_libraries().await?, lib).await;
     let source_paths = lib.source_paths.clone();
     let skip_links = lib.skip_hardlinks;
 
@@ -568,7 +571,7 @@ impl FolderWatchManager {
             .get_library(&file.library_id)
             .await?
             .context("Library removed")?;
-        let filter = ScanFilter::new(&self.db.list_libraries().await?, &lib);
+        let filter = ScanFilter::new(&self.db.list_libraries().await?, &lib).await;
         let (updated, _, _) = scan_one(
             &self.db,
             Some(&self.workers),
@@ -588,43 +591,69 @@ impl FolderWatchManager {
 
     /// Only revisit indexed candidates, even if folder watching and periodic scans are off.
     pub async fn process_intake(&self) -> Result<()> {
+        self.process_intake_with_timeout(INTAKE_CHECK_TIMEOUT).await
+    }
+
+    async fn process_intake_with_timeout(&self, limit: Duration) -> Result<()> {
         let _barrier = self.scan_barrier.read().await;
         let mut groups: HashMap<String, Vec<MediaFile>> = HashMap::new();
         for f in self.db.due_intake_files().await? {
             groups.entry(f.library_id.clone()).or_default().push(f);
         }
-        for (id, files) in groups {
-            let Ok(_lock) = self.library_lock(&id).await.try_lock_owned() else {
-                continue;
-            };
-            let Some(lib) = self.db.get_library(&id).await? else {
-                continue;
-            };
-            let lib = &lib;
-            let filter = &ScanFilter::new(&self.db.list_libraries().await?, lib);
-            let mut checks = stream::iter(files)
-                .map(|f| async move {
-                    let id = f.id.clone();
-                    let result = scan_one(
-                        &self.db,
-                        Some(&self.workers),
-                        lib,
-                        Path::new(&f.abs_path),
-                        &f.relative_path,
-                        ScanMode::Due(&f, filter),
-                    )
-                    .await;
-                    (id, result)
-                })
-                .buffer_unordered(lib.scanner_threads as usize);
-            while let Some((id, result)) = checks.next().await {
-                match result {
-                    Ok((file, _, _)) if file.intake.is_none() => (self.on_scan_done)(),
-                    Ok(_) => {}
-                    Err(err) => {
-                        warn!(file_id = %id, %err, "Intake check deferred");
-                        self.db.retry_intake_later(&id).await?;
-                    }
+        // Let healthy libraries make progress even while another mount is timing out.
+        let mut libraries = stream::iter(groups)
+            .map(|(id, files)| self.check_library_intake(id, files, limit))
+            .buffer_unordered(4);
+        while let Some(result) = libraries.next().await {
+            if let Err(err) = result {
+                warn!(%err, "Could not process library intake");
+            }
+        }
+        Ok(())
+    }
+
+    async fn check_library_intake(
+        &self,
+        id: String,
+        files: Vec<MediaFile>,
+        limit: Duration,
+    ) -> Result<()> {
+        let Ok(_lock) = self.library_lock(&id).await.try_lock_owned() else {
+            return Ok(());
+        };
+        let Some(lib) = self.db.get_library(&id).await? else {
+            return Ok(());
+        };
+        let lib = &lib;
+        let filter = &ScanFilter::new(&self.db.list_libraries().await?, lib).await;
+        // Stop starting new checks on a slow mount after one timeout window. Unstarted
+        // rows remain due, and already running probes each get their own full deadline.
+        let started = tokio::time::Instant::now();
+        let mut checks = stream::iter(files)
+            .take_while(|_| std::future::ready(started.elapsed() < limit))
+            .map(|f| async move {
+                let check = scan_one(
+                    &self.db,
+                    Some(&self.workers),
+                    lib,
+                    Path::new(&f.abs_path),
+                    &f.relative_path,
+                    ScanMode::Due(&f, filter),
+                );
+                let result = tokio::time::timeout(limit, check)
+                    .await
+                    .context("Intake source check timed out")
+                    .and_then(|result| result);
+                (f.id, result)
+            })
+            .buffer_unordered(lib.scanner_threads as usize);
+        while let Some((id, result)) = checks.next().await {
+            match result {
+                Ok((file, _, _)) if file.intake.is_none() => (self.on_scan_done)(),
+                Ok(_) => {}
+                Err(err) => {
+                    warn!(file_id = %id, %err, "Intake check deferred");
+                    self.db.retry_intake_later(&id).await?;
                 }
             }
         }
@@ -882,6 +911,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn timed_out_intake_is_retried_without_releasing_either_queue() {
+        let (_dir, manager, lib, path) = intake_fixture(300).await;
+        write_clip(&path);
+        manager.scan_library(&lib.id, false).await.unwrap();
+        let db = &manager.db;
+        let f = db
+            .get_file_by_path(path.to_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut elapsed = f.intake.unwrap();
+        elapsed.since_ms -= 600_000;
+        elapsed.check_at_ms -= 600_000;
+        db.defer_intake(&f.id, f.size_bytes, f.mtime_ms, elapsed, None)
+            .await
+            .unwrap();
+
+        // Stall scan_one at the file lease without relying on a real network mount.
+        let guard = manager.workers.lock_state().await;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            manager.process_intake_with_timeout(Duration::from_millis(100)),
+        )
+        .await
+        .expect("a stalled check must not block the sweep")
+        .unwrap();
+        drop(guard);
+        let waiting = db.get_file(&f.id).await.unwrap().unwrap();
+        let retry = waiting.intake.unwrap();
+        assert!(retry.retry && retry.check_at_ms > Utc::now().timestamp_millis());
+        assert_eq!(retry.since_ms, elapsed.since_ms);
+        assert!(waiting.probe_json.is_none());
+        assert_blocked(db, &lib).await;
+
+        // Retry immediately instead of waiting out the 30-second backoff.
+        db.defer_intake(&f.id, f.size_bytes, f.mtime_ms, elapsed, None)
+            .await
+            .unwrap();
+        manager.process_intake().await.unwrap();
+        let ready = db.get_file(&f.id).await.unwrap().unwrap();
+        assert!(ready.intake.is_none() && ready.probe_json.is_some());
+    }
+
+    #[tokio::test]
     async fn timer_rechecks_without_scans_and_never_recreates_removed_rows() {
         let (_dir, manager, lib, path) = intake_fixture(5).await;
         write_clip(&path);
@@ -908,7 +981,7 @@ mod tests {
             &lib,
             &path,
             &f.relative_path,
-            ScanMode::Due(&f, &ScanFilter::new(std::slice::from_ref(&lib), &lib))
+            ScanMode::Due(&f, &ScanFilter::new(std::slice::from_ref(&lib), &lib).await)
         )
         .await
         .is_err());

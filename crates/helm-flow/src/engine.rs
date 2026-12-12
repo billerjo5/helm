@@ -784,6 +784,31 @@ pub struct InPlaceSourceMutation {
 
 async fn snapshot_path_identity(path: &Path) -> Result<(i64, i64)> {
     let meta = fs::metadata(path).await?;
+    Ok(metadata_identity(&meta))
+}
+
+async fn verify_in_place_source(
+    path: &Path,
+    expected: Option<(i64, i64)>,
+    skip_hardlinks: bool,
+) -> Result<(i64, i64)> {
+    let (meta, links) = helm_media::source_metadata(path, skip_hardlinks).await?;
+    if links.is_some() {
+        return Err(anyhow!("Source has multiple hardlinks. Refusing direct in-place MKVPropEdit."));
+    }
+    let current = metadata_identity(&meta);
+    if let Some(expected) = expected {
+        if current != expected {
+            return Err(anyhow!(
+                "Source file changed on disk (expected size={}/mtime={}, found size={}/mtime={}). Refusing direct in-place MKVPropEdit.",
+                expected.0, expected.1, current.0, current.1
+            ));
+        }
+    }
+    Ok(current)
+}
+
+fn metadata_identity(meta: &std::fs::Metadata) -> (i64, i64) {
     let size = meta.len() as i64;
     let mtime_ms = meta
         .modified()
@@ -791,7 +816,7 @@ async fn snapshot_path_identity(path: &Path) -> Result<(i64, i64)> {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
-    Ok((size, mtime_ms))
+    (size, mtime_ms)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -4489,45 +4514,23 @@ fn execute_graph_inner<'a>(
                         }
                     }
 
-                    // For direct in-place source edits, verify the file on disk still matches
-                    // the expected job-start (or previous in-place edit) identity BEFORE probing
-                    // or editing so we never modify an externally replaced file.
+                    // Verify the source before probing and again immediately before each
+                    // write. A new hardlink does not change either size or modification time.
+                    let expected_id = state
+                        .in_place_mutation
+                        .as_ref()
+                        .map(|m| (m.size_bytes, m.mtime_ms))
+                        .or(env.runtime_ctx.expected_source_identity);
                     if editing_source_in_place {
-                        let expected_id = state
-                            .in_place_mutation
-                            .as_ref()
-                            .map(|m| (m.size_bytes, m.mtime_ms))
-                            .or(env.runtime_ctx.expected_source_identity);
-                        let curr_id = match snapshot_path_identity(&state.st.path).await {
-                            Ok(id) => id,
-                            Err(err) => {
-                                let msg = anyhow!(
-                                    "Original source file {} could not be stat'd before in-place MKVPropEdit: {err}",
-                                    state.st.path.display()
-                                );
-                                let _ = ltx.send(format!("[helm:flow] {msg}"));
-                                if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
-                                    current_id = Some(err_next);
-                                    continue;
-                                } else {
-                                    return Err(msg);
-                                }
+                        if let Err(err) = verify_in_place_source(
+                            &state.st.path, expected_id, lib.skip_hardlinks,
+                        ).await {
+                            let _ = ltx.send(format!("[helm:flow] {err}"));
+                            if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                                current_id = Some(err_next);
+                                continue;
                             }
-                        };
-                        if let Some(exp) = expected_id {
-                            if curr_id != exp {
-                                let msg = anyhow!(
-                                    "Source file changed on disk since job started (expected size={}/mtime={}, found size={}/mtime={}); refusing direct in-place MKVPropEdit",
-                                    exp.0, exp.1, curr_id.0, curr_id.1
-                                );
-                                let _ = ltx.send(format!("[helm:flow] {msg}"));
-                                if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
-                                    current_id = Some(err_next);
-                                    continue;
-                                } else {
-                                    return Err(msg);
-                                }
-                            }
+                            return Err(err);
                         }
                     }
 
@@ -4624,28 +4627,17 @@ fn execute_graph_inner<'a>(
 
                     // Re-verify source identity immediately before invoking mkvpropedit on source.
                     let pre_edit_source_id = if editing_source_in_place {
-                        let expected_id = state
-                            .in_place_mutation
-                            .as_ref()
-                            .map(|m| (m.size_bytes, m.mtime_ms))
-                            .or(env.runtime_ctx.expected_source_identity);
-                        let curr_id = snapshot_path_identity(&target_path).await.ok();
-                        if let (Some(exp), Some(curr)) = (expected_id, curr_id) {
-                            if curr != exp {
-                                let msg = anyhow!(
-                                    "Source file changed immediately before direct in-place MKVPropEdit (expected size={}/mtime={}, found size={}/mtime={}); aborting",
-                                    exp.0, exp.1, curr.0, curr.1
-                                );
-                                let _ = ltx.send(format!("[helm:flow] {msg}"));
+                        match verify_in_place_source(&target_path, expected_id, lib.skip_hardlinks).await {
+                            Ok(id) => Some(id),
+                            Err(err) => {
+                                let _ = ltx.send(format!("[helm:flow] {err}"));
                                 if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
                                     current_id = Some(err_next);
                                     continue;
-                                } else {
-                                    return Err(msg);
                                 }
+                                return Err(err);
                             }
                         }
-                        curr_id
                     } else {
                         None
                     };
@@ -8068,6 +8060,34 @@ mod tests {
         let still_orig = helm_media::probe_file(&src_mkv).await.unwrap();
         assert!(still_orig.raw_json.to_string().contains("KEEP_PARENT_TITLE"));
 
+        // Adding a link after the job snapshot leaves the expected identity unchanged.
+        let alias = dir.join("alias.mkv");
+        tokio::fs::hard_link(&src_mkv, &alias).await.unwrap();
+        let original = tokio::fs::read(&alias).await.unwrap();
+        let protected = Library { skip_hardlinks: true, ..lib.clone() };
+        let (ptx, _prx) = mpsc::unbounded_channel();
+        let (ltx, _lrx) = mpsc::unbounded_channel();
+        let (_ctx_tx, crx) = watch::channel(false);
+        let blocked = execute_flow_with_context(
+            "job-linked-source",
+            &ip_then_skip,
+            &file,
+            &protected,
+            src_size,
+            &caps,
+            &FlowRuntimeContext {
+                allow_in_place_source_edits: true,
+                expected_source_identity: Some((src_size, src_mtime)),
+                ..Default::default()
+            },
+            ptx,
+            ltx,
+            crx,
+        ).await.unwrap_err();
+        assert!(blocked.to_string().contains("hardlinks"), "{blocked}");
+        assert_eq!(tokio::fs::read(&alias).await.unwrap(), original);
+        tokio::fs::remove_file(alias).await.unwrap();
+
         // 6. in_place_source -> stop_skip surfaces `in_place_mutation` for DB reconciliation
         let (ptx, _prx) = mpsc::unbounded_channel();
         let (ltx, _lrx) = mpsc::unbounded_channel();
@@ -8076,7 +8096,7 @@ mod tests {
             "job-ip-skip",
             &ip_then_skip,
             &file,
-            &lib,
+            &protected,
             src_size,
             &caps,
             &FlowRuntimeContext {

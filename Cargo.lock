@@ -870,6 +870,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "uuid",
+ "winapi-util",
  "y4m",
 ]
 
@@ -933,7 +934,6 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
- "winapi-util",
 ]
 
 [[package]]
