@@ -436,6 +436,14 @@ pub struct Library {
     pub exclude_patterns: Vec<String>,
     pub folder_watch: bool,
     pub scan_interval_secs: u64,
+    #[serde(default)]
+    pub intake_delay_secs: u32,
+    #[serde(default)]
+    pub skip_hardlinks: bool,
+    #[serde(default)]
+    pub scan_on_start: bool,
+    #[serde(default = "default_scanner_threads")]
+    pub scanner_threads: u32,
     pub paused: bool,
     pub staging_mode: bool,
     #[serde(default)]
@@ -474,6 +482,14 @@ pub struct CreateLibraryRequest {
     #[serde(default = "default_scan_interval")]
     pub scan_interval_secs: u64,
     #[serde(default)]
+    pub intake_delay_secs: u32,
+    #[serde(default)]
+    pub skip_hardlinks: bool,
+    #[serde(default)]
+    pub scan_on_start: bool,
+    #[serde(default = "default_scanner_threads")]
+    pub scanner_threads: u32,
+    #[serde(default)]
     pub paused: bool,
     #[serde(default = "default_true")]
     pub staging_mode: bool,
@@ -500,6 +516,10 @@ pub struct CreateLibraryRequest {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_scanner_threads() -> u32 {
+    4
 }
 
 fn default_scan_interval() -> u64 {
@@ -530,6 +550,10 @@ pub struct UpdateLibraryRequest {
     pub exclude_patterns: Option<Vec<String>>,
     pub folder_watch: Option<bool>,
     pub scan_interval_secs: Option<u64>,
+    pub intake_delay_secs: Option<u32>,
+    pub skip_hardlinks: Option<bool>,
+    pub scan_on_start: Option<bool>,
+    pub scanner_threads: Option<u32>,
     pub paused: Option<bool>,
     pub staging_mode: Option<bool>,
     pub staging_auto_expire_hours: Option<u32>,
@@ -545,6 +569,17 @@ pub struct UpdateLibraryRequest {
     pub priority: Option<i32>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub queue_order: Option<Option<QueueOrder>>,
+}
+
+/// A file remains ineligible for both queues until a successful stability check.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntakeHold {
+    pub since_ms: i64,
+    pub check_at_ms: i64,
+    pub hardlinks: Option<i64>,
+    #[serde(default)]
+    pub retry: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -572,6 +607,8 @@ pub struct MediaFile {
     pub duration_secs: Option<f64>,
     pub bitrate_bps: Option<i64>,
     pub probe_json: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intake: Option<IntakeHold>,
     pub staged_cache_path: Option<String>,
     pub staged_size_bytes: Option<i64>,
     pub staged_source_size_bytes: Option<i64>,

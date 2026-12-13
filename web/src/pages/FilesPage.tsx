@@ -25,10 +25,20 @@ import { TrackInventoryPanel } from '../components/TrackInventoryPanel';
 import { useToast } from '../components/Toast';
 import { formatBytes, formatUptime } from '../lib/format';
 
+function intakeReason(file: MediaFile) {
+  const wait = file.intake;
+  if (!wait) return '';
+  const reason = wait.retry ? 'Source check failed' : wait.hardlinks ? `Skipped · ${wait.hardlinks} hardlinks` : 'Waiting for stable media';
+  return wait.checkAtMs > Date.now()
+    ? `${reason} · next check ${new Date(wait.checkAtMs).toLocaleString()}`
+    : `${reason} · check pending`;
+}
+
 const STATUS_TABS = [
   { id: 'all', label: 'All' },
   { id: 'staged', label: 'Staged' },
   { id: 'quarantined', label: 'Quarantined' },
+  { id: 'intake', label: 'Intake' },
   { id: 'queued', label: 'Queued' },
   { id: 'processing', label: 'Processing' },
   { id: 'completed', label: 'Completed' },
@@ -114,7 +124,14 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
   const [pathPrefix, setPathPrefix] = useState('');
   const [page, setPage] = useState(0);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
-  const [inspectFile, setInspectFile] = useState<MediaFile | null>(null);
+  const [selectedFile, setInspectFile] = useState<MediaFile | null>(null);
+  const { data: currentFile } = useQuery({
+    queryKey: ['files', 'inspect', selectedFile?.id],
+    queryFn: () => helmApi.getFile(selectedFile!.id),
+    enabled: Boolean(selectedFile),
+    refetchInterval: 5000,
+  });
+  const inspectFile = currentFile ?? selectedFile;
   const [showRawProbe, setShowRawProbe] = useState(false);
   const [savingGlobalOrder, setSavingGlobalOrder] = useState(false);
 
@@ -347,6 +364,20 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
       qc.invalidateQueries({ queryKey: ['dashboard'] });
     } catch (e) {
       notify('error', 'Permanent delete failed', e instanceof Error ? e.message : undefined);
+    }
+  };
+
+  const refreshIntake = async (file: MediaFile, release: boolean) => {
+    try {
+      const updated = release ? await helmApi.releaseIntake(file.id) : await helmApi.rescanFile(file.id);
+      setInspectFile(updated);
+      qc.setQueryData(['files', 'inspect', file.id], updated);
+      notify('success', updated.intake ? 'Intake hold retained' : 'Media probe complete', updated.fileName);
+    } catch (error) {
+      notify('error', 'Intake check failed', error instanceof Error ? error.message : undefined);
+    } finally {
+      qc.invalidateQueries({ queryKey: ['files'] });
+      qc.invalidateQueries({ queryKey: ['dashboard'] });
     }
   };
 
@@ -733,6 +764,9 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                           <span className="truncate">{f.relativePath}</span>
                         </div>
                       </button>
+                      {f.intake && !f.quarantinedPath && (
+                        <div className="mt-1 text-[11px] text-amber-300">{intakeReason(f)}</div>
+                      )}
                       {f.status === 'staged' && f.stagedQualityMetrics && (
                         <QualityMetricBadges metrics={f.stagedQualityMetrics} />
                       )}
@@ -768,7 +802,7 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                       {f.quarantinedPath ? (
                         <Badge variant="rose">quarantined</Badge>
                       ) : (
-                        statusBadge(f.status)
+                        f.intake && f.status === 'queued' ? <Badge variant="amber">intake</Badge> : statusBadge(f.status)
                       )}
                     </td>
                     <td className="px-3 py-2 whitespace-nowrap">
@@ -781,7 +815,7 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                               : 'neutral'
                         }
                       >
-                        {f.healthStatus}
+                        {(f.intake || f.status === 'hold') && f.healthStatus === 'queued' ? 'waiting' : f.healthStatus}
                       </Badge>
                     </td>
                     <td className="px-3 py-2 text-right whitespace-nowrap">
@@ -838,7 +872,7 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                             <Button
                               variant="ghost"
                               size="xs"
-                              title="Requeue transcode"
+                              title={f.status === 'hold' ? 'Release hold and requeue' : 'Requeue transcode'}
                               onClick={async () => {
                                 await helmApi.requeueFile(f.id);
                                 notify('info', 'Requeued for transcode', f.fileName);
@@ -907,20 +941,26 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
             </div>
 
             <div className="flex-1 overflow-y-auto p-4 space-y-4">
+              {inspectFile.intake && !inspectFile.quarantinedPath && (
+                <div className="space-y-2 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
+                  <div>{intakeReason(inspectFile)}</div>
+                  <p>Both queues are paused for this file. Requeue does not bypass intake.</p>
+                  {!inspectFile.intake.hardlinks && !inspectFile.intake.retry && (
+                    <Button size="xs" onClick={() => refreshIntake(inspectFile, true)}>
+                      Release timer now
+                    </Button>
+                  )}
+                </div>
+              )}
               <div className="flex flex-wrap items-center gap-2">
                 {statusBadge(inspectFile.status)}
                 <Badge variant="neutral">health: {inspectFile.healthStatus}</Badge>
                 <Button
                   variant="secondary"
                   size="xs"
-                  onClick={async () => {
-                    const updated = await helmApi.rescanFile(inspectFile.id);
-                    setInspectFile(updated);
-                    notify('success', 'Rescanned with ffprobe');
-                    qc.invalidateQueries({ queryKey: ['files'] });
-                  }}
+                  onClick={() => refreshIntake(inspectFile, false)}
                 >
-                  <RefreshCw className="h-3.5 w-3.5" /> Rescan Probe
+                  <RefreshCw className="h-3.5 w-3.5" /> {inspectFile.intake ? 'Check again' : 'Rescan Probe'}
                 </Button>
                 <Button
                   variant="secondary"
@@ -932,7 +972,7 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                     qc.invalidateQueries({ queryKey: ['files'] });
                   }}
                 >
-                  <RotateCcw className="h-3.5 w-3.5" /> Requeue
+                  <RotateCcw className="h-3.5 w-3.5" /> {inspectFile.status === 'hold' ? 'Release hold and requeue' : 'Requeue'}
                 </Button>
                 <Button
                   variant="secondary"

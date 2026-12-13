@@ -34,6 +34,7 @@ impl std::error::Error for InvalidMediaData {}
 
 pub async fn probe_file(path: &Path) -> Result<MediaProbeSummary> {
     let output = Command::new("ffprobe")
+        .kill_on_drop(true)
         .args([
             "-v",
             "error",

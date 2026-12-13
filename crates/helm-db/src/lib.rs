@@ -255,6 +255,10 @@ impl Database {
             exclude_patterns: req.exclude_patterns,
             folder_watch: req.folder_watch,
             scan_interval_secs: req.scan_interval_secs,
+            intake_delay_secs: req.intake_delay_secs,
+            skip_hardlinks: req.skip_hardlinks,
+            scan_on_start: req.scan_on_start,
+            scanner_threads: req.scanner_threads,
             paused: req.paused,
             staging_mode: req.staging_mode,
             staging_auto_expire_hours: req.staging_auto_expire_hours.min(8760),
@@ -279,12 +283,13 @@ impl Database {
             INSERT INTO libraries (
                 id, name, source_paths_json, cache_dir, output_dir,
                 container_filter_json, exclude_patterns_json,
-                folder_watch, scan_interval_secs, paused, staging_mode,
+                folder_watch, scan_interval_secs, intake_delay_secs, skip_hardlinks,
+                scan_on_start, scanner_threads, paused, staging_mode,
                 staging_auto_expire_hours, staging_expire_action,
                 quarantine_dir, auto_quarantine_corrupted,
                 schedule_json, health_check_mode, transcode_profile_json, flow_id,
                 priority, queue_order, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&lib.id)
@@ -296,6 +301,10 @@ impl Database {
         .bind(serde_json::to_string(&lib.exclude_patterns)?)
         .bind(if lib.folder_watch { 1i64 } else { 0i64 })
         .bind(lib.scan_interval_secs as i64)
+        .bind(lib.intake_delay_secs)
+        .bind(lib.skip_hardlinks)
+        .bind(lib.scan_on_start)
+        .bind(lib.scanner_threads)
         .bind(if lib.paused { 1i64 } else { 0i64 })
         .bind(if lib.staging_mode { 1i64 } else { 0i64 })
         .bind(lib.staging_auto_expire_hours as i64)
@@ -328,6 +337,12 @@ impl Database {
         if let Some(v) = req.container_filter { lib.container_filter = v; }
         if let Some(v) = req.exclude_patterns { lib.exclude_patterns = v; }
         if let Some(v) = req.folder_watch { lib.folder_watch = v; }
+        let intake_changed = req.intake_delay_secs.is_some_and(|v| v != lib.intake_delay_secs)
+            || req.skip_hardlinks.is_some_and(|v| v != lib.skip_hardlinks);
+        if let Some(v) = req.intake_delay_secs { lib.intake_delay_secs = v; }
+        if let Some(v) = req.skip_hardlinks { lib.skip_hardlinks = v; }
+        if let Some(v) = req.scan_on_start { lib.scan_on_start = v; }
+        if let Some(v) = req.scanner_threads { lib.scanner_threads = v; }
         if let Some(v) = req.scan_interval_secs { lib.scan_interval_secs = v; }
         if let Some(v) = req.paused { lib.paused = v; }
         if let Some(v) = req.staging_mode { lib.staging_mode = v; }
@@ -355,12 +370,14 @@ impl Database {
         if let Some(v) = req.queue_order { lib.queue_order = v; }
         lib.updated_at = Utc::now().to_rfc3339();
 
+        let mut tx = self.pool.begin().await?;
         sqlx::query(
             r#"
             UPDATE libraries SET
                 name = ?, source_paths_json = ?, cache_dir = ?, output_dir = ?,
                 container_filter_json = ?, exclude_patterns_json = ?,
-                folder_watch = ?, scan_interval_secs = ?, paused = ?, staging_mode = ?,
+                folder_watch = ?, scan_interval_secs = ?, intake_delay_secs = ?, skip_hardlinks = ?,
+                scan_on_start = ?, scanner_threads = ?, paused = ?, staging_mode = ?,
                 staging_auto_expire_hours = ?, staging_expire_action = ?,
                 quarantine_dir = ?, auto_quarantine_corrupted = ?,
                 schedule_json = ?, health_check_mode = ?, transcode_profile_json = ?,
@@ -376,6 +393,10 @@ impl Database {
         .bind(serde_json::to_string(&lib.exclude_patterns)?)
         .bind(if lib.folder_watch { 1i64 } else { 0i64 })
         .bind(lib.scan_interval_secs as i64)
+        .bind(lib.intake_delay_secs)
+        .bind(lib.skip_hardlinks)
+        .bind(lib.scan_on_start)
+        .bind(lib.scanner_threads)
         .bind(if lib.paused { 1i64 } else { 0i64 })
         .bind(if lib.staging_mode { 1i64 } else { 0i64 })
         .bind(lib.staging_auto_expire_hours as i64)
@@ -390,9 +411,14 @@ impl Database {
         .bind(lib.queue_order.map(|q| q.as_str()))
         .bind(&lib.updated_at)
         .bind(&lib.id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
 
+        if intake_changed {
+            sqlx::query("UPDATE media_files SET intake_check_ms = 0 WHERE library_id = ? AND intake_since_ms IS NOT NULL")
+                .bind(id).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
         Ok(Some(lib))
     }
 
@@ -432,8 +458,30 @@ impl Database {
     }
 
     pub async fn upsert_scanned_file(&self, input: UpsertScannedFile) -> Result<(MediaFile, bool)> {
+        self.save_scan(input, None).await
+    }
+
+    pub async fn save_scan(
+        &self,
+        input: UpsertScannedFile,
+        hold: Option<IntakeHold>,
+    ) -> Result<(MediaFile, bool)> {
         let now = Utc::now().to_rfc3339();
         if let Some(existing) = self.get_file_by_path(&input.abs_path).await? {
+            anyhow::ensure!(
+                existing.library_id == input.library_id,
+                "Path belongs to a different library"
+            );
+            if let Some(hold) = hold {
+                self.defer_intake(&existing.id, input.size_bytes, input.mtime_ms, hold, None)
+                    .await?;
+                return Ok((
+                    self.get_file(&existing.id)
+                        .await?
+                        .context("File removed during scan")?,
+                    false,
+                ));
+            }
             let probe_ok = if input.probe_json.is_some() { 1i64 } else { 0i64 };
 
             // Atomic SQL conditional update:
@@ -445,19 +493,24 @@ impl Database {
                 r#"
                 UPDATE media_files SET
                     relative_path = ?, file_name = ?, extension = ?,
+                    original_size_bytes = CASE WHEN intake_since_ms IS NOT NULL AND probe_json IS NULL
+                        THEN ? ELSE original_size_bytes END,
                     size_bytes = ?, mtime_ms = ?,
+                    intake_since_ms = NULL, intake_links = NULL, intake_check_ms = NULL, intake_changed = 0, intake_retry = 0,
                     status = CASE
-                        WHEN ? = 1 AND (size_bytes != ? OR mtime_ms != ?) AND status = 'error'
+                        WHEN intake_since_ms IS NOT NULL AND ? = 0 AND status = 'queued' THEN 'error'
+                        WHEN ? = 1 AND (size_bytes != ? OR mtime_ms != ? OR intake_changed = 1) AND status = 'error'
                         THEN ?
                         ELSE status
                     END,
                     health_status = CASE
-                        WHEN ? = 1 AND (size_bytes != ? OR mtime_ms != ?) AND health_status IN ('error', 'corrupted')
+                        WHEN intake_since_ms IS NOT NULL AND ? = 0 AND health_status = 'queued' THEN 'error'
+                        WHEN ? = 1 AND (size_bytes != ? OR mtime_ms != ? OR intake_changed = 1) AND health_status IN ('error', 'corrupted')
                         THEN ?
                         ELSE health_status
                     END,
                     last_error = CASE
-                        WHEN ? = 1 AND (size_bytes != ? OR mtime_ms != ?) AND (status = 'error' OR health_status IN ('error', 'corrupted'))
+                        WHEN ? = 1 AND (size_bytes != ? OR mtime_ms != ? OR intake_changed = 1) AND (status = 'error' OR health_status IN ('error', 'corrupted'))
                         THEN NULL
                         ELSE last_error
                     END,
@@ -473,11 +526,14 @@ impl Database {
             .bind(&input.file_name)
             .bind(&input.extension)
             .bind(input.size_bytes)
+            .bind(input.size_bytes)
             .bind(input.mtime_ms)
+            .bind(probe_ok)
             .bind(probe_ok)
             .bind(input.size_bytes)
             .bind(input.mtime_ms)
             .bind(input.initial_status.as_str())
+            .bind(probe_ok)
             .bind(probe_ok)
             .bind(input.size_bytes)
             .bind(input.mtime_ms)
@@ -504,7 +560,7 @@ impl Database {
             let updated = self
                 .get_file(&existing.id)
                 .await?
-                .expect("file exists after update");
+                .context("File removed during scan")?;
             return Ok((updated, false));
         }
 
@@ -517,8 +573,8 @@ impl Database {
                 status, health_status,
                 container, video_codec, video_width, video_height, video_bit_depth, hdr_format,
                 audio_codecs_json, subtitle_codecs_json, duration_secs, bitrate_bps, probe_json,
-                created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                intake_since_ms, intake_check_ms, intake_links, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&id)
@@ -543,28 +599,102 @@ impl Database {
         .bind(input.duration_secs)
         .bind(input.bitrate_bps)
         .bind(input.probe_json.as_ref().map(|v| v.to_string()))
+        .bind(hold.map(|h| h.since_ms))
+        .bind(hold.map(|h| h.check_at_ms))
+        .bind(hold.and_then(|h| h.hardlinks))
         .bind(&now)
         .bind(&now)
         .execute(&self.pool)
         .await?;
 
-        let created = self.get_file(&id).await?.expect("file exists after insert");
+        let created = self
+            .get_file(&id)
+            .await?
+            .context("File removed after insert")?;
         Ok((created, true))
+    }
+
+    /// Return a just-claimed job to its queue and block both queues in the same write.
+    /// Ordinary scanner observations preserve the existing intent, including manual holds.
+    pub async fn defer_intake(
+        &self,
+        id: &str,
+        size: i64,
+        mtime: i64,
+        hold: IntakeHold,
+        claim: Option<JobType>,
+    ) -> Result<()> {
+        let transcode = matches!(claim, Some(JobType::Transcode));
+        let health = matches!(claim, Some(JobType::HealthCheck));
+        sqlx::query(
+            r#"UPDATE media_files SET
+                intake_since_ms = ?, intake_check_ms = ?, intake_links = ?, intake_retry = ?,
+                intake_changed = intake_changed OR size_bytes != ? OR mtime_ms != ?,
+                size_bytes = ?, mtime_ms = ?,
+                status = CASE WHEN ? THEN 'queued' ELSE status END,
+                health_status = CASE WHEN ? THEN 'queued' ELSE health_status END,
+                updated_at = ?
+            WHERE id = ? AND quarantined_path IS NULL AND (status != 'processing' OR ?)"#,
+        )
+        .bind(hold.since_ms)
+        .bind(hold.check_at_ms)
+        .bind(hold.hardlinks)
+        .bind(hold.retry)
+        .bind(size)
+        .bind(mtime)
+        .bind(size)
+        .bind(mtime)
+        .bind(transcode)
+        .bind(health)
+        .bind(Utc::now().to_rfc3339())
+        .bind(id)
+        .bind(transcode)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn due_intake_files(&self) -> Result<Vec<MediaFile>> {
+        let rows = sqlx::query(
+            "SELECT * FROM media_files WHERE intake_since_ms IS NOT NULL
+             AND intake_check_ms <= ? AND quarantined_path IS NULL AND status != 'processing'
+             ORDER BY intake_check_ms LIMIT 128",
+        )
+        .bind(Utc::now().timestamp_millis())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(row_to_file).collect()
+    }
+
+    pub async fn retry_intake_later(&self, id: &str) -> Result<()> {
+        sqlx::query("UPDATE media_files SET intake_retry = 1, intake_check_ms = ? WHERE id = ? AND intake_since_ms IS NOT NULL AND intake_check_ms <= ?")
+            .bind(Utc::now().timestamp_millis() + 30_000).bind(id).bind(Utc::now().timestamp_millis())
+            .execute(&self.pool).await?;
+        Ok(())
     }
 
     pub async fn list_library_file_paths(
         &self,
         library_id: &str,
-    ) -> Result<Vec<(String, String, i64, i64, bool)>> {
+    ) -> Result<Vec<(String, String, i64, i64, bool, bool)>> {
         let rows = sqlx::query(
-            "SELECT id, abs_path, size_bytes, mtime_ms, (quarantined_path IS NOT NULL) FROM media_files WHERE library_id = ?",
+            "SELECT id, abs_path, size_bytes, mtime_ms, (quarantined_path IS NOT NULL), (intake_since_ms IS NOT NULL) FROM media_files WHERE library_id = ?",
         )
         .bind(library_id)
         .fetch_all(&self.pool)
         .await?;
         Ok(rows
             .into_iter()
-            .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get::<i64, _>(4) != 0))
+            .map(|r| {
+                (
+                    r.get(0),
+                    r.get(1),
+                    r.get(2),
+                    r.get(3),
+                    r.get::<i64, _>(4) != 0,
+                    r.get::<i64, _>(5) != 0,
+                )
+            })
             .collect())
     }
 
@@ -663,13 +793,22 @@ impl Database {
             }
         }
         if let Some(st) = &query.status {
-            if !st.is_empty() && st != "all" {
+            if st == "intake" {
+                where_clauses
+                    .push("f.intake_since_ms IS NOT NULL AND f.quarantined_path IS NULL".into());
+            } else if !st.is_empty() && st != "all" {
+                if st == "queued" {
+                    where_clauses.push("f.intake_since_ms IS NULL".into());
+                }
                 where_clauses.push("f.status = ?".to_string());
                 binds.push(SqlBind::Text(st.clone()));
             }
         }
         if let Some(hs) = &query.health_status {
             if !hs.is_empty() && hs != "all" {
+                if hs == "queued" {
+                    where_clauses.push("f.intake_since_ms IS NULL AND f.status != 'hold'".into());
+                }
                 where_clauses.push("f.health_status = ?".to_string());
                 binds.push(SqlBind::Text(hs.clone()));
             }
@@ -1501,9 +1640,9 @@ impl Database {
             format!(" AND id NOT IN ({ex_ph})")
         };
         let status_filter = if is_health {
-            "health_status = 'queued' AND status != 'processing' AND quarantined_path IS NULL"
+            "health_status = 'queued' AND status NOT IN ('processing', 'hold') AND quarantined_path IS NULL AND intake_since_ms IS NULL"
         } else {
-            "status = 'queued' AND quarantined_path IS NULL"
+            "status = 'queued' AND quarantined_path IS NULL AND intake_since_ms IS NULL"
         };
 
         for (_prio, order_groups) in tiers {
@@ -1537,7 +1676,7 @@ impl Database {
             let now = Utc::now().to_rfc3339();
             let res = if is_health {
                 sqlx::query(
-                    "UPDATE media_files SET health_status = 'unscanned', updated_at = ? WHERE id = ? AND health_status = 'queued'",
+                    "UPDATE media_files SET health_status = 'unscanned', updated_at = ? WHERE id = ? AND health_status = 'queued' AND status NOT IN ('processing', 'hold') AND intake_since_ms IS NULL AND quarantined_path IS NULL",
                 )
                 .bind(&now)
                 .bind(&winner.id)
@@ -1545,7 +1684,7 @@ impl Database {
                 .await?
             } else {
                 sqlx::query(
-                    "UPDATE media_files SET status = 'processing', updated_at = ? WHERE id = ? AND status = 'queued'",
+                    "UPDATE media_files SET status = 'processing', updated_at = ? WHERE id = ? AND status = 'queued' AND intake_since_ms IS NULL AND quarantined_path IS NULL",
                 )
                 .bind(&now)
                 .bind(&winner.id)
@@ -2394,14 +2533,14 @@ impl Database {
             r#"
             SELECT
                 COUNT(*) as total_files,
-                COALESCE(SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END), 0) as queued_transcode,
+                COALESCE(SUM(CASE WHEN status = 'queued' AND intake_since_ms IS NULL THEN 1 ELSE 0 END), 0) as queued_transcode,
                 COALESCE(SUM(CASE WHEN status = 'processing' THEN 1 ELSE 0 END), 0) as processing,
                 COALESCE(SUM(CASE WHEN status = 'staged' THEN 1 ELSE 0 END), 0) as staged,
                 COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0) as completed,
                 COALESCE(SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END), 0) as skipped,
                 COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0) as transcode_errors,
-                COALESCE(SUM(CASE WHEN status = 'hold' THEN 1 ELSE 0 END), 0) as hold,
-                COALESCE(SUM(CASE WHEN health_status = 'queued' THEN 1 ELSE 0 END), 0) as health_queued,
+                COALESCE(SUM(CASE WHEN status = 'hold' OR intake_since_ms IS NOT NULL THEN 1 ELSE 0 END), 0) as hold,
+                COALESCE(SUM(CASE WHEN health_status = 'queued' AND intake_since_ms IS NULL AND status != 'hold' THEN 1 ELSE 0 END), 0) as health_queued,
                 COALESCE(SUM(CASE WHEN health_status = 'healthy' THEN 1 ELSE 0 END), 0) as healthy,
                 COALESCE(SUM(CASE WHEN health_status IN ('corrupted', 'error') THEN 1 ELSE 0 END), 0) as health_errors,
                 COALESCE(SUM(CASE WHEN quarantined_path IS NOT NULL THEN 1 ELSE 0 END), 0) as quarantined,
@@ -2488,7 +2627,8 @@ impl Database {
             .await?;
         let by_status = self
             .bucket_query(
-                "SELECT status as name, COUNT(*) as count, COALESCE(SUM(size_bytes), 0) as size_bytes FROM media_files GROUP BY status ORDER BY count DESC",
+                "SELECT CASE WHEN intake_since_ms IS NOT NULL AND status = 'queued' THEN 'intake' ELSE status END as name,
+                 COUNT(*) as count, COALESCE(SUM(size_bytes), 0) as size_bytes FROM media_files GROUP BY name ORDER BY count DESC",
             )
             .await?;
 
@@ -2542,6 +2682,10 @@ fn row_to_library(r: &sqlx::sqlite::SqliteRow) -> Result<Library> {
         container_filter,
         exclude_patterns,
         folder_watch: r.get::<i64, _>("folder_watch") != 0,
+        intake_delay_secs: r.get::<i64, _>("intake_delay_secs") as u32,
+        skip_hardlinks: r.get("skip_hardlinks"),
+        scan_on_start: r.get("scan_on_start"),
+        scanner_threads: r.get::<i64, _>("scanner_threads").clamp(1, 32) as u32,
         scan_interval_secs: r.get::<i64, _>("scan_interval_secs").max(0) as u64,
         paused: r.get::<i64, _>("paused") != 0,
         staging_mode: r.get::<i64, _>("staging_mode") != 0,
@@ -2612,6 +2756,14 @@ fn row_to_file(r: &sqlx::sqlite::SqliteRow) -> Result<MediaFile> {
         duration_secs: r.get("duration_secs"),
         bitrate_bps: r.get("bitrate_bps"),
         probe_json,
+        intake: r
+            .get::<Option<i64>, _>("intake_since_ms")
+            .map(|since_ms| IntakeHold {
+                since_ms,
+                check_at_ms: r.get("intake_check_ms"),
+                hardlinks: r.get("intake_links"),
+                retry: r.get("intake_retry"),
+            }),
         staged_cache_path: r.get("staged_cache_path"),
         staged_size_bytes: r.get("staged_size_bytes"),
         staged_source_size_bytes: r.get("staged_source_size_bytes"),
@@ -2782,6 +2934,10 @@ mod tests {
                 exclude_patterns: vec![],
                 folder_watch: true,
                 scan_interval_secs: 3600,
+                intake_delay_secs: 0,
+                skip_hardlinks: false,
+                scan_on_start: false,
+                scanner_threads: 4,
                 paused: false,
                 staging_mode: true,
                 staging_auto_expire_hours: 0,
@@ -2888,6 +3044,10 @@ mod tests {
                 exclude_patterns: vec![],
                 folder_watch: false,
                 scan_interval_secs: 3600,
+                intake_delay_secs: 0,
+                skip_hardlinks: false,
+                scan_on_start: false,
+                scanner_threads: 4,
                 paused: false,
                 staging_mode: true,
                 staging_auto_expire_hours: 0,
@@ -3078,6 +3238,10 @@ mod tests {
                 exclude_patterns: vec![],
                 folder_watch: false,
                 scan_interval_secs: 3600,
+                intake_delay_secs: 0,
+                skip_hardlinks: false,
+                scan_on_start: false,
+                scanner_threads: 4,
                 paused: false,
                 staging_mode: true,
                 staging_auto_expire_hours: 0,
@@ -3104,6 +3268,10 @@ mod tests {
                 exclude_patterns: vec![],
                 folder_watch: false,
                 scan_interval_secs: 3600,
+                intake_delay_secs: 0,
+                skip_hardlinks: false,
+                scan_on_start: false,
+                scanner_threads: 4,
                 paused: false,
                 staging_mode: true,
                 staging_auto_expire_hours: 0,
@@ -3257,6 +3425,10 @@ mod tests {
                 exclude_patterns: vec![],
                 folder_watch: false,
                 scan_interval_secs: 3600,
+                intake_delay_secs: 0,
+                skip_hardlinks: false,
+                scan_on_start: false,
+                scanner_threads: 4,
                 paused: false,
                 staging_mode: true,
                 staging_auto_expire_hours: 0,
@@ -3283,6 +3455,10 @@ mod tests {
                 exclude_patterns: vec![],
                 folder_watch: false,
                 scan_interval_secs: 3600,
+                intake_delay_secs: 0,
+                skip_hardlinks: false,
+                scan_on_start: false,
+                scanner_threads: 4,
                 paused: false,
                 staging_mode: true,
                 staging_auto_expire_hours: 0,
@@ -3310,6 +3486,10 @@ mod tests {
                 exclude_patterns: vec![],
                 folder_watch: false,
                 scan_interval_secs: 3600,
+                intake_delay_secs: 0,
+                skip_hardlinks: false,
+                scan_on_start: false,
+                scanner_threads: 4,
                 paused: false,
                 staging_mode: true,
                 staging_auto_expire_hours: 0,

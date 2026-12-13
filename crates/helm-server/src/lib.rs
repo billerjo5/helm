@@ -28,7 +28,6 @@ use helm_flow::{
     referenced_plugin_slugs, referenced_sub_flow_ids, remap_sub_flow_ids,
     simulate_flow_with_subflows, validate_flow_graph, validate_flow_references,
 };
-use helm_media::probe_file;
 use helm_worker::WorkerManager;
 use serde::Deserialize;
 use serde_json::json;
@@ -117,6 +116,28 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
     spawn_automation_loops(state.clone());
     phase4_routes::spawn_integration_event_loop(state.clone());
 
+    let intake = state.watchers.clone();
+    tokio::spawn(async move {
+        loop {
+            if let Err(err) = intake.process_intake().await {
+                warn!(%err, "Intake sweep failed");
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    });
+    let startup = state.watchers.clone();
+    let startup_libs = state.db.list_libraries().await?;
+    tokio::spawn(async move {
+        for lib in startup_libs
+            .into_iter()
+            .filter(|l| l.scan_on_start && !l.paused)
+        {
+            if let Err(err) = startup.scan_library(&lib.id, false).await {
+                warn!(%err, library = %lib.name, "Startup scan failed");
+            }
+        }
+    });
+
     // Periodic interval scanner loop
     let periodic_state = state.clone();
     tokio::spawn(async move {
@@ -177,6 +198,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/files/{id}/requeue", post(requeue_file))
         .route("/files/{id}/health-check", post(queue_health_check))
         .route("/files/{id}/rescan", post(rescan_file))
+        .route("/files/{id}/release-intake", post(release_intake))
         .route("/files/{id}/verdict", post(file_staging_verdict))
         .route(
             "/files/{id}/quarantine",
@@ -487,10 +509,23 @@ fn validate_library_paths(
     Ok(())
 }
 
+fn validate_scanner(threads: u32, delay: u32) -> Result<(), ApiError> {
+    if !(1..=32).contains(&threads) {
+        return Err(ApiError::bad_request(
+            "Scanner concurrency must be between 1 and 32",
+        ));
+    }
+    if delay > 2_592_000 {
+        return Err(ApiError::bad_request("Intake delay cannot exceed 30 days"));
+    }
+    Ok(())
+}
+
 async fn create_library(
     State(state): State<AppState>,
     Json(req): Json<CreateLibraryRequest>,
 ) -> ApiResult<Library> {
+    validate_scanner(req.scanner_threads, req.intake_delay_secs)?;
     if req.name.trim().is_empty() {
         return Err(ApiError::bad_request("Library name is required"));
     }
@@ -547,12 +582,15 @@ async fn update_library(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<UpdateLibraryRequest>,
 ) -> ApiResult<Library> {
+    let _scan = state.watchers.library_lock(&id).await.lock_owned().await;
     let guard = state.workers.lock_state().await;
     let existing = state
         .db
         .get_library(&id)
         .await?
         .ok_or_else(|| ApiError::not_found("Library not found"))?;
+    validate_scanner(req.scanner_threads.unwrap_or(existing.scanner_threads),
+        req.intake_delay_secs.unwrap_or(existing.intake_delay_secs))?;
     let next_sources = req.source_paths.as_deref().unwrap_or(&existing.source_paths);
     let next_cache = req.cache_dir.as_deref().unwrap_or(&existing.cache_dir);
     let next_out: Option<&str> = match &req.output_dir {
@@ -915,60 +953,37 @@ async fn rescan_file(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<MediaFile> {
-    // Hold an exclusive per-file lease across ffprobe + DB upsert so no worker or concurrent
-    // mutation can race with this rescan.
-    let _lease = state
-        .workers
-        .acquire_file_lease(&id).await?;
+    refresh_file(&state, &id, false).await
+}
 
+async fn release_intake(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<MediaFile> {
+    refresh_file(&state, &id, true).await
+}
+
+async fn refresh_file(state: &AppState, id: &str, release: bool) -> ApiResult<MediaFile> {
     let file = state
         .db
-        .get_file(&id)
+        .get_file(id)
         .await?
         .ok_or_else(|| ApiError::not_found("File not found"))?;
     if file.quarantined_path.is_some() {
         return Err(ApiError::conflict(
-            "File is currently quarantined; restore it from Quarantine before rescanning",
+            "Restore quarantined media before rescanning",
         ));
     }
-
-    let path = Path::new(&file.abs_path);
-    let meta = fs::metadata(path)
+    let updated = state
+        .watchers
+        .rescan(&file, release)
         .await
-        .map_err(|_| ApiError::not_found("File no longer exists on disk"))?;
-    let probe = probe_file(path).await?;
-    let mtime_ms = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(file.mtime_ms);
-
-    let (updated, _) = state
-        .db
-        .upsert_scanned_file(helm_db::UpsertScannedFile {
-            library_id: file.library_id,
-            abs_path: file.abs_path,
-            relative_path: file.relative_path,
-            file_name: file.file_name,
-            extension: file.extension,
-            size_bytes: meta.len() as i64,
-            mtime_ms,
-            initial_status: file.status,
-            initial_health_status: file.health_status,
-            container: probe.container,
-            video_codec: probe.video_codec,
-            video_width: probe.video_width,
-            video_height: probe.video_height,
-            video_bit_depth: probe.video_bit_depth,
-            hdr_format: probe.hdr_format,
-            audio_codecs: probe.audio_codecs,
-            subtitle_codecs: probe.subtitle_codecs,
-            duration_secs: probe.duration_secs,
-            bitrate_bps: probe.bitrate_bps,
-            probe_json: Some(probe.raw_json),
-        })
-        .await?;
+        .map_err(|e| ApiError::conflict(e.to_string()))?;
+    if release && updated.intake.is_some() {
+        return Err(ApiError::conflict(
+            "Source changed or is still hardlinked. Intake hold retained.",
+        ));
+    }
     Ok(Json(updated))
 }
 
@@ -2195,6 +2210,10 @@ mod tests {
                 exclude_patterns: vec![],
                 folder_watch: false,
                 scan_interval_secs: 0,
+                intake_delay_secs: 0,
+                skip_hardlinks: false,
+                scan_on_start: false,
+                scanner_threads: 4,
                 paused: false,
                 staging_mode: true,
                 staging_auto_expire_hours: 0,
@@ -2392,6 +2411,10 @@ mod tests {
                 exclude_patterns: vec![],
                 folder_watch: false,
                 scan_interval_secs: 0,
+                intake_delay_secs: 0,
+                skip_hardlinks: false,
+                scan_on_start: false,
+                scanner_threads: 4,
                 paused: false,
                 staging_mode: true,
                 staging_auto_expire_hours: 0,
@@ -2533,6 +2556,10 @@ mod tests {
                 exclude_patterns: vec![],
                 folder_watch: false,
                 scan_interval_secs: 0,
+                intake_delay_secs: 0,
+                skip_hardlinks: false,
+                scan_on_start: false,
+                scanner_threads: 4,
                 paused: false,
                 staging_mode: true,
                 staging_auto_expire_hours: 0,
@@ -2797,6 +2824,10 @@ mod tests {
                 exclude_patterns: vec![],
                 folder_watch: false,
                 scan_interval_secs: 0,
+                intake_delay_secs: 0,
+                skip_hardlinks: false,
+                scan_on_start: false,
+                scanner_threads: 4,
                 paused: false,
                 staging_mode: true,
                 staging_auto_expire_hours: 0,
@@ -3022,6 +3053,10 @@ mod tests {
                 exclude_patterns: vec![],
                 folder_watch: false,
                 scan_interval_secs: 0,
+                intake_delay_secs: 0,
+                skip_hardlinks: false,
+                scan_on_start: false,
+                scanner_threads: 4,
                 paused: false,
                 staging_mode: true,
                 staging_auto_expire_hours: 0,

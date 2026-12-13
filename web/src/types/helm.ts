@@ -46,6 +46,10 @@ export interface Library {
   excludePatterns: string[];
   folderWatch: boolean;
   scanIntervalSecs: number;
+  scannerThreads: number;
+  intakeDelaySecs: number;
+  scanOnStart: boolean;
+  skipHardlinks: boolean;
   paused: boolean;
   stagingMode: boolean;
   stagingAutoExpireHours: number;
@@ -71,6 +75,10 @@ export interface CreateLibraryRequest {
   excludePatterns?: string[];
   folderWatch?: boolean;
   scanIntervalSecs?: number;
+  scannerThreads?: number;
+  intakeDelaySecs?: number;
+  scanOnStart?: boolean;
+  skipHardlinks?: boolean;
   paused?: boolean;
   stagingMode?: boolean;
   stagingAutoExpireHours?: number;
@@ -115,6 +123,7 @@ export interface MediaFile {
   sizeBytes: number;
   originalSizeBytes: number;
   mtimeMs: number;
+  intake?: { sinceMs: number; checkAtMs: number; hardlinks: number | null; retry: boolean };
   status: FileStatus;
   healthStatus: HealthStatus;
   container: string | null;

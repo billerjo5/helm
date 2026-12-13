@@ -72,6 +72,12 @@ const QUEUE_ORDER_LABELS: Record<QueueOrder, string> = {
   modified_newest: 'Recently Modified',
 };
 
+const scannerInputs = [
+  { field: 'intakeDelaySecs', label: 'Stable time (seconds)', min: 0, max: 2592000 },
+  { field: 'scannerThreads', label: 'Parallel probes', min: 1, max: 32 },
+  { field: 'scanIntervalSecs', label: 'Scan interval (seconds)', min: 0, max: Number.MAX_SAFE_INTEGER },
+] as const;
+
 interface LibraryDraft {
   id?: string;
   name: string;
@@ -81,7 +87,11 @@ interface LibraryDraft {
   containerFilterText: string;
   excludePatternsText: string;
   folderWatch: boolean;
-  scanIntervalSecs: number;
+  scanIntervalSecs: string;
+  scannerThreads: string;
+  intakeDelaySecs: string;
+  scanOnStart: boolean;
+  skipHardlinks: boolean;
   paused: boolean;
   stagingMode: boolean;
   stagingAutoExpireHoursText: string;
@@ -110,7 +120,11 @@ function toDraft(lib?: Library): LibraryDraft {
       containerFilterText: 'mkv, mp4, mov, m4v, avi, ts, m2ts, webm',
       excludePatternsText: '',
       folderWatch: true,
-      scanIntervalSecs: 3600,
+      scanIntervalSecs: '3600',
+      scannerThreads: '4',
+      intakeDelaySecs: '0',
+      scanOnStart: false,
+      skipHardlinks: false,
       paused: false,
       stagingMode: true,
       stagingAutoExpireHoursText: '0',
@@ -134,7 +148,11 @@ function toDraft(lib?: Library): LibraryDraft {
     containerFilterText: lib.containerFilter.join(', '),
     excludePatternsText: lib.excludePatterns.join(', '),
     folderWatch: lib.folderWatch,
-    scanIntervalSecs: lib.scanIntervalSecs,
+    scanIntervalSecs: String(lib.scanIntervalSecs),
+    scannerThreads: String(lib.scannerThreads ?? 4),
+    intakeDelaySecs: String(lib.intakeDelaySecs ?? 0),
+    scanOnStart: lib.scanOnStart ?? false,
+    skipHardlinks: lib.skipHardlinks ?? false,
     paused: lib.paused,
     stagingMode: lib.stagingMode,
     stagingAutoExpireHoursText: String(lib.stagingAutoExpireHours ?? 0),
@@ -217,6 +235,13 @@ export function LibrariesPage() {
       notify('error', 'Name, at least one source path, and cache directory are required');
       return;
     }
+    for (const { field, label, min, max } of scannerInputs) {
+      const value = Number(draft[field]);
+      if (!/^\d+$/.test(draft[field]) || value < min || value > max) {
+        notify('error', `${label} must be a whole number from ${min} to ${max}`);
+        return;
+      }
+    }
     const rawPriority = draft.priorityText.trim();
     if (rawPriority !== '' && !/^-?\d+$/.test(rawPriority)) {
       notify('error', 'Queue priority must be a whole number between -1000 and 1000');
@@ -253,7 +278,11 @@ export function LibrariesPage() {
           .map((s) => s.trim())
           .filter(Boolean),
         folderWatch: draft.folderWatch,
-        scanIntervalSecs: draft.scanIntervalSecs,
+        scanIntervalSecs: Number(draft.scanIntervalSecs),
+        scannerThreads: Number(draft.scannerThreads),
+        intakeDelaySecs: Number(draft.intakeDelaySecs),
+        scanOnStart: draft.scanOnStart,
+        skipHardlinks: draft.skipHardlinks,
         paused: draft.paused,
         stagingMode: draft.stagingMode,
         stagingAutoExpireHours: parsedExpireHours,
@@ -626,15 +655,48 @@ export function LibrariesPage() {
                   label="Staging Mode (require approval before replace)"
                 />
                 <Switch
-                  checked={draft.folderWatch}
-                  onChange={(v) => setDraft({ ...draft, folderWatch: v })}
-                  label="Real-time Folder Watch"
-                />
-                <Switch
                   checked={draft.paused}
                   onChange={(v) => setDraft({ ...draft, paused: v })}
                   label="Pause Library"
                 />
+              </div>
+
+              <div className="space-y-3 rounded-xl border border-slate-800 bg-inset p-4">
+                <h3 className="text-xs font-semibold text-slate-100">Scanning and file intake</h3>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  {scannerInputs.map(({ field, label, min, max }) => (
+                    <label key={field} className="block space-y-1 text-[11px] font-medium text-slate-300">
+                      <span>{label}</span>
+                      <Input
+                        type="number" min={min} max={max} step={1}
+                        value={draft[field]}
+                        onChange={(event) => setDraft({ ...draft, [field]: event.target.value })}
+                      />
+                    </label>
+                  ))}
+                </div>
+                <div className="flex flex-wrap gap-5">
+                  <Switch
+                    checked={draft.folderWatch}
+                    onChange={(v) => setDraft({ ...draft, folderWatch: v })}
+                    label="Real-time Folder Watch"
+                  />
+                  <Switch
+                    checked={draft.scanOnStart}
+                    onChange={(v) => setDraft({ ...draft, scanOnStart: v })}
+                    label="Scan on server start"
+                  />
+                  <Switch
+                    checked={draft.skipHardlinks}
+                    onChange={(v) => setDraft({ ...draft, skipHardlinks: v })}
+                    label="Skip hardlinked files"
+                  />
+                </div>
+                <div className="space-y-1 text-[11px] text-slate-400">
+                  <p>New and changed files must stay the same size and modification time before probing, transcoding or health checks. Set stable time to 0 to disable the delay.</p>
+                  <p>Run 1–32 probes at once. An interval of 0 disables periodic scans. Folder watch and startup scans work independently.</p>
+                  {draft.skipHardlinks && <p>Files with multiple hardlinks wait in Queues &amp; Files → Intake until only one link remains. Helm checks again on scans and every five minutes.</p>}
+                </div>
               </div>
 
               {/* Staged Auto-Expiry & Corrupted File Quarantine */}

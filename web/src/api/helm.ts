@@ -162,6 +162,8 @@ export const helmApi = {
     apiFetch<MediaFile>(`/api/v1/files/${encodeURIComponent(id)}/requeue`, { method: 'POST' }),
   queueHealthCheck: (id: string) =>
     apiFetch<MediaFile>(`/api/v1/files/${encodeURIComponent(id)}/health-check`, { method: 'POST' }),
+  releaseIntake: (id: string) =>
+    apiFetch<MediaFile>(`/api/v1/files/${encodeURIComponent(id)}/release-intake`, { method: 'POST' }),
   rescanFile: (id: string) =>
     apiFetch<MediaFile>(`/api/v1/files/${encodeURIComponent(id)}/rescan`, { method: 'POST' }),
   stagingVerdict: (id: string, approve: boolean) =>

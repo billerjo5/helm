@@ -870,6 +870,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "uuid",
+ "winapi-util",
  "y4m",
 ]
 

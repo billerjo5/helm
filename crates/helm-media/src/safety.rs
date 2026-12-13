@@ -3,11 +3,37 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use helm_core::TranscodeProfile;
 use tokio::fs;
 
 use crate::probe::{probe_file, MediaProbeSummary};
+
+/// Return the source metadata and, when requested, a link count if the file has aliases.
+/// A protected source must have a known link count before any write can proceed.
+pub async fn source_metadata(
+    path: &Path,
+    check_links: bool,
+) -> Result<(std::fs::Metadata, Option<i64>)> {
+    let meta = tokio::fs::symlink_metadata(path).await?;
+    ensure!(meta.is_file(), "Source is no longer a regular file");
+    let hardlinks = if check_links {
+        #[cfg(unix)]
+        let count = std::os::unix::fs::MetadataExt::nlink(&meta);
+        #[cfg(windows)]
+        let count = {
+            let file = tokio::fs::File::open(path).await?.into_std().await;
+            winapi_util::file::information(&file)?.number_of_links()
+        };
+        #[cfg(not(any(unix, windows)))]
+        let count = 0u64;
+        ensure!(count > 0, "Could not determine source link count");
+        (count > 1).then_some(count as i64)
+    } else {
+        None
+    };
+    Ok((meta, hardlinks))
+}
 
 #[derive(Debug, Clone)]
 pub struct VerifiedOutput {
