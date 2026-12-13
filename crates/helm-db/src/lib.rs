@@ -261,6 +261,8 @@ impl Database {
             scanner_threads: req.scanner_threads,
             paused: req.paused,
             staging_mode: req.staging_mode,
+            max_staged_files: req.max_staged_files,
+            min_cache_free_mib: req.min_cache_free_mib,
             staging_auto_expire_hours: req.staging_auto_expire_hours.min(8760),
             staging_expire_action: req.staging_expire_action,
             quarantine_dir: req
@@ -285,11 +287,11 @@ impl Database {
                 container_filter_json, exclude_patterns_json,
                 folder_watch, scan_interval_secs, intake_delay_secs, skip_hardlinks,
                 scan_on_start, scanner_threads, paused, staging_mode,
-                staging_auto_expire_hours, staging_expire_action,
+                max_staged_files, min_cache_free_mib, staging_auto_expire_hours, staging_expire_action,
                 quarantine_dir, auto_quarantine_corrupted,
                 schedule_json, health_check_mode, transcode_profile_json, flow_id,
                 priority, queue_order, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&lib.id)
@@ -307,6 +309,8 @@ impl Database {
         .bind(lib.scanner_threads)
         .bind(if lib.paused { 1i64 } else { 0i64 })
         .bind(if lib.staging_mode { 1i64 } else { 0i64 })
+        .bind(lib.max_staged_files)
+        .bind(lib.min_cache_free_mib)
         .bind(lib.staging_auto_expire_hours as i64)
         .bind(lib.staging_expire_action.as_str())
         .bind(&lib.quarantine_dir)
@@ -346,6 +350,8 @@ impl Database {
         if let Some(v) = req.scan_interval_secs { lib.scan_interval_secs = v; }
         if let Some(v) = req.paused { lib.paused = v; }
         if let Some(v) = req.staging_mode { lib.staging_mode = v; }
+        if let Some(v) = req.max_staged_files { lib.max_staged_files = v; }
+        if let Some(v) = req.min_cache_free_mib { lib.min_cache_free_mib = v; }
         if let Some(v) = req.staging_auto_expire_hours {
             lib.staging_auto_expire_hours = v.min(8760);
         }
@@ -378,6 +384,7 @@ impl Database {
                 container_filter_json = ?, exclude_patterns_json = ?,
                 folder_watch = ?, scan_interval_secs = ?, intake_delay_secs = ?, skip_hardlinks = ?,
                 scan_on_start = ?, scanner_threads = ?, paused = ?, staging_mode = ?,
+                max_staged_files = ?, min_cache_free_mib = ?,
                 staging_auto_expire_hours = ?, staging_expire_action = ?,
                 quarantine_dir = ?, auto_quarantine_corrupted = ?,
                 schedule_json = ?, health_check_mode = ?, transcode_profile_json = ?,
@@ -399,6 +406,8 @@ impl Database {
         .bind(lib.scanner_threads)
         .bind(if lib.paused { 1i64 } else { 0i64 })
         .bind(if lib.staging_mode { 1i64 } else { 0i64 })
+        .bind(lib.max_staged_files)
+        .bind(lib.min_cache_free_mib)
         .bind(lib.staging_auto_expire_hours as i64)
         .bind(lib.staging_expire_action.as_str())
         .bind(&lib.quarantine_dir)
@@ -708,7 +717,7 @@ impl Database {
 
     pub async fn delete_file_if_idle(&self, id: &str, path: &str) -> Result<bool> {
         let res = sqlx::query(
-            "DELETE FROM media_files WHERE id = ? AND abs_path = ? AND status != 'processing' AND quarantined_path IS NULL",
+            "DELETE FROM media_files WHERE id = ? AND abs_path = ? AND status NOT IN ('processing', 'staged') AND quarantined_path IS NULL",
         )
         .bind(id)
         .bind(path)
@@ -725,7 +734,7 @@ impl Database {
     ) -> Result<bool> {
         let now = Utc::now().to_rfc3339();
         let res = sqlx::query(
-            "UPDATE media_files SET status = ?, last_error = ?, updated_at = ? WHERE id = ? AND status != 'processing'",
+            "UPDATE media_files SET status = ?, last_error = ?, updated_at = ? WHERE id = ? AND status NOT IN ('processing', 'staged')",
         )
         .bind(status.as_str())
         .bind(last_error)
@@ -1227,6 +1236,25 @@ impl Database {
         Ok(())
     }
 
+    /// Count each transcode once, including the transition from processing to staged.
+    pub async fn staging_load(&self) -> Result<Vec<(String, i64, i64)>> {
+        Ok(sqlx::query_as(
+            "SELECT library_id, SUM(status = 'staged'), SUM(status = 'processing')
+             FROM media_files WHERE status IN ('processing', 'staged') GROUP BY library_id",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    pub async fn has_staged_files(&self, library_id: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM media_files WHERE library_id = ? AND status = 'staged')",
+        )
+        .bind(library_id)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     pub async fn set_file_staged(
         &self,
         id: &str,
@@ -1419,7 +1447,7 @@ impl Database {
             UPDATE media_files SET
                 status = 'completed',
                 output_path = ?,
-                staged_cache_path = NULL,
+                staged_cache_path = NULL, staged_at = NULL,
                 staged_size_bytes = NULL,
                 staged_source_size_bytes = NULL,
                 staged_source_mtime_ms = NULL,
@@ -2689,6 +2717,8 @@ fn row_to_library(r: &sqlx::sqlite::SqliteRow) -> Result<Library> {
         scan_interval_secs: r.get::<i64, _>("scan_interval_secs").max(0) as u64,
         paused: r.get::<i64, _>("paused") != 0,
         staging_mode: r.get::<i64, _>("staging_mode") != 0,
+        max_staged_files: r.get("max_staged_files"),
+        min_cache_free_mib: r.get("min_cache_free_mib"),
         staging_auto_expire_hours: r
             .try_get::<i64, _>("staging_auto_expire_hours")
             .unwrap_or(0)
@@ -2940,6 +2970,8 @@ mod tests {
                 scanner_threads: 4,
                 paused: false,
                 staging_mode: true,
+                max_staged_files: 0,
+                min_cache_free_mib: 0,
                 staging_auto_expire_hours: 0,
                 staging_expire_action: StagingExpireAction::Reject,
                 quarantine_dir: None,
@@ -3050,6 +3082,8 @@ mod tests {
                 scanner_threads: 4,
                 paused: false,
                 staging_mode: true,
+                max_staged_files: 0,
+                min_cache_free_mib: 0,
                 staging_auto_expire_hours: 0,
                 staging_expire_action: StagingExpireAction::Reject,
                 quarantine_dir: None,
@@ -3244,6 +3278,8 @@ mod tests {
                 scanner_threads: 4,
                 paused: false,
                 staging_mode: true,
+                max_staged_files: 0,
+                min_cache_free_mib: 0,
                 staging_auto_expire_hours: 0,
                 staging_expire_action: StagingExpireAction::Reject,
                 quarantine_dir: None,
@@ -3274,6 +3310,8 @@ mod tests {
                 scanner_threads: 4,
                 paused: false,
                 staging_mode: true,
+                max_staged_files: 0,
+                min_cache_free_mib: 0,
                 staging_auto_expire_hours: 0,
                 staging_expire_action: StagingExpireAction::Reject,
                 quarantine_dir: None,
@@ -3431,6 +3469,8 @@ mod tests {
                 scanner_threads: 4,
                 paused: false,
                 staging_mode: true,
+                max_staged_files: 0,
+                min_cache_free_mib: 0,
                 staging_auto_expire_hours: 0,
                 staging_expire_action: StagingExpireAction::Reject,
                 quarantine_dir: None,
@@ -3461,6 +3501,8 @@ mod tests {
                 scanner_threads: 4,
                 paused: false,
                 staging_mode: true,
+                max_staged_files: 0,
+                min_cache_free_mib: 0,
                 staging_auto_expire_hours: 0,
                 staging_expire_action: StagingExpireAction::Reject,
                 quarantine_dir: None,
@@ -3492,6 +3534,8 @@ mod tests {
                 scanner_threads: 4,
                 paused: false,
                 staging_mode: true,
+                max_staged_files: 0,
+                min_cache_free_mib: 0,
                 staging_auto_expire_hours: 0,
                 staging_expire_action: StagingExpireAction::Reject,
                 quarantine_dir: None,

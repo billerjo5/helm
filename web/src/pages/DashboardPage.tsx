@@ -1,3 +1,4 @@
+import { StagingCapacity, useStagingReview } from '../components/StagingReview';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Activity,
@@ -13,11 +14,10 @@ import {
   Sparkles,
   StopCircle,
   Terminal,
-  XCircle,
 } from 'lucide-react';
 import { helmApi } from '../api/helm';
 import { useLiveEvents } from '../hooks/useLiveEvents';
-import type { Job, MediaFile } from '../types/helm';
+import type { Job } from '../types/helm';
 import { Badge, Button, EmptyState, Panel, PanelHeader, StatCard } from '../components/ui';
 import { useToast } from '../components/Toast';
 import { formatBytes, formatUptime } from '../lib/format';
@@ -71,20 +71,7 @@ export function DashboardPage({
     }
   };
 
-  const handleVerdict = async (file: MediaFile, approve: boolean) => {
-    try {
-      await helmApi.stagingVerdict(file.id, approve);
-      notify(
-        approve ? 'success' : 'info',
-        approve ? 'Approved & replaced file' : 'Rejected staged output',
-        file.fileName,
-      );
-      qc.invalidateQueries({ queryKey: ['dashboard'] });
-      qc.invalidateQueries({ queryKey: ['files'] });
-    } catch (e) {
-      notify('error', 'Staging action failed', e instanceof Error ? e.message : undefined);
-    }
-  };
+  const review = useStagingReview();
 
   const handleScan = async (libId: string, name: string) => {
     try {
@@ -112,6 +99,7 @@ export function DashboardPage({
 
   return (
     <div className="space-y-5">
+      <StagingCapacity libraries={libraries} />
       {/* KPI strip */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
         <StatCard
@@ -387,21 +375,7 @@ export function DashboardPage({
                         </div>
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0">
-                        <Button
-                          variant="emerald"
-                          size="xs"
-                          onClick={() => handleVerdict(f, true)}
-                        >
-                          <CheckCircle2 className="h-3.5 w-3.5" />
-                          Approve
-                        </Button>
-                        <Button
-                          variant="danger"
-                          size="xs"
-                          onClick={() => handleVerdict(f, false)}
-                        >
-                          <XCircle className="h-3.5 w-3.5" />
-                        </Button>
+                        {review.buttons([f], true)}
                       </div>
                     </div>
                   );
@@ -512,6 +486,7 @@ export function DashboardPage({
           </div>
         </Panel>
       </div>
+      {review.dialog}
     </div>
   );
 }

@@ -5,6 +5,9 @@ import type {
   AuthStatusResponse,
   AutomationRecord,
   BackupRecord,
+  CacheCapacity,
+  StagingDecision,
+  StagingResult,
   BlockDefinition,
   CreateApiKeyResponse,
   CreateEnrollmentTokenResponse,
@@ -166,10 +169,11 @@ export const helmApi = {
     apiFetch<MediaFile>(`/api/v1/files/${encodeURIComponent(id)}/release-intake`, { method: 'POST' }),
   rescanFile: (id: string) =>
     apiFetch<MediaFile>(`/api/v1/files/${encodeURIComponent(id)}/rescan`, { method: 'POST' }),
-  stagingVerdict: (id: string, approve: boolean) =>
-    apiFetch<MediaFile>(`/api/v1/files/${encodeURIComponent(id)}/verdict`, {
+  stagingCapacity: () => apiFetch<CacheCapacity[]>('/api/v1/staging/capacity'),
+  reviewStaged: (action: StagingDecision, expectedStagedAt: Record<string, string>) =>
+    apiFetch<{ affected: number; results: StagingResult[] }>('/api/v1/files/bulk', {
       method: 'POST',
-      body: JSON.stringify({ approve }),
+      body: JSON.stringify({ fileIds: Object.keys(expectedStagedAt), action, expectedStagedAt }),
     }),
   quarantineFile: (id: string, reason?: string) =>
     apiFetch<MediaFile>(`/api/v1/files/${encodeURIComponent(id)}/quarantine`, {
@@ -185,7 +189,7 @@ export const helmApi = {
       method: 'DELETE',
     }),
   bulkFiles: (fileIds: string[], action: string) =>
-    apiFetch<{ affected: number; skippedActive?: number }>('/api/v1/files/bulk', {
+    apiFetch<{ affected: number; skippedActive?: number; skippedStaged?: number }>('/api/v1/files/bulk', {
       method: 'POST',
       body: JSON.stringify({ fileIds, action }),
     }),

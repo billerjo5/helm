@@ -1,7 +1,7 @@
-import { useState } from 'react';
+import { StagingCapacity, useStagingReview, type ReviewFile } from '../components/StagingReview';
+import { useEffect, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  CheckCircle2,
   FileVideo,
   Filter,
   ListOrdered,
@@ -15,7 +15,6 @@ import {
   Trash2,
   Undo2,
   X,
-  XCircle,
 } from 'lucide-react';
 import { helmApi } from '../api/helm';
 import type { Job, Library, MediaFile, QueueOrder } from '../types/helm';
@@ -24,6 +23,10 @@ import { QualityMetricBadges, QualityMetricsCard } from '../components/QualityMe
 import { TrackInventoryPanel } from '../components/TrackInventoryPanel';
 import { useToast } from '../components/Toast';
 import { formatBytes, formatUptime } from '../lib/format';
+
+function selectionOf({ id, absPath, status, stagedAt }: MediaFile): ReviewFile {
+  return { id, absPath, status, stagedAt };
+}
 
 function intakeReason(file: MediaFile) {
   const wait = file.intake;
@@ -123,7 +126,9 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
   const [maxSizeMbText, setMaxSizeMbText] = useState('');
   const [pathPrefix, setPathPrefix] = useState('');
   const [page, setPage] = useState(0);
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [selected, setSelected] = useState<ReviewFile[]>([]);
+  const selectedIds = selected.map(f => f.id);
+  const stagedSelection = selected.filter(f => f.status === 'staged');
   const [selectedFile, setInspectFile] = useState<MediaFile | null>(null);
   const { data: currentFile } = useQuery({
     queryKey: ['files', 'inspect', selectedFile?.id],
@@ -134,6 +139,11 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
   const inspectFile = currentFile ?? selectedFile;
   const [showRawProbe, setShowRawProbe] = useState(false);
   const [savingGlobalOrder, setSavingGlobalOrder] = useState(false);
+
+  const review = useStagingReview(ids => {
+    setSelected(prev => prev.filter(f => !ids.includes(f.id)));
+    if (inspectFile && ids.includes(inspectFile.id)) setInspectFile(null);
+  });
 
   const limit = 50;
 
@@ -265,59 +275,49 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
   const items = invalidSizeRange ? [] : filesPage?.items ?? [];
   const total = invalidSizeRange ? 0 : filesPage?.total ?? 0;
 
-  const toggleSelect = (id: string) => {
-    setSelectedIds((prev) =>
-      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
-    );
+  // A refreshed row can represent a different staged output under the same ID.
+  // Require a fresh selection rather than silently switching the review target.
+  useEffect(() => {
+    if (!filesPage) return;
+    setSelected(prev => prev.filter(f => {
+      const row = filesPage.items.find(item => item.id === f.id);
+      return !row || (row.status === f.status && row.stagedAt === f.stagedAt);
+    }));
+  }, [filesPage]);
+
+  const toggleSelect = (file: MediaFile) => {
+    setSelected(prev => prev.some(f => f.id === file.id)
+      ? prev.filter(f => f.id !== file.id)
+      : [...prev, selectionOf(file)]);
   };
 
-  const visibleIds = items.map((f) => f.id);
-  const allVisibleSelected =
-    visibleIds.length > 0 && visibleIds.every((id) => selectedIds.includes(id));
+  const visibleIds = new Set(items.map(f => f.id));
+  const allVisibleSelected = items.length > 0 && items.every(f => selectedIds.includes(f.id));
 
   const toggleAll = () => {
-    if (allVisibleSelected) {
-      const vis = new Set(visibleIds);
-      setSelectedIds((prev) => prev.filter((id) => !vis.has(id)));
-    } else {
-      setSelectedIds((prev) => Array.from(new Set([...prev, ...visibleIds])));
-    }
+    setSelected(prev => allVisibleSelected
+      ? prev.filter(f => !visibleIds.has(f.id))
+      : [...prev, ...items.filter(f => !prev.some(p => p.id === f.id)).map(selectionOf)]);
   };
 
   const runBulk = async (action: string) => {
     if (selectedIds.length === 0) return;
     try {
       const res = await helmApi.bulkFiles(selectedIds, action);
-      const skippedNote =
-        res.skippedActive && res.skippedActive > 0
-          ? ` (${res.skippedActive} active skipped)`
-          : '';
+      const skippedNote = [
+        res.skippedActive ? ` · ${res.skippedActive} busy or quarantined` : '',
+        res.skippedStaged ? ` · ${res.skippedStaged} awaiting review` : '',
+      ].join('');
       notify(
         'success',
         `Bulk action "${action}" applied`,
         `${res.affected} files updated${skippedNote}`,
       );
-      setSelectedIds([]);
+      setSelected([]);
       qc.invalidateQueries({ queryKey: ['files'] });
       qc.invalidateQueries({ queryKey: ['dashboard'] });
     } catch (e) {
       notify('error', 'Bulk action failed', e instanceof Error ? e.message : undefined);
-    }
-  };
-
-  const handleVerdict = async (file: MediaFile, approve: boolean) => {
-    try {
-      const updated = await helmApi.stagingVerdict(file.id, approve);
-      notify(
-        approve ? 'success' : 'info',
-        approve ? 'Approved & replaced file' : 'Rejected staged output',
-        file.fileName,
-      );
-      if (inspectFile?.id === file.id) setInspectFile(updated);
-      qc.invalidateQueries({ queryKey: ['files'] });
-      qc.invalidateQueries({ queryKey: ['dashboard'] });
-    } catch (e) {
-      notify('error', 'Verdict failed', e instanceof Error ? e.message : undefined);
     }
   };
 
@@ -667,6 +667,8 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
         </div>
       )}
 
+      <StagingCapacity libraries={libraries} libraryId={libraryId} showAll={status === 'staged'} />
+
       {/* Bulk action bar */}
       {selectedIds.length > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-cyan-500/35 bg-cyan-500/10 px-4 py-2">
@@ -674,21 +676,35 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
             {selectedIds.length} selected
           </span>
           <div className="flex flex-wrap items-center gap-1.5">
-            <Button variant="secondary" size="xs" onClick={() => runBulk('requeue')}>
-              <RotateCcw className="h-3.5 w-3.5" /> Requeue
-            </Button>
-            <Button variant="secondary" size="xs" onClick={() => runBulk('health_check')}>
-              <ShieldCheck className="h-3.5 w-3.5" /> Health Check
-            </Button>
-            <Button variant="secondary" size="xs" onClick={() => runBulk('hold')}>
-              <PauseCircle className="h-3.5 w-3.5" /> Hold
-            </Button>
-            <Button variant="secondary" size="xs" onClick={() => runBulk('skip')}>
-              <SkipForward className="h-3.5 w-3.5" /> Skip
-            </Button>
-            <Button variant="danger" size="xs" onClick={() => runBulk('delete')}>
-              <Trash2 className="h-3.5 w-3.5" /> Remove DB
-            </Button>
+            <Button variant="ghost" size="xs" onClick={() => setSelected([])}>Clear selection</Button>
+            {stagedSelection.length > 200 ? (
+              <span className="text-xs text-amber-300">Review up to 200 outputs at a time.</span>
+            ) : stagedSelection.length > 0 ? (
+              <>
+                {stagedSelection.length !== selected.length && (
+                  <span className="text-xs text-amber-300">Only the {stagedSelection.length} staged outputs will be reviewed.</span>
+                )}
+                {review.buttons(stagedSelection)}
+              </>
+            ) : (
+              <>
+                <Button variant="secondary" size="xs" onClick={() => runBulk('requeue')}>
+                  <RotateCcw className="h-3.5 w-3.5" /> Requeue
+                </Button>
+                <Button variant="secondary" size="xs" onClick={() => runBulk('health_check')}>
+                  <ShieldCheck className="h-3.5 w-3.5" /> Health Check
+                </Button>
+                <Button variant="secondary" size="xs" onClick={() => runBulk('hold')}>
+                  <PauseCircle className="h-3.5 w-3.5" /> Hold
+                </Button>
+                <Button variant="secondary" size="xs" onClick={() => runBulk('skip')}>
+                  <SkipForward className="h-3.5 w-3.5" /> Skip
+                </Button>
+                <Button variant="danger" size="xs" onClick={() => runBulk('delete')}>
+                  <Trash2 className="h-3.5 w-3.5" /> Remove DB
+                </Button>
+              </>
+            )}
           </div>
         </div>
       )}
@@ -709,6 +725,7 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                   <th className="px-3 py-2.5 w-8">
                     <input
                       type="checkbox"
+                      aria-label="Select page"
                       checked={allVisibleSelected}
                       onChange={toggleAll}
                       className="accent-cyan-500"
@@ -733,7 +750,8 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                       <input
                         type="checkbox"
                         checked={selectedIds.includes(f.id)}
-                        onChange={() => toggleSelect(f.id)}
+                        aria-label={`Select ${f.fileName}`}
+                        onChange={() => toggleSelect(f)}
                         className="accent-cyan-500"
                       />
                     </td>
@@ -840,22 +858,7 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                             </Button>
                           </>
                         ) : f.status === 'staged' ? (
-                          <>
-                            <Button
-                              variant="emerald"
-                              size="xs"
-                              onClick={() => handleVerdict(f, true)}
-                            >
-                              <CheckCircle2 className="h-3.5 w-3.5" />
-                            </Button>
-                            <Button
-                              variant="danger"
-                              size="xs"
-                              onClick={() => handleVerdict(f, false)}
-                            >
-                              <XCircle className="h-3.5 w-3.5" />
-                            </Button>
-                          </>
+                          review.buttons([f], true)
                         ) : (
                           <>
                             {f.healthStatus === 'corrupted' &&
@@ -962,18 +965,20 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                 >
                   <RefreshCw className="h-3.5 w-3.5" /> {inspectFile.intake ? 'Check again' : 'Rescan Probe'}
                 </Button>
-                <Button
-                  variant="secondary"
-                  size="xs"
-                  onClick={async () => {
-                    const updated = await helmApi.requeueFile(inspectFile.id);
-                    setInspectFile(updated);
-                    notify('info', 'Queued for transcode');
-                    qc.invalidateQueries({ queryKey: ['files'] });
-                  }}
-                >
-                  <RotateCcw className="h-3.5 w-3.5" /> {inspectFile.status === 'hold' ? 'Release hold and requeue' : 'Requeue'}
-                </Button>
+                {inspectFile.status !== 'staged' && !inspectFile.quarantinedPath && (
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    onClick={async () => {
+                      const updated = await helmApi.requeueFile(inspectFile.id);
+                      setInspectFile(updated);
+                      notify('info', 'Queued for transcode');
+                      qc.invalidateQueries({ queryKey: ['files'] });
+                    }}
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" /> {inspectFile.status === 'hold' ? 'Release hold and requeue' : 'Requeue'}
+                  </Button>
+                )}
                 <Button
                   variant="secondary"
                   size="xs"
@@ -1033,7 +1038,7 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
               )}
 
               {inspectFile.status === 'staged' && (
-                <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 flex items-center justify-between gap-3">
+                <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 flex flex-wrap items-center justify-between gap-3">
                   <div className="text-xs text-amber-200">
                     Staged output ready: <strong>{formatBytes(inspectFile.stagedSizeBytes)}</strong>{' '}
                     (original {formatBytes(inspectFile.sizeBytes)})
@@ -1050,12 +1055,7 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                     })()}
                   </div>
                   <div className="flex items-center gap-2">
-                    <Button variant="emerald" size="xs" onClick={() => handleVerdict(inspectFile, true)}>
-                      Approve & Replace
-                    </Button>
-                    <Button variant="danger" size="xs" onClick={() => handleVerdict(inspectFile, false)}>
-                      Reject
-                    </Button>
+                    {review.buttons([inspectFile])}
                   </div>
                 </div>
               )}
@@ -1173,6 +1173,7 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
           </div>
         </div>
       )}
+      {review.dialog}
     </div>
   );
 }

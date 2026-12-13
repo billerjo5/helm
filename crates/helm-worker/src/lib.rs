@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod bandwidth;
+pub mod capacity;
 pub mod intake;
 pub mod telemetry;
 
@@ -143,6 +144,7 @@ pub struct WorkerManager {
     next_session_id: Arc<AtomicU64>,
     busy_files: Arc<StdMutex<HashMap<String, String>>>,
     state_lock: Arc<Mutex<()>>,
+    cache_sampler: Arc<capacity::CacheSampler>,
     capabilities: Arc<RwLock<NodeCapabilities>>,
     wake: Arc<Notify>,
 }
@@ -219,6 +221,7 @@ impl WorkerManager {
             next_session_id: Arc::new(AtomicU64::new(1)),
             busy_files: Arc::new(StdMutex::new(HashMap::new())),
             state_lock: Arc::new(Mutex::new(())),
+            cache_sampler: Arc::default(),
             capabilities: Arc::new(RwLock::new(caps)),
             wake: Arc::new(Notify::new()),
         };
@@ -812,6 +815,11 @@ impl WorkerManager {
     }
 
     async fn dispatch_tick(&self) -> Result<()> {
+        let samples = self
+            .cache_sampler
+            .read(&self.db.list_libraries().await?)
+            .await;
+
         // Hold state_lock across DB claim + active_jobs registration so HTTP mutations/deletions
         // can NEVER race with a worker claiming a file or library.
         let _state_guard = self.state_lock.lock().await;
@@ -820,6 +828,7 @@ impl WorkerManager {
         let mut deferred = 0;
         let started = Instant::now();
         let libraries = self.db.list_libraries().await?;
+        let mut capacity = capacity::Capacity::build(&self.db, &libraries, &samples).await?;
         let active_libs: HashMap<String, Library> = libraries
             .into_iter()
             .filter(|lib| !lib.paused && is_within_schedule(&lib.schedule))
@@ -1033,6 +1042,10 @@ impl WorkerManager {
                 && !gpu_libs.is_empty()
                 && node.worker_limits.gpu_dispatch_allowed(&node.metrics)
             {
+                gpu_libs.retain(|(id, _, _)| capacity.allows(id));
+                if gpu_libs.is_empty() {
+                    break;
+                }
                 let exclude = self.locked_file_ids().await;
                 let Some(file) = self
                     .db
@@ -1049,6 +1062,7 @@ impl WorkerManager {
                         }
                         continue;
                     }
+                    capacity.reserve(&lib.id);
                     let (flow_snap, sub_flows) = match flow_snapshots.get(&lib.id).cloned() {
                         Some((f, subs)) => (Some(f), subs),
                         None => (None, HashMap::new()),
@@ -1076,6 +1090,10 @@ impl WorkerManager {
             }
 
             while running_cpu < node.worker_limits.transcode_cpu && !cpu_libs.is_empty() {
+                cpu_libs.retain(|(id, _, _)| capacity.allows(id));
+                if cpu_libs.is_empty() {
+                    break;
+                }
                 let exclude = self.locked_file_ids().await;
                 let Some(file) = self
                     .db
@@ -1092,6 +1110,7 @@ impl WorkerManager {
                         }
                         continue;
                     }
+                    capacity.reserve(&lib.id);
                     let (flow_snap, sub_flows) = match flow_snapshots.get(&lib.id).cloned() {
                         Some((f, subs)) => (Some(f), subs),
                         None => (None, HashMap::new()),
@@ -1955,11 +1974,38 @@ impl WorkerManager {
     }
 
     pub async fn apply_staging_verdict(&self, file_id: &str, approve: bool) -> Result<MediaFile> {
-        let _lease = self.acquire_file_lease(file_id).await?;
-        self.apply_staging_verdict_with_lease(file_id, approve).await
+        self.review_staged(file_id, approve.into(), None).await
     }
 
-    async fn apply_staging_verdict_with_lease(&self, file_id: &str, approve: bool) -> Result<MediaFile> {
+    pub async fn review_staged(
+        &self,
+        file_id: &str,
+        decision: StagingDecision,
+        expected_staged_at: Option<&str>,
+    ) -> Result<MediaFile> {
+        let lease = self.acquire_file_lease(file_id).await?;
+        // Once a decision starts, retain its lease through disk and DB updates even if
+        // the requesting client disconnects. Later batch items have not started yet.
+        let manager = self.clone();
+        let id = file_id.to_owned();
+        let expected = expected_staged_at.map(str::to_owned);
+        tokio::spawn(async move {
+            let result = manager
+                .apply_staging_verdict_with_lease(&id, decision, expected.as_deref())
+                .await;
+            drop(lease);
+            manager.notify_work();
+            result
+        })
+        .await?
+    }
+
+    async fn apply_staging_verdict_with_lease(
+        &self,
+        file_id: &str,
+        decision: StagingDecision,
+        expected_staged_at: Option<&str>,
+    ) -> Result<MediaFile> {
         let file = self
             .db
             .get_file(file_id)
@@ -1967,6 +2013,11 @@ impl WorkerManager {
             .ok_or_else(|| anyhow!("File not found"))?;
         if file.status != FileStatus::Staged || file.quarantined_path.is_some() {
             return Err(anyhow!("File is not currently staged for approval"));
+        }
+        if expected_staged_at.is_some() && file.staged_at.as_deref() != expected_staged_at {
+            return Err(anyhow!(
+                "Staged output changed. Review the new output before deciding."
+            ));
         }
         let lib = self
             .db
@@ -1980,10 +2031,17 @@ impl WorkerManager {
             .ok_or_else(|| anyhow!("File has no staged output in cache"))?;
         let cache_path = PathBuf::from(cache_str);
 
-        if !approve {
+        if decision != StagingDecision::Approve {
+            let (status, error) = match decision {
+                StagingDecision::Fail => (
+                    FileStatus::Error,
+                    Some("Staged output marked failed during review"),
+                ),
+                _ => (FileStatus::Skipped, None),
+            };
             let cleared_cache = remove_file_if_exists(&cache_path).await;
             self.db
-                .clear_file_staged(&file.id, FileStatus::Skipped, None, cleared_cache)
+                .clear_file_staged(&file.id, status, error, cleared_cache)
                 .await?;
             let _ = self.events.send(LiveEvent::FileUpdated {
                 file_id: file.id.clone(),
@@ -2002,10 +2060,20 @@ impl WorkerManager {
             ));
         }
 
-        let meta = fs::metadata(&cache_path)
-            .await
-            .map_err(|_| anyhow!("Staged cache file no longer exists on disk"))?;
-        let probe = probe_file(&cache_path).await?;
+        // Only the read-only preflight is cancellable. Never interrupt a commit.
+        let (stamp, probe) = tokio::time::timeout(Duration::from_secs(30), async {
+            let stamp = intake::SourceStamp::read(&cache_path, false).await?;
+            if file.staged_size_bytes != Some(stamp.size) {
+                return Err(anyhow!("Cached output size changed since staging"));
+            }
+            let probe = probe_file(&cache_path).await?;
+            if stamp != intake::SourceStamp::read(&cache_path, false).await? {
+                return Err(anyhow!("Cached output changed during review"));
+            }
+            Ok((stamp, probe))
+        })
+        .await
+        .map_err(|_| anyhow!("Staged output check timed out"))??;
         let expected_size = file.staged_source_size_bytes.unwrap_or(file.size_bytes);
         let expected_mtime = file.staged_source_mtime_ms.unwrap_or(file.mtime_ms);
         let staged_container = cache_path
@@ -2020,7 +2088,7 @@ impl WorkerManager {
             &lib,
             &cache_path,
             &staged_container,
-            meta.len() as i64,
+            stamp.size,
             &probe,
             expected_size,
             expected_mtime,
@@ -2069,7 +2137,10 @@ impl WorkerManager {
                 {
                     break;
                 }
-                match self.apply_staging_verdict_with_lease(&file.id, approve).await {
+                match self
+                    .apply_staging_verdict_with_lease(&file.id, approve.into(), None)
+                    .await
+                {
                     Ok(_) => {
                         info!(
                             file_id = %file.id,
