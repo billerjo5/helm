@@ -37,7 +37,7 @@ Use `status=intake` to list files waiting for a stable source or a single hardli
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/api/v1/staging/capacity` | One entry per cache with enabled limits. Returns `cacheDir`, `libraryIds`, effective limits, `availableBytes`, `staged`, `processing` and nullable `blockedReason`. |
+| `GET` | `/api/v1/staging/capacity` | One entry per cache with enabled limits. Returns `cacheDir`, `libraryIds`, effective limits, `availableBytes`, `staged`, `processing` and nullable `blockedReason`. If a cache path cannot be resolved, one entry reports the unresolved path and all paused library IDs. |
 | `GET` | `/api/v1/files` | Paginated file query (`status`, `healthStatus`, `quarantined`, `libraryId`, `search`, `videoCodec`, `container`, `hdr`, `minHeight`, `maxHeight`, `minSizeMb`, `maxSizeMb`, `pathPrefix`, `sortBy`, `sortDir`, `limit`, `offset`). `sortBy=queue_order` previews worker dispatch priority and per-library queue order across matching libraries. |
 | `POST` | `/api/v1/files/bulk` | Apply `requeue`, `health_check`, `hold`, `skip` or `delete` to eligible files. Staging decisions use `approve`, `reject` or `fail`. |
 | `GET` | `/api/v1/files/{id}` | Get file record including `probeJson`, `stagedQualityMetrics`, `stagedAt`, and quarantine metadata. |

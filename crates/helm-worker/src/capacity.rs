@@ -51,11 +51,14 @@ fn enabled(lib: &Library) -> bool {
 }
 
 #[derive(Default)]
-pub(super) struct CacheSamples(HashMap<String, (PathBuf, Option<u64>)>);
+pub(super) struct CacheSamples {
+    identities: HashMap<String, PathBuf>,
+    available: HashMap<PathBuf, u64>,
+}
 
 // The cache may be created by the first job. Measure its nearest existing parent
 // and resolve the remaining components without creating directories on a read.
-fn cache_sample(path: &Path) -> std::io::Result<(PathBuf, u64)> {
+fn cache_location(path: &Path) -> std::io::Result<(PathBuf, PathBuf)> {
     let absolute = std::path::absolute(path)?;
     for ancestor in absolute.ancestors() {
         match std::fs::canonicalize(ancestor) {
@@ -76,7 +79,7 @@ fn cache_sample(path: &Path) -> std::io::Result<(PathBuf, u64)> {
                         _ => {}
                     }
                 }
-                return Ok((key, fs2::available_space(&volume)?));
+                return Ok((key, volume));
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 if std::fs::symlink_metadata(ancestor).is_ok() {
@@ -90,12 +93,16 @@ fn cache_sample(path: &Path) -> std::io::Result<(PathBuf, u64)> {
 }
 
 #[derive(Default)]
-pub(super) struct CacheSampler {
-    paths: Mutex<HashMap<String, Weak<Mutex<()>>>>,
+struct PathReads {
+    paths: Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>,
 }
 
-impl CacheSampler {
-    async fn sample(&self, path: String) -> std::io::Result<(PathBuf, u64)> {
+impl PathReads {
+    async fn read<T: Send + 'static>(
+        &self,
+        path: PathBuf,
+        probe: fn(&Path) -> std::io::Result<T>,
+    ) -> Option<T> {
         let lock = {
             let mut paths = self.paths.lock().await;
             paths.retain(|_, weak| weak.strong_count() > 0);
@@ -106,16 +113,30 @@ impl CacheSampler {
                 lock
             })
         };
-        // A timeout does not interrupt statvfs. Keep the permit inside the blocking
-        // operation so repeated dashboard reads and dispatch ticks cannot pile up.
-        let guard = lock.lock_owned().await;
-        tokio::task::spawn_blocking(move || {
-            let _guard = guard;
-            cache_sample(Path::new(&path))
+        // A timeout does not interrupt a filesystem syscall. Keep the permit in
+        // the blocking operation so dispatch ticks and dashboard reads cannot pile up.
+        tokio::time::timeout(Duration::from_secs(2), async move {
+            let guard = lock.lock_owned().await;
+            tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                probe(&path)
+            })
+            .await?
         })
-        .await?
+        .await
+        .ok()?
+        .ok()
     }
+}
 
+#[derive(Default)]
+pub(super) struct CacheSampler {
+    // A stuck free-space check must never prevent resolving the next tick's aliases.
+    locations: PathReads,
+    space: PathReads,
+}
+
+impl CacheSampler {
     pub async fn read(&self, libraries: &[Library]) -> CacheSamples {
         if !libraries.iter().any(enabled) {
             return CacheSamples::default();
@@ -123,17 +144,37 @@ impl CacheSampler {
         let paths: HashSet<_> = libraries.iter().map(|l| l.cache_dir.clone()).collect();
         let mut reads = stream::iter(paths)
             .map(|path| async move {
-                let read = self.sample(path.clone());
-                let sample = match tokio::time::timeout(Duration::from_secs(2), read).await {
-                    Ok(Ok((key, free))) => (key, Some(free)),
-                    _ => (PathBuf::from(&path), None),
-                };
-                (path, sample)
+                let location = self
+                    .locations
+                    .read(PathBuf::from(&path), cache_location)
+                    .await;
+                (path, location)
             })
             .buffer_unordered(8);
         let mut samples = CacheSamples::default();
-        while let Some((path, sample)) = reads.next().await {
-            samples.0.insert(path, sample);
+        let mut volumes = HashMap::new();
+        while let Some((path, location)) = reads.next().await {
+            if let Some((key, volume)) = location {
+                samples.identities.insert(path, key.clone());
+                volumes.insert(key, volume);
+            }
+        }
+
+        // Probe each resolved cache once. A failed probe leaves its identity intact.
+        let mut reads = stream::iter(volumes)
+            .map(|(key, volume)| async move {
+                (
+                    key,
+                    self.space
+                        .read(volume, |path| fs2::available_space(path))
+                        .await,
+                )
+            })
+            .buffer_unordered(8);
+        while let Some((key, free)) = reads.next().await {
+            if let Some(free) = free {
+                samples.available.insert(key, free);
+            }
         }
         samples
     }
@@ -157,13 +198,15 @@ impl Capacity {
         }
         let mut indices = HashMap::new();
         for lib in libraries {
-            let Some((path, free)) = samples.0.get(&lib.cache_dir) else {
-                // A new cache was configured during the filesystem read. Defer transcodes
-                // until the next tick can account for all aliases of its directory.
+            let Some(path) = samples.identities.get(&lib.cache_dir) else {
+                // An unresolved or newly configured path could alias any other cache.
+                // Wait for a complete snapshot before granting any transcode slots.
                 return Ok(Self {
                     by_library: libraries.iter().map(|l| (l.id.clone(), 0)).collect(),
                     caches: vec![CacheCapacity {
-                        blocked_reason: Some("Refreshing cache settings"),
+                        cache_dir: lib.cache_dir.clone(),
+                        library_ids: libraries.iter().map(|l| l.id.clone()).collect(),
+                        blocked_reason: Some("Cannot identify shared cache directories"),
                         ..Default::default()
                     }],
                 });
@@ -171,7 +214,7 @@ impl Capacity {
             let index = *indices.entry(path).or_insert_with(|| {
                 plan.caches.push(CacheCapacity {
                     cache_dir: path.to_string_lossy().into_owned(),
-                    available_bytes: *free,
+                    available_bytes: samples.available.get(path).copied(),
                     ..Default::default()
                 });
                 plan.caches.len() - 1
@@ -185,7 +228,6 @@ impl Capacity {
                 cache.max_staged_files = lib.max_staged_files;
             }
             cache.min_cache_free_mib = cache.min_cache_free_mib.max(lib.min_cache_free_mib);
-            cache.available_bytes = cache.available_bytes.zip(*free).map(|(a, b)| a.min(b));
         }
         for (id, staged, processing) in db.staging_load().await? {
             if let Some(&i) = plan.by_library.get(&id) {
@@ -220,8 +262,9 @@ impl WorkerManager {
         let libs = self.db.list_libraries().await?;
         let samples = self.cache_sampler.read(&libs).await;
         let mut plan = Capacity::build(&self.db, &libs, &samples).await?;
-        plan.caches
-            .retain(|c| c.max_staged_files > 0 || c.min_cache_free_mib > 0);
+        plan.caches.retain(|c| {
+            c.blocked_reason.is_some() || c.max_staged_files > 0 || c.min_cache_free_mib > 0
+        });
         Ok(plan.caches)
     }
 }
@@ -252,15 +295,13 @@ mod tests {
         assert!(cache.blocked_reason.is_none());
     }
 
-    #[tokio::test]
-    async fn reservations_are_shared_across_aliases_and_isolated_from_other_caches() {
-        let tmp = tempfile::tempdir().unwrap();
+    async fn fixture(tmp: &tempfile::TempDir) -> (Database, Vec<Library>) {
         let db = Database::connect(&tmp.path().join("db")).await.unwrap();
         let cache = tmp.path().join("cache");
         assert!(!cache.exists());
         assert_eq!(
-            cache_sample(&cache).unwrap().0,
-            cache_sample(&cache.join("../cache")).unwrap().0
+            cache_location(&cache).unwrap().0,
+            cache_location(&cache.join("../cache")).unwrap().0
         );
         let mut libs = Vec::new();
         for (name, path, limit) in [
@@ -280,6 +321,13 @@ mod tests {
                 .unwrap(),
             );
         }
+        (db, libs)
+    }
+
+    #[tokio::test]
+    async fn reservations_are_shared_across_aliases_and_isolated_from_other_caches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, libs) = fixture(&tmp).await;
         let samples = CacheSampler::default().read(&libs).await;
         let mut plan = Capacity::build(&db, &libs, &samples).await.unwrap();
         assert!(plan.allows(&libs[0].id));
@@ -288,5 +336,85 @@ mod tests {
         assert!(plan.allows(&libs[2].id));
         let next = Capacity::build(&db, &libs, &samples).await.unwrap();
         assert!(next.allows(&libs[1].id));
+    }
+
+    #[tokio::test]
+    async fn timed_out_space_probe_preserves_shared_limits_and_cache_isolation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, mut libs) = fixture(&tmp).await;
+        libs[1].min_cache_free_mib = 0;
+        libs[1].max_staged_files = 0;
+        let cache = tmp.path().join("cache");
+        std::fs::create_dir(&cache).unwrap();
+        let key = cache.canonicalize().unwrap();
+        let sampler = CacheSampler::default();
+        // Simulate a statvfs call still holding its permit after the previous tick.
+        let busy = Arc::new(Mutex::new(()));
+        let guard = busy.lock().await;
+        sampler
+            .space
+            .paths
+            .lock()
+            .await
+            .insert(key.clone(), Arc::downgrade(&busy));
+        let samples = sampler.read(&libs).await;
+        let plan = Capacity::build(&db, &libs, &samples).await.unwrap();
+        assert_eq!(plan.caches.len(), 2);
+        assert_eq!(plan.caches[0].available_bytes, None);
+        assert_eq!(
+            plan.caches[0].blocked_reason,
+            Some("Cannot read cache free space")
+        );
+        assert!(!plan.allows(&libs[0].id) && !plan.allows(&libs[1].id));
+        assert!(plan.allows(&libs[2].id));
+
+        // A count-only guard still shares slots when free space is unavailable.
+        libs[0].min_cache_free_mib = 0;
+        let mut plan = Capacity::build(&db, &libs, &samples).await.unwrap();
+        assert!(plan.allows(&libs[1].id));
+        plan.reserve(&libs[1].id);
+        plan.reserve(&libs[0].id);
+        assert!(!plan.allows(&libs[0].id) && !plan.allows(&libs[1].id));
+        assert!(plan.allows(&libs[2].id));
+
+        drop(guard);
+        libs[0].min_cache_free_mib = 1;
+        let samples = sampler.read(&libs).await;
+        assert!(samples.available.contains_key(&key));
+        let plan = Capacity::build(&db, &libs, &samples).await.unwrap();
+        assert!(libs.iter().all(|l| plan.allows(&l.id)));
+    }
+
+    #[tokio::test]
+    async fn unresolved_alias_defers_claims_until_all_identities_are_known() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, mut libs) = fixture(&tmp).await;
+        libs[0].max_staged_files = 0;
+        libs[0].min_cache_free_mib = 0;
+        let sampler = CacheSampler::default();
+        std::fs::create_dir(tmp.path().join("cache")).unwrap();
+        let busy = Arc::new(Mutex::new(()));
+        let guard = busy.lock().await;
+        sampler
+            .locations
+            .paths
+            .lock()
+            .await
+            .insert(PathBuf::from(&libs[1].cache_dir), Arc::downgrade(&busy));
+        let samples = sampler.read(&libs).await;
+        assert!(samples.identities.contains_key(&libs[0].cache_dir));
+        assert!(!samples.identities.contains_key(&libs[1].cache_dir));
+        let plan = Capacity::build(&db, &libs, &samples).await.unwrap();
+        assert!(libs.iter().all(|l| !plan.allows(&l.id)));
+        assert_eq!(plan.caches[0].cache_dir, libs[1].cache_dir);
+        assert_eq!(plan.caches[0].library_ids.len(), libs.len());
+
+        drop(guard);
+        let samples = sampler.read(&libs).await;
+        let mut plan = Capacity::build(&db, &libs, &samples).await.unwrap();
+        assert!(libs.iter().all(|l| plan.allows(&l.id)));
+        plan.reserve(&libs[0].id);
+        assert!(!plan.allows(&libs[1].id));
+        assert!(plan.allows(&libs[2].id));
     }
 }

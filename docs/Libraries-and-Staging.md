@@ -57,7 +57,9 @@ Set limits in **Libraries → Staging capacity**. Both default to zero. In **Que
 
 Helm applies the smallest nonzero pending limit and largest free space reserve across libraries using the same cache directory. For example, if the limit is 10 and there are 7 staged files and 2 transcodes running, one more transcode can start. Every transcode reserves a slot because a Flow can choose to stage an output. Health checks continue, and other caches can still dispatch. Reviewing files or freeing space lets work resume automatically.
 
-The reserve checks available space on the server before dispatch, including for remote jobs. For a new cache directory, Helm checks its nearest existing parent. If the check fails and a reserve is set, new transcodes wait. Running jobs continue and can use more space, so allow headroom for their temporary files. Remote workers may also need local scratch space.
+The reserve checks available space on the server before dispatch, including for remote jobs. For a new cache directory, Helm checks its nearest existing parent. If the free space check fails, new transcodes wait only on the affected cache and only if it has a reserve. Running jobs continue and can use more space, so allow headroom for their temporary files. Remote workers may also need local scratch space.
+
+When any limit is enabled, Helm resolves cache paths before checking space so different paths to the same directory share one budget. If a path cannot be resolved, Helm cannot tell which libraries share that cache. It pauses all new transcodes, shows the unresolved path and retries automatically. Health checks and running jobs continue.
 
 ## Staging Queue & Atomic Safety
 
