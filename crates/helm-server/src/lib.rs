@@ -24,9 +24,9 @@ use futures_util::stream::Stream;
 use helm_core::*;
 use helm_db::{Database, FileQuery};
 use helm_flow::{
-    builtin_blocks, curated_profile_presets, default_flow_templates, find_registry_plugin,
-    referenced_plugin_slugs, referenced_sub_flow_ids, remap_sub_flow_ids,
-    simulate_flow_with_subflows, validate_flow_graph, validate_flow_references,
+    builtin_blocks, curated_profile_presets, find_registry_plugin, referenced_plugin_slugs,
+    referenced_sub_flow_ids, remap_sub_flow_ids, simulate_flow_with_subflows,
+    starter_flow_templates, validate_flow_graph, validate_flow_references,
 };
 use helm_worker::WorkerManager;
 use serde::Deserialize;
@@ -50,6 +50,12 @@ pub struct ServerConfig {
     pub web_dir: Option<PathBuf>,
 }
 
+#[derive(Clone, Default)]
+pub struct BackupCoordinator {
+    pub lock: Arc<tokio::sync::Mutex<()>>,
+    pub wake: Arc<tokio::sync::Notify>,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: Database,
@@ -61,6 +67,36 @@ pub struct AppState {
     pub started_at: Instant,
     pub version: String,
     pub login_limiter: auth::LoginRateLimiter,
+    pub backups: BackupCoordinator,
+}
+
+async fn seed_initial_starter_templates(db: &Database) -> Result<usize> {
+    let already_seeded = db
+        .get_setting("starter_templates_seeded")
+        .await?
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if already_seeded {
+        return Ok(0);
+    }
+    if !db.list_flows().await?.is_empty() {
+        db.set_setting("starter_templates_seeded", &json!(true))
+            .await?;
+        return Ok(0);
+    }
+    let mut count = 0usize;
+    for tpl in starter_flow_templates() {
+        db.create_flow_with_options(
+            tpl.request,
+            Some(tpl.key.to_string()),
+            "Seeded starter template",
+        )
+        .await?;
+        count += 1;
+    }
+    db.set_setting("starter_templates_seeded", &json!(true))
+        .await?;
+    Ok(count)
 }
 
 pub async fn run_server(cfg: ServerConfig) -> Result<()> {
@@ -72,11 +108,9 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
         warn!(recovered, "Recovered interrupted jobs back to queued");
     }
 
-    // Seed clean-room starter Flow templates on fresh installations
-    if db.list_flows().await?.is_empty() {
-        for tpl in default_flow_templates() {
-            let _ = db.create_flow(tpl).await;
-        }
+    // Seed clean-room starter Flow templates once on brand-new installations; record the marker so
+    // restarting after deleting all flows never silently re-adds deleted templates.
+    if seed_initial_starter_templates(&db).await? > 0 {
         info!("Seeded built-in starter Flow templates");
     }
 
@@ -111,10 +145,12 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
         started_at: Instant::now(),
         version,
         login_limiter: auth::LoginRateLimiter::default(),
+        backups: BackupCoordinator::default(),
     };
 
     spawn_automation_loops(state.clone());
     phase4_routes::spawn_integration_event_loop(state.clone());
+    phase4_routes::spawn_backup_scheduler_loop(state.clone());
 
     let intake = state.watchers.clone();
     tokio::spawn(async move {
@@ -192,6 +228,11 @@ pub fn build_router(state: AppState) -> Router {
                 .delete(delete_library),
         )
         .route("/libraries/{id}/scan", post(trigger_library_scan))
+        .route("/libraries/{id}/revisions", get(list_library_revisions))
+        .route(
+            "/libraries/{id}/revisions/{revision}/restore",
+            post(restore_library_revision),
+        )
         .route("/files", get(list_files))
         .route("/files/bulk", post(bulk_file_action))
         .route("/staging/capacity", get(staging_capacity))
@@ -215,10 +256,17 @@ pub fn build_router(state: AppState) -> Router {
         .route("/jobs/{id}/cancel", post(cancel_job))
         .route("/blocks", get(list_blocks))
         .route("/flows", get(list_flows).post(create_flow))
+        .route("/flows/templates", get(list_flow_templates))
+        .route("/flows/templates/install", post(install_missing_flow_templates))
         .route("/flows/import", post(import_flow_bundle))
         .route(
             "/flows/{id}",
             get(get_flow).patch(update_flow).delete(delete_flow),
+        )
+        .route("/flows/{id}/revisions", get(list_flow_revisions))
+        .route(
+            "/flows/{id}/revisions/{revision}/restore",
+            post(restore_flow_revision),
         )
         .route("/flows/{id}/export", get(export_flow_bundle))
         .route("/flows/{id}/simulate", post(simulate_flow_handler))
@@ -259,6 +307,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/system/settings", get(get_settings).put(put_settings))
         .route("/system/backup", post(create_backup))
         .route("/system/backups", get(phase4_routes::list_backups))
+        .route(
+            "/system/backups/schedule",
+            get(phase4_routes::get_backup_schedule).put(phase4_routes::put_backup_schedule),
+        )
+        .route(
+            "/system/backups/run-scheduled",
+            post(phase4_routes::run_scheduled_backup_now),
+        )
         .route(
             "/system/backups/{name}/download",
             get(phase4_routes::download_backup),
@@ -582,30 +638,44 @@ async fn create_library(
     Ok(Json(lib))
 }
 
-async fn update_library(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-    Json(req): Json<UpdateLibraryRequest>,
+async fn apply_validated_library_update(
+    state: &AppState,
+    id: &str,
+    req: UpdateLibraryRequest,
+    custom_summary: Option<&str>,
 ) -> ApiResult<Library> {
-    let _scan = state.watchers.library_lock(&id).await.lock_owned().await;
+    let _scan = state.watchers.library_lock(id).await.lock_owned().await;
     let guard = state.workers.lock_state().await;
     let existing = state
         .db
-        .get_library(&id)
+        .get_library(id)
         .await?
         .ok_or_else(|| ApiError::not_found("Library not found"))?;
-    validate_scanner(req.scanner_threads.unwrap_or(existing.scanner_threads),
-        req.intake_delay_secs.unwrap_or(existing.intake_delay_secs))?;
+    if let Some(name) = req.name.as_deref() {
+        if name.trim().is_empty() {
+            return Err(ApiError::bad_request("Library name is required"));
+        }
+    }
+    validate_scanner(
+        req.scanner_threads.unwrap_or(existing.scanner_threads),
+        req.intake_delay_secs.unwrap_or(existing.intake_delay_secs),
+    )?;
     let next_sources = req.source_paths.as_deref().unwrap_or(&existing.source_paths);
     let next_cache = req.cache_dir.as_deref().unwrap_or(&existing.cache_dir);
     let next_out: Option<&str> = match &req.output_dir {
         Some(opt) => opt.as_deref(),
         None => existing.output_dir.as_deref(),
     };
+    if next_sources.is_empty() {
+        return Err(ApiError::bad_request("At least one source path is required"));
+    }
+    if next_cache.trim().is_empty() {
+        return Err(ApiError::bad_request("Cache directory is required"));
+    }
     if (next_cache != existing.cache_dir
         || next_out != existing.output_dir.as_deref()
         || next_sources != existing.source_paths)
-        && (state.workers.is_library_active(&id).await || state.db.has_staged_files(&id).await?)
+        && (state.workers.is_library_active(id).await || state.db.has_staged_files(id).await?)
     {
         return Err(ApiError::conflict(
             "Finish active jobs and review staged outputs before changing source, cache or output paths",
@@ -645,11 +715,15 @@ async fn update_library(
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
     if quarantine_changed || next_sources != existing.source_paths {
-        if state.workers.is_library_active(&id).await {
-            return Err(ApiError::conflict("Cannot change source or quarantine paths during active file operations"));
+        if state.workers.is_library_active(id).await {
+            return Err(ApiError::conflict(
+                "Cannot change source or quarantine paths during active file operations",
+            ));
         }
-        if state.db.has_quarantined_files(&id).await? {
-            return Err(ApiError::conflict("Restore or permanently delete quarantined files before changing source or quarantine paths"));
+        if state.db.has_quarantined_files(id).await? {
+            return Err(ApiError::conflict(
+                "Restore or permanently delete quarantined files before changing source or quarantine paths",
+            ));
         }
     }
 
@@ -673,7 +747,7 @@ async fn update_library(
         }
         state
             .db
-            .update_library(&id, req)
+            .update_library_with_summary(id, req, custom_summary)
             .await?
             .ok_or_else(|| ApiError::not_found("Library not found"))?
     };
@@ -681,6 +755,74 @@ async fn update_library(
     let _ = state.watchers.sync_watchers().await;
     state.workers.notify_work();
     Ok(Json(lib))
+}
+
+async fn update_library(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<UpdateLibraryRequest>,
+) -> ApiResult<Library> {
+    apply_validated_library_update(&state, &id, req, None).await
+}
+
+async fn list_library_revisions(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Vec<ConfigRevisionRecord>> {
+    if state.db.get_library(&id).await?.is_none() {
+        return Err(ApiError::not_found("Library not found"));
+    }
+    let revs = state
+        .db
+        .list_config_revisions(ConfigEntityType::Library, &id, 50)
+        .await?;
+    Ok(Json(revs))
+}
+
+async fn restore_library_revision(
+    State(state): State<AppState>,
+    AxumPath((id, revision)): AxumPath<(String, i64)>,
+) -> ApiResult<Library> {
+    let rev = state
+        .db
+        .get_config_revision(ConfigEntityType::Library, &id, revision)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("Library revision #{revision} not found")))?;
+    let snapshot: Library = serde_json::from_value(rev.snapshot).map_err(|e| {
+        ApiError::bad_request(format!(
+            "Stored library revision #{revision} snapshot is incompatible: {e}"
+        ))
+    })?;
+    let req = UpdateLibraryRequest {
+        name: Some(snapshot.name),
+        source_paths: Some(snapshot.source_paths),
+        cache_dir: Some(snapshot.cache_dir),
+        output_dir: Some(snapshot.output_dir),
+        container_filter: Some(snapshot.container_filter),
+        exclude_patterns: Some(snapshot.exclude_patterns),
+        folder_watch: Some(snapshot.folder_watch),
+        scan_interval_secs: Some(snapshot.scan_interval_secs),
+        intake_delay_secs: Some(snapshot.intake_delay_secs),
+        skip_hardlinks: Some(snapshot.skip_hardlinks),
+        scan_on_start: Some(snapshot.scan_on_start),
+        scanner_threads: Some(snapshot.scanner_threads),
+        paused: Some(snapshot.paused),
+        staging_mode: Some(snapshot.staging_mode),
+        max_staged_files: Some(snapshot.max_staged_files),
+        min_cache_free_mib: Some(snapshot.min_cache_free_mib),
+        staging_auto_expire_hours: Some(snapshot.staging_auto_expire_hours),
+        staging_expire_action: Some(snapshot.staging_expire_action),
+        quarantine_dir: Some(snapshot.quarantine_dir),
+        auto_quarantine_corrupted: Some(snapshot.auto_quarantine_corrupted),
+        schedule: Some(snapshot.schedule),
+        health_check_mode: Some(snapshot.health_check_mode),
+        transcode_profile: Some(snapshot.transcode_profile),
+        flow_id: Some(snapshot.flow_id),
+        priority: Some(snapshot.priority),
+        queue_order: Some(snapshot.queue_order),
+    };
+    let summary = format!("Restored from revision #{revision}");
+    apply_validated_library_update(&state, &id, req, Some(&summary)).await
 }
 
 async fn delete_library(
@@ -1418,6 +1560,173 @@ async fn delete_flow(
     Ok(Json(json!({ "deleted": true })))
 }
 
+fn find_installed_starter_flow<'a>(
+    flows: &'a [FlowRecord],
+    tpl: &helm_flow::StarterFlowTemplate,
+) -> Option<&'a FlowRecord> {
+    flows
+        .iter()
+        .find(|f| f.template_key.as_deref() == Some(tpl.key))
+        .or_else(|| {
+            flows.iter().find(|f| {
+                f.is_template
+                    && f.template_key.is_none()
+                    && f.name.eq_ignore_ascii_case(&tpl.request.name)
+            })
+        })
+}
+
+async fn list_flow_templates(
+    State(state): State<AppState>,
+) -> ApiResult<Vec<FlowTemplateStatus>> {
+    let existing = state.db.list_flows().await?;
+    let statuses = starter_flow_templates()
+        .into_iter()
+        .map(|tpl| {
+            let found = find_installed_starter_flow(&existing, &tpl);
+            let modified = found
+                .map(|f| {
+                    f.name != tpl.request.name
+                        || f.description != tpl.request.description
+                        || serde_json::to_value(&f.graph).ok()
+                            != serde_json::to_value(&tpl.request.graph).ok()
+                })
+                .unwrap_or(false);
+            FlowTemplateStatus {
+                key: tpl.key.to_string(),
+                name: tpl.request.name,
+                description: tpl.request.description,
+                node_count: tpl.request.graph.nodes.len(),
+                installed: found.is_some(),
+                installed_flow_id: found.map(|f| f.id.clone()),
+                installed_flow_name: found.map(|f| f.name.clone()),
+                modified,
+            }
+        })
+        .collect();
+    Ok(Json(statuses))
+}
+
+async fn install_missing_flow_templates(
+    State(state): State<AppState>,
+    body: Option<Json<InstallFlowTemplatesRequest>>,
+) -> ApiResult<InstallFlowTemplatesResponse> {
+    let catalog = starter_flow_templates();
+    let requested_keys: Option<HashSet<String>> = body
+        .and_then(|Json(r)| r.keys)
+        .filter(|ks| !ks.is_empty())
+        .map(|ks| ks.into_iter().map(|k| k.trim().to_string()).collect());
+
+    if let Some(ref keys) = requested_keys {
+        let valid: HashSet<&str> = catalog.iter().map(|t| t.key).collect();
+        for k in keys {
+            if !valid.contains(k.as_str()) {
+                return Err(ApiError::bad_request(format!(
+                    "Unknown starter flow template key '{k}'"
+                )));
+            }
+        }
+    }
+
+    let _guard = state.workers.lock_state().await;
+    let existing = state.db.list_flows().await?;
+    let mut used_names_lower: HashSet<String> = existing
+        .iter()
+        .map(|f| f.name.trim().to_ascii_lowercase())
+        .collect();
+
+    let mut installed = Vec::new();
+    let mut skipped_keys = Vec::new();
+    for tpl in catalog {
+        if let Some(ref wanted) = requested_keys {
+            if !wanted.contains(tpl.key) {
+                continue;
+            }
+        }
+        if find_installed_starter_flow(&existing, &tpl).is_some() {
+            skipped_keys.push(tpl.key.to_string());
+            continue;
+        }
+        let mut req = tpl.request;
+        req.name = pick_unique_flow_name(&req.name, &mut used_names_lower);
+        req.is_template = true;
+        let rec = state
+            .db
+            .create_flow_with_options(
+                req,
+                Some(tpl.key.to_string()),
+                "Installed starter template",
+            )
+            .await?;
+        installed.push(rec);
+    }
+
+    Ok(Json(InstallFlowTemplatesResponse {
+        installed,
+        skipped_keys,
+    }))
+}
+
+async fn list_flow_revisions(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Vec<ConfigRevisionRecord>> {
+    if state.db.get_flow(&id).await?.is_none() {
+        return Err(ApiError::not_found("Flow not found"));
+    }
+    let revs = state
+        .db
+        .list_config_revisions(ConfigEntityType::Flow, &id, 50)
+        .await?;
+    Ok(Json(revs))
+}
+
+async fn restore_flow_revision(
+    State(state): State<AppState>,
+    AxumPath((id, revision)): AxumPath<(String, i64)>,
+) -> ApiResult<FlowRecord> {
+    let _guard = state.workers.lock_state().await;
+    if state.db.get_flow(&id).await?.is_none() {
+        return Err(ApiError::not_found("Flow not found"));
+    }
+    let rev = state
+        .db
+        .get_config_revision(ConfigEntityType::Flow, &id, revision)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("Flow revision #{revision} not found")))?;
+    let snapshot: FlowRecord = serde_json::from_value(rev.snapshot).map_err(|e| {
+        ApiError::bad_request(format!(
+            "Stored flow revision #{revision} snapshot is incompatible: {e}"
+        ))
+    })?;
+    if snapshot.name.trim().is_empty() {
+        return Err(ApiError::bad_request("Restored flow name cannot be empty"));
+    }
+    if let Err(msg) = validate_flow_graph(&snapshot.graph) {
+        return Err(ApiError::bad_request(format!(
+            "Cannot restore flow revision #{revision}: {msg}"
+        )));
+    }
+    let all_flows: HashMap<String, FlowRecord> = state
+        .db
+        .list_flows()
+        .await?
+        .into_iter()
+        .map(|f| (f.id.clone(), f))
+        .collect();
+    if let Err(msg) = validate_flow_references(Some(&id), &snapshot.graph, &all_flows) {
+        return Err(ApiError::bad_request(format!(
+            "Cannot restore flow revision #{revision}: {msg}"
+        )));
+    }
+    let restored = state
+        .db
+        .restore_flow_snapshot(&id, &snapshot, revision)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Flow not found"))?;
+    Ok(Json(restored))
+}
+
 async fn simulate_flow_handler(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -1653,6 +1962,7 @@ async fn import_flow_bundle(
             version: 1,
             graph: sf.graph.clone(),
             is_template: false,
+            template_key: None,
             created_at: now.clone(),
             updated_at: now.clone(),
         };
@@ -1676,6 +1986,7 @@ async fn import_flow_bundle(
         version: 1,
         graph: primary_graph.clone(),
         is_template: false,
+        template_key: None,
         created_at: now.clone(),
         updated_at: now.clone(),
     };
@@ -2022,8 +2333,26 @@ async fn put_settings(
         body.insert("queue_order".to_string(), json!(parsed.as_str()));
         notify_workers = true;
     }
+    if body.contains_key("backup_schedule_state") || body.contains_key("starter_templates_seeded") {
+        return Err(ApiError::bad_request(
+            "Internal system state settings are managed automatically by Helm",
+        ));
+    }
+    let pending_backup_schedule = if let Some(raw_sched) = body.remove("backup_schedule") {
+        let parsed: BackupScheduleConfig = serde_json::from_value(raw_sched)
+            .map_err(|e| ApiError::bad_request(format!("Invalid backup_schedule: {e}")))?;
+        if let Err(msg) = parsed.validate() {
+            return Err(ApiError::bad_request(msg));
+        }
+        Some(parsed)
+    } else {
+        None
+    };
     for (k, v) in body {
         state.db.set_setting(&k, &v).await?;
+    }
+    if let Some(sched) = pending_backup_schedule {
+        phase4_routes::save_backup_schedule_config(&state, &sched).await?;
     }
     if notify_workers {
         state.workers.notify_work();
@@ -2032,6 +2361,7 @@ async fn put_settings(
 }
 
 async fn create_backup(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
+    let _backup_guard = state.backups.lock.lock().await;
     let backups_dir = state.data_dir.join("backups");
     let stamp = Utc::now().format("%Y%m%d-%H%M%S");
     let suffix = &Uuid::new_v4().simple().to_string()[..6];
@@ -2041,6 +2371,7 @@ async fn create_backup(State(state): State<AppState>) -> ApiResult<serde_json::V
     Ok(Json(json!({
         "ok": true,
         "name": name,
+        "kind": "manual",
         "path": dest.to_string_lossy(),
         "sizeBytes": size,
         "createdAt": Utc::now().to_rfc3339(),
@@ -2363,9 +2694,10 @@ mod tests {
             started_at: Instant::now(),
             version: "0.1.0-test".into(),
             login_limiter: auth::LoginRateLimiter::default(),
+        backups: BackupCoordinator::default(),
         };
 
-        let app = build_router(state);
+        let app = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server_handle = tokio::spawn(async move {
@@ -3297,6 +3629,7 @@ mod tests {
             started_at: Instant::now(),
             version: "0.1.0-test".into(),
             login_limiter: auth::LoginRateLimiter::default(),
+        backups: BackupCoordinator::default(),
         };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3573,8 +3906,9 @@ mod tests {
             started_at: Instant::now(),
             version: "test".into(),
             login_limiter: auth::LoginRateLimiter::default(),
+        backups: BackupCoordinator::default(),
         };
-        let app = build_router(state);
+        let app = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let base = format!("http://{addr}");
@@ -3708,8 +4042,9 @@ mod tests {
             started_at: Instant::now(),
             version: "test".into(),
             login_limiter: auth::LoginRateLimiter::default(),
+        backups: BackupCoordinator::default(),
         };
-        let app = build_router(state);
+        let app = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let base = format!("http://{addr}");
@@ -3908,8 +4243,9 @@ mod tests {
             started_at: Instant::now(),
             version: "test".into(),
             login_limiter: auth::LoginRateLimiter::default(),
+        backups: BackupCoordinator::default(),
         };
-        let app = build_router(state);
+        let app = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let base = format!("http://{addr}");
@@ -4219,8 +4555,9 @@ mod tests {
             started_at: Instant::now(),
             version: "test".into(),
             login_limiter: auth::LoginRateLimiter::default(),
+        backups: BackupCoordinator::default(),
         };
-        let app = build_router(state);
+        let app = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let base = format!("http://{addr}");
@@ -4726,6 +5063,788 @@ mod tests {
         assert_eq!(del_q.status(), StatusCode::OK);
         assert!(!q2_path.exists());
         assert!(db.get_file(&file_a.id).await.unwrap().is_none());
+
+        server_task.abort();
+    }
+
+    #[test]
+    fn backup_schedule_timing_computes_subdaily_daily_and_catchup() {
+        use chrono::TimeZone;
+
+        let now = Utc.with_ymd_and_hms(2026, 12, 14, 15, 0, 0).unwrap();
+
+        // Disabled -> None
+        let disabled = BackupScheduleConfig::default();
+        assert!(phase4_routes::compute_next_scheduled_backup(
+            &disabled,
+            &BackupScheduleState::default(),
+            now,
+        )
+        .is_none());
+
+        // Sub-daily (every 6h) anchored on enabled_at -> +6h
+        let subdaily = BackupScheduleConfig {
+            enabled: true,
+            interval_hours: 6,
+            preferred_hour: 3,
+            retention_count: 5,
+        };
+        let st_enabled = BackupScheduleState {
+            enabled_at: Some(now.to_rfc3339()),
+            ..Default::default()
+        };
+        let next_sub = phase4_routes::compute_next_scheduled_backup(&subdaily, &st_enabled, now)
+            .expect("expected next run");
+        assert_eq!(next_sub, now + chrono::Duration::hours(6));
+
+        // Missed window catch-up after restart: last run was 30h ago on a daily schedule -> next <= now
+        let daily = BackupScheduleConfig {
+            enabled: true,
+            interval_hours: 24,
+            preferred_hour: 3,
+            retention_count: 7,
+        };
+        let st_stale = BackupScheduleState {
+            enabled_at: Some((now - chrono::Duration::days(5)).to_rfc3339()),
+            last_run_at: Some((now - chrono::Duration::hours(48)).to_rfc3339()),
+            ..Default::default()
+        };
+        let next_catchup = phase4_routes::compute_next_scheduled_backup(&daily, &st_stale, now)
+            .expect("expected catchup run");
+        assert!(
+            next_catchup <= now,
+            "missed daily window must be due immediately on restart"
+        );
+    }
+
+    #[tokio::test]
+    async fn scheduled_backups_revision_history_and_missing_templates_end_to_end() {
+        let dir = TempDir::new().unwrap();
+        let media_a = dir.path().join("media_a");
+        let media_b = dir.path().join("media_b");
+        let cache_a = dir.path().join("cache_a");
+        let cache_a2 = dir.path().join("cache_a2");
+        let cache_b = dir.path().join("cache_b");
+        for d in [&media_a, &media_b, &cache_a, &cache_a2, &cache_b] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let db = Database::connect(&dir.path().join("helm.db")).await.unwrap();
+        let (events, _) = broadcast::channel(64);
+        let workers = WorkerManager::new(
+            db.clone(),
+            events.clone(),
+            dir.path().to_path_buf(),
+            "test".into(),
+        )
+        .await
+        .unwrap();
+        let watchers = FolderWatchManager::new(
+            db.clone(),
+            events.clone(),
+            Arc::new(|| {}),
+            workers.clone(),
+        );
+        let state = AppState {
+            db: db.clone(),
+            workers: workers.clone(),
+            watchers,
+            events: events.clone(),
+            data_dir: dir.path().to_path_buf(),
+            web_dir: None,
+            started_at: Instant::now(),
+            version: "test".into(),
+            login_limiter: auth::LoginRateLimiter::default(),
+            backups: BackupCoordinator::default(),
+        };
+        let app = build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::new();
+
+        // ── 1. Missing Starter Templates Recovery (preserving edits & deletions) ──
+        // Seed only the first 4 starter templates to simulate an upgraded installation.
+        let all_starters = starter_flow_templates();
+        assert_eq!(all_starters.len(), 9);
+        let mut seeded_ids = Vec::new();
+        for tpl in all_starters.iter().take(4) {
+            let created = db
+                .create_flow_with_options(
+                    tpl.request.clone(),
+                    Some(tpl.key.to_string()),
+                    "Seeded starter template",
+                )
+                .await
+                .unwrap();
+            seeded_ids.push(created.id);
+        }
+
+        // Customize the first seeded template's description & graph node label, and only rename
+        // the second template so we verify name/description-only edits also set modified=true.
+        let mut edited_graph = all_starters[0].request.graph.clone();
+        edited_graph.nodes[0].label = "My Custom Entry".into();
+        client
+            .patch(format!("{base}/api/v1/flows/{}", seeded_ids[0]))
+            .json(&json!({
+                "description": "Customized by user",
+                "graph": edited_graph
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        client
+            .patch(format!("{base}/api/v1/flows/{}", seeded_ids[2]))
+            .json(&json!({ "description": "Description-only edit" }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        let tpl_statuses: Vec<FlowTemplateStatus> = client
+            .get(format!("{base}/api/v1/flows/templates"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(tpl_statuses.len(), 9);
+        assert_eq!(tpl_statuses.iter().filter(|t| t.installed).count(), 4);
+        assert_eq!(tpl_statuses.iter().filter(|t| !t.installed).count(), 5);
+        assert!(tpl_statuses[0].modified, "edited template must report modified=true");
+        assert!(!tpl_statuses[1].modified);
+        assert!(
+            tpl_statuses[2].modified,
+            "description-only edit on a keyed starter template must report modified=true"
+        );
+
+        // Unknown template key must return 400 Bad Request
+        let bad_tpl = client
+            .post(format!("{base}/api/v1/flows/templates/install"))
+            .json(&json!({ "keys": ["nonexistent-template"] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_tpl.status(), StatusCode::BAD_REQUEST);
+
+        // Install a single missing template by stable key
+        let one_install: InstallFlowTemplatesResponse = client
+            .post(format!("{base}/api/v1/flows/templates/install"))
+            .json(&json!({ "keys": ["hevc-quality-gated-vmaf"] }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(one_install.installed.len(), 1);
+        assert_eq!(
+            one_install.installed[0].template_key.as_deref(),
+            Some("hevc-quality-gated-vmaf")
+        );
+
+        // Install all remaining missing templates (4 left); existing 5 skipped, user edits preserved!
+        let all_install: InstallFlowTemplatesResponse = client
+            .post(format!("{base}/api/v1/flows/templates/install"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(all_install.installed.len(), 4);
+        assert_eq!(all_install.skipped_keys.len(), 5);
+
+        let preserved: FlowRecord = client
+            .get(format!("{base}/api/v1/flows/{}", seeded_ids[0]))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(preserved.description, "Customized by user");
+        assert_eq!(preserved.graph.nodes[0].label, "My Custom Entry");
+
+        // ── 2. Flow Revision History & Selective Single-Flow Rollback ──
+        let flow_revs: Vec<ConfigRevisionRecord> = client
+            .get(format!("{base}/api/v1/flows/{}/revisions", seeded_ids[0]))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(flow_revs.len(), 2, "expected initial Rev #1 + edited Rev #2");
+        assert_eq!(flow_revs[0].revision, 2);
+        assert_eq!(flow_revs[1].revision, 1);
+
+        // Edit a second flow to prove restoring flow 0 does NOT revert flow 1
+        client
+            .patch(format!("{base}/api/v1/flows/{}", seeded_ids[1]))
+            .json(&json!({ "name": "Unrelated Flow Rename" }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        let restored_flow: FlowRecord = client
+            .post(format!("{base}/api/v1/flows/{}/revisions/1/restore", seeded_ids[0]))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(restored_flow.graph.nodes[0].label, "Input File");
+        assert_eq!(restored_flow.description, all_starters[0].request.description);
+        let flow_revs_after: Vec<ConfigRevisionRecord> = client
+            .get(format!("{base}/api/v1/flows/{}/revisions", seeded_ids[0]))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(flow_revs_after.len(), 3);
+        assert!(flow_revs_after[0].summary.contains("Restored from revision #1"));
+
+        // Sibling flow must stay untouched
+        let sibling_flow: FlowRecord = client
+            .get(format!("{base}/api/v1/flows/{}", seeded_ids[1]))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(sibling_flow.name, "Unrelated Flow Rename");
+
+        // Deleting a referenced sub-flow prevents restoring an older revision that referenced it
+        let child_flow = db
+            .create_flow(CreateFlowRequest {
+                name: "Child Sub-Flow".into(),
+                description: String::new(),
+                is_template: false,
+                graph: FlowGraph {
+                    nodes: vec![
+                        FlowNode {
+                            id: "n1".into(),
+                            block_type: "input_file".into(),
+                            label: "Input".into(),
+                            position: FlowPosition { x: 0.0, y: 0.0 },
+                            config: serde_json::Map::new(),
+                        },
+                        FlowNode {
+                            id: "n2".into(),
+                            block_type: "stop_skip".into(),
+                            label: "Skip".into(),
+                            position: FlowPosition { x: 200.0, y: 0.0 },
+                            config: serde_json::Map::new(),
+                        },
+                    ],
+                    edges: vec![FlowEdge {
+                        id: "e1".into(),
+                        source: "n1".into(),
+                        source_handle: "out".into(),
+                        target: "n2".into(),
+                        target_handle: "in".into(),
+                    }],
+                },
+            })
+            .await
+            .unwrap();
+        let mut sub_cfg = serde_json::Map::new();
+        sub_cfg.insert("flowId".into(), json!(child_flow.id));
+        let parent_flow = db
+            .create_flow(CreateFlowRequest {
+                name: "Parent Flow".into(),
+                description: String::new(),
+                is_template: false,
+                graph: FlowGraph {
+                    nodes: vec![
+                        FlowNode {
+                            id: "n1".into(),
+                            block_type: "input_file".into(),
+                            label: "Input".into(),
+                            position: FlowPosition { x: 0.0, y: 0.0 },
+                            config: serde_json::Map::new(),
+                        },
+                        FlowNode {
+                            id: "n2".into(),
+                            block_type: "sub_flow".into(),
+                            label: "Call Child".into(),
+                            position: FlowPosition { x: 200.0, y: 0.0 },
+                            config: sub_cfg,
+                        },
+                    ],
+                    edges: vec![FlowEdge {
+                        id: "e1".into(),
+                        source: "n1".into(),
+                        source_handle: "out".into(),
+                        target: "n2".into(),
+                        target_handle: "in".into(),
+                    }],
+                },
+            })
+            .await
+            .unwrap();
+        // Remove sub_flow reference in Rev #2, then delete child_flow
+        client
+            .patch(format!("{base}/api/v1/flows/{}", parent_flow.id))
+            .json(&json!({
+                "graph": {
+                    "nodes": [{ "id": "n1", "blockType": "input_file", "label": "Input", "position": { "x": 0, "y": 0 }, "config": {} }],
+                    "edges": []
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        client
+            .delete(format!("{base}/api/v1/flows/{}", child_flow.id))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let broken_restore = client
+            .post(format!("{base}/api/v1/flows/{}/revisions/1/restore", parent_flow.id))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            broken_restore.status(),
+            StatusCode::BAD_REQUEST,
+            "restoring a revision pointing to a deleted sub-flow must fail cleanly"
+        );
+
+        // Restoring a leaf flow to an earlier revision with in-place mkvpropedit must be rejected
+        // when an existing caller references it via retry_sub_flow.
+        let mut inplace_cfg = serde_json::Map::new();
+        inplace_cfg.insert("editMode".into(), json!("in_place_source"));
+        let leaf_flow = db
+            .create_flow(CreateFlowRequest {
+                name: "Leaf InPlace".into(),
+                description: String::new(),
+                is_template: false,
+                graph: FlowGraph {
+                    nodes: vec![
+                        FlowNode {
+                            id: "n1".into(),
+                            block_type: "input_file".into(),
+                            label: "Input".into(),
+                            position: FlowPosition { x: 0.0, y: 0.0 },
+                            config: serde_json::Map::new(),
+                        },
+                        FlowNode {
+                            id: "n2".into(),
+                            block_type: "mkvpropedit_edit".into(),
+                            label: "MKV Edit".into(),
+                            position: FlowPosition { x: 200.0, y: 0.0 },
+                            config: inplace_cfg,
+                        },
+                    ],
+                    edges: vec![FlowEdge {
+                        id: "e1".into(),
+                        source: "n1".into(),
+                        source_handle: "out".into(),
+                        target: "n2".into(),
+                        target_handle: "in".into(),
+                    }],
+                },
+            })
+            .await
+            .unwrap();
+        // Switch leaf to working_copy in Rev #2, then attach a retry_sub_flow caller
+        client
+            .patch(format!("{base}/api/v1/flows/{}", leaf_flow.id))
+            .json(&json!({
+                "graph": {
+                    "nodes": [
+                        { "id": "n1", "blockType": "input_file", "label": "Input", "position": { "x": 0, "y": 0 }, "config": {} },
+                        { "id": "n2", "blockType": "mkvpropedit_edit", "label": "MKV Edit", "position": { "x": 200, "y": 0 }, "config": { "editMode": "working_copy" } }
+                    ],
+                    "edges": [{ "id": "e1", "source": "n1", "sourceHandle": "out", "target": "n2", "targetHandle": "in" }]
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let mut retry_cfg = serde_json::Map::new();
+        retry_cfg.insert("flowId".into(), json!(leaf_flow.id));
+        let _retry_caller = db
+            .create_flow(CreateFlowRequest {
+                name: "Retry Caller".into(),
+                description: String::new(),
+                is_template: false,
+                graph: FlowGraph {
+                    nodes: vec![
+                        FlowNode {
+                            id: "n1".into(),
+                            block_type: "input_file".into(),
+                            label: "Input".into(),
+                            position: FlowPosition { x: 0.0, y: 0.0 },
+                            config: serde_json::Map::new(),
+                        },
+                        FlowNode {
+                            id: "n2".into(),
+                            block_type: "retry_sub_flow".into(),
+                            label: "Retry Leaf".into(),
+                            position: FlowPosition { x: 200.0, y: 0.0 },
+                            config: retry_cfg,
+                        },
+                    ],
+                    edges: vec![FlowEdge {
+                        id: "e1".into(),
+                        source: "n1".into(),
+                        source_handle: "out".into(),
+                        target: "n2".into(),
+                        target_handle: "in".into(),
+                    }],
+                },
+            })
+            .await
+            .unwrap();
+        let leaf_restore_conflict = client
+            .post(format!("{base}/api/v1/flows/{}/revisions/1/restore", leaf_flow.id))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            leaf_restore_conflict.status(),
+            StatusCode::BAD_REQUEST,
+            "restoring a leaf flow into in_place_source while called by retry_sub_flow must be rejected"
+        );
+
+        // Fresh startup seeding runs once and never re-seeds after the user deletes every flow
+        let fresh_dir = TempDir::new().unwrap();
+        let fresh_db = Database::connect(&fresh_dir.path().join("fresh.db"))
+            .await
+            .unwrap();
+        assert_eq!(seed_initial_starter_templates(&fresh_db).await.unwrap(), 9);
+        for f in fresh_db.list_flows().await.unwrap() {
+            fresh_db.delete_flow(&f.id).await.unwrap();
+        }
+        assert!(fresh_db.list_flows().await.unwrap().is_empty());
+        assert_eq!(
+            seed_initial_starter_templates(&fresh_db).await.unwrap(),
+            0,
+            "restarting after deleting every flow must not re-seed starter templates"
+        );
+        assert!(fresh_db.list_flows().await.unwrap().is_empty());
+
+        // ── 3. Library Revision History, Selective Rollback & Validation Guards ──
+        let lib_a: Library = client
+            .post(format!("{base}/api/v1/libraries"))
+            .json(&json!({
+                "name": "Library Alpha",
+                "sourcePaths": [media_a.to_string_lossy()],
+                "cacheDir": cache_a.to_string_lossy(),
+                "priority": 10
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let lib_b: Library = client
+            .post(format!("{base}/api/v1/libraries"))
+            .json(&json!({
+                "name": "Library Beta",
+                "sourcePaths": [media_b.to_string_lossy()],
+                "cacheDir": cache_b.to_string_lossy(),
+                "priority": 5
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // Update both libraries
+        client
+            .patch(format!("{base}/api/v1/libraries/{}", lib_a.id))
+            .json(&json!({ "name": "Library Alpha v2", "priority": 50, "cacheDir": cache_a2.to_string_lossy() }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        client
+            .patch(format!("{base}/api/v1/libraries/{}", lib_b.id))
+            .json(&json!({ "name": "Library Beta v2", "priority": 99 }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        let lib_a_revs: Vec<ConfigRevisionRecord> = client
+            .get(format!("{base}/api/v1/libraries/{}/revisions", lib_a.id))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(lib_a_revs.len(), 2);
+        assert_eq!(lib_a_revs[0].revision, 2);
+
+        // Restore Library Alpha to Rev #1 -> Alpha reverts, Beta stays at v2 (priority 99)
+        let restored_a: Library = client
+            .post(format!("{base}/api/v1/libraries/{}/revisions/1/restore", lib_a.id))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(restored_a.name, "Library Alpha");
+        assert_eq!(restored_a.priority, 10);
+        assert_eq!(restored_a.cache_dir, cache_a.to_string_lossy());
+
+        let beta_check: Library = client
+            .get(format!("{base}/api/v1/libraries/{}", lib_b.id))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(beta_check.name, "Library Beta v2");
+        assert_eq!(beta_check.priority, 99);
+
+        // Rollback guard: if a staged file exists in Library Alpha, rolling back to Rev #2 (different cacheDir) must 409
+        let clip_a = media_a.join("staged.mkv");
+        let staged_out = cache_a.join("staged_out.mkv");
+        std::fs::write(&clip_a, b"src").unwrap();
+        std::fs::write(&staged_out, b"out").unwrap();
+        let (f_a, _) = db
+            .upsert_scanned_file(helm_db::UpsertScannedFile {
+                library_id: lib_a.id.clone(),
+                abs_path: clip_a.to_string_lossy().to_string(),
+                relative_path: "staged.mkv".into(),
+                file_name: "staged.mkv".into(),
+                extension: "mkv".into(),
+                size_bytes: 3,
+                mtime_ms: 1000,
+                initial_status: FileStatus::Queued,
+                initial_health_status: HealthStatus::Healthy,
+                container: Some("matroska".into()),
+                video_codec: Some("h264".into()),
+                video_width: Some(1920),
+                video_height: Some(1080),
+                video_bit_depth: Some(8),
+                hdr_format: None,
+                audio_codecs: vec![],
+                subtitle_codecs: vec![],
+                duration_secs: Some(5.0),
+                bitrate_bps: Some(1000),
+                probe_json: None,
+            })
+            .await
+            .unwrap();
+        db.set_file_staged(&f_a.id, &staged_out.to_string_lossy(), 3, 3, 1000)
+            .await
+            .unwrap();
+        let blocked_lib_restore = client
+            .post(format!("{base}/api/v1/libraries/{}/revisions/2/restore", lib_a.id))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            blocked_lib_restore.status(),
+            StatusCode::CONFLICT,
+            "restoring a library revision that changes cacheDir while staged files exist must return 409"
+        );
+
+        // ── 4. Scheduled Rotating Backups & Preservation of Manual Snapshots ──
+        let bad_sched = client
+            .put(format!("{base}/api/v1/system/backups/schedule"))
+            .json(&json!({
+                "enabled": true,
+                "intervalHours": 0,
+                "preferredHour": 3,
+                "retentionCount": 5
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_sched.status(), StatusCode::BAD_REQUEST);
+
+        // Enabling backup_schedule via generic PUT /api/v1/system/settings must initialize enabled_at
+        client
+            .put(format!("{base}/api/v1/system/settings"))
+            .json(&json!({
+                "backup_schedule": {
+                    "enabled": true,
+                    "intervalHours": 6,
+                    "preferredHour": 4,
+                    "retentionCount": 2
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let via_settings: BackupScheduleStatus = client
+            .get(format!("{base}/api/v1/system/backups/schedule"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(via_settings.config.enabled);
+        assert!(
+            via_settings.enabled_at.is_some(),
+            "enabling via generic settings must persist enabled_at"
+        );
+        // Scheduler recheck under lock must skip when not yet due
+        assert!(
+            phase4_routes::execute_scheduled_backup(&state, true)
+                .await
+                .unwrap()
+                .is_none(),
+            "only_if_due=true must not run before next_run_at"
+        );
+
+        let saved_sched: BackupScheduleStatus = client
+            .put(format!("{base}/api/v1/system/backups/schedule"))
+            .json(&json!({
+                "enabled": true,
+                "intervalHours": 24,
+                "preferredHour": 4,
+                "retentionCount": 2
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(saved_sched.config.enabled);
+        assert_eq!(saved_sched.config.retention_count, 2);
+        assert!(saved_sched.next_run_at.is_some());
+
+        // Create 1 manual backup first (must NEVER be pruned by scheduled rotation)
+        let manual_resp: serde_json::Value = client
+            .post(format!("{base}/api/v1/system/backup"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let manual_name = manual_resp["name"].as_str().unwrap().to_string();
+        assert!(manual_name.starts_with("helm-"));
+
+        // Run 3 scheduled backups with retentionCount=2 -> 3rd run prunes 1 oldest auto-*.db
+        let r1: RunScheduledBackupResponse = client
+            .post(format!("{base}/api/v1/system/backups/run-scheduled"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(r1.backup.name.starts_with("auto-"));
+        assert!(r1.pruned_names.is_empty());
+
+        let r2: RunScheduledBackupResponse = client
+            .post(format!("{base}/api/v1/system/backups/run-scheduled"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(r2.pruned_names.is_empty());
+
+        let r3: RunScheduledBackupResponse = client
+            .post(format!("{base}/api/v1/system/backups/run-scheduled"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r3.pruned_names.len(), 1);
+        assert!(
+            !r3.pruned_names.contains(&r3.backup.name),
+            "just-created snapshot must never be pruned"
+        );
+        assert!(dir.path().join("backups").join(&r3.backup.name).is_file());
+        assert_eq!(r3.status.scheduled_backup_count, 2);
+
+        // Rapid same-second bursts with retentionCount=1 must ALWAYS preserve the just-created snapshot
+        client
+            .put(format!("{base}/api/v1/system/backups/schedule"))
+            .json(&json!({
+                "enabled": true,
+                "intervalHours": 24,
+                "preferredHour": 4,
+                "retentionCount": 1
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        for _ in 0..3 {
+            let burst: RunScheduledBackupResponse = client
+                .post(format!("{base}/api/v1/system/backups/run-scheduled"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert!(!burst.pruned_names.contains(&burst.backup.name));
+            assert!(
+                dir.path().join("backups").join(&burst.backup.name).is_file(),
+                "committed backup {} must still exist on disk after retention=1 rotation",
+                burst.backup.name
+            );
+            assert_eq!(burst.status.scheduled_backup_count, 1);
+        }
+
+        let all_backups: Vec<BackupRecord> = client
+            .get(format!("{base}/api/v1/system/backups"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            all_backups.iter().any(|b| b.name == manual_name && b.kind == BackupKind::Manual),
+            "manual snapshot must be preserved across scheduled backup rotation"
+        );
+        assert_eq!(
+            all_backups
+                .iter()
+                .filter(|b| b.kind == BackupKind::Scheduled)
+                .count(),
+            1
+        );
 
         server_task.abort();
     }

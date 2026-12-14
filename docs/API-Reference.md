@@ -26,6 +26,8 @@ When local authentication is enabled, authenticate using either a session cookie
 | `PATCH` | `/api/v1/libraries/{id}` | Update library settings, schedule, transcode profile, `priority`, `queueOrder`, staging auto-expiry, quarantine settings, or `flowId`. |
 | `DELETE` | `/api/v1/libraries/{id}` | Delete a library record and its indexed file rows (never deletes media on disk). |
 | `POST` | `/api/v1/libraries/{id}/scan` | Trigger an immediate background scan. |
+| `GET` | `/api/v1/libraries/{id}/revisions` | List up to 50 saved configuration revisions for a library (newest first). |
+| `POST` | `/api/v1/libraries/{id}/revisions/{revision}/restore` | Roll back a single library to a prior revision (runs full path, flow, staging, and quarantine validation; records a new revision). |
 
 Library creation and updates accept `intakeDelaySecs` (0–2592000, default 0), `skipHardlinks` (default false), `scanOnStart` (default false) and `scannerThreads` (1–32, default 4). Set `scanIntervalSecs` to 0 to disable periodic scans. Intake rechecks run independently.
 
@@ -83,11 +85,15 @@ Read `affected` and `results` even on HTTP 200. Each distinct ID returns `fileId
 |---|---|---|
 | `GET` | `/api/v1/blocks` | List all 41 built-in Flow block definitions, input schemas, and ports. |
 | `GET` | `/api/v1/flows` | List all Flows and starter templates. |
+| `GET` | `/api/v1/flows/templates` | List all 9 built-in starter templates with stable `key`, installation status, and modified flag. |
+| `POST` | `/api/v1/flows/templates/install` | Install missing starter templates (`{ keys?: string[] }`; empty installs all missing). Never overwrites existing flows or edits. |
 | `POST` | `/api/v1/flows` | Create and validate a new Flow. |
 | `POST` | `/api/v1/flows/import` | Atomically import a portable `helm.flow_bundle` v1 JSON bundle (including nested sub-flows with UUID remapping and missing-plugin warnings). |
 | `GET` | `/api/v1/flows/{id}` | Get a single Flow. |
 | `PATCH` | `/api/v1/flows/{id}` | Update and validate a Flow graph or metadata. |
 | `DELETE` | `/api/v1/flows/{id}` | Delete a Flow. |
+| `GET` | `/api/v1/flows/{id}/revisions` | List up to 50 saved revisions for a Flow (newest first). |
+| `POST` | `/api/v1/flows/{id}/revisions/{revision}/restore` | Roll back a single Flow to a prior revision (validates graph and sub-flow references; records a new revision). |
 | `GET` | `/api/v1/flows/{id}/export` | Export a Flow and all transitively referenced sub-flows as a portable `helm.flow_bundle` v1 JSON bundle. |
 | `POST` | `/api/v1/flows/{id}/simulate` | Dry-run a Flow against `{ fileId, graph? }` without touching disk. |
 | `GET` | `/api/v1/profiles/presets` | List curated Quick Transcode Profile presets for 1-click library configuration. |
@@ -154,8 +160,10 @@ All three fields are nonnegative integers and default to zero (disabled). Relay 
 |---|---|---|
 | `GET` | `/api/v1/system/capabilities` | Host media binaries (`ffmpeg`, `ffprobe`, `vmaf`, `HandBrakeCLI`, `mkvmerge`) & verified hardware encoders. |
 | `GET` / `PUT` | `/api/v1/system/settings` | Get or update global settings (including `queue_order`: `oldest_first`, `newest_first`, `largest_first`, `smallest_first`, `path_asc`, `path_desc`, `bitrate_desc`, `modified_newest`; `PUT` requires admin). |
-| `POST` | `/api/v1/system/backup` | Create a hot SQLite backup (`VACUUM INTO`). |
-| `GET` | `/api/v1/system/backups` | List available backups. |
+| `POST` | `/api/v1/system/backup` | Create a manual hot SQLite backup (`helm-*.db`, admin only). |
+| `GET` | `/api/v1/system/backups` | List available backups with `kind` (`manual`, `scheduled`, `pre_restore`, admin only). |
+| `GET` / `PUT` | `/api/v1/system/backups/schedule` | Get or update automatic rotating backup schedule (`enabled`, `intervalHours` 1–720, `preferredHour` 0–23, `retentionCount` 1–365; admin only). |
+| `POST` | `/api/v1/system/backups/run-scheduled` | Run a scheduled backup (`auto-*.db`) and apply retention pruning immediately (admin only). |
 | `GET` | `/api/v1/system/backups/{name}/download` | Download a backup `.db` file. |
 | `POST` | `/api/v1/system/backups/{name}/restore` | Live-restore a backup (auto-creates a safety snapshot first). |
 | `DELETE` | `/api/v1/system/backups/{name}` | Delete a backup file. |

@@ -6381,6 +6381,7 @@ mod tests {
             version: 1,
             graph,
             is_template: false,
+            template_key: None,
             created_at: String::new(),
             updated_at: String::new(),
         }

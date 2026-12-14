@@ -933,6 +933,8 @@ pub struct FlowRecord {
     pub version: i32,
     pub graph: FlowGraph,
     pub is_template: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_key: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -1576,12 +1578,174 @@ pub struct AuthStatusResponse {
     pub user: Option<UserRecord>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupKind {
+    #[default]
+    Manual,
+    Scheduled,
+    PreRestore,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackupRecord {
     pub name: String,
     pub size_bytes: u64,
     pub created_at: String,
+    #[serde(default)]
+    pub kind: BackupKind,
+}
+
+fn default_backup_interval_hours() -> u32 {
+    24
+}
+
+fn default_backup_preferred_hour() -> u8 {
+    3
+}
+
+fn default_backup_retention_count() -> u32 {
+    7
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupScheduleConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_backup_interval_hours")]
+    pub interval_hours: u32,
+    #[serde(default = "default_backup_preferred_hour")]
+    pub preferred_hour: u8,
+    #[serde(default = "default_backup_retention_count")]
+    pub retention_count: u32,
+}
+
+impl Default for BackupScheduleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_hours: default_backup_interval_hours(),
+            preferred_hour: default_backup_preferred_hour(),
+            retention_count: default_backup_retention_count(),
+        }
+    }
+}
+
+impl BackupScheduleConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if !(1..=720).contains(&self.interval_hours) {
+            return Err("Backup interval must be between 1 and 720 hours".into());
+        }
+        if self.preferred_hour > 23 {
+            return Err("Preferred backup hour must be between 0 and 23".into());
+        }
+        if !(1..=365).contains(&self.retention_count) {
+            return Err("Backup retention count must be between 1 and 365".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupScheduleState {
+    #[serde(default)]
+    pub enabled_at: Option<String>,
+    #[serde(default)]
+    pub last_run_at: Option<String>,
+    #[serde(default)]
+    pub last_backup_name: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub last_pruned_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupScheduleStatus {
+    pub config: BackupScheduleConfig,
+    pub enabled_at: Option<String>,
+    pub last_run_at: Option<String>,
+    pub last_backup_name: Option<String>,
+    pub last_error: Option<String>,
+    pub last_pruned_count: usize,
+    pub next_run_at: Option<String>,
+    pub scheduled_backup_count: usize,
+    pub server_timezone: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunScheduledBackupResponse {
+    pub backup: BackupRecord,
+    pub pruned_names: Vec<String>,
+    pub status: BackupScheduleStatus,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigEntityType {
+    Flow,
+    Library,
+}
+
+impl ConfigEntityType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Flow => "flow",
+            Self::Library => "library",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "library" => Self::Library,
+            _ => Self::Flow,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigRevisionRecord {
+    pub id: String,
+    pub entity_type: ConfigEntityType,
+    pub entity_id: String,
+    pub revision: i64,
+    pub entity_name: String,
+    pub summary: String,
+    pub snapshot: serde_json::Value,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowTemplateStatus {
+    pub key: String,
+    pub name: String,
+    pub description: String,
+    pub node_count: usize,
+    pub installed: bool,
+    pub installed_flow_id: Option<String>,
+    pub installed_flow_name: Option<String>,
+    pub modified: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallFlowTemplatesRequest {
+    #[serde(default)]
+    pub keys: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallFlowTemplatesResponse {
+    pub installed: Vec<FlowRecord>,
+    pub skipped_keys: Vec<String>,
 }
 
 // ─── Curated Plugin Registry & Portable Bundles ──────────────────────────────

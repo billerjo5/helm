@@ -7,6 +7,7 @@ import {
   Download,
   Folder,
   FolderSearch,
+  History,
   Layers,
   Plus,
   RefreshCw,
@@ -39,6 +40,7 @@ import {
   Textarea,
 } from '../components/ui';
 import { DirectoryPickerModal } from '../components/DirectoryPickerModal';
+import { RevisionHistoryModal } from '../components/RevisionHistoryModal';
 import { useToast } from '../components/Toast';
 
 
@@ -315,6 +317,7 @@ export function LibrariesPage() {
       setDraft(toDraft(saved));
       notify('success', draft.id ? 'Library updated' : 'Library created', saved.name);
       qc.invalidateQueries({ queryKey: ['libraries'] });
+      qc.invalidateQueries({ queryKey: ['library-revisions', saved.id] });
       qc.invalidateQueries({ queryKey: ['dashboard'] });
     } catch (e) {
       notify('error', 'Save failed', e instanceof Error ? e.message : undefined);
@@ -332,6 +335,7 @@ export function LibrariesPage() {
       if (draft?.id === id) selectDraft(null);
       notify('info', 'Library deleted', name);
       qc.invalidateQueries({ queryKey: ['libraries'] });
+      qc.removeQueries({ queryKey: ['library-revisions', id] });
       qc.invalidateQueries({ queryKey: ['dashboard'] });
     } catch (e) {
       notify('error', 'Delete failed', e instanceof Error ? e.message : undefined);
@@ -350,6 +354,36 @@ export function LibrariesPage() {
       qc.invalidateQueries({ queryKey: ['dashboard'] });
     } catch (e) {
       notify('error', 'Scan failed', e instanceof Error ? e.message : undefined);
+    }
+  };
+
+  const { data: authStatus } = useQuery({
+    queryKey: ['auth-status'],
+    queryFn: helmApi.authStatus,
+  });
+  const canWrite =
+    !authStatus?.authEnabled ||
+    (authStatus?.user?.role !== 'viewer' && Boolean(authStatus?.authenticated));
+
+  const [historyOpen, setHistoryOpen] = useState(false);
+
+  const { data: libraryRevisions = [], isLoading: libraryRevisionsLoading } = useQuery({
+    queryKey: ['library-revisions', draft?.id],
+    queryFn: () => helmApi.listLibraryRevisions(draft!.id!),
+    enabled: Boolean(historyOpen && draft?.id),
+  });
+
+  const handleRestoreLibraryRevision = async (revision: number) => {
+    if (!draft?.id) return;
+    try {
+      const restored = await helmApi.restoreLibraryRevision(draft.id, revision);
+      selectDraft(toDraft(restored));
+      setHistoryOpen(false);
+      notify('success', 'Library restored', `${restored.name} reverted to revision #${revision}`);
+      qc.invalidateQueries({ queryKey: ['libraries'] });
+      qc.invalidateQueries({ queryKey: ['library-revisions', restored.id] });
+    } catch (e) {
+      notify('error', 'Restore failed', e instanceof Error ? e.message : undefined);
     }
   };
 
@@ -462,6 +496,14 @@ export function LibrariesPage() {
                         onClick={() => handleScan(draft.id!, draft.name, true)}
                       >
                         <RefreshCw className="h-3.5 w-3.5" /> Fresh Scan
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="xs"
+                        onClick={() => setHistoryOpen(true)}
+                        title="View and restore previous revisions of this library"
+                      >
+                        <History className="h-3.5 w-3.5" /> History
                       </Button>
                       <Button
                         variant="danger"
@@ -1320,6 +1362,17 @@ export function LibrariesPage() {
           </div>
         </div>
       </Modal>
+
+      <RevisionHistoryModal
+        open={Boolean(historyOpen && draft?.id)}
+        onClose={() => setHistoryOpen(false)}
+        entityType="library"
+        entityName={draft?.name ?? ''}
+        revisions={libraryRevisions}
+        loading={libraryRevisionsLoading}
+        canRestore={canWrite}
+        onRestore={handleRestoreLibraryRevision}
+      />
     </div>
   );
 }

@@ -179,11 +179,20 @@ impl Database {
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        let tmp = dest.with_extension("db.tmp");
+        let _ = std::fs::remove_file(&tmp);
         let sql = format!(
             "VACUUM INTO '{}'",
-            dest.to_string_lossy().replace('\'', "''")
+            tmp.to_string_lossy().replace('\'', "''")
         );
-        sqlx::query(&sql).execute(&self.pool).await?;
+        if let Err(err) = sqlx::query(&sql).execute(&self.pool).await {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        if let Err(err) = std::fs::rename(&tmp, dest) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
         Ok(std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0))
     }
 
@@ -280,6 +289,7 @@ impl Database {
             updated_at: now,
         };
 
+        let mut tx = self.pool.begin().await?;
         sqlx::query(
             r#"
             INSERT INTO libraries (
@@ -323,16 +333,39 @@ impl Database {
         .bind(lib.queue_order.map(|q| q.as_str()))
         .bind(&lib.created_at)
         .bind(&lib.updated_at)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+
+        let snap = serde_json::to_string(&lib)?;
+        record_config_revision_tx(
+            &mut tx,
+            ConfigEntityType::Library,
+            &lib.id,
+            &lib.name,
+            "Created library",
+            &snap,
+            &lib.created_at,
+        )
+        .await?;
+        tx.commit().await?;
 
         Ok(lib)
     }
 
     pub async fn update_library(&self, id: &str, req: UpdateLibraryRequest) -> Result<Option<Library>> {
-        let Some(mut lib) = self.get_library(id).await? else {
+        self.update_library_with_summary(id, req, None).await
+    }
+
+    pub async fn update_library_with_summary(
+        &self,
+        id: &str,
+        req: UpdateLibraryRequest,
+        custom_summary: Option<&str>,
+    ) -> Result<Option<Library>> {
+        let Some(before) = self.get_library(id).await? else {
             return Ok(None);
         };
+        let mut lib = before.clone();
 
         if let Some(v) = req.name { lib.name = v; }
         if let Some(v) = req.source_paths { lib.source_paths = v; }
@@ -427,8 +460,71 @@ impl Database {
             sqlx::query("UPDATE media_files SET intake_check_ms = 0 WHERE library_id = ? AND intake_since_ms IS NOT NULL")
                 .bind(id).execute(&mut *tx).await?;
         }
+
+        let before_snap = serde_json::to_string(&before)?;
+        ensure_baseline_revision_tx(
+            &mut tx,
+            ConfigEntityType::Library,
+            &before.id,
+            &before.name,
+            &before_snap,
+            &before.updated_at,
+        )
+        .await?;
+        let summary = custom_summary
+            .map(str::to_string)
+            .unwrap_or_else(|| summarize_library_diff(&before, &lib));
+        let after_snap = serde_json::to_string(&lib)?;
+        record_config_revision_tx(
+            &mut tx,
+            ConfigEntityType::Library,
+            &lib.id,
+            &lib.name,
+            &summary,
+            &after_snap,
+            &lib.updated_at,
+        )
+        .await?;
         tx.commit().await?;
         Ok(Some(lib))
+    }
+
+    pub async fn restore_library_snapshot(
+        &self,
+        id: &str,
+        snapshot: &Library,
+        restored_from_rev: i64,
+    ) -> Result<Option<Library>> {
+        let req = UpdateLibraryRequest {
+            name: Some(snapshot.name.clone()),
+            source_paths: Some(snapshot.source_paths.clone()),
+            cache_dir: Some(snapshot.cache_dir.clone()),
+            output_dir: Some(snapshot.output_dir.clone()),
+            container_filter: Some(snapshot.container_filter.clone()),
+            exclude_patterns: Some(snapshot.exclude_patterns.clone()),
+            folder_watch: Some(snapshot.folder_watch),
+            scan_interval_secs: Some(snapshot.scan_interval_secs),
+            intake_delay_secs: Some(snapshot.intake_delay_secs),
+            skip_hardlinks: Some(snapshot.skip_hardlinks),
+            scan_on_start: Some(snapshot.scan_on_start),
+            scanner_threads: Some(snapshot.scanner_threads),
+            paused: Some(snapshot.paused),
+            staging_mode: Some(snapshot.staging_mode),
+            max_staged_files: Some(snapshot.max_staged_files),
+            min_cache_free_mib: Some(snapshot.min_cache_free_mib),
+            staging_auto_expire_hours: Some(snapshot.staging_auto_expire_hours),
+            staging_expire_action: Some(snapshot.staging_expire_action),
+            quarantine_dir: Some(snapshot.quarantine_dir.clone()),
+            auto_quarantine_corrupted: Some(snapshot.auto_quarantine_corrupted),
+            schedule: Some(snapshot.schedule.clone()),
+            health_check_mode: Some(snapshot.health_check_mode),
+            transcode_profile: Some(snapshot.transcode_profile.clone()),
+            flow_id: Some(snapshot.flow_id.clone()),
+            priority: Some(snapshot.priority),
+            queue_order: Some(snapshot.queue_order),
+        };
+        let label = format!("Restored from revision #{restored_from_rev}");
+        self.update_library_with_summary(id, req, Some(&label)).await
     }
 
     pub async fn has_quarantined_files(&self, library_id: &str) -> Result<bool> {
@@ -441,10 +537,18 @@ impl Database {
     }
 
     pub async fn delete_library(&self, id: &str) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
         let res = sqlx::query("DELETE FROM libraries WHERE id = ?")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        if res.rows_affected() > 0 {
+            sqlx::query("DELETE FROM config_revisions WHERE entity_type = 'library' AND entity_id = ?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
         Ok(res.rows_affected() > 0)
     }
 
@@ -2213,6 +2317,77 @@ impl Database {
         Ok(map)
     }
 
+    pub async fn get_backup_schedule_config(&self) -> Result<BackupScheduleConfig> {
+        match self.get_setting("backup_schedule").await? {
+            Some(v) => Ok(serde_json::from_value(v).unwrap_or_default()),
+            None => Ok(BackupScheduleConfig::default()),
+        }
+    }
+
+    pub async fn set_backup_schedule_config(&self, cfg: &BackupScheduleConfig) -> Result<()> {
+        let v = serde_json::to_value(cfg)?;
+        self.set_setting("backup_schedule", &v).await
+    }
+
+    pub async fn get_backup_schedule_state(&self) -> Result<BackupScheduleState> {
+        match self.get_setting("backup_schedule_state").await? {
+            Some(v) => Ok(serde_json::from_value(v).unwrap_or_default()),
+            None => Ok(BackupScheduleState::default()),
+        }
+    }
+
+    pub async fn set_backup_schedule_state(&self, st: &BackupScheduleState) -> Result<()> {
+        let v = serde_json::to_value(st)?;
+        self.set_setting("backup_schedule_state", &v).await
+    }
+
+    // ─── Configuration Revision History ──────────────────────────────────────
+
+    pub async fn list_config_revisions(
+        &self,
+        entity_type: ConfigEntityType,
+        entity_id: &str,
+        limit: i64,
+    ) -> Result<Vec<ConfigRevisionRecord>> {
+        let capped = limit.clamp(1, MAX_REVISIONS_PER_ENTITY);
+        let rows = sqlx::query(
+            r#"
+            SELECT id, entity_type, entity_id, revision, entity_name, summary, snapshot_json, created_at
+            FROM config_revisions
+            WHERE entity_type = ? AND entity_id = ?
+            ORDER BY revision DESC
+            LIMIT ?
+            "#,
+        )
+        .bind(entity_type.as_str())
+        .bind(entity_id)
+        .bind(capped)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(row_to_config_revision).collect()
+    }
+
+    pub async fn get_config_revision(
+        &self,
+        entity_type: ConfigEntityType,
+        entity_id: &str,
+        revision: i64,
+    ) -> Result<Option<ConfigRevisionRecord>> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, entity_type, entity_id, revision, entity_name, summary, snapshot_json, created_at
+            FROM config_revisions
+            WHERE entity_type = ? AND entity_id = ? AND revision = ?
+            "#,
+        )
+        .bind(entity_type.as_str())
+        .bind(entity_id)
+        .bind(revision)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_config_revision).transpose()
+    }
+
     // ─── Flows ───────────────────────────────────────────────────────────────
 
     pub async fn list_flows(&self) -> Result<Vec<FlowRecord>> {
@@ -2231,6 +2406,15 @@ impl Database {
     }
 
     pub async fn create_flow(&self, req: CreateFlowRequest) -> Result<FlowRecord> {
+        self.create_flow_with_options(req, None, "Created flow").await
+    }
+
+    pub async fn create_flow_with_options(
+        &self,
+        req: CreateFlowRequest,
+        template_key: Option<String>,
+        summary: &str,
+    ) -> Result<FlowRecord> {
         let now = Utc::now().to_rfc3339();
         let id = Uuid::new_v4().to_string();
         let flow = FlowRecord {
@@ -2240,13 +2424,15 @@ impl Database {
             version: 1,
             graph: req.graph,
             is_template: req.is_template,
+            template_key,
             created_at: now.clone(),
             updated_at: now,
         };
+        let mut tx = self.pool.begin().await?;
         sqlx::query(
             r#"
-            INSERT INTO flows (id, name, description, version, graph_json, is_template, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO flows (id, name, description, version, graph_json, is_template, template_key, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&flow.id)
@@ -2255,10 +2441,24 @@ impl Database {
         .bind(flow.version)
         .bind(serde_json::to_string(&flow.graph)?)
         .bind(if flow.is_template { 1i64 } else { 0i64 })
+        .bind(&flow.template_key)
         .bind(&flow.created_at)
         .bind(&flow.updated_at)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+
+        let snap = serde_json::to_string(&flow)?;
+        record_config_revision_tx(
+            &mut tx,
+            ConfigEntityType::Flow,
+            &flow.id,
+            &flow.name,
+            summary,
+            &snap,
+            &flow.created_at,
+        )
+        .await?;
+        tx.commit().await?;
         Ok(flow)
     }
 
@@ -2279,13 +2479,14 @@ impl Database {
                 version: 1,
                 graph: req.graph,
                 is_template: req.is_template,
+                template_key: None,
                 created_at: now.clone(),
                 updated_at: now.clone(),
             };
             sqlx::query(
                 r#"
-                INSERT INTO flows (id, name, description, version, graph_json, is_template, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO flows (id, name, description, version, graph_json, is_template, template_key, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 "#,
             )
             .bind(&flow.id)
@@ -2294,9 +2495,22 @@ impl Database {
             .bind(flow.version)
             .bind(serde_json::to_string(&flow.graph)?)
             .bind(if flow.is_template { 1i64 } else { 0i64 })
+            .bind(&flow.template_key)
             .bind(&flow.created_at)
             .bind(&flow.updated_at)
             .execute(&mut *tx)
+            .await?;
+
+            let snap = serde_json::to_string(&flow)?;
+            record_config_revision_tx(
+                &mut tx,
+                ConfigEntityType::Flow,
+                &flow.id,
+                &flow.name,
+                "Imported flow",
+                &snap,
+                &flow.created_at,
+            )
             .await?;
             created.push(flow);
         }
@@ -2305,9 +2519,21 @@ impl Database {
     }
 
     pub async fn update_flow(&self, id: &str, req: UpdateFlowRequest) -> Result<Option<FlowRecord>> {
-        let Some(mut flow) = self.get_flow(id).await? else {
+        self.update_flow_with_options(id, req, None, false).await
+    }
+
+    pub async fn update_flow_with_options(
+        &self,
+        id: &str,
+        req: UpdateFlowRequest,
+        custom_summary: Option<&str>,
+        force_bump_version: bool,
+    ) -> Result<Option<FlowRecord>> {
+        let Some(before) = self.get_flow(id).await? else {
             return Ok(None);
         };
+        let mut flow = before.clone();
+        let mut bumped = false;
         if let Some(v) = req.name {
             flow.name = v;
         }
@@ -2317,12 +2543,17 @@ impl Database {
         if let Some(v) = req.graph {
             flow.graph = v;
             flow.version += 1;
+            bumped = true;
+        }
+        if force_bump_version && !bumped {
+            flow.version += 1;
         }
         if let Some(v) = req.is_template {
             flow.is_template = v;
         }
         flow.updated_at = Utc::now().to_rfc3339();
 
+        let mut tx = self.pool.begin().await?;
         sqlx::query(
             r#"
             UPDATE flows SET
@@ -2338,9 +2569,52 @@ impl Database {
         .bind(if flow.is_template { 1i64 } else { 0i64 })
         .bind(&flow.updated_at)
         .bind(&flow.id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+
+        let before_snap = serde_json::to_string(&before)?;
+        ensure_baseline_revision_tx(
+            &mut tx,
+            ConfigEntityType::Flow,
+            &before.id,
+            &before.name,
+            &before_snap,
+            &before.updated_at,
+        )
+        .await?;
+        let summary = custom_summary
+            .map(str::to_string)
+            .unwrap_or_else(|| summarize_flow_diff(&before, &flow));
+        let after_snap = serde_json::to_string(&flow)?;
+        record_config_revision_tx(
+            &mut tx,
+            ConfigEntityType::Flow,
+            &flow.id,
+            &flow.name,
+            &summary,
+            &after_snap,
+            &flow.updated_at,
+        )
+        .await?;
+        tx.commit().await?;
         Ok(Some(flow))
+    }
+
+    pub async fn restore_flow_snapshot(
+        &self,
+        id: &str,
+        snapshot: &FlowRecord,
+        restored_from_rev: i64,
+    ) -> Result<Option<FlowRecord>> {
+        let req = UpdateFlowRequest {
+            name: Some(snapshot.name.clone()),
+            description: Some(snapshot.description.clone()),
+            graph: Some(snapshot.graph.clone()),
+            is_template: Some(snapshot.is_template),
+        };
+        let label = format!("Restored from revision #{restored_from_rev}");
+        self.update_flow_with_options(id, req, Some(&label), true)
+            .await
     }
 
     pub async fn count_libraries_using_flow(&self, flow_id: &str) -> Result<i64> {
@@ -2353,10 +2627,18 @@ impl Database {
     }
 
     pub async fn delete_flow(&self, id: &str) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
         let res = sqlx::query("DELETE FROM flows WHERE id = ?")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        if res.rows_affected() > 0 {
+            sqlx::query("DELETE FROM config_revisions WHERE entity_type = 'flow' AND entity_id = ?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
         Ok(res.rows_affected() > 0)
     }
 
@@ -2907,6 +3189,205 @@ fn row_to_enrollment_token(r: &sqlx::sqlite::SqliteRow) -> EnrollmentTokenRecord
     }
 }
 
+const MAX_REVISIONS_PER_ENTITY: i64 = 50;
+
+async fn ensure_baseline_revision_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    entity_type: ConfigEntityType,
+    entity_id: &str,
+    entity_name: &str,
+    snapshot_json: &str,
+    created_at: &str,
+) -> Result<()> {
+    let existing: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM config_revisions WHERE entity_type = ? AND entity_id = ?",
+    )
+    .bind(entity_type.as_str())
+    .bind(entity_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if existing == 0 {
+        record_config_revision_tx(
+            tx,
+            entity_type,
+            entity_id,
+            entity_name,
+            "Baseline before edit",
+            snapshot_json,
+            created_at,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn record_config_revision_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    entity_type: ConfigEntityType,
+    entity_id: &str,
+    entity_name: &str,
+    summary: &str,
+    snapshot_json: &str,
+    created_at: &str,
+) -> Result<i64> {
+    let next_rev: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(revision), 0) + 1 FROM config_revisions WHERE entity_type = ? AND entity_id = ?",
+    )
+    .bind(entity_type.as_str())
+    .bind(entity_id)
+    .fetch_one(&mut **tx)
+    .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO config_revisions (id, entity_type, entity_id, revision, entity_name, summary, snapshot_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        "#,
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(entity_type.as_str())
+    .bind(entity_id)
+    .bind(next_rev)
+    .bind(entity_name)
+    .bind(summary)
+    .bind(snapshot_json)
+    .bind(created_at)
+    .execute(&mut **tx)
+    .await?;
+
+    // Retain at most MAX_REVISIONS_PER_ENTITY newest revisions per entity
+    sqlx::query(
+        r#"
+        DELETE FROM config_revisions
+        WHERE entity_type = ? AND entity_id = ?
+          AND revision <= (
+              SELECT COALESCE(MAX(revision), 0) - ?
+              FROM config_revisions
+              WHERE entity_type = ? AND entity_id = ?
+          )
+        "#,
+    )
+    .bind(entity_type.as_str())
+    .bind(entity_id)
+    .bind(MAX_REVISIONS_PER_ENTITY)
+    .bind(entity_type.as_str())
+    .bind(entity_id)
+    .execute(&mut **tx)
+    .await?;
+
+    Ok(next_rev)
+}
+
+fn summarize_flow_diff(before: &FlowRecord, after: &FlowRecord) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if before.name != after.name {
+        parts.push(format!("renamed to '{}'", after.name));
+    }
+    if before.description != after.description {
+        parts.push("updated description".into());
+    }
+    let before_graph = serde_json::to_string(&before.graph).unwrap_or_default();
+    let after_graph = serde_json::to_string(&after.graph).unwrap_or_default();
+    if before_graph != after_graph {
+        parts.push(format!(
+            "graph ({} blocks, {} edges)",
+            after.graph.nodes.len(),
+            after.graph.edges.len()
+        ));
+    }
+    if before.is_template != after.is_template {
+        parts.push(if after.is_template {
+            "marked as template".into()
+        } else {
+            "unmarked as template".into()
+        });
+    }
+    if parts.is_empty() {
+        "Saved flow".into()
+    } else {
+        format!("Updated {}", parts.join(", "))
+    }
+}
+
+fn summarize_library_diff(before: &Library, after: &Library) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if before.name != after.name {
+        parts.push("name");
+    }
+    if before.source_paths != after.source_paths
+        || before.cache_dir != after.cache_dir
+        || before.output_dir != after.output_dir
+    {
+        parts.push("paths");
+    }
+    if before.container_filter != after.container_filter
+        || before.exclude_patterns != after.exclude_patterns
+        || before.folder_watch != after.folder_watch
+        || before.scan_interval_secs != after.scan_interval_secs
+        || before.intake_delay_secs != after.intake_delay_secs
+        || before.skip_hardlinks != after.skip_hardlinks
+        || before.scan_on_start != after.scan_on_start
+        || before.scanner_threads != after.scanner_threads
+    {
+        parts.push("scanner & intake");
+    }
+    if before.paused != after.paused {
+        parts.push(if after.paused { "paused" } else { "resumed" });
+    }
+    if before.staging_mode != after.staging_mode
+        || before.max_staged_files != after.max_staged_files
+        || before.min_cache_free_mib != after.min_cache_free_mib
+        || before.staging_auto_expire_hours != after.staging_auto_expire_hours
+        || before.staging_expire_action != after.staging_expire_action
+    {
+        parts.push("staging");
+    }
+    if before.quarantine_dir != after.quarantine_dir
+        || before.auto_quarantine_corrupted != after.auto_quarantine_corrupted
+    {
+        parts.push("quarantine");
+    }
+    if before.schedule != after.schedule {
+        parts.push("schedule");
+    }
+    if before.health_check_mode != after.health_check_mode {
+        parts.push("health check");
+    }
+    if before.flow_id != after.flow_id {
+        parts.push("flow assignment");
+    }
+    if serde_json::to_string(&before.transcode_profile).ok()
+        != serde_json::to_string(&after.transcode_profile).ok()
+    {
+        parts.push("transcode profile");
+    }
+    if before.priority != after.priority || before.queue_order != after.queue_order {
+        parts.push("queue ordering");
+    }
+    if parts.is_empty() {
+        "Saved library settings".into()
+    } else {
+        format!("Updated {}", parts.join(", "))
+    }
+}
+
+fn row_to_config_revision(r: &sqlx::sqlite::SqliteRow) -> Result<ConfigRevisionRecord> {
+    let raw_snap: String = r.get("snapshot_json");
+    let snapshot: serde_json::Value =
+        serde_json::from_str(&raw_snap).unwrap_or_else(|_| serde_json::json!({}));
+    let etype_str: String = r.get("entity_type");
+    Ok(ConfigRevisionRecord {
+        id: r.get("id"),
+        entity_type: ConfigEntityType::from_str_lossy(&etype_str),
+        entity_id: r.get("entity_id"),
+        revision: r.get("revision"),
+        entity_name: r.get("entity_name"),
+        summary: r.get("summary"),
+        snapshot,
+        created_at: r.get("created_at"),
+    })
+}
+
 fn row_to_flow(r: &sqlx::sqlite::SqliteRow) -> Result<FlowRecord> {
     let graph: FlowGraph = serde_json::from_str(r.get("graph_json")).unwrap_or_default();
     Ok(FlowRecord {
@@ -2916,6 +3397,10 @@ fn row_to_flow(r: &sqlx::sqlite::SqliteRow) -> Result<FlowRecord> {
         version: r.get("version"),
         graph,
         is_template: r.get::<i64, _>("is_template") != 0,
+        template_key: r
+            .try_get::<Option<String>, _>("template_key")
+            .ok()
+            .flatten(),
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
     })
@@ -3668,5 +4153,123 @@ mod tests {
         assert_eq!(claimed_names, expected);
         assert_eq!(preview_names, claimed_names);
         assert_eq!(paged_names, claimed_names);
+    }
+
+    #[tokio::test]
+    async fn config_revisions_capture_legacy_baseline_and_prune_oldest() {
+        let tmp = TempDir::new().unwrap();
+        let db = Database::connect(&tmp.path().join("helm.db")).await.unwrap();
+
+        // Simulate a legacy pre-0012 flow row that has zero entries in config_revisions
+        let flow = db
+            .create_flow(CreateFlowRequest {
+                name: "Legacy Flow".into(),
+                description: "Original description".into(),
+                is_template: false,
+                graph: FlowGraph::default(),
+            })
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM config_revisions WHERE entity_id = ?")
+            .bind(&flow.id)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert!(db
+            .list_config_revisions(ConfigEntityType::Flow, &flow.id, 50)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // First edit after upgrade captures BOTH Rev #1 ("Baseline before edit") and Rev #2
+        db.update_flow(
+            &flow.id,
+            UpdateFlowRequest {
+                description: Some("Edited #1".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let revs = db
+            .list_config_revisions(ConfigEntityType::Flow, &flow.id, 50)
+            .await
+            .unwrap();
+        assert_eq!(revs.len(), 2);
+        assert_eq!(revs[1].revision, 1);
+        assert_eq!(revs[1].summary, "Baseline before edit");
+        assert_eq!(revs[1].snapshot["description"], "Original description");
+        assert_eq!(revs[0].revision, 2);
+        assert_eq!(revs[0].snapshot["description"], "Edited #1");
+
+        // Make 55 more edits -> total retained must be capped at 50 newest revisions (8..=57)
+        for i in 2..=56 {
+            db.update_flow(
+                &flow.id,
+                UpdateFlowRequest {
+                    description: Some(format!("Edited #{i}")),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let capped = db
+            .list_config_revisions(ConfigEntityType::Flow, &flow.id, 100)
+            .await
+            .unwrap();
+        assert_eq!(capped.len(), MAX_REVISIONS_PER_ENTITY as usize);
+        assert_eq!(capped.first().unwrap().revision, 57);
+        assert_eq!(capped.last().unwrap().revision, 8);
+    }
+
+    #[tokio::test]
+    async fn migration_0012_handles_duplicate_template_names_without_unique_error() {
+        use sqlx::Executor;
+
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("legacy_dupes.db");
+        let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", db_path.display()))
+            .unwrap()
+            .create_if_missing(true);
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(opts).await.unwrap();
+
+        // Create legacy pre-0012 flows table with two duplicate starter templates of the same name
+        pool.execute(
+            r#"
+            CREATE TABLE flows (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                version INTEGER NOT NULL DEFAULT 1,
+                graph_json TEXT NOT NULL,
+                is_template INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO flows (id, name, description, version, graph_json, is_template, created_at, updated_at)
+            VALUES
+                ('older-tpl', 'Thorough Health Check', 'first', 1, '{"nodes":[],"edges":[]}', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                ('newer-tpl', 'Thorough Health Check', 'second', 1, '{"nodes":[],"edges":[]}', 1, '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z');
+            "#,
+        )
+        .await
+        .unwrap();
+
+        let migration_sql = include_str!("../migrations/0012_backups_history_templates.sql");
+        pool.execute(migration_sql).await.unwrap();
+
+        let older_key: Option<String> =
+            sqlx::query_scalar("SELECT template_key FROM flows WHERE id = 'older-tpl'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let newer_key: Option<String> =
+            sqlx::query_scalar("SELECT template_key FROM flows WHERE id = 'newer-tpl'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(older_key.as_deref(), Some("thorough-health-check"));
+        assert!(newer_key.is_none());
     }
 }

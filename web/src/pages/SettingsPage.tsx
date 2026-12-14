@@ -1,7 +1,8 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   CheckCircle2,
+  Clock,
   Copy,
   Database,
   Download,
@@ -9,16 +10,18 @@ import {
   KeyRound,
   ListOrdered,
   Lock,
+  Play,
   Plus,
   RotateCcw,
+  Save,
   ShieldCheck,
   Trash2,
   UserPlus,
   Users,
 } from 'lucide-react';
 import { helmApi } from '../api/helm';
-import type { ApiKeyScope, QueueOrder, UserRole } from '../types/helm';
-import { Badge, Button, Input, Panel, PanelHeader, Select } from '../components/ui';
+import type { ApiKeyScope, BackupScheduleConfig, QueueOrder, UserRole } from '../types/helm';
+import { Badge, Button, Input, Panel, PanelHeader, Select, Switch } from '../components/ui';
 import { useToast } from '../components/Toast';
 import { formatBytes, formatRelativeTime, formatUptime } from '../lib/format';
 
@@ -27,6 +30,10 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
   const { notify } = useToast();
 
   const [backingUp, setBackingUp] = useState(false);
+  const [runningScheduledBackup, setRunningScheduledBackup] = useState(false);
+  const [savingBackupSchedule, setSavingBackupSchedule] = useState(false);
+  const [backupScheduleDraft, setBackupScheduleDraft] = useState<BackupScheduleConfig | null>(null);
+  const [backupScheduleDirty, setBackupScheduleDirty] = useState(false);
   const [restoringName, setRestoringName] = useState<string | null>(null);
 
   // Initial admin setup state
@@ -99,6 +106,75 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
     queryFn: helmApi.listBackups,
     enabled: isAdmin,
   });
+
+  const { data: backupSchedule } = useQuery({
+    queryKey: ['system-backup-schedule'],
+    queryFn: helmApi.getBackupSchedule,
+    enabled: isAdmin,
+    refetchInterval: 30000,
+  });
+
+  useEffect(() => {
+    if (backupSchedule && !backupScheduleDirty) {
+      setBackupScheduleDraft(backupSchedule.config);
+    }
+  }, [backupSchedule, backupScheduleDirty]);
+
+  const effectiveBackupSched: BackupScheduleConfig = backupScheduleDraft ??
+    backupSchedule?.config ?? {
+      enabled: false,
+      intervalHours: 24,
+      preferredHour: 3,
+      retentionCount: 7,
+    };
+
+  const patchBackupScheduleDraft = (patch: Partial<BackupScheduleConfig>) => {
+    setBackupScheduleDraft({ ...effectiveBackupSched, ...patch });
+    setBackupScheduleDirty(true);
+  };
+
+  const handleSaveBackupSchedule = async () => {
+    setSavingBackupSchedule(true);
+    try {
+      const updated = await helmApi.updateBackupSchedule(effectiveBackupSched);
+      qc.setQueryData(['system-backup-schedule'], updated);
+      setBackupScheduleDraft(updated.config);
+      setBackupScheduleDirty(false);
+      qc.invalidateQueries({ queryKey: ['system-backup-schedule'] });
+      qc.invalidateQueries({ queryKey: ['system-settings'] });
+      notify(
+        'success',
+        'Backup schedule saved',
+        updated.config.enabled
+          ? `Every ${updated.config.intervalHours}h · keeping ${updated.config.retentionCount} scheduled snapshots`
+          : 'Automatic backups disabled',
+      );
+    } catch (e) {
+      notify('error', 'Failed to save backup schedule', e instanceof Error ? e.message : undefined);
+    } finally {
+      setSavingBackupSchedule(false);
+    }
+  };
+
+  const handleRunScheduledBackupNow = async () => {
+    setRunningScheduledBackup(true);
+    try {
+      const res = await helmApi.runScheduledBackupNow();
+      const pruneNote =
+        res.prunedNames.length > 0 ? ` · pruned ${res.prunedNames.length} old scheduled snapshot(s)` : '';
+      notify(
+        'success',
+        'Scheduled backup completed',
+        `${res.backup.name} (${formatBytes(res.backup.sizeBytes)})${pruneNote}`,
+      );
+      qc.invalidateQueries({ queryKey: ['system-backups'] });
+      qc.invalidateQueries({ queryKey: ['system-backup-schedule'] });
+    } catch (e) {
+      notify('error', 'Scheduled backup failed', e instanceof Error ? e.message : undefined);
+    } finally {
+      setRunningScheduledBackup(false);
+    }
+  };
 
   const { data: users = [] } = useQuery({
     queryKey: ['auth-users'],
@@ -630,7 +706,166 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
               </Button>
             }
           />
-          <div className="p-4 text-xs">
+          <div className="p-4 space-y-4 text-xs">
+            {/* Scheduled Rotating Backups */}
+            <div className="rounded-xl border border-slate-800 bg-inset p-3.5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Clock className="h-3.5 w-3.5 text-cyan-400" />
+                  <span className="font-semibold text-slate-100">Scheduled Rotating Backups</span>
+                  <Badge variant={effectiveBackupSched.enabled ? 'emerald' : 'neutral'}>
+                    {effectiveBackupSched.enabled ? 'Enabled' : 'Disabled'}
+                  </Badge>
+                  {backupSchedule?.serverTimezone && (
+                    <Badge variant="neutral" className="font-mono">
+                      Server {backupSchedule.serverTimezone}
+                    </Badge>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <Switch
+                    checked={effectiveBackupSched.enabled}
+                    onChange={(enabled) => patchBackupScheduleDraft({ enabled })}
+                  />
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    disabled={runningScheduledBackup}
+                    onClick={handleRunScheduledBackupNow}
+                    title="Run a scheduled backup and apply retention rotation immediately"
+                  >
+                    <Play className="h-3 w-3" />
+                    {runningScheduledBackup ? 'Running…' : 'Run Now'}
+                  </Button>
+                  <Button
+                    variant="primary"
+                    size="xs"
+                    disabled={savingBackupSchedule || !backupScheduleDirty}
+                    onClick={handleSaveBackupSchedule}
+                  >
+                    <Save className="h-3 w-3" />
+                    {savingBackupSchedule ? 'Saving…' : 'Save Schedule'}
+                  </Button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Interval (hours, 1–720)
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <Select
+                      value={
+                        [1, 6, 12, 24, 48, 168].includes(effectiveBackupSched.intervalHours)
+                          ? String(effectiveBackupSched.intervalHours)
+                          : 'custom'
+                      }
+                      onChange={(e) => {
+                        if (e.target.value !== 'custom') {
+                          patchBackupScheduleDraft({ intervalHours: Number(e.target.value) });
+                        }
+                      }}
+                    >
+                      <option value="1">Hourly (1h)</option>
+                      <option value="6">Every 6h</option>
+                      <option value="12">Every 12h</option>
+                      <option value="24">Daily (24h)</option>
+                      <option value="48">Every 2 days (48h)</option>
+                      <option value="168">Weekly (168h)</option>
+                      <option value="custom">Custom</option>
+                    </Select>
+                    <Input
+                      type="number"
+                      min={1}
+                      max={720}
+                      className="!w-20 font-mono"
+                      value={effectiveBackupSched.intervalHours}
+                      onChange={(e) => {
+                        const n = Math.max(1, Math.min(720, Math.trunc(Number(e.target.value) || 1)));
+                        patchBackupScheduleDraft({ intervalHours: n });
+                      }}
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Preferred Server Hour (daily/weekly)
+                  </label>
+                  <Select
+                    disabled={effectiveBackupSched.intervalHours % 24 !== 0}
+                    value={String(effectiveBackupSched.preferredHour)}
+                    onChange={(e) =>
+                      patchBackupScheduleDraft({ preferredHour: Number(e.target.value) })
+                    }
+                  >
+                    {Array.from({ length: 24 }, (_, h) => (
+                      <option key={h} value={String(h)}>
+                        {h.toString().padStart(2, '0')}:00
+                      </option>
+                    ))}
+                  </Select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Keep Scheduled Snapshots (1–365)
+                  </label>
+                  <Input
+                    type="number"
+                    min={1}
+                    max={365}
+                    className="font-mono"
+                    value={effectiveBackupSched.retentionCount}
+                    onChange={(e) => {
+                      const n = Math.max(1, Math.min(365, Math.trunc(Number(e.target.value) || 1)));
+                      patchBackupScheduleDraft({ retentionCount: n });
+                    }}
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400 pt-1 border-t border-slate-800/80">
+                <div className="flex flex-wrap items-center gap-3">
+                  <span>
+                    Scheduled retained:{' '}
+                    <span className="font-mono text-slate-200">
+                      {backupSchedule?.scheduledBackupCount ?? 0} /{' '}
+                      {backupSchedule?.config.retentionCount ?? effectiveBackupSched.retentionCount}
+                    </span>
+                  </span>
+                  {backupSchedule?.nextRunAt && (
+                    <span>
+                      Next run:{' '}
+                      <span className="font-mono text-cyan-300" title={backupSchedule.nextRunAt}>
+                        {new Date(backupSchedule.nextRunAt).toLocaleString()}
+                      </span>
+                    </span>
+                  )}
+                  {backupSchedule?.lastRunAt && (
+                    <span>
+                      Last run:{' '}
+                      <span className="font-mono text-slate-200" title={backupSchedule.lastRunAt}>
+                        {formatRelativeTime(backupSchedule.lastRunAt)}
+                      </span>
+                      {backupSchedule.lastBackupName ? ` (${backupSchedule.lastBackupName})` : ''}
+                    </span>
+                  )}
+                </div>
+                <span className="text-slate-500">
+                  Rotation only prunes <code className="font-mono">auto-*.db</code> files; manual
+                  &amp; pre-restore snapshots are preserved.
+                </span>
+              </div>
+
+              {backupSchedule?.lastError && (
+                <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-[11px] text-rose-200">
+                  Last scheduled backup error: {backupSchedule.lastError}
+                </div>
+              )}
+            </div>
+
             {backups.length === 0 ? (
               <div className="text-slate-400 text-center py-4">
                 No snapshots created yet. Click “Create Hot Backup” to capture a consistent SQLite
@@ -638,43 +873,67 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
               </div>
             ) : (
               <div className="space-y-1.5">
-                {backups.map((b) => (
-                  <div
-                    key={b.name}
-                    className="flex items-center justify-between gap-3 rounded-lg border border-slate-800 bg-inset px-3 py-2"
-                  >
-                    <div className="min-w-0 flex items-center gap-3 flex-wrap">
-                      <span className="font-mono text-slate-100 truncate">{b.name}</span>
-                      <Badge variant="neutral">{formatBytes(b.sizeBytes)}</Badge>
-                      <span className="text-slate-400">{formatRelativeTime(b.createdAt)}</span>
+                {backups.map((b) => {
+                  const kind =
+                    b.kind ??
+                    (b.name.startsWith('auto-')
+                      ? 'scheduled'
+                      : b.name.startsWith('pre-restore-')
+                        ? 'pre_restore'
+                        : 'manual');
+                  return (
+                    <div
+                      key={b.name}
+                      className="flex items-center justify-between gap-3 rounded-lg border border-slate-800 bg-inset px-3 py-2"
+                    >
+                      <div className="min-w-0 flex items-center gap-2.5 flex-wrap">
+                        <span className="font-mono text-slate-100 truncate">{b.name}</span>
+                        <Badge
+                          variant={
+                            kind === 'scheduled'
+                              ? 'cyan'
+                              : kind === 'pre_restore'
+                                ? 'amber'
+                                : 'neutral'
+                          }
+                        >
+                          {kind === 'scheduled'
+                            ? 'Scheduled'
+                            : kind === 'pre_restore'
+                              ? 'Pre-Restore'
+                              : 'Manual'}
+                        </Badge>
+                        <Badge variant="neutral">{formatBytes(b.sizeBytes)}</Badge>
+                        <span className="text-slate-400">{formatRelativeTime(b.createdAt)}</span>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <a
+                          href={helmApi.backupDownloadUrl(b.name)}
+                          download={b.name}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-700/80 bg-slate-800/90 px-2 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700/90"
+                        >
+                          <Download className="h-3 w-3" /> Download
+                        </a>
+                        <Button
+                          variant="secondary"
+                          size="xs"
+                          disabled={restoringName === b.name}
+                          onClick={() => handleRestore(b.name)}
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          {restoringName === b.name ? 'Restoring…' : 'Restore'}
+                        </Button>
+                        <Button
+                          variant="danger"
+                          size="xs"
+                          onClick={() => handleDeleteBackup(b.name)}
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </Button>
+                      </div>
                     </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <a
-                        href={helmApi.backupDownloadUrl(b.name)}
-                        download={b.name}
-                        className="inline-flex items-center gap-1 rounded-lg border border-slate-700/80 bg-slate-800/90 px-2 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700/90"
-                      >
-                        <Download className="h-3 w-3" /> Download
-                      </a>
-                      <Button
-                        variant="secondary"
-                        size="xs"
-                        disabled={restoringName === b.name}
-                        onClick={() => handleRestore(b.name)}
-                      >
-                        <RotateCcw className="h-3 w-3" />
-                        {restoringName === b.name ? 'Restoring…' : 'Restore'}
-                      </Button>
-                      <Button
-                        variant="danger"
-                        size="xs"
-                        onClick={() => handleDeleteBackup(b.name)}
-                      >
-                        <Trash2 className="h-3 w-3" />
-                      </Button>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

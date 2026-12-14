@@ -25,6 +25,35 @@ fn edge(id: &str, source: &str, source_handle: &str, target: &str) -> FlowEdge {
     }
 }
 
+/// A curated clean-room starter flow template paired with its stable, permanent identifier.
+#[derive(Debug, Clone)]
+pub struct StarterFlowTemplate {
+    pub key: &'static str,
+    pub request: CreateFlowRequest,
+}
+
+/// All curated starter flow templates with stable identifiers for fresh seeding and
+/// explicit missing-template recovery on upgraded installations.
+pub fn starter_flow_templates() -> Vec<StarterFlowTemplate> {
+    let keys: [&'static str; 9] = [
+        "hevc-gpu-auto-staged",
+        "av1-high-efficiency-replace",
+        "mkv-remux-cleanup",
+        "thorough-health-check",
+        "hevc-quality-gated-vmaf",
+        "plex-jellyfin-track-cleanup",
+        "adaptive-hevc-quality-stepdown",
+        "dolby-vision-hdr10-safe-10bit",
+        "zero-remux-mkv-header-cleanup",
+    ];
+    let templates = default_flow_templates();
+    debug_assert_eq!(keys.len(), templates.len());
+    keys.into_iter()
+        .zip(templates)
+        .map(|(key, request)| StarterFlowTemplate { key, request })
+        .collect()
+}
+
 /// Curated clean-room starter flow templates seeded into fresh Helm installations.
 pub fn default_flow_templates() -> Vec<CreateFlowRequest> {
     vec![
