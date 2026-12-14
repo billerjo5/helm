@@ -70,6 +70,35 @@ pub struct AppState {
     pub backups: BackupCoordinator,
 }
 
+async fn seed_initial_starter_templates(db: &Database) -> Result<usize> {
+    let already_seeded = db
+        .get_setting("starter_templates_seeded")
+        .await?
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if already_seeded {
+        return Ok(0);
+    }
+    if !db.list_flows().await?.is_empty() {
+        db.set_setting("starter_templates_seeded", &json!(true))
+            .await?;
+        return Ok(0);
+    }
+    let mut count = 0usize;
+    for tpl in starter_flow_templates() {
+        db.create_flow_with_options(
+            tpl.request,
+            Some(tpl.key.to_string()),
+            "Seeded starter template",
+        )
+        .await?;
+        count += 1;
+    }
+    db.set_setting("starter_templates_seeded", &json!(true))
+        .await?;
+    Ok(count)
+}
+
 pub async fn run_server(cfg: ServerConfig) -> Result<()> {
     fs::create_dir_all(&cfg.data_dir).await?;
     let db_path = cfg.data_dir.join("helm.db");
@@ -79,17 +108,9 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
         warn!(recovered, "Recovered interrupted jobs back to queued");
     }
 
-    // Seed clean-room starter Flow templates on fresh installations
-    if db.list_flows().await?.is_empty() {
-        for tpl in starter_flow_templates() {
-            let _ = db
-                .create_flow_with_options(
-                    tpl.request,
-                    Some(tpl.key.to_string()),
-                    "Seeded starter template",
-                )
-                .await;
-        }
+    // Seed clean-room starter Flow templates once on brand-new installations; record the marker so
+    // restarting after deleting all flows never silently re-adds deleted templates.
+    if seed_initial_starter_templates(&db).await? > 0 {
         info!("Seeded built-in starter Flow templates");
     }
 
@@ -1565,8 +1586,10 @@ async fn list_flow_templates(
             let found = find_installed_starter_flow(&existing, &tpl);
             let modified = found
                 .map(|f| {
-                    serde_json::to_value(&f.graph).ok()
-                        != serde_json::to_value(&tpl.request.graph).ok()
+                    f.name != tpl.request.name
+                        || f.description != tpl.request.description
+                        || serde_json::to_value(&f.graph).ok()
+                            != serde_json::to_value(&tpl.request.graph).ok()
                 })
                 .unwrap_or(false);
             FlowTemplateStatus {
@@ -1684,19 +1707,17 @@ async fn restore_flow_revision(
             "Cannot restore flow revision #{revision}: {msg}"
         )));
     }
-    if !referenced_sub_flow_ids(&snapshot.graph).is_empty() {
-        let all_flows: HashMap<String, FlowRecord> = state
-            .db
-            .list_flows()
-            .await?
-            .into_iter()
-            .map(|f| (f.id.clone(), f))
-            .collect();
-        if let Err(msg) = validate_flow_references(Some(&id), &snapshot.graph, &all_flows) {
-            return Err(ApiError::bad_request(format!(
-                "Cannot restore flow revision #{revision}: {msg}"
-            )));
-        }
+    let all_flows: HashMap<String, FlowRecord> = state
+        .db
+        .list_flows()
+        .await?
+        .into_iter()
+        .map(|f| (f.id.clone(), f))
+        .collect();
+    if let Err(msg) = validate_flow_references(Some(&id), &snapshot.graph, &all_flows) {
+        return Err(ApiError::bad_request(format!(
+            "Cannot restore flow revision #{revision}: {msg}"
+        )));
     }
     let restored = state
         .db
@@ -2312,9 +2333,9 @@ async fn put_settings(
         body.insert("queue_order".to_string(), json!(parsed.as_str()));
         notify_workers = true;
     }
-    if body.contains_key("backup_schedule_state") {
+    if body.contains_key("backup_schedule_state") || body.contains_key("starter_templates_seeded") {
         return Err(ApiError::bad_request(
-            "Setting 'backup_schedule_state' is managed automatically by Helm",
+            "Internal system state settings are managed automatically by Helm",
         ));
     }
     let pending_backup_schedule = if let Some(raw_sched) = body.remove("backup_schedule") {
@@ -5162,7 +5183,8 @@ mod tests {
             seeded_ids.push(created.id);
         }
 
-        // Customize the first seeded template's description & graph node label
+        // Customize the first seeded template's description & graph node label, and only rename
+        // the second template so we verify name/description-only edits also set modified=true.
         let mut edited_graph = all_starters[0].request.graph.clone();
         edited_graph.nodes[0].label = "My Custom Entry".into();
         client
@@ -5171,6 +5193,14 @@ mod tests {
                 "description": "Customized by user",
                 "graph": edited_graph
             }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        client
+            .patch(format!("{base}/api/v1/flows/{}", seeded_ids[2]))
+            .json(&json!({ "description": "Description-only edit" }))
             .send()
             .await
             .unwrap()
@@ -5190,6 +5220,10 @@ mod tests {
         assert_eq!(tpl_statuses.iter().filter(|t| !t.installed).count(), 5);
         assert!(tpl_statuses[0].modified, "edited template must report modified=true");
         assert!(!tpl_statuses[1].modified);
+        assert!(
+            tpl_statuses[2].modified,
+            "description-only edit on a keyed starter template must report modified=true"
+        );
 
         // Unknown template key must return 400 Bad Request
         let bad_tpl = client
@@ -5395,6 +5429,123 @@ mod tests {
             StatusCode::BAD_REQUEST,
             "restoring a revision pointing to a deleted sub-flow must fail cleanly"
         );
+
+        // Restoring a leaf flow to an earlier revision with in-place mkvpropedit must be rejected
+        // when an existing caller references it via retry_sub_flow.
+        let mut inplace_cfg = serde_json::Map::new();
+        inplace_cfg.insert("editMode".into(), json!("in_place_source"));
+        let leaf_flow = db
+            .create_flow(CreateFlowRequest {
+                name: "Leaf InPlace".into(),
+                description: String::new(),
+                is_template: false,
+                graph: FlowGraph {
+                    nodes: vec![
+                        FlowNode {
+                            id: "n1".into(),
+                            block_type: "input_file".into(),
+                            label: "Input".into(),
+                            position: FlowPosition { x: 0.0, y: 0.0 },
+                            config: serde_json::Map::new(),
+                        },
+                        FlowNode {
+                            id: "n2".into(),
+                            block_type: "mkvpropedit_edit".into(),
+                            label: "MKV Edit".into(),
+                            position: FlowPosition { x: 200.0, y: 0.0 },
+                            config: inplace_cfg,
+                        },
+                    ],
+                    edges: vec![FlowEdge {
+                        id: "e1".into(),
+                        source: "n1".into(),
+                        source_handle: "out".into(),
+                        target: "n2".into(),
+                        target_handle: "in".into(),
+                    }],
+                },
+            })
+            .await
+            .unwrap();
+        // Switch leaf to working_copy in Rev #2, then attach a retry_sub_flow caller
+        client
+            .patch(format!("{base}/api/v1/flows/{}", leaf_flow.id))
+            .json(&json!({
+                "graph": {
+                    "nodes": [
+                        { "id": "n1", "blockType": "input_file", "label": "Input", "position": { "x": 0, "y": 0 }, "config": {} },
+                        { "id": "n2", "blockType": "mkvpropedit_edit", "label": "MKV Edit", "position": { "x": 200, "y": 0 }, "config": { "editMode": "working_copy" } }
+                    ],
+                    "edges": [{ "id": "e1", "source": "n1", "sourceHandle": "out", "target": "n2", "targetHandle": "in" }]
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let mut retry_cfg = serde_json::Map::new();
+        retry_cfg.insert("flowId".into(), json!(leaf_flow.id));
+        let _retry_caller = db
+            .create_flow(CreateFlowRequest {
+                name: "Retry Caller".into(),
+                description: String::new(),
+                is_template: false,
+                graph: FlowGraph {
+                    nodes: vec![
+                        FlowNode {
+                            id: "n1".into(),
+                            block_type: "input_file".into(),
+                            label: "Input".into(),
+                            position: FlowPosition { x: 0.0, y: 0.0 },
+                            config: serde_json::Map::new(),
+                        },
+                        FlowNode {
+                            id: "n2".into(),
+                            block_type: "retry_sub_flow".into(),
+                            label: "Retry Leaf".into(),
+                            position: FlowPosition { x: 200.0, y: 0.0 },
+                            config: retry_cfg,
+                        },
+                    ],
+                    edges: vec![FlowEdge {
+                        id: "e1".into(),
+                        source: "n1".into(),
+                        source_handle: "out".into(),
+                        target: "n2".into(),
+                        target_handle: "in".into(),
+                    }],
+                },
+            })
+            .await
+            .unwrap();
+        let leaf_restore_conflict = client
+            .post(format!("{base}/api/v1/flows/{}/revisions/1/restore", leaf_flow.id))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            leaf_restore_conflict.status(),
+            StatusCode::BAD_REQUEST,
+            "restoring a leaf flow into in_place_source while called by retry_sub_flow must be rejected"
+        );
+
+        // Fresh startup seeding runs once and never re-seeds after the user deletes every flow
+        let fresh_dir = TempDir::new().unwrap();
+        let fresh_db = Database::connect(&fresh_dir.path().join("fresh.db"))
+            .await
+            .unwrap();
+        assert_eq!(seed_initial_starter_templates(&fresh_db).await.unwrap(), 9);
+        for f in fresh_db.list_flows().await.unwrap() {
+            fresh_db.delete_flow(&f.id).await.unwrap();
+        }
+        assert!(fresh_db.list_flows().await.unwrap().is_empty());
+        assert_eq!(
+            seed_initial_starter_templates(&fresh_db).await.unwrap(),
+            0,
+            "restarting after deleting every flow must not re-seed starter templates"
+        );
+        assert!(fresh_db.list_flows().await.unwrap().is_empty());
 
         // ── 3. Library Revision History, Selective Rollback & Validation Guards ──
         let lib_a: Library = client
