@@ -1283,6 +1283,40 @@ pub struct BucketCount {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LibrarySavingsStat {
+    pub library_id: String,
+    pub library_name: String,
+    pub file_count: i64,
+    pub current_size_bytes: i64,
+    pub original_size_bytes: i64,
+    pub space_saved_bytes: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeThroughputStat {
+    pub node_id: String,
+    pub node_name: String,
+    pub total_jobs: i64,
+    pub completed_jobs: i64,
+    pub failed_jobs: i64,
+    pub cancelled_jobs: i64,
+    pub success_rate_pct: f64,
+    pub space_saved_bytes: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnalyticsHistoryPoint {
+    pub date: String,
+    pub completed_jobs: i64,
+    pub failed_jobs: i64,
+    pub space_saved_bytes: i64,
+    pub cumulative_saved_bytes: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AnalyticsSummary {
     pub by_codec: Vec<BucketCount>,
     pub by_container: Vec<BucketCount>,
@@ -1291,6 +1325,78 @@ pub struct AnalyticsSummary {
     pub total_files: i64,
     pub total_size_bytes: i64,
     pub space_saved_bytes: i64,
+    #[serde(default)]
+    pub range: String,
+    #[serde(default)]
+    pub by_library: Vec<LibrarySavingsStat>,
+    #[serde(default)]
+    pub node_throughput: Vec<NodeThroughputStat>,
+    #[serde(default)]
+    pub history_series: Vec<AnalyticsHistoryPoint>,
+    #[serde(default)]
+    pub jobs_in_range: i64,
+    #[serde(default)]
+    pub overall_success_rate_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateFileEntry {
+    pub file_id: String,
+    pub library_id: String,
+    pub library_name: String,
+    pub file_name: String,
+    pub relative_path: String,
+    pub abs_path: String,
+    pub size_bytes: i64,
+    pub video_codec: Option<String>,
+    pub video_height: Option<i64>,
+    pub duration_secs: Option<f64>,
+    pub inode_key: Option<String>,
+    pub content_hash: Option<String>,
+    pub content_hash_mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateGroup {
+    pub key: String,
+    pub kind: String, // "hardlink" | "exact_hash" | "media_properties"
+    pub label: String,
+    pub files: Vec<DuplicateFileEntry>,
+    pub reclaimable_bytes: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateReport {
+    pub hardlink_groups: Vec<DuplicateGroup>,
+    pub exact_hash_groups: Vec<DuplicateGroup>,
+    pub property_groups: Vec<DuplicateGroup>,
+    pub total_hardlink_groups: usize,
+    pub total_exact_duplicate_groups: usize,
+    pub total_property_duplicate_groups: usize,
+    pub estimated_reclaimable_bytes: i64,
+    pub hashed_files: i64,
+    pub total_indexed_files: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateScanRequest {
+    pub library_id: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>, // "sampled" | "full"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateScanResult {
+    pub mode: String,
+    pub scanned_files: usize,
+    pub hashed_files: usize,
+    pub skipped_unreadable: usize,
+    pub report: DuplicateReport,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

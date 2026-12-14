@@ -221,6 +221,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/events", get(sse_events))
         .route("/dashboard", get(get_dashboard))
         .route("/analytics", get(get_analytics))
+        .route("/analytics/export.csv", get(export_analytics_csv))
+        .route("/duplicates", get(get_duplicates))
+        .route("/duplicates/scan", post(scan_duplicates))
         .route("/libraries", get(list_libraries).post(create_library))
         .route(
             "/libraries/{id}",
@@ -508,8 +511,223 @@ async fn list_active_handoffs(
     Ok(Json(state.db.list_active_flow_handoffs(100).await?))
 }
 
-async fn get_analytics(State(state): State<AppState>) -> ApiResult<AnalyticsSummary> {
-    Ok(Json(state.db.analytics_summary().await?))
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AnalyticsQuery {
+    range: Option<String>,
+    library_id: Option<String>,
+}
+
+async fn get_analytics(
+    State(state): State<AppState>,
+    Query(q): Query<AnalyticsQuery>,
+) -> ApiResult<AnalyticsSummary> {
+    let range = q.range.as_deref().unwrap_or("30d");
+    Ok(Json(
+        state
+            .db
+            .analytics_summary_filtered(range, q.library_id.as_deref())
+            .await?,
+    ))
+}
+
+fn csv_escape(field: &str) -> String {
+    if field.contains(',') || field.contains('"') || field.contains('\n') || field.contains('\r') {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_string()
+    }
+}
+
+async fn export_analytics_csv(
+    State(state): State<AppState>,
+    Query(q): Query<AnalyticsQuery>,
+) -> std::result::Result<Response, ApiError> {
+    let range = q.range.as_deref().unwrap_or("30d");
+    let summary = state
+        .db
+        .analytics_summary_filtered(range, q.library_id.as_deref())
+        .await?;
+
+    let mut csv = String::new();
+    csv.push_str("# Daily Throughput & Space Saved\n");
+    csv.push_str("date,completed_jobs,failed_jobs,space_saved_bytes,cumulative_saved_bytes\n");
+    for pt in &summary.history_series {
+        csv.push_str(&format!(
+            "{},{},{},{},{}\n",
+            csv_escape(&pt.date),
+            pt.completed_jobs,
+            pt.failed_jobs,
+            pt.space_saved_bytes,
+            pt.cumulative_saved_bytes
+        ));
+    }
+    csv.push_str("\n# Node Throughput & Success Rate\n");
+    csv.push_str("node_id,node_name,total_jobs,completed_jobs,failed_jobs,cancelled_jobs,success_rate_pct,space_saved_bytes\n");
+    for n in &summary.node_throughput {
+        csv.push_str(&format!(
+            "{},{},{},{},{},{},{:.1},{}\n",
+            csv_escape(&n.node_id),
+            csv_escape(&n.node_name),
+            n.total_jobs,
+            n.completed_jobs,
+            n.failed_jobs,
+            n.cancelled_jobs,
+            n.success_rate_pct,
+            n.space_saved_bytes
+        ));
+    }
+    csv.push_str("\n# Library Space Savings\n");
+    csv.push_str("library_id,library_name,file_count,current_size_bytes,original_size_bytes,space_saved_bytes\n");
+    for l in &summary.by_library {
+        csv.push_str(&format!(
+            "{},{},{},{},{},{}\n",
+            csv_escape(&l.library_id),
+            csv_escape(&l.library_name),
+            l.file_count,
+            l.current_size_bytes,
+            l.original_size_bytes,
+            l.space_saved_bytes
+        ));
+    }
+
+    let filename = format!("helm-analytics-{}.csv", summary.range);
+    let mut resp = Response::new(axum::body::Body::from(csv));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("text/csv; charset=utf-8"),
+    );
+    if let Ok(cd) = header::HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, cd);
+    }
+    Ok(resp)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DuplicatesQuery {
+    library_id: Option<String>,
+}
+
+async fn get_duplicates(
+    State(state): State<AppState>,
+    Query(q): Query<DuplicatesQuery>,
+) -> ApiResult<DuplicateReport> {
+    Ok(Json(
+        state.db.duplicate_report(q.library_id.as_deref()).await?,
+    ))
+}
+
+fn compute_file_fingerprint_blocking(
+    path: &Path,
+    full_mode: bool,
+) -> std::io::Result<(Option<String>, String)> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Seek, SeekFrom};
+
+    let meta = std::fs::metadata(path)?;
+    let len = meta.len();
+
+    #[cfg(unix)]
+    let inode_key = {
+        use std::os::unix::fs::MetadataExt;
+        Some(format!("{}:{}", meta.dev(), meta.ino()))
+    };
+    #[cfg(not(unix))]
+    let inode_key: Option<String> = None;
+
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    const SAMPLE_CHUNK: usize = 64 * 1024;
+
+    if full_mode || len <= (SAMPLE_CHUNK as u64) * 3 {
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+    } else {
+        // Sampled fingerprint: size header + first 64 KiB + middle 64 KiB + last 64 KiB
+        hasher.update(len.to_le_bytes());
+        let mut buf = vec![0u8; SAMPLE_CHUNK];
+        let offsets = [0u64, (len / 2).saturating_sub((SAMPLE_CHUNK / 2) as u64), len - SAMPLE_CHUNK as u64];
+        for off in offsets {
+            file.seek(SeekFrom::Start(off))?;
+            let mut remaining = SAMPLE_CHUNK;
+            while remaining > 0 {
+                let n = file.read(&mut buf[..remaining])?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                remaining -= n;
+            }
+        }
+    }
+
+    Ok((inode_key, hex::encode(hasher.finalize())))
+}
+
+async fn scan_duplicates(
+    State(state): State<AppState>,
+    body: Option<Json<DuplicateScanRequest>>,
+) -> ApiResult<DuplicateScanResult> {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let mode = match req
+        .mode
+        .as_deref()
+        .unwrap_or("sampled")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "full" => "full",
+        _ => "sampled",
+    };
+    let full_mode = mode == "full";
+    let files = state
+        .db
+        .list_files_for_duplicate_scan(req.library_id.as_deref())
+        .await?;
+    let scanned_files = files.len();
+    let mut hashed_files = 0usize;
+    let mut skipped_unreadable = 0usize;
+
+    for (file_id, abs_path, _size) in files {
+        let p = PathBuf::from(&abs_path);
+        let fp_res = tokio::task::spawn_blocking(move || {
+            compute_file_fingerprint_blocking(&p, full_mode)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("Fingerprint task panicked: {e}"))?;
+        match fp_res {
+            Ok((inode_key, hash)) => {
+                state
+                    .db
+                    .update_file_fingerprint(&file_id, inode_key.as_deref(), Some(&hash), Some(mode))
+                    .await?;
+                hashed_files += 1;
+            }
+            Err(_) => {
+                skipped_unreadable += 1;
+            }
+        }
+    }
+
+    let report = state
+        .db
+        .duplicate_report(req.library_id.as_deref())
+        .await?;
+    Ok(Json(DuplicateScanResult {
+        mode: mode.to_string(),
+        scanned_files,
+        hashed_files,
+        skipped_unreadable,
+        report,
+    }))
 }
 
 // Libraries
@@ -6908,6 +7126,204 @@ mod tests {
             }
         }
         assert!(resumed_ok, "mid-flow handoff should resume and complete once matching node tag is available");
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn duplicates_hardlinks_vs_copies_historical_analytics_and_csv_end_to_end() {
+        let tmp = TempDir::new().unwrap();
+        let media_dir = tmp.path().join("media");
+        let cache_dir = tmp.path().join("cache");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        // 1. Create a hardlink pair (same inode) + an exact independent copy + a same-title/duration different-codec file
+        let f_orig = media_dir.join("Movie A.mkv");
+        let f_link = media_dir.join("Movie A (hardlink).mkv");
+        let f_copy = media_dir.join("Movie A Copy.mkv");
+        let f_prop1 = media_dir.join("Show S01E01.mkv");
+        let f_prop2 = media_dir.join("Show S01E01.mp4");
+        let payload = vec![0x42u8; 24_000];
+        std::fs::write(&f_orig, &payload).unwrap();
+        std::fs::hard_link(&f_orig, &f_link).unwrap();
+        std::fs::write(&f_copy, &payload).unwrap();
+        std::fs::write(&f_prop1, vec![0x11u8; 10_000]).unwrap();
+        std::fs::write(&f_prop2, vec![0x22u8; 6_000]).unwrap();
+
+        let db = Database::connect(&tmp.path().join("helm.db")).await.unwrap();
+        let (events_tx, _) = broadcast::channel::<LiveEvent>(128);
+        let workers = WorkerManager::new(
+            db.clone(),
+            events_tx.clone(),
+            tmp.path().to_path_buf(),
+            "test".into(),
+        )
+        .await
+        .unwrap();
+        let watchers = FolderWatchManager::new(
+            db.clone(),
+            events_tx.clone(),
+            Arc::new(|| {}),
+            workers.clone(),
+        );
+        let state = AppState {
+            db: db.clone(),
+            workers,
+            watchers,
+            events: events_tx,
+            web_dir: None,
+            data_dir: tmp.path().to_path_buf(),
+            version: "test".into(),
+            started_at: Instant::now(),
+            login_limiter: auth::LoginRateLimiter::default(),
+            backups: BackupCoordinator::default(),
+        };
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        let lib: Library = client
+            .post(format!("{base}/api/v1/libraries"))
+            .json(&json!({
+                "name": "Insight Lib",
+                "sourcePaths": [media_dir.to_string_lossy()],
+                "cacheDir": cache_dir.to_string_lossy(),
+                "paused": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let mut inserted_ids = Vec::new();
+        for (path, ext, size, dur) in [
+            (&f_orig, "mkv", 24_000i64, 120.0f64),
+            (&f_link, "mkv", 24_000, 120.0),
+            (&f_copy, "mkv", 24_000, 120.0),
+            (&f_prop1, "mkv", 10_000, 300.0),
+            (&f_prop2, "mp4", 6_000, 300.4),
+        ] {
+            let fname = path.file_name().unwrap().to_string_lossy().into_owned();
+            let (rec, _) = db
+                .upsert_scanned_file(helm_db::UpsertScannedFile {
+                    library_id: lib.id.clone(),
+                    abs_path: path.to_string_lossy().into_owned(),
+                    relative_path: fname.clone(),
+                    file_name: fname,
+                    extension: ext.into(),
+                    size_bytes: size,
+                    mtime_ms: 1000,
+                    initial_status: FileStatus::Completed,
+                    initial_health_status: HealthStatus::Healthy,
+                    container: Some(ext.into()),
+                    video_codec: Some("h264".into()),
+                    video_width: Some(1920),
+                    video_height: Some(1080),
+                    video_bit_depth: Some(8),
+                    hdr_format: None,
+                    audio_codecs: vec!["aac".into()],
+                    subtitle_codecs: vec![],
+                    duration_secs: Some(dur),
+                    bitrate_bps: Some(1000),
+                    probe_json: None,
+                })
+                .await
+                .unwrap();
+            inserted_ids.push(rec.id);
+        }
+
+        // 2. Run read-only sampled duplicate scan
+        let scan_res: DuplicateScanResult = client
+            .post(format!("{base}/api/v1/duplicates/scan"))
+            .json(&json!({ "mode": "sampled" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(scan_res.scanned_files, 5);
+        assert_eq!(scan_res.hashed_files, 5);
+        // Hardlinks (f_orig & f_link) MUST be separated into hardlink_groups with 0 reclaimable bytes!
+        assert_eq!(scan_res.report.total_hardlink_groups, 1);
+        assert_eq!(scan_res.report.hardlink_groups[0].reclaimable_bytes, 0);
+        // Exact hash group contains f_orig, f_link, f_copy across 2 physical inodes -> 24_000 reclaimable!
+        assert_eq!(scan_res.report.total_exact_duplicate_groups, 1);
+        assert_eq!(scan_res.report.exact_hash_groups[0].reclaimable_bytes, 24_000);
+        // Media property group catches Show S01E01.mkv + Show S01E01.mp4!
+        assert_eq!(scan_res.report.total_property_duplicate_groups, 1);
+        assert_eq!(scan_res.report.property_groups[0].reclaimable_bytes, 6_000);
+        // Strictly read-only: all 5 files still exist on disk untouched
+        assert!(f_orig.exists() && f_link.exists() && f_copy.exists() && f_prop1.exists() && f_prop2.exists());
+
+        // 3. Insert completed + failed jobs and verify historical analytics + CSV export
+        let now_iso = Utc::now().to_rfc3339();
+        let j_ok = Job {
+            id: Uuid::new_v4().to_string(),
+            file_id: inserted_ids[0].clone(),
+            library_id: lib.id.clone(),
+            file_name: "Movie A.mkv".into(),
+            job_type: JobType::Transcode,
+            engine: MediaEngine::Ffmpeg,
+            node_id: helm_worker::EMBEDDED_NODE_ID.into(),
+            worker_slot: "gpu".into(),
+            status: JobStatus::Completed,
+            priority: 0,
+            progress_pct: 100.0,
+            fps: 60.0,
+            speed: 2.0,
+            eta_secs: Some(0.0),
+            current_step: "Done".into(),
+            input_size_bytes: 100_000,
+            output_size_bytes: Some(40_000),
+            command_preview: None,
+            started_at: now_iso.clone(),
+            finished_at: Some(now_iso.clone()),
+            report_path: None,
+            error_summary: None,
+            quality_metrics: None,
+        };
+        let mut j_fail = j_ok.clone();
+        j_fail.id = Uuid::new_v4().to_string();
+        j_fail.status = JobStatus::Failed;
+        j_fail.output_size_bytes = None;
+        db.insert_job(&j_ok).await.unwrap();
+        db.insert_job(&j_fail).await.unwrap();
+
+        let analytics: AnalyticsSummary = client
+            .get(format!("{base}/api/v1/analytics?range=7d"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(analytics.range, "7d");
+        assert_eq!(analytics.jobs_in_range, 2);
+        assert!((analytics.overall_success_rate_pct - 50.0).abs() < 0.1);
+        assert_eq!(analytics.node_throughput.len(), 1);
+        assert_eq!(analytics.node_throughput[0].space_saved_bytes, 60_000);
+        assert_eq!(analytics.history_series.len(), 1);
+        assert_eq!(analytics.history_series[0].cumulative_saved_bytes, 60_000);
+
+        let csv_resp = client
+            .get(format!("{base}/api/v1/analytics/export.csv?range=7d"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(csv_resp.status(), StatusCode::OK);
+        let csv_text = csv_resp.text().await.unwrap();
+        assert!(csv_text.contains("# Daily Throughput & Space Saved"));
+        assert!(csv_text.contains("60000"));
+        assert!(csv_text.contains("Insight Lib"));
 
         server_task.abort();
     }

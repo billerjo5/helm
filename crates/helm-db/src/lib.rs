@@ -3794,51 +3794,262 @@ impl Database {
     }
 
     pub async fn analytics_summary(&self) -> Result<AnalyticsSummary> {
+        self.analytics_summary_filtered("30d", None).await
+    }
+
+    pub async fn analytics_summary_filtered(
+        &self,
+        range: &str,
+        library_id: Option<&str>,
+    ) -> Result<AnalyticsSummary> {
+        let normalized_range = match range.trim().to_ascii_lowercase().as_str() {
+            "7d" => "7d",
+            "30d" => "30d",
+            "90d" => "90d",
+            "all" => "all",
+            _ => "30d",
+        };
+        let cutoff_iso: Option<String> = match normalized_range {
+            "7d" => Some((Utc::now() - ChronoDuration::days(7)).to_rfc3339()),
+            "30d" => Some((Utc::now() - ChronoDuration::days(30)).to_rfc3339()),
+            "90d" => Some((Utc::now() - ChronoDuration::days(90)).to_rfc3339()),
+            _ => None,
+        };
+        let lib_filter = library_id.map(str::trim).filter(|s| !s.is_empty());
+        let file_where = if lib_filter.is_some() {
+            " WHERE library_id = ?"
+        } else {
+            ""
+        };
+
         let by_codec = self
-            .bucket_query(
-                "SELECT COALESCE(NULLIF(video_codec, ''), 'unknown') as name, COUNT(*) as count, COALESCE(SUM(size_bytes), 0) as size_bytes FROM media_files GROUP BY name ORDER BY count DESC",
+            .bucket_query_opt(
+                &format!("SELECT COALESCE(NULLIF(video_codec, ''), 'unknown') as name, COUNT(*) as count, COALESCE(SUM(size_bytes), 0) as size_bytes FROM media_files{file_where} GROUP BY name ORDER BY count DESC"),
+                lib_filter,
             )
             .await?;
         let by_container = self
-            .bucket_query(
-                "SELECT COALESCE(NULLIF(LOWER(extension), ''), 'unknown') as name, COUNT(*) as count, COALESCE(SUM(size_bytes), 0) as size_bytes FROM media_files GROUP BY name ORDER BY count DESC",
+            .bucket_query_opt(
+                &format!("SELECT COALESCE(NULLIF(LOWER(extension), ''), 'unknown') as name, COUNT(*) as count, COALESCE(SUM(size_bytes), 0) as size_bytes FROM media_files{file_where} GROUP BY name ORDER BY count DESC"),
+                lib_filter,
             )
             .await?;
         let by_resolution = self
-            .bucket_query(
-                r#"
-                SELECT
-                    CASE
-                        WHEN video_height IS NULL THEN 'unknown'
-                        WHEN video_height >= 2000 THEN '4K'
-                        WHEN video_height >= 1000 THEN '1080p'
-                        WHEN video_height >= 700 THEN '720p'
-                        WHEN video_height >= 480 THEN '480p'
-                        ELSE 'SD'
-                    END as name,
-                    COUNT(*) as count,
-                    COALESCE(SUM(size_bytes), 0) as size_bytes
-                FROM media_files
-                GROUP BY name
-                ORDER BY count DESC
-                "#,
+            .bucket_query_opt(
+                &format!(
+                    r#"
+                    SELECT
+                        CASE
+                            WHEN video_height IS NULL THEN 'unknown'
+                            WHEN video_height >= 2000 THEN '4K'
+                            WHEN video_height >= 1000 THEN '1080p'
+                            WHEN video_height >= 700 THEN '720p'
+                            WHEN video_height >= 480 THEN '480p'
+                            ELSE 'SD'
+                        END as name,
+                        COUNT(*) as count,
+                        COALESCE(SUM(size_bytes), 0) as size_bytes
+                    FROM media_files{file_where}
+                    GROUP BY name
+                    ORDER BY count DESC
+                    "#
+                ),
+                lib_filter,
             )
             .await?;
         let by_status = self
-            .bucket_query(
-                "SELECT CASE WHEN intake_since_ms IS NOT NULL AND status = 'queued' THEN 'intake' ELSE status END as name,
-                 COUNT(*) as count, COALESCE(SUM(size_bytes), 0) as size_bytes FROM media_files GROUP BY name ORDER BY count DESC",
+            .bucket_query_opt(
+                &format!(
+                    "SELECT CASE WHEN intake_since_ms IS NOT NULL AND status = 'queued' THEN 'intake' ELSE status END as name, COUNT(*) as count, COALESCE(SUM(size_bytes), 0) as size_bytes FROM media_files{file_where} GROUP BY name ORDER BY count DESC"
+                ),
+                lib_filter,
             )
             .await?;
 
-        let totals = sqlx::query(
-            "SELECT COUNT(*) as total_files, COALESCE(SUM(size_bytes), 0) as total_size_bytes, COALESCE(SUM(original_size_bytes), 0) as original_size_bytes FROM media_files",
-        )
-        .fetch_one(&self.pool)
-        .await?;
-
+        let totals_sql = format!(
+            "SELECT COUNT(*) as total_files, COALESCE(SUM(size_bytes), 0) as total_size_bytes, COALESCE(SUM(original_size_bytes), 0) as original_size_bytes FROM media_files{file_where}"
+        );
+        let mut tq = sqlx::query(&totals_sql);
+        if let Some(lid) = lib_filter {
+            tq = tq.bind(lid);
+        }
+        let totals = tq.fetch_one(&self.pool).await?;
         let total_size_bytes: i64 = totals.get("total_size_bytes");
         let original_size_bytes: i64 = totals.get("original_size_bytes");
+
+        // Per-library space savings
+        let lib_rows = if let Some(lid) = lib_filter {
+            sqlx::query(
+                r#"
+                SELECT l.id as library_id, l.name as library_name,
+                       COUNT(m.id) as file_count,
+                       COALESCE(SUM(m.size_bytes), 0) as current_size_bytes,
+                       COALESCE(SUM(m.original_size_bytes), 0) as original_size_bytes
+                FROM libraries l
+                LEFT JOIN media_files m ON m.library_id = l.id
+                WHERE l.id = ?
+                GROUP BY l.id, l.name
+                ORDER BY (COALESCE(SUM(m.original_size_bytes), 0) - COALESCE(SUM(m.size_bytes), 0)) DESC
+                "#,
+            )
+            .bind(lid)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                r#"
+                SELECT l.id as library_id, l.name as library_name,
+                       COUNT(m.id) as file_count,
+                       COALESCE(SUM(m.size_bytes), 0) as current_size_bytes,
+                       COALESCE(SUM(m.original_size_bytes), 0) as original_size_bytes
+                FROM libraries l
+                LEFT JOIN media_files m ON m.library_id = l.id
+                GROUP BY l.id, l.name
+                ORDER BY (COALESCE(SUM(m.original_size_bytes), 0) - COALESCE(SUM(m.size_bytes), 0)) DESC
+                "#,
+            )
+            .fetch_all(&self.pool)
+            .await?
+        };
+        let by_library: Vec<LibrarySavingsStat> = lib_rows
+            .into_iter()
+            .map(|r| {
+                let cur: i64 = r.get("current_size_bytes");
+                let orig: i64 = r.get("original_size_bytes");
+                LibrarySavingsStat {
+                    library_id: r.get("library_id"),
+                    library_name: r.get("library_name"),
+                    file_count: r.get("file_count"),
+                    current_size_bytes: cur,
+                    original_size_bytes: orig,
+                    space_saved_bytes: (orig - cur).max(0),
+                }
+            })
+            .collect();
+
+        // Build job WHERE clause for time range + optional library
+        let mut job_clauses: Vec<&'static str> = vec!["j.status IN ('completed', 'staged', 'failed', 'cancelled')"];
+        if cutoff_iso.is_some() {
+            job_clauses.push("COALESCE(j.finished_at, j.started_at) >= ?");
+        }
+        if lib_filter.is_some() {
+            job_clauses.push("j.library_id = ?");
+        }
+        let job_where = format!("WHERE {}", job_clauses.join(" AND "));
+
+        // Per-node throughput & success rate
+        let node_sql = format!(
+            r#"
+            SELECT
+                j.node_id as node_id,
+                COALESCE(n.name, j.node_id) as node_name,
+                COUNT(*) as total_jobs,
+                COALESCE(SUM(CASE WHEN j.status IN ('completed', 'staged') THEN 1 ELSE 0 END), 0) as completed_jobs,
+                COALESCE(SUM(CASE WHEN j.status = 'failed' THEN 1 ELSE 0 END), 0) as failed_jobs,
+                COALESCE(SUM(CASE WHEN j.status = 'cancelled' THEN 1 ELSE 0 END), 0) as cancelled_jobs,
+                COALESCE(SUM(CASE
+                    WHEN j.job_type = 'transcode' AND j.status IN ('completed', 'staged')
+                         AND j.output_size_bytes IS NOT NULL AND j.input_size_bytes > j.output_size_bytes
+                    THEN (j.input_size_bytes - j.output_size_bytes)
+                    ELSE 0
+                END), 0) as space_saved_bytes
+            FROM jobs j
+            LEFT JOIN nodes n ON n.id = j.node_id
+            {job_where}
+            GROUP BY j.node_id, node_name
+            ORDER BY total_jobs DESC
+            "#
+        );
+        let mut nq = sqlx::query(&node_sql);
+        if let Some(ref c) = cutoff_iso {
+            nq = nq.bind(c);
+        }
+        if let Some(lid) = lib_filter {
+            nq = nq.bind(lid);
+        }
+        let node_rows = nq.fetch_all(&self.pool).await?;
+        let mut jobs_in_range = 0i64;
+        let mut completed_in_range = 0i64;
+        let node_throughput: Vec<NodeThroughputStat> = node_rows
+            .into_iter()
+            .map(|r| {
+                let total: i64 = r.get("total_jobs");
+                let completed: i64 = r.get("completed_jobs");
+                let failed: i64 = r.get("failed_jobs");
+                let cancelled: i64 = r.get("cancelled_jobs");
+                jobs_in_range += total;
+                completed_in_range += completed;
+                let denom = (completed + failed).max(1) as f64;
+                let success_rate_pct = if completed + failed == 0 {
+                    100.0
+                } else {
+                    ((completed as f64) * 100.0 / denom * 10.0).round() / 10.0
+                };
+                NodeThroughputStat {
+                    node_id: r.get("node_id"),
+                    node_name: r.get("node_name"),
+                    total_jobs: total,
+                    completed_jobs: completed,
+                    failed_jobs: failed,
+                    cancelled_jobs: cancelled,
+                    success_rate_pct,
+                    space_saved_bytes: r.get("space_saved_bytes"),
+                }
+            })
+            .collect();
+
+        // Daily historical time-series
+        let hist_sql = format!(
+            r#"
+            SELECT
+                substr(COALESCE(j.finished_at, j.started_at), 1, 10) as day,
+                COALESCE(SUM(CASE WHEN j.status IN ('completed', 'staged') THEN 1 ELSE 0 END), 0) as completed_jobs,
+                COALESCE(SUM(CASE WHEN j.status = 'failed' THEN 1 ELSE 0 END), 0) as failed_jobs,
+                COALESCE(SUM(CASE
+                    WHEN j.job_type = 'transcode' AND j.status IN ('completed', 'staged')
+                         AND j.output_size_bytes IS NOT NULL AND j.input_size_bytes > j.output_size_bytes
+                    THEN (j.input_size_bytes - j.output_size_bytes)
+                    ELSE 0
+                END), 0) as space_saved_bytes
+            FROM jobs j
+            {job_where}
+            GROUP BY day
+            ORDER BY day ASC
+            "#
+        );
+        let mut hq = sqlx::query(&hist_sql);
+        if let Some(ref c) = cutoff_iso {
+            hq = hq.bind(c);
+        }
+        if let Some(lid) = lib_filter {
+            hq = hq.bind(lid);
+        }
+        let hist_rows = hq.fetch_all(&self.pool).await?;
+        let mut running_saved = 0i64;
+        let history_series: Vec<AnalyticsHistoryPoint> = hist_rows
+            .into_iter()
+            .map(|r| {
+                let saved: i64 = r.get("space_saved_bytes");
+                running_saved += saved;
+                AnalyticsHistoryPoint {
+                    date: r.get("day"),
+                    completed_jobs: r.get("completed_jobs"),
+                    failed_jobs: r.get("failed_jobs"),
+                    space_saved_bytes: saved,
+                    cumulative_saved_bytes: running_saved,
+                }
+            })
+            .collect();
+
+        let total_decided: i64 = node_throughput
+            .iter()
+            .map(|n| n.completed_jobs + n.failed_jobs)
+            .sum();
+        let overall_success_rate_pct = if total_decided == 0 {
+            100.0
+        } else {
+            ((completed_in_range as f64) * 100.0 / (total_decided as f64) * 10.0).round() / 10.0
+        };
 
         Ok(AnalyticsSummary {
             by_codec,
@@ -3848,11 +4059,25 @@ impl Database {
             total_files: totals.get("total_files"),
             total_size_bytes,
             space_saved_bytes: (original_size_bytes - total_size_bytes).max(0),
+            range: normalized_range.to_string(),
+            by_library,
+            node_throughput,
+            history_series,
+            jobs_in_range,
+            overall_success_rate_pct,
         })
     }
 
-    async fn bucket_query(&self, sql: &str) -> Result<Vec<BucketCount>> {
-        let rows = sqlx::query(sql).fetch_all(&self.pool).await?;
+    async fn bucket_query_opt(
+        &self,
+        sql: &str,
+        library_id: Option<&str>,
+    ) -> Result<Vec<BucketCount>> {
+        let mut q = sqlx::query(sql);
+        if let Some(lid) = library_id {
+            q = q.bind(lid);
+        }
+        let rows = q.fetch_all(&self.pool).await?;
         Ok(rows
             .into_iter()
             .map(|r| BucketCount {
@@ -3862,6 +4087,279 @@ impl Database {
             })
             .collect())
     }
+
+    // ─── Read-Only Duplicate Media Detection ─────────────────────────────────
+
+    pub async fn list_files_for_duplicate_scan(
+        &self,
+        library_id: Option<&str>,
+    ) -> Result<Vec<(String, String, i64)>> {
+        let rows = if let Some(lid) = library_id.map(str::trim).filter(|s| !s.is_empty()) {
+            sqlx::query(
+                "SELECT id, abs_path, size_bytes FROM media_files WHERE library_id = ? AND quarantined_path IS NULL ORDER BY id ASC",
+            )
+            .bind(lid)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                "SELECT id, abs_path, size_bytes FROM media_files WHERE quarantined_path IS NULL ORDER BY id ASC",
+            )
+            .fetch_all(&self.pool)
+            .await?
+        };
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.get("id"), r.get("abs_path"), r.get("size_bytes")))
+            .collect())
+    }
+
+    pub async fn update_file_fingerprint(
+        &self,
+        file_id: &str,
+        inode_key: Option<&str>,
+        content_hash: Option<&str>,
+        mode: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE media_files SET inode_key = ?, content_hash = ?, content_hash_mode = ? WHERE id = ?",
+        )
+        .bind(inode_key)
+        .bind(content_hash)
+        .bind(mode)
+        .bind(file_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn duplicate_report(&self, library_id: Option<&str>) -> Result<DuplicateReport> {
+        let lib_filter = library_id.map(str::trim).filter(|s| !s.is_empty());
+        let rows = if let Some(lid) = lib_filter {
+            sqlx::query(
+                r#"
+                SELECT m.id, m.library_id, l.name as library_name, m.file_name, m.relative_path,
+                       m.abs_path, m.size_bytes, m.video_codec, m.video_height, m.duration_secs,
+                       m.inode_key, m.content_hash, m.content_hash_mode
+                FROM media_files m
+                JOIN libraries l ON l.id = m.library_id
+                WHERE m.library_id = ? AND m.quarantined_path IS NULL
+                ORDER BY m.file_name ASC
+                "#,
+            )
+            .bind(lid)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                r#"
+                SELECT m.id, m.library_id, l.name as library_name, m.file_name, m.relative_path,
+                       m.abs_path, m.size_bytes, m.video_codec, m.video_height, m.duration_secs,
+                       m.inode_key, m.content_hash, m.content_hash_mode
+                FROM media_files m
+                JOIN libraries l ON l.id = m.library_id
+                WHERE m.quarantined_path IS NULL
+                ORDER BY m.file_name ASC
+                "#,
+            )
+            .fetch_all(&self.pool)
+            .await?
+        };
+
+        let entries: Vec<DuplicateFileEntry> = rows
+            .into_iter()
+            .map(|r| DuplicateFileEntry {
+                file_id: r.get("id"),
+                library_id: r.get("library_id"),
+                library_name: r.get("library_name"),
+                file_name: r.get("file_name"),
+                relative_path: r.get("relative_path"),
+                abs_path: r.get("abs_path"),
+                size_bytes: r.get("size_bytes"),
+                video_codec: r.get("video_codec"),
+                video_height: r.get("video_height"),
+                duration_secs: r.get("duration_secs"),
+                inode_key: r.try_get::<Option<String>, _>("inode_key").ok().flatten(),
+                content_hash: r.try_get::<Option<String>, _>("content_hash").ok().flatten(),
+                content_hash_mode: r
+                    .try_get::<Option<String>, _>("content_hash_mode")
+                    .ok()
+                    .flatten(),
+            })
+            .collect();
+
+        let total_indexed_files = entries.len() as i64;
+        let hashed_files = entries
+            .iter()
+            .filter(|e| e.content_hash.as_deref().is_some_and(|s| !s.is_empty()))
+            .count() as i64;
+
+        // 1. Hardlink groups (same inode_key -> 0 extra disk space!)
+        let mut by_inode: BTreeMap<String, Vec<DuplicateFileEntry>> = BTreeMap::new();
+        for e in &entries {
+            if let Some(ref ik) = e.inode_key {
+                if !ik.is_empty() {
+                    by_inode.entry(ik.clone()).or_default().push(e.clone());
+                }
+            }
+        }
+        let mut hardlink_groups: Vec<DuplicateGroup> = Vec::new();
+        for (ik, files) in by_inode {
+            if files.len() >= 2 {
+                let label = format!("Hardlink inode {ik} ({} paths, shared storage)", files.len());
+                hardlink_groups.push(DuplicateGroup {
+                    key: format!("inode:{ik}"),
+                    kind: "hardlink".to_string(),
+                    label,
+                    files,
+                    reclaimable_bytes: 0,
+                });
+            }
+        }
+
+        // 2. Exact content hash duplicates across DISTINCT inodes
+        let mut by_hash: BTreeMap<String, Vec<DuplicateFileEntry>> = BTreeMap::new();
+        for e in &entries {
+            if let Some(ref h) = e.content_hash {
+                if !h.is_empty() {
+                    by_hash.entry(h.clone()).or_default().push(e.clone());
+                }
+            }
+        }
+        let mut exact_hash_groups: Vec<DuplicateGroup> = Vec::new();
+        let mut exact_grouped_file_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for (h, files) in by_hash {
+            // Deduplicate by inode so hardlink aliases of a single physical file don't count as duplicates
+            let mut distinct_inodes: HashMap<String, i64> = HashMap::new();
+            for f in &files {
+                let storage_key = f
+                    .inode_key
+                    .clone()
+                    .unwrap_or_else(|| format!("path:{}", f.file_id));
+                distinct_inodes
+                    .entry(storage_key)
+                    .or_insert(f.size_bytes.max(0));
+            }
+            if distinct_inodes.len() >= 2 {
+                let total_distinct: i64 = distinct_inodes.values().sum();
+                let max_one = distinct_inodes.values().copied().max().unwrap_or(0);
+                let reclaimable = (total_distinct - max_one).max(0);
+                let mode = files
+                    .first()
+                    .and_then(|f| f.content_hash_mode.as_deref())
+                    .unwrap_or("sampled");
+                let short = &h[..h.len().min(12)];
+                for f in &files {
+                    exact_grouped_file_ids.insert(f.file_id.clone());
+                }
+                exact_hash_groups.push(DuplicateGroup {
+                    key: format!("hash:{h}"),
+                    kind: "exact_hash".to_string(),
+                    label: format!(
+                        "Identical content ({mode} SHA-256 {short}…) · {} copies across {} physical file(s)",
+                        files.len(),
+                        distinct_inodes.len()
+                    ),
+                    files,
+                    reclaimable_bytes: reclaimable,
+                });
+            }
+        }
+        exact_hash_groups.sort_by(|a, b| b.reclaimable_bytes.cmp(&a.reclaimable_bytes));
+
+        // 3. Media-property duplicates (normalized title stem + duration bucket within 2s, distinct inodes,
+        //    excluding groups already fully explained by exact hash)
+        let mut by_props: BTreeMap<String, Vec<DuplicateFileEntry>> = BTreeMap::new();
+        for e in &entries {
+            if exact_grouped_file_ids.contains(&e.file_id) {
+                continue;
+            }
+            let stem = normalize_media_stem(&e.file_name);
+            if stem.len() < 3 {
+                continue;
+            }
+            let dur_bucket = e
+                .duration_secs
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .map(|d| (d / 2.0).round() as i64);
+            let key = match dur_bucket {
+                Some(b) => format!("{stem}::dur{b}"),
+                None => format!("{stem}::nodur"),
+            };
+            by_props.entry(key).or_default().push(e.clone());
+        }
+        let mut property_groups: Vec<DuplicateGroup> = Vec::new();
+        for (k, files) in by_props {
+            let mut distinct_inodes: HashMap<String, i64> = HashMap::new();
+            for f in &files {
+                let storage_key = f
+                    .inode_key
+                    .clone()
+                    .unwrap_or_else(|| format!("path:{}", f.file_id));
+                distinct_inodes
+                    .entry(storage_key)
+                    .or_insert(f.size_bytes.max(0));
+            }
+            if distinct_inodes.len() >= 2 {
+                let total_distinct: i64 = distinct_inodes.values().sum();
+                let max_one = distinct_inodes.values().copied().max().unwrap_or(0);
+                let reclaimable = (total_distinct - max_one).max(0);
+                let display_title = files
+                    .first()
+                    .map(|f| normalize_media_stem(&f.file_name))
+                    .unwrap_or_else(|| k.clone());
+                property_groups.push(DuplicateGroup {
+                    key: format!("prop:{k}"),
+                    kind: "media_properties".to_string(),
+                    label: format!(
+                        "Matching media properties: \"{display_title}\" ({} files)",
+                        files.len()
+                    ),
+                    files,
+                    reclaimable_bytes: reclaimable,
+                });
+            }
+        }
+        property_groups.sort_by(|a, b| b.reclaimable_bytes.cmp(&a.reclaimable_bytes));
+
+        let estimated_reclaimable_bytes: i64 = exact_hash_groups
+            .iter()
+            .chain(property_groups.iter())
+            .map(|g| g.reclaimable_bytes)
+            .sum();
+
+        Ok(DuplicateReport {
+            total_hardlink_groups: hardlink_groups.len(),
+            total_exact_duplicate_groups: exact_hash_groups.len(),
+            total_property_duplicate_groups: property_groups.len(),
+            hardlink_groups,
+            exact_hash_groups,
+            property_groups,
+            estimated_reclaimable_bytes,
+            hashed_files,
+            total_indexed_files,
+        })
+    }
+}
+
+fn normalize_media_stem(file_name: &str) -> String {
+    let stem = Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_name);
+    let mut out = String::with_capacity(stem.len());
+    let mut last_space = true;
+    for ch in stem.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_space = false;
+        } else if !last_space {
+            out.push(' ');
+            last_space = true;
+        }
+    }
+    out.trim().to_string()
 }
 
 fn row_to_library(r: &sqlx::sqlite::SqliteRow) -> Result<Library> {

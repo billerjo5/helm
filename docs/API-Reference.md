@@ -13,7 +13,10 @@ When local authentication is enabled, authenticate using either a session cookie
 | `GET` | `/health` | Unauthenticated server health check (`ok`, `version`, `uptimeSecs`, `authEnabled`, `serverScheduleSlot`, `serverTimezone`, and `dataDir` when permitted). |
 | `GET` | `/api/v1/events` | Server-Sent Events (SSE) stream of live `LiveEvent` updates. |
 | `GET` | `/api/v1/dashboard` | Summary counters, space saved, online nodes, and active jobs. |
-| `GET` | `/api/v1/analytics` | Breakdown buckets by video codec, container, resolution, and status. |
+| `GET` | `/api/v1/analytics` | Media distributions plus historical analytics (`?range=7d\|30d\|90d\|all&libraryId=...`), per-node throughput & success rates, per-library savings, and daily saved-space series. |
+| `GET` | `/api/v1/analytics/export.csv` | Download historical throughput, node stats, and library savings as CSV (`?range=...&libraryId=...`). |
+| `GET` | `/api/v1/duplicates` | Read-only duplicate media report separating same-inode hardlinks (0 extra bytes) from exact SHA-256 duplicates and media-property matches (`?libraryId=...`). |
+| `POST` | `/api/v1/duplicates/scan` | Compute sampled (default) or full SHA-256 fingerprints & inode keys without modifying any media files (`{ libraryId?, mode?: "sampled" \| "full" }`). |
 | `GET` | `/api/v1/fs/list?path=...` | Server filesystem directory browser for library path pickers. |
 
 ## Libraries

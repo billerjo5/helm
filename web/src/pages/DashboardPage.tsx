@@ -1,8 +1,11 @@
+import { useEffect, useState, type ReactNode } from 'react';
 import { StagingCapacity, useStagingReview } from '../components/StagingReview';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Activity,
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   CheckCircle2,
   Cpu,
   FolderSearch,
@@ -10,7 +13,9 @@ import {
   Layers,
   Pause,
   Play,
+  RotateCcw,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   StopCircle,
   Terminal,
@@ -18,9 +23,59 @@ import {
 import { helmApi } from '../api/helm';
 import { useLiveEvents } from '../hooks/useLiveEvents';
 import type { Job } from '../types/helm';
-import { Badge, Button, EmptyState, Panel, PanelHeader, StatCard } from '../components/ui';
+import { Badge, Button, EmptyState, Panel, PanelHeader, StatCard, Switch } from '../components/ui';
 import { useToast } from '../components/Toast';
 import { formatBytes, formatUptime } from '../lib/format';
+
+type DashboardWidgetId =
+  | 'kpi_cards'
+  | 'active_workers'
+  | 'worker_nodes'
+  | 'staged_queue'
+  | 'libraries'
+  | 'recent_jobs';
+
+interface DashboardWidgetConfig {
+  id: DashboardWidgetId;
+  label: string;
+  visible: boolean;
+}
+
+const DASHBOARD_WIDGETS_KEY = 'helm.dashboard.widgets.v1';
+
+const DEFAULT_DASHBOARD_WIDGETS: DashboardWidgetConfig[] = [
+  { id: 'kpi_cards', label: 'KPI Summary Cards', visible: true },
+  { id: 'active_workers', label: 'Active Workers', visible: true },
+  { id: 'worker_nodes', label: 'Worker Nodes Telemetry', visible: true },
+  { id: 'staged_queue', label: 'Staged Queue Preview', visible: true },
+  { id: 'libraries', label: 'Libraries Quick Actions', visible: true },
+  { id: 'recent_jobs', label: 'Recent Jobs', visible: true },
+];
+
+function loadDashboardWidgets(): DashboardWidgetConfig[] {
+  try {
+    const raw = window.localStorage.getItem(DASHBOARD_WIDGETS_KEY);
+    if (!raw) return DEFAULT_DASHBOARD_WIDGETS;
+    const parsed = JSON.parse(raw) as Array<{ id: DashboardWidgetId; visible: boolean }>;
+    if (!Array.isArray(parsed)) return DEFAULT_DASHBOARD_WIDGETS;
+    const byId = new Map(DEFAULT_DASHBOARD_WIDGETS.map((w) => [w.id, w]));
+    const seen = new Set<DashboardWidgetId>();
+    const out: DashboardWidgetConfig[] = [];
+    for (const item of parsed) {
+      const def = byId.get(item.id);
+      if (def && !seen.has(item.id)) {
+        seen.add(item.id);
+        out.push({ ...def, visible: Boolean(item.visible) });
+      }
+    }
+    for (const def of DEFAULT_DASHBOARD_WIDGETS) {
+      if (!seen.has(def.id)) out.push(def);
+    }
+    return out;
+  } catch {
+    return DEFAULT_DASHBOARD_WIDGETS;
+  }
+}
 
 export function DashboardPage({
   onNavigate,
@@ -96,11 +151,40 @@ export function DashboardPage({
 
   const activeJobs = summary?.activeJobs ?? [];
   const stagedFiles = stagedPage?.items ?? [];
+  const [widgets, setWidgets] = useState<DashboardWidgetConfig[]>(loadDashboardWidgets);
+  const [customizing, setCustomizing] = useState(false);
 
-  return (
-    <div className="space-y-5">
-      <StagingCapacity libraries={libraries} />
-      {/* KPI strip */}
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        DASHBOARD_WIDGETS_KEY,
+        JSON.stringify(widgets.map((w) => ({ id: w.id, visible: w.visible }))),
+      );
+    } catch {
+      // ignore storage errors
+    }
+  }, [widgets]);
+
+  const toggleWidget = (id: DashboardWidgetId, visible: boolean) => {
+    setWidgets((prev) => prev.map((w) => (w.id === id ? { ...w, visible } : w)));
+  };
+
+  const moveWidget = (index: number, delta: -1 | 1) => {
+    setWidgets((prev) => {
+      const target = index + delta;
+      if (target < 0 || target >= prev.length) return prev;
+      const copy = [...prev];
+      const [item] = copy.splice(index, 1);
+      copy.splice(target, 0, item);
+      return copy;
+    });
+  };
+
+  const resetWidgets = () => {
+    setWidgets(DEFAULT_DASHBOARD_WIDGETS);
+  };
+
+  const kpiCardsWidget = (
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
         <StatCard
           label="Total Media"
@@ -151,56 +235,9 @@ export function DashboardPage({
           onClick={() => onNavigate('reports')}
         />
       </div>
+  );
 
-      {/* Visible waiting reasons when queued work cannot match any specialized/tagged worker */}
-      {(summary?.waitingReasons?.length ?? 0) > 0 && (
-        <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 space-y-2">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-xs font-semibold text-amber-200">
-              <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0" />
-              <span>Queued work waiting for specialized worker nodes</span>
-            </div>
-            <Button variant="secondary" size="xs" onClick={() => onNavigate('nodes')}>
-              Configure Nodes
-            </Button>
-          </div>
-          <div className="space-y-1">
-            {summary?.waitingReasons?.map((r, idx) => (
-              <div
-                key={`${r.kind}-${r.scopeId}-${idx}`}
-                className="flex flex-wrap items-center gap-2 text-[11.5px] text-amber-100/90"
-              >
-                <Badge variant="amber">{r.kind.replace(/_/g, ' ')}</Badge>
-                <span className="font-semibold">{r.scopeName}</span>
-                <span className="text-slate-300">({r.queuedCount} waiting):</span>
-                <span>{r.reason}</span>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* Warning banner when no libraries exist yet */}
-      {libraries.length === 0 && (
-        <div className="rounded-xl border border-cyan-500/30 bg-cyan-500/8 px-4 py-3 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <Layers className="h-5 w-5 text-cyan-400 shrink-0" />
-            <div>
-              <div className="text-xs font-semibold text-cyan-200">
-                Welcome to Helm — add your first media library
-              </div>
-              <div className="text-[11px] text-slate-300 mt-0.5">
-                Configure source folders, cache path, and your FFmpeg / HandBrakeCLI / MKVToolNix transcode profile. Staging mode is enabled by default for safety.
-              </div>
-            </div>
-          </div>
-          <Button variant="primary" onClick={() => onNavigate('libraries')}>
-            Add Library
-          </Button>
-        </div>
-      )}
-
-      {/* Active Workers */}
+  const activeWorkersWidget = (
       <Panel>
         <PanelHeader
           title="Active Workers"
@@ -291,9 +328,9 @@ export function DashboardPage({
           )}
         </div>
       </Panel>
+  );
 
-      {/* Middle grid: Nodes + Staged Queue */}
-      <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
+  const workerNodesWidget = (
         <Panel>
           <PanelHeader
             title="Worker Nodes"
@@ -361,7 +398,9 @@ export function DashboardPage({
             })}
           </div>
         </Panel>
+  );
 
+  const stagedQueueWidget = (
         <Panel>
           <PanelHeader
             title="Staged Queue"
@@ -412,10 +451,9 @@ export function DashboardPage({
             )}
           </div>
         </Panel>
-      </div>
+  );
 
-      {/* Bottom grid: Quick Libraries + Recent Jobs */}
-      <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
+  const librariesWidget = (
         <Panel>
           <PanelHeader
             title="Libraries"
@@ -466,7 +504,9 @@ export function DashboardPage({
             )}
           </div>
         </Panel>
+  );
 
+  const recentJobsWidget = (
         <Panel>
           <PanelHeader
             title="Recent Jobs"
@@ -513,7 +553,132 @@ export function DashboardPage({
             )}
           </div>
         </Panel>
+  );
+
+  const widgetMap: Record<DashboardWidgetId, ReactNode> = {
+    kpi_cards: kpiCardsWidget,
+    active_workers: activeWorkersWidget,
+    worker_nodes: workerNodesWidget,
+    staged_queue: stagedQueueWidget,
+    libraries: librariesWidget,
+    recent_jobs: recentJobsWidget,
+  };
+
+  return (
+    <div className="space-y-5">
+      <div className="flex items-center justify-end gap-2">
+        <Button
+          variant={customizing ? 'primary' : 'ghost'}
+          size="xs"
+          onClick={() => setCustomizing((v) => !v)}
+        >
+          <SlidersHorizontal className="h-3.5 w-3.5" />
+          {customizing ? 'Done Customizing' : 'Customize Widgets'}
+        </Button>
       </div>
+
+      {customizing && (
+        <Panel>
+          <PanelHeader
+            title="Dashboard Widget Layout"
+            subtitle="Toggle visibility and reorder dashboard panels (saved per browser)"
+            icon={<SlidersHorizontal className="h-4 w-4 text-cyan-400" />}
+            action={
+              <Button variant="ghost" size="xs" onClick={resetWidgets}>
+                <RotateCcw className="h-3.5 w-3.5" /> Reset Default
+              </Button>
+            }
+          />
+          <div className="p-4 grid grid-cols-1 md:grid-cols-2 gap-2">
+            {widgets.map((w, idx) => (
+              <div
+                key={w.id}
+                className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-inset px-3 py-2"
+              >
+                <label className="flex items-center gap-2 text-xs text-slate-200">
+                  <Switch checked={w.visible} onChange={(v) => toggleWidget(w.id, v)} />
+                  <span>{w.label}</span>
+                </label>
+                <div className="flex items-center gap-1">
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    disabled={idx === 0}
+                    onClick={() => moveWidget(idx, -1)}
+                  >
+                    <ArrowUp className="h-3 w-3" />
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    disabled={idx === widgets.length - 1}
+                    onClick={() => moveWidget(idx, 1)}
+                  >
+                    <ArrowDown className="h-3 w-3" />
+                  </Button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </Panel>
+      )}
+
+      <StagingCapacity libraries={libraries} />
+
+      {/* Visible waiting reasons when queued work cannot match any specialized/tagged worker */}
+      {(summary?.waitingReasons?.length ?? 0) > 0 && (
+        <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-semibold text-amber-200">
+              <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0" />
+              <span>Queued work waiting for specialized worker nodes</span>
+            </div>
+            <Button variant="secondary" size="xs" onClick={() => onNavigate('nodes')}>
+              Configure Nodes
+            </Button>
+          </div>
+          <div className="space-y-1">
+            {summary?.waitingReasons?.map((r, idx) => (
+              <div
+                key={`${r.kind}-${r.scopeId}-${idx}`}
+                className="flex flex-wrap items-center gap-2 text-[11.5px] text-amber-100/90"
+              >
+                <Badge variant="amber">{r.kind.replace(/_/g, ' ')}</Badge>
+                <span className="font-semibold">{r.scopeName}</span>
+                <span className="text-slate-300">({r.queuedCount} waiting):</span>
+                <span>{r.reason}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Warning banner when no libraries exist yet */}
+      {libraries.length === 0 && (
+        <div className="rounded-xl border border-cyan-500/30 bg-cyan-500/8 px-4 py-3 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <Layers className="h-5 w-5 text-cyan-400 shrink-0" />
+            <div>
+              <div className="text-xs font-semibold text-cyan-200">
+                Welcome to Helm — add your first media library
+              </div>
+              <div className="text-[11px] text-slate-300 mt-0.5">
+                Configure source folders, cache path, and your FFmpeg / HandBrakeCLI / MKVToolNix transcode profile. Staging mode is enabled by default for safety.
+              </div>
+            </div>
+          </div>
+          <Button variant="primary" onClick={() => onNavigate('libraries')}>
+            Add Library
+          </Button>
+        </div>
+      )}
+
+      {widgets
+        .filter((w) => w.visible)
+        .map((w) => (
+          <div key={w.id}>{widgetMap[w.id]}</div>
+        ))}
+
       {review.dialog}
     </div>
   );

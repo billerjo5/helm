@@ -352,6 +352,34 @@ export interface BucketCount {
   sizeBytes: number;
 }
 
+export interface LibrarySavingsStat {
+  libraryId: string;
+  libraryName: string;
+  fileCount: number;
+  currentSizeBytes: number;
+  originalSizeBytes: number;
+  spaceSavedBytes: number;
+}
+
+export interface NodeThroughputStat {
+  nodeId: string;
+  nodeName: string;
+  totalJobs: number;
+  completedJobs: number;
+  failedJobs: number;
+  cancelledJobs: number;
+  successRatePct: number;
+  spaceSavedBytes: number;
+}
+
+export interface AnalyticsHistoryPoint {
+  date: string;
+  completedJobs: number;
+  failedJobs: number;
+  spaceSavedBytes: number;
+  cumulativeSavedBytes: number;
+}
+
 export interface AnalyticsSummary {
   byCodec: BucketCount[];
   byContainer: BucketCount[];
@@ -360,6 +388,56 @@ export interface AnalyticsSummary {
   totalFiles: number;
   totalSizeBytes: number;
   spaceSavedBytes: number;
+  range?: string;
+  byLibrary?: LibrarySavingsStat[];
+  nodeThroughput?: NodeThroughputStat[];
+  historySeries?: AnalyticsHistoryPoint[];
+  jobsInRange?: number;
+  overallSuccessRatePct?: number;
+}
+
+export interface DuplicateFileEntry {
+  fileId: string;
+  libraryId: string;
+  libraryName: string;
+  fileName: string;
+  relativePath: string;
+  absPath: string;
+  sizeBytes: number;
+  videoCodec: string | null;
+  videoHeight: number | null;
+  durationSecs: number | null;
+  inodeKey: string | null;
+  contentHash: string | null;
+  contentHashMode: string | null;
+}
+
+export interface DuplicateGroup {
+  key: string;
+  kind: 'hardlink' | 'exact_hash' | 'media_properties' | string;
+  label: string;
+  files: DuplicateFileEntry[];
+  reclaimableBytes: number;
+}
+
+export interface DuplicateReport {
+  hardlinkGroups: DuplicateGroup[];
+  exactHashGroups: DuplicateGroup[];
+  propertyGroups: DuplicateGroup[];
+  totalHardlinkGroups: number;
+  totalExactDuplicateGroups: number;
+  totalPropertyDuplicateGroups: number;
+  estimatedReclaimableBytes: number;
+  hashedFiles: number;
+  totalIndexedFiles: number;
+}
+
+export interface DuplicateScanResult {
+  mode: string;
+  scannedFiles: number;
+  hashedFiles: number;
+  skippedUnreadable: number;
+  report: DuplicateReport;
 }
 
 export interface PagedResult<T> {

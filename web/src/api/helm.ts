@@ -19,6 +19,8 @@ import type {
   CuratedProfilePreset,
   DashboardSummary,
   DirectoryListing,
+  DuplicateReport,
+  DuplicateScanResult,
   EnrollmentTokenRecord,
   FlowBundle,
   FlowGraph,
@@ -101,7 +103,27 @@ export const helmApi = {
       serverTimezone?: string;
     }>('/health'),
   dashboard: () => apiFetch<DashboardSummary>('/api/v1/dashboard'),
-  analytics: () => apiFetch<AnalyticsSummary>('/api/v1/analytics'),
+  analytics: (params?: { range?: string; libraryId?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.range) qs.set('range', params.range);
+    if (params?.libraryId) qs.set('libraryId', params.libraryId);
+    const q = qs.toString();
+    return apiFetch<AnalyticsSummary>(`/api/v1/analytics${q ? `?${q}` : ''}`);
+  },
+  analyticsCsvUrl: (range: string, libraryId?: string) => {
+    const qs = new URLSearchParams({ range });
+    if (libraryId) qs.set('libraryId', libraryId);
+    return `/api/v1/analytics/export.csv?${qs.toString()}`;
+  },
+  getDuplicates: (libraryId?: string) => {
+    const q = libraryId ? `?libraryId=${encodeURIComponent(libraryId)}` : '';
+    return apiFetch<DuplicateReport>(`/api/v1/duplicates${q}`);
+  },
+  scanDuplicates: (body?: { libraryId?: string; mode?: 'sampled' | 'full' }) =>
+    apiFetch<DuplicateScanResult>('/api/v1/duplicates/scan', {
+      method: 'POST',
+      body: JSON.stringify(body ?? {}),
+    }),
 
   // Libraries
   listLibraries: () => apiFetch<Library[]>('/api/v1/libraries'),
