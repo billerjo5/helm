@@ -1,6 +1,6 @@
 # Flow Studio & Automations
 
-Helm includes a native visual **DAG Flow Studio** (powered by React Flow) with **41 built-in blocks**, reusable **Sub-Flows**, **Bounded Quality Step-Down / Retry Loops**, strict graph validation, starter templates, and a **Dry-Run Flow Simulator**.
+Helm includes a native visual **DAG Flow Studio** (powered by React Flow) with **44 built-in blocks**, reusable **Sub-Flows**, **Bounded Quality Step-Down / Retry Loops**, **Reusable Global & Library Variables**, **Flow-Wide Error Recovery (`on_flow_error`)**, strict graph validation, starter templates, and a **Dry-Run Flow Simulator**.
 
 ## Flows Overview & Editor
 
@@ -35,12 +35,15 @@ Click **Simulate** in Flow Studio and pick any scanned file from any library. He
 
 ---
 
-## Complete Built-in Block Reference (41 Blocks)
+## Complete Built-in Block Reference (44 Blocks)
 
 ### Entry & Control
 | Block Type | Name | Ports | Purpose |
 |---|---|---|---|
 | `input_file` | Input File | `out` | Flow entry point receiving the queued file and `ffprobe` metadata. |
+| `on_flow_error` | On Flow Error | `out` | Optional flow-wide error handler triggered on unhandled failures (exposes `{{error.message}}`, optionally resets the working file to source, and runs recovery/notification blocks). |
+| `set_variable` | Set Variable | `out` | Sets a flow-scoped variable usable downstream via `{{var.key}}` (supports `{{file.*}}`, `{{lib.*}}`, `{{global.*}}`, `{{error.message}}`). |
+| `check_variable` | Check Variable | `true`, `false` | Branches on a resolved flow/library/global variable (`equals`, `not_equals`, `contains`, `exists`, `gt`, `lt`). |
 | `stop_skip` | Stop / Skip File | *(none)* | Cleanly ends the flow without replacing the file (marks `skipped`). |
 | `fail_flow` | Fail Flow | *(none)* | Aborts the flow with a custom error message (preserves measured quality metrics on the job report). |
 | `comment` | Comment / Passthrough | `out` | Adds inline documentation and passes execution straight through. |
@@ -148,13 +151,22 @@ Every edit to a Flow is saved as a monotonic revision (`Rev #1`, `Rev #2`, … u
 ## Automations
 
 Under **Automations**, create automated rules triggered by:
+- **Cron Schedule** (5-field local-time cron expressions like `0 2 * * *`, `*/30 * * * *`, or macros `@hourly`, `@daily`, `@weekly`, `@monthly`)
 - **Interval** (every N minutes)
+- **Server Startup** (`startup`, fires once shortly after Helm starts)
 - **Events:** `on_job_completed`, `on_job_failed`, `on_scan_added`
-- **Manual** (on-demand **Run Now**)
+- **Manual / API** (on-demand **Run Now** or `POST /api/v1/automations/{id}/run`)
 
 Supported actions:
-- Scan all libraries or a specific library
+- **Run Selected Flow** (`run_flow`) across one or more chosen libraries and optional target worker nodes, with configurable file scope (`queued`, `unprocessed`, `errors`, or `all`)
+- Scan one or more libraries
 - Requeue errored files
 - Queue unscanned files for health check
 - Send an HTTP webhook
 - Trigger a configured Integration
+
+Every execution creates an individual **Automation Run** record (`automation_runs`) tracking trigger source, status (`running`, `ok`, `error`, `skipped_overlap`), per-file progress, and summary message. Overlap prevention is enabled by default (`allowOverlap: false`) so a new trigger is safely skipped while a prior run is still active.
+
+## Reusable Global & Library Variables
+
+Define global variables in **Settings → Global Flow Variables** (`PUT /api/v1/system/variables`, admin-only) and per-library overrides in **Libraries → Edit Library → Library Flow Variables**. Inside Flow blocks (webhooks, integrations, custom FFmpeg arguments, skip/fail reasons, `set_variable`, `check_variable`), reference templates such as `{{var.key}}` (flow → library → global precedence), `{{lib.key}}`, `{{global.key}}`, `{{file.stem}}`, `{{file.codec}}`, `{{library.name}}`, and `{{error.message}}`.

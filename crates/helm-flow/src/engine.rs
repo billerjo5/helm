@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -824,6 +824,8 @@ pub struct FlowRuntimeContext {
     pub plugins_dir: Option<PathBuf>,
     pub plugins: HashMap<String, PluginRecord>,
     pub sub_flows: HashMap<String, FlowRecord>,
+    /// Global variables defined in System Settings (overridden by library & flow variables).
+    pub global_variables: BTreeMap<String, String>,
     /// Permitted only on the embedded server when Staging Mode is off and `output_dir` is unset.
     pub allow_in_place_source_edits: bool,
     /// Verified `(size_bytes, mtime_ms)` of the original source file captured at job start so
@@ -872,7 +874,131 @@ pub enum FlowExecutionOutcome {
         message: String,
         quality_metrics: Option<QualityMetricsSummary>,
         in_place_mutation: Option<InPlaceSourceMutation>,
+        post_webhooks: Vec<PendingWebhook>,
+        post_integrations: Vec<PendingIntegration>,
     },
+}
+
+fn json_value_to_template_string(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::Null => String::new(),
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        serde_json::Value::Number(n) => n.to_string(),
+        other => other.to_string(),
+    }
+}
+
+pub fn resolve_flow_variable(
+    key: &str,
+    flow_vars: &serde_json::Map<String, serde_json::Value>,
+    lib_vars: &BTreeMap<String, String>,
+    global_vars: &BTreeMap<String, String>,
+) -> Option<String> {
+    if let Some(v) = flow_vars.get(key) {
+        return Some(json_value_to_template_string(v));
+    }
+    if let Some(v) = lib_vars.get(key) {
+        return Some(v.clone());
+    }
+    if let Some(v) = global_vars.get(key) {
+        return Some(v.clone());
+    }
+    None
+}
+
+/// Interpolate `{{...}}` template tokens using flow variables, library variables, global variables,
+/// media file metadata, library metadata, and error context. Unrecognized tokens are left untouched.
+pub fn interpolate_template(
+    input: &str,
+    file: &MediaFile,
+    library_id: &str,
+    library_name: &str,
+    flow_vars: &serde_json::Map<String, serde_json::Value>,
+    lib_vars: &BTreeMap<String, String>,
+    global_vars: &BTreeMap<String, String>,
+    error_message: Option<&str>,
+) -> String {
+    if !input.contains("{{") {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + 2..];
+        let Some(end) = after_open.find("}}") else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let raw_token = &after_open[..end];
+        let token = raw_token.trim();
+        let resolved: Option<String> = if let Some(k) = token.strip_prefix("var.") {
+            Some(
+                resolve_flow_variable(k.trim(), flow_vars, lib_vars, global_vars)
+                    .unwrap_or_default(),
+            )
+        } else if let Some(k) = token.strip_prefix("lib.") {
+            Some(lib_vars.get(k.trim()).cloned().unwrap_or_default())
+        } else if let Some(k) = token.strip_prefix("global.") {
+            Some(global_vars.get(k.trim()).cloned().unwrap_or_default())
+        } else {
+            match token {
+                "file.name" => Some(file.file_name.clone()),
+                "file.stem" => Some(
+                    Path::new(&file.file_name)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&file.file_name)
+                        .to_string(),
+                ),
+                "file.ext" => Some(file.extension.clone()),
+                "file.path" => Some(file.abs_path.clone()),
+                "file.dir" => Some(
+                    Path::new(&file.abs_path)
+                        .parent()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                ),
+                "file.codec" => Some(file.video_codec.clone().unwrap_or_default()),
+                "file.container" => Some(file.container.clone().unwrap_or_default()),
+                "file.width" => Some(file.video_width.map(|v| v.to_string()).unwrap_or_default()),
+                "file.height" => Some(file.video_height.map(|v| v.to_string()).unwrap_or_default()),
+                "library.id" => Some(library_id.to_string()),
+                "library.name" => Some(library_name.to_string()),
+                "error.message" => Some(error_message.unwrap_or_default().to_string()),
+                _ => None,
+            }
+        };
+        if let Some(val) = resolved {
+            out.push_str(&val);
+        } else {
+            out.push_str("{{");
+            out.push_str(raw_token);
+            out.push_str("}}");
+        }
+        rest = &after_open[end + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn evaluate_variable_condition(actual: Option<&str>, op: &str, expected: &str) -> bool {
+    let val = actual.unwrap_or("");
+    match op {
+        "exists" => !val.is_empty(),
+        "not_equals" => val != expected,
+        "contains" => val.contains(expected),
+        "gt" => match (val.trim().parse::<f64>(), expected.trim().parse::<f64>()) {
+            (Ok(a), Ok(b)) => a > b,
+            _ => false,
+        },
+        "lt" => match (val.trim().parse::<f64>(), expected.trim().parse::<f64>()) {
+            (Ok(a), Ok(b)) => a < b,
+            _ => false,
+        },
+        _ => val == expected,
+    }
 }
 
 fn cfg_str<'a>(node: &'a FlowNode, key: &str, default: &'a str) -> &'a str {
@@ -1522,18 +1648,24 @@ impl SimUncertainty {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum SimSubOutcome {
     Completed { commit: Option<&'static str> },
     Skipped,
-    Failed,
+    Failed(String),
 }
 
 struct SimRunCtx<'a> {
     file: &'a MediaFile,
+    library_id: &'a str,
+    library_name: &'a str,
     cache_dir: &'a str,
     caps: &'a NodeCapabilities,
     sub_flows: &'a HashMap<String, FlowRecord>,
+    lib_vars: &'a BTreeMap<String, String>,
+    global_vars: &'a BTreeMap<String, String>,
+    flow_vars: serde_json::Map<String, serde_json::Value>,
+    error_message: Option<String>,
     visited: Vec<SimulatedStep>,
     warnings: Vec<String>,
     uses_gpu: bool,
@@ -1561,6 +1693,33 @@ pub fn simulate_flow_with_subflows(
     caps: &NodeCapabilities,
     sub_flows: &HashMap<String, FlowRecord>,
 ) -> Result<FlowSimulationResult> {
+    let empty_vars = BTreeMap::new();
+    simulate_flow_with_variables(
+        graph,
+        file,
+        &file.library_id,
+        "",
+        cache_dir,
+        caps,
+        sub_flows,
+        &empty_vars,
+        &empty_vars,
+    )
+}
+
+/// Dry-run a Flow with sub-flows plus library and global variables for template interpolation.
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_flow_with_variables(
+    graph: &FlowGraph,
+    file: &MediaFile,
+    library_id: &str,
+    library_name: &str,
+    cache_dir: &str,
+    caps: &NodeCapabilities,
+    sub_flows: &HashMap<String, FlowRecord>,
+    lib_vars: &BTreeMap<String, String>,
+    global_vars: &BTreeMap<String, String>,
+) -> Result<FlowSimulationResult> {
     validate_flow_graph(graph).map_err(|e| anyhow!(e))?;
 
     let mut st = WorkingState::from_media_file(file, file.size_bytes);
@@ -1570,9 +1729,15 @@ pub fn simulate_flow_with_subflows(
 
     let mut ctx = SimRunCtx {
         file,
+        library_id,
+        library_name,
         cache_dir,
         caps,
         sub_flows,
+        lib_vars,
+        global_vars,
+        flow_vars: serde_json::Map::new(),
+        error_message: None,
         visited: Vec::new(),
         warnings: Vec::new(),
         uses_gpu: false,
@@ -1581,7 +1746,7 @@ pub fn simulate_flow_with_subflows(
         call_stack: Vec::new(),
     };
 
-    let outcome = simulate_graph_inner(
+    let mut outcome = simulate_graph_inner(
         graph,
         &mut st,
         &mut uncertainty,
@@ -1591,8 +1756,33 @@ pub fn simulate_flow_with_subflows(
         None,
         None,
         None,
+        None,
         0,
     )?;
+
+    if let SimSubOutcome::Failed(ref err_msg) = outcome {
+        if let Some(err_node) = graph.nodes.iter().find(|n| n.block_type == "on_flow_error") {
+            ctx.error_message = Some(err_msg.clone());
+            ctx.flow_vars
+                .insert("last_error".to_string(), json!(err_msg));
+            if cfg_bool(err_node, "resetWorkingFile", true) && !ctx.sim_in_place_edited {
+                st = WorkingState::from_media_file(file, file.size_bytes);
+            }
+            outcome = simulate_graph_inner(
+                graph,
+                &mut st,
+                &mut uncertainty,
+                &mut sim_measured_metrics,
+                &mut sim_metrics_plugin_uncertain,
+                &mut ctx,
+                Some(err_node.id.as_str()),
+                None,
+                None,
+                None,
+                0,
+            )?;
+        }
+    }
 
     let final_outcome = match outcome {
         SimSubOutcome::Completed { commit: Some("replace") } => {
@@ -1620,7 +1810,7 @@ pub fn simulate_flow_with_subflows(
             }
         }
         SimSubOutcome::Skipped => "skip".to_string(),
-        SimSubOutcome::Failed => "fail".to_string(),
+        SimSubOutcome::Failed(_) => "fail".to_string(),
     };
 
     Ok(FlowSimulationResult {
@@ -1641,6 +1831,7 @@ fn simulate_graph_inner(
     sim_measured_metrics: &mut HashSet<&'static str>,
     sim_metrics_plugin_uncertain: &mut bool,
     ctx: &mut SimRunCtx<'_>,
+    entry_node_id: Option<&str>,
     sub_flow_name: Option<&str>,
     attempt: Option<u32>,
     quality_adj: Option<QualityAdjustment>,
@@ -1655,15 +1846,21 @@ fn simulate_graph_inner(
         edges_by_src.insert((e.source.as_str(), e.source_handle.as_str()), e.target.as_str());
     }
 
-    let entry = graph
-        .nodes
-        .iter()
-        .find(|n| n.block_type == "input_file")
-        .ok_or_else(|| anyhow!("No input_file node"))?;
+    let entry_id = if let Some(eid) = entry_node_id {
+        eid
+    } else {
+        graph
+            .nodes
+            .iter()
+            .find(|n| n.block_type == "input_file")
+            .ok_or_else(|| anyhow!("No input_file node"))?
+            .id
+            .as_str()
+    };
 
     let mut ff = FfmpegBuilderState::default();
     let mut pending_commit: Option<&'static str> = None;
-    let mut current_id = Some(entry.id.as_str());
+    let mut current_id = Some(entry_id);
 
     while let Some(nid) = current_id {
         ctx.steps += 1;
@@ -1671,12 +1868,26 @@ fn simulate_graph_inner(
             ctx.warnings.push(format!(
                 "Simulation exceeded maximum step limit ({MAX_FLOW_STEPS})"
             ));
-            return Ok(SimSubOutcome::Failed);
+            return Ok(SimSubOutcome::Failed(format!(
+                "Simulation exceeded maximum step limit ({MAX_FLOW_STEPS})"
+            )));
         }
         let node = node_map[nid];
         let mut branch_taken: Option<String> = None;
         let mut cmd_preview: Option<String> = None;
         let summary: String;
+        let render = |raw: &str, ctx: &SimRunCtx<'_>| {
+            interpolate_template(
+                raw,
+                ctx.file,
+                ctx.library_id,
+                ctx.library_name,
+                &ctx.flow_vars,
+                ctx.lib_vars,
+                ctx.global_vars,
+                ctx.error_message.as_deref(),
+            )
+        };
 
         match node.block_type.as_str() {
             "input_file" => {
@@ -1690,13 +1901,46 @@ fn simulate_graph_inner(
                 branch_taken = Some("out".into());
                 current_id = next_node_id(&edges_by_src, nid, "out");
             }
+            "on_flow_error" => {
+                summary = format!(
+                    "Caught flow error: {}",
+                    ctx.error_message.as_deref().unwrap_or("Flow failed")
+                );
+                branch_taken = Some("out".into());
+                current_id = next_node_id(&edges_by_src, nid, "out");
+            }
+            "set_variable" => {
+                let key = cfg_str(node, "key", "").trim().to_string();
+                let val = render(cfg_str(node, "value", ""), ctx);
+                if !key.is_empty() {
+                    ctx.flow_vars.insert(key.clone(), json!(val));
+                }
+                summary = format!("Set var.{key} = \"{val}\"");
+                branch_taken = Some("out".into());
+                current_id = next_node_id(&edges_by_src, nid, "out");
+            }
+            "check_variable" => {
+                let key = cfg_str(node, "key", "").trim();
+                let op = cfg_str(node, "operator", "equals");
+                let expected = render(cfg_str(node, "value", ""), ctx);
+                let actual = resolve_flow_variable(key, &ctx.flow_vars, ctx.lib_vars, ctx.global_vars);
+                let matched = evaluate_variable_condition(actual.as_deref(), op, &expected);
+                let branch = if matched { "true" } else { "false" };
+                summary = format!(
+                    "var.{key} ({}) {op} \"{expected}\" -> {branch}",
+                    actual.as_deref().unwrap_or("<unset>")
+                );
+                branch_taken = Some(branch.into());
+                current_id = next_node_id(&edges_by_src, nid, branch);
+            }
             "comment" => {
-                summary = format!("Note: {}", cfg_str(node, "note", "(empty)"));
+                summary = format!("Note: {}", render(cfg_str(node, "note", "(empty)"), ctx));
                 branch_taken = Some("out".into());
                 current_id = next_node_id(&edges_by_src, nid, "out");
             }
             "stop_skip" => {
-                summary = format!("Skip: {}", cfg_str(node, "reason", "Skipped by flow"));
+                let reason = render(cfg_str(node, "reason", "Skipped by flow"), ctx);
+                summary = format!("Skip: {reason}");
                 ctx.visited.push(SimulatedStep {
                     node_id: node.id.clone(),
                     block_type: node.block_type.clone(),
@@ -1713,7 +1957,8 @@ fn simulate_graph_inner(
                 return Ok(SimSubOutcome::Skipped);
             }
             "fail_flow" => {
-                summary = format!("Fail: {}", cfg_str(node, "message", "Flow failed"));
+                let msg = render(cfg_str(node, "message", "Flow failed"), ctx);
+                summary = format!("Fail: {msg}");
                 ctx.visited.push(SimulatedStep {
                     node_id: node.id.clone(),
                     block_type: node.block_type.clone(),
@@ -1724,7 +1969,7 @@ fn simulate_graph_inner(
                     sub_flow_name: sub_flow_name.map(str::to_string),
                     attempt,
                 });
-                return Ok(SimSubOutcome::Failed);
+                return Ok(SimSubOutcome::Failed(msg));
             }
             "sub_flow" => {
                 let target_id = cfg_str(node, "flowId", "").trim();
@@ -1772,6 +2017,7 @@ fn simulate_graph_inner(
                         sim_measured_metrics,
                         sim_metrics_plugin_uncertain,
                         ctx,
+                        None,
                         Some(&sub_rec.name),
                         attempt,
                         quality_adj,
@@ -1817,7 +2063,7 @@ fn simulate_graph_inner(
                                 format!("Sub-flow '{}' skipped (working state preserved)", sub_rec.name),
                             )
                         }
-                        Ok(SimSubOutcome::Failed) => {
+                        Ok(SimSubOutcome::Failed(_)) => {
                             *st = pre_st;
                             *uncertainty = pre_unc;
                             *sim_measured_metrics = pre_metrics;
@@ -1843,13 +2089,13 @@ fn simulate_graph_inner(
                 };
 
                 ctx.visited[step_idx].branch_taken = Some(port.to_string());
-                ctx.visited[step_idx].summary = desc;
+                ctx.visited[step_idx].summary = desc.clone();
                 if ctx.steps > MAX_FLOW_STEPS {
-                    return Ok(SimSubOutcome::Failed);
+                    return Ok(SimSubOutcome::Failed("Simulation exceeded maximum step limit".into()));
                 }
                 let next = next_node_id(&edges_by_src, nid, port);
                 if port == "error" && next.is_none() {
-                    return Ok(SimSubOutcome::Failed);
+                    return Ok(SimSubOutcome::Failed(desc));
                 }
                 current_id = next;
                 continue;
@@ -1908,6 +2154,7 @@ fn simulate_graph_inner(
                         sim_measured_metrics,
                         sim_metrics_plugin_uncertain,
                         ctx,
+                        None,
                         Some(&sub_rec.name),
                         Some(1),
                         Some(attempt_adj),
@@ -1957,7 +2204,7 @@ fn simulate_graph_inner(
                                 ),
                             )
                         }
-                        Ok(SimSubOutcome::Failed) => {
+                        Ok(SimSubOutcome::Failed(_)) => {
                             *st = pre_st;
                             *uncertainty = pre_unc;
                             *sim_measured_metrics = pre_metrics;
@@ -1987,13 +2234,13 @@ fn simulate_graph_inner(
                 };
 
                 ctx.visited[step_idx].branch_taken = Some(port.to_string());
-                ctx.visited[step_idx].summary = desc;
+                ctx.visited[step_idx].summary = desc.clone();
                 if ctx.steps > MAX_FLOW_STEPS {
-                    return Ok(SimSubOutcome::Failed);
+                    return Ok(SimSubOutcome::Failed("Simulation exceeded maximum step limit".into()));
                 }
                 let next = next_node_id(&edges_by_src, nid, port);
                 if port == "exhausted" && next.is_none() {
-                    return Ok(SimSubOutcome::Failed);
+                    return Ok(SimSubOutcome::Failed(desc));
                 }
                 current_id = next;
                 continue;
@@ -2215,7 +2462,7 @@ fn simulate_graph_inner(
                 current_id = next_node_id(&edges_by_src, nid, "out");
             }
             "ffmpeg_custom_args" => {
-                let raw = cfg_str(node, "args", "");
+                let raw = render(cfg_str(node, "args", ""), ctx);
                 let tokens: Vec<String> = raw.split_whitespace().map(str::to_string).collect();
                 ff.extra_args.extend(tokens.clone());
                 summary = format!("Appended {} extra arg(s)", tokens.len());
@@ -2316,13 +2563,13 @@ fn simulate_graph_inner(
                         block_type: node.block_type.clone(),
                         label: node.label.clone(),
                         branch_taken: Some("error".into()),
-                        summary,
+                        summary: summary.clone(),
                         command_preview: None,
                         sub_flow_name: sub_flow_name.map(str::to_string),
                         attempt,
                     });
                     if next.is_none() {
-                        return Ok(SimSubOutcome::Failed);
+                        return Ok(SimSubOutcome::Failed(summary));
                     }
                     current_id = next;
                     continue;
@@ -2460,13 +2707,13 @@ fn simulate_graph_inner(
                                 block_type: node.block_type.clone(),
                                 label: node.label.clone(),
                                 branch_taken: Some("error".into()),
-                                summary,
+                                summary: summary.clone(),
                                 command_preview: None,
                                 sub_flow_name: sub_flow_name.map(str::to_string),
                                 attempt,
                             });
                             if next.is_none() {
-                                return Ok(SimSubOutcome::Failed);
+                                return Ok(SimSubOutcome::Failed(summary));
                             }
                             current_id = next;
                             continue;
@@ -2725,8 +2972,8 @@ fn simulate_graph_inner(
                 current_id = next_node_id(&edges_by_src, nid, "done");
             }
             "http_webhook" => {
-                let url = cfg_str(node, "url", "");
-                let ev = cfg_str(node, "eventName", "helm.flow.completed");
+                let url = render(cfg_str(node, "url", ""), ctx);
+                let ev = render(cfg_str(node, "eventName", "helm.flow.completed"), ctx);
                 summary = if url.trim().is_empty() {
                     "Webhook skipped (URL empty)".to_string()
                 } else {
@@ -2736,8 +2983,9 @@ fn simulate_graph_inner(
                 current_id = next_node_id(&edges_by_src, nid, "out");
             }
             "notify_integration" => {
-                let target = cfg_str(node, "integrationName", "").trim();
-                let ev = cfg_str(node, "eventName", "helm.flow.completed");
+                let target = render(cfg_str(node, "integrationName", ""), ctx);
+                let target = target.trim();
+                let ev = render(cfg_str(node, "eventName", "helm.flow.completed"), ctx);
                 summary = if target.is_empty() {
                     "Integration notify skipped (integrationName empty)".to_string()
                 } else {
@@ -2929,6 +3177,7 @@ struct ExecState {
     post_webhooks: Vec<PendingWebhook>,
     post_integrations: Vec<PendingIntegration>,
     flow_variables: serde_json::Map<String, serde_json::Value>,
+    error_message: Option<String>,
     steps: usize,
     call_stack: Vec<String>,
 }
@@ -2987,11 +3236,47 @@ pub async fn execute_flow_with_context(
         post_webhooks: Vec::new(),
         post_integrations: Vec::new(),
         flow_variables: serde_json::Map::new(),
+        error_message: None,
         steps: 0,
         call_stack: Vec::new(),
     };
 
-    let status_res = execute_graph_inner(graph, &env, &mut state, None, 0).await;
+    let mut status_res = execute_graph_inner(graph, &env, &mut state, None, None, 0).await;
+
+    // Flow-wide On Flow Error handler (single-shot; never runs on explicit user cancellation).
+    let caught_error_msg: Option<String> = if *env.cancel_rx.borrow() {
+        None
+    } else {
+        match &status_res {
+            Ok(SubFlowStatus::Failed { message }) => Some(message.clone()),
+            Err(e) => Some(e.to_string()),
+            _ => None,
+        }
+    };
+    if let Some(err_msg) = caught_error_msg {
+        if let Some(err_node) = graph.nodes.iter().find(|n| n.block_type == "on_flow_error") {
+            let _ = env.ltx.send(format!(
+                "[helm:flow] Triggering On Flow Error handler '{}': {err_msg}",
+                err_node.label
+            ));
+            state.error_message = Some(err_msg.clone());
+            state
+                .flow_variables
+                .insert("last_error".to_string(), json!(err_msg));
+            if cfg_bool(err_node, "resetWorkingFile", true) && state.in_place_mutation.is_none() {
+                state.st = WorkingState::from_media_file(file, source_size_bytes);
+            }
+            status_res = execute_graph_inner(
+                graph,
+                &env,
+                &mut state,
+                Some(err_node.id.as_str()),
+                None,
+                0,
+            )
+            .await;
+        }
+    }
 
     let report_metrics_for_skip_or_fail = || {
         state
@@ -3003,12 +3288,17 @@ pub async fn execute_flow_with_context(
 
     let result: Result<FlowExecutionOutcome> = match status_res {
         Err(e) => {
-            if let Some(mutation) = state.in_place_mutation.take() {
-                // Never drop source-mutation accounting on downstream error or deferred cancel.
+            if state.in_place_mutation.is_some()
+                || !state.post_webhooks.is_empty()
+                || !state.post_integrations.is_empty()
+            {
+                // Preserve source-mutation accounting & any error-handler notifications.
                 Ok(FlowExecutionOutcome::Fail {
                     message: e.to_string(),
                     quality_metrics: report_metrics_for_skip_or_fail(),
-                    in_place_mutation: Some(mutation),
+                    in_place_mutation: state.in_place_mutation.take(),
+                    post_webhooks: std::mem::take(&mut state.post_webhooks),
+                    post_integrations: std::mem::take(&mut state.post_integrations),
                 })
             } else {
                 Err(e)
@@ -3025,6 +3315,8 @@ pub async fn execute_flow_with_context(
             message,
             quality_metrics: report_metrics_for_skip_or_fail(),
             in_place_mutation: state.in_place_mutation.take(),
+            post_webhooks: std::mem::take(&mut state.post_webhooks),
+            post_integrations: std::mem::take(&mut state.post_integrations),
         }),
         Ok(SubFlowStatus::Completed { pending_commit }) => match pending_commit {
             Some("replace") => {
@@ -3043,6 +3335,8 @@ pub async fn execute_flow_with_context(
                             message: "Direct in-place MKVPropEdit modified the source file, but post-edit metadata verification was unavailable".into(),
                             quality_metrics: report_metrics_for_skip_or_fail(),
                             in_place_mutation: Some(mutation),
+                            post_webhooks: std::mem::take(&mut state.post_webhooks),
+                            post_integrations: std::mem::take(&mut state.post_integrations),
                         })
                     }
                 } else if !state.st.is_modified {
@@ -3076,6 +3370,8 @@ pub async fn execute_flow_with_context(
                         message: "Direct in-place MKVPropEdit already modified the source file and cannot be held in Staging; use Working Copy mode instead".into(),
                         quality_metrics: report_metrics_for_skip_or_fail(),
                         in_place_mutation: Some(mutation),
+                        post_webhooks: std::mem::take(&mut state.post_webhooks),
+                        post_integrations: std::mem::take(&mut state.post_integrations),
                     })
                 } else if !state.st.is_modified {
                     Ok(FlowExecutionOutcome::Skip {
@@ -3118,6 +3414,8 @@ pub async fn execute_flow_with_context(
                             message: "Direct in-place MKVPropEdit modified the source file, but post-edit metadata verification was unavailable".into(),
                             quality_metrics: report_metrics_for_skip_or_fail(),
                             in_place_mutation: Some(mutation),
+                            post_webhooks: std::mem::take(&mut state.post_webhooks),
+                            post_integrations: std::mem::take(&mut state.post_integrations),
                         })
                     }
                 } else {
@@ -3148,6 +3446,7 @@ fn execute_graph_inner<'a>(
     graph: &'a FlowGraph,
     env: &'a ExecEnv<'a>,
     state: &'a mut ExecState,
+    entry_node_id: Option<&'a str>,
     quality_adj: Option<QualityAdjustment>,
     depth: usize,
 ) -> Pin<Box<dyn Future<Output = Result<SubFlowStatus>> + Send + 'a>> {
@@ -3161,15 +3460,21 @@ fn execute_graph_inner<'a>(
             edges_by_src.insert((e.source.as_str(), e.source_handle.as_str()), e.target.as_str());
         }
 
-        let entry = graph
-            .nodes
-            .iter()
-            .find(|n| n.block_type == "input_file")
-            .ok_or_else(|| anyhow!("Flow has no input_file node"))?;
+        let entry_id = if let Some(eid) = entry_node_id {
+            eid
+        } else {
+            graph
+                .nodes
+                .iter()
+                .find(|n| n.block_type == "input_file")
+                .ok_or_else(|| anyhow!("Flow has no input_file node"))?
+                .id
+                .as_str()
+        };
 
         let mut ff = FfmpegBuilderState::default();
         let mut pending_commit: Option<&'static str> = None; // "replace" | "stage"
-        let mut current_id = Some(entry.id.as_str());
+        let mut current_id = Some(entry_id);
         let depth_prefix = if depth > 0 {
             format!("[sub:d{depth}] ")
         } else {
@@ -3201,16 +3506,57 @@ fn execute_graph_inner<'a>(
                 "[helm:flow] {depth_prefix}Step {steps}: {} ({})",
                 node.label, node.block_type
             ));
+            let render = |raw: &str, st_ref: &ExecState| {
+                interpolate_template(
+                    raw,
+                    file,
+                    &lib.id,
+                    &lib.name,
+                    &st_ref.flow_variables,
+                    &lib.variables,
+                    &runtime_ctx.global_variables,
+                    st_ref.error_message.as_deref(),
+                )
+            };
 
             match node.block_type.as_str() {
-                "input_file" => {
+                "input_file" | "on_flow_error" => {
                     current_id = next_node_id(&edges_by_src, nid, "out");
+                }
+                "set_variable" => {
+                    let key = cfg_str(node, "key", "").trim().to_string();
+                    let val = render(cfg_str(node, "value", ""), state);
+                    if !key.is_empty() {
+                        state.flow_variables.insert(key.clone(), json!(val));
+                        let _ = ltx.send(format!(
+                            "[helm:flow] {depth_prefix}Set var.{key} = \"{val}\""
+                        ));
+                    }
+                    current_id = next_node_id(&edges_by_src, nid, "out");
+                }
+                "check_variable" => {
+                    let key = cfg_str(node, "key", "").trim();
+                    let op = cfg_str(node, "operator", "equals");
+                    let expected = render(cfg_str(node, "value", ""), state);
+                    let actual = resolve_flow_variable(
+                        key,
+                        &state.flow_variables,
+                        &lib.variables,
+                        &runtime_ctx.global_variables,
+                    );
+                    let matched = evaluate_variable_condition(actual.as_deref(), op, &expected);
+                    let branch = if matched { "true" } else { "false" };
+                    let _ = ltx.send(format!(
+                        "[helm:flow] {depth_prefix}Check var.{key} ({}) {op} \"{expected}\" -> {branch}",
+                        actual.as_deref().unwrap_or("<unset>")
+                    ));
+                    current_id = next_node_id(&edges_by_src, nid, branch);
                 }
                 "comment" => {
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
                 "stop_skip" => {
-                    let reason = cfg_str(node, "reason", "Skipped by flow").to_string();
+                    let reason = render(cfg_str(node, "reason", "Skipped by flow"), state);
                     if pending_commit.is_some() {
                         // Match simulator: a commit/stage action already occurred on this path,
                         // so stopping here preserves that pending output instead of discarding it.
@@ -3223,7 +3569,7 @@ fn execute_graph_inner<'a>(
                     return Ok(SubFlowStatus::Skipped { reason });
                 }
                 "fail_flow" => {
-                    let msg = cfg_str(node, "message", "Flow failed").to_string();
+                    let msg = render(cfg_str(node, "message", "Flow failed"), state);
                     return Ok(SubFlowStatus::Failed { message: msg });
                 }
                 "sub_flow" => {
@@ -3285,6 +3631,7 @@ fn execute_graph_inner<'a>(
                         steps: state.steps,
                         call_stack: state.call_stack.clone(),
                         in_place_mutation: state.in_place_mutation.clone(),
+                        error_message: state.error_message.clone(),
                     };
                     child_state.call_stack.push(target_id.clone());
 
@@ -3292,6 +3639,7 @@ fn execute_graph_inner<'a>(
                         &sub_rec.graph,
                         env,
                         &mut child_state,
+                        None,
                         quality_adj,
                         depth + 1,
                     )
@@ -3515,6 +3863,7 @@ fn execute_graph_inner<'a>(
                             steps: state.steps,
                             call_stack: state.call_stack.clone(),
                             in_place_mutation: state.in_place_mutation.clone(),
+                            error_message: state.error_message.clone(),
                         };
                         child_state.call_stack.push(target_id.clone());
 
@@ -3522,6 +3871,7 @@ fn execute_graph_inner<'a>(
                             &sub_rec.graph,
                             env,
                             &mut child_state,
+                            None,
                             Some(attempt_adj),
                             depth + 1,
                         )
@@ -3775,7 +4125,7 @@ fn execute_graph_inner<'a>(
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
                 "ffmpeg_custom_args" => {
-                    let raw = cfg_str(node, "args", "");
+                    let raw = render(cfg_str(node, "args", ""), state);
                     ff.extra_args
                         .extend(raw.split_whitespace().map(str::to_string));
                     current_id = next_node_id(&edges_by_src, nid, "out");
@@ -4916,16 +5266,26 @@ fn execute_graph_inner<'a>(
                     current_id = next_node_id(&edges_by_src, nid, "done");
                 }
                 "http_webhook" => {
-                    let url = cfg_str(node, "url", "").trim().to_string();
-                    let event_name = cfg_str(node, "eventName", "helm.flow.completed").to_string();
+                    let url = render(cfg_str(node, "url", ""), state).trim().to_string();
+                    let event_name =
+                        render(cfg_str(node, "eventName", "helm.flow.completed"), state);
                     if !url.is_empty() {
-                        state.post_webhooks.push(PendingWebhook { url, event_name });
+                        if url.starts_with("http://") || url.starts_with("https://") {
+                            state.post_webhooks.push(PendingWebhook { url, event_name });
+                        } else {
+                            let _ = ltx.send(format!(
+                                "[helm:flow] Skipping webhook with invalid rendered URL '{url}'"
+                            ));
+                        }
                     }
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
                 "notify_integration" => {
-                    let target = cfg_str(node, "integrationName", "").trim().to_string();
-                    let event_name = cfg_str(node, "eventName", "helm.flow.completed").to_string();
+                    let target = render(cfg_str(node, "integrationName", ""), state)
+                        .trim()
+                        .to_string();
+                    let event_name =
+                        render(cfg_str(node, "eventName", "helm.flow.completed"), state);
                     if !target.is_empty() {
                         state
                             .post_integrations
@@ -5150,10 +5510,10 @@ mod tests {
             staged_source_mtime_ms: None,
             staged_at: None,
             staged_quality_metrics: None,
+            output_path: None,
             quarantined_path: None,
             quarantined_at: None,
             quarantine_reason: None,
-            output_path: None,
             last_error: None,
             created_at: String::new(),
             updated_at: String::new(),
@@ -5786,6 +6146,7 @@ mod tests {
             flow_id: Some("flow1".into()),
             priority: 0,
             queue_order: None,
+            variables: BTreeMap::new(),
             created_at: String::new(),
             updated_at: String::new(),
         };
@@ -6067,6 +6428,7 @@ mod tests {
             flow_id: None,
             priority: 0,
             queue_order: None,
+            variables: BTreeMap::new(),
             created_at: String::new(),
             updated_at: String::new(),
         };
@@ -6290,6 +6652,7 @@ mod tests {
             flow_id: None,
             priority: 0,
             queue_order: None,
+            variables: BTreeMap::new(),
             created_at: String::new(),
             updated_at: String::new(),
         };
@@ -6685,6 +7048,7 @@ mod tests {
             flow_id: None,
             priority: 0,
             queue_order: None,
+            variables: BTreeMap::new(),
             created_at: String::new(),
             updated_at: String::new(),
         };
@@ -6735,6 +7099,7 @@ mod tests {
             plugins_dir: None,
             plugins: HashMap::new(),
             sub_flows: sub_flows.clone(),
+            global_variables: BTreeMap::new(),
             allow_in_place_source_edits: false,
             expected_source_identity: None,
         };
@@ -6931,6 +7296,7 @@ mod tests {
             plugins_dir: None,
             plugins: HashMap::new(),
             sub_flows: retry_subs,
+            global_variables: BTreeMap::new(),
             allow_in_place_source_edits: false,
             expected_source_identity: None,
         };
@@ -7236,6 +7602,7 @@ mod tests {
             flow_id: None,
             priority: 0,
             queue_order: None,
+            variables: BTreeMap::new(),
             created_at: String::new(),
             updated_at: String::new(),
         };
@@ -7693,6 +8060,7 @@ mod tests {
             flow_id: None,
             priority: 0,
             queue_order: None,
+            variables: BTreeMap::new(),
             created_at: String::new(),
             updated_at: String::new(),
         };
@@ -7965,6 +8333,7 @@ mod tests {
             flow_id: None,
             priority: 0,
             queue_order: None,
+            variables: BTreeMap::new(),
             created_at: String::new(),
             updated_at: String::new(),
         };
@@ -8136,6 +8505,179 @@ mod tests {
                 assert!(!p.raw_json.to_string().contains("KEEP_PARENT_TITLE"));
             }
             other => panic!("Expected Skip carrying in_place_mutation, got {other:?}"),
+        }
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn variables_templating_and_on_flow_error_recovery() {
+        let dir = std::env::temp_dir().join(format!("helm-gap12-{}", Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let src = dir.join("clip.mkv");
+        tokio::fs::write(&src, b"dummy").await.unwrap();
+
+        let file = MediaFile {
+            id: "f-var".into(),
+            library_id: "lib-var".into(),
+            abs_path: src.to_string_lossy().into_owned(),
+            relative_path: "clip.mkv".into(),
+            file_name: "clip.mkv".into(),
+            extension: "mkv".into(),
+            size_bytes: 5,
+            original_size_bytes: 5,
+            mtime_ms: 0,
+            status: helm_core::FileStatus::Queued,
+            health_status: helm_core::HealthStatus::Unscanned,
+            container: Some("matroska".into()),
+            video_codec: Some("h264".into()),
+            video_width: Some(1920),
+            video_height: Some(1080),
+            video_bit_depth: Some(8),
+            hdr_format: None,
+            audio_codecs: vec!["aac".into()],
+            audio_languages: vec!["eng".into()],
+            max_audio_channels: Some(2),
+            has_closed_captions: false,
+            subtitle_codecs: vec![],
+            duration_secs: Some(10.0),
+            bitrate_bps: Some(1000),
+            probe_json: None,
+            staged_cache_path: None,
+            staged_size_bytes: None,
+            staged_source_size_bytes: None,
+            staged_source_mtime_ms: None,
+            staged_at: None,
+            staged_quality_metrics: None,
+            output_path: None,
+            quarantined_path: None,
+            quarantined_at: None,
+            quarantine_reason: None,
+            intake: None,
+            queue_priority: 0,
+            last_error: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        let mut lib_vars = BTreeMap::new();
+        lib_vars.insert("tier".into(), "library-override".into());
+        let mut global_vars = BTreeMap::new();
+        global_vars.insert("tier".into(), "global-default".into());
+        global_vars.insert("hook".into(), "https://example.invalid/err".into());
+
+        let lib = Library {
+            id: "lib-var".into(),
+            name: "Movies".into(),
+            source_paths: vec![dir.to_string_lossy().into_owned()],
+            cache_dir: dir.to_string_lossy().into_owned(),
+            output_dir: None,
+            container_filter: helm_core::default_container_filter(),
+            exclude_patterns: vec![],
+            folder_watch: false,
+            scan_interval_secs: 3600,
+            intake_delay_secs: 0,
+            skip_hardlinks: false,
+            scan_on_start: false,
+            scanner_threads: 1,
+            paused: false,
+            staging_mode: true,
+            max_staged_files: 0,
+            min_cache_free_mib: 0,
+            staging_auto_expire_hours: 0,
+            staging_expire_action: helm_core::StagingExpireAction::Reject,
+            quarantine_dir: None,
+            auto_quarantine_corrupted: false,
+            schedule: helm_core::default_schedule(),
+            health_check_mode: HealthCheckMode::Off,
+            transcode_profile: TranscodeProfile::default(),
+            flow_id: None,
+            priority: 0,
+            queue_order: None,
+            variables: lib_vars.clone(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        // Main graph: input -> set_variable -> check_variable (matches lib override) -> fail_flow
+        // On Flow Error: on_flow_error -> http_webhook (uses {{global.hook}} & {{error.message}}) -> stop_skip
+        let graph = FlowGraph {
+            nodes: vec![
+                mk_node("in", "input_file", json!({})),
+                mk_node("sv", "set_variable", json!({"key": "label", "value": "{{file.stem}}-{{var.tier}}"})),
+                mk_node("cv", "check_variable", json!({"key": "label", "operator": "equals", "value": "clip-library-override"})),
+                mk_node("ff", "fail_flow", json!({"message": "boom-{{var.label}}"})),
+                mk_node("err", "on_flow_error", json!({"resetWorkingFile": true})),
+                mk_node("wh", "http_webhook", json!({"url": "{{global.hook}}", "eventName": "err:{{error.message}}"})),
+                mk_node("sk", "stop_skip", json!({"reason": "recovered:{{error.message}}"})),
+            ],
+            edges: vec![
+                mk_edge("e1", "in", "out", "sv"),
+                mk_edge("e2", "sv", "out", "cv"),
+                mk_edge("e3", "cv", "true", "ff"),
+                mk_edge("e4", "err", "out", "wh"),
+                mk_edge("e5", "wh", "out", "sk"),
+            ],
+        };
+
+        // Dry-run simulation must follow check_variable -> fail_flow -> on_flow_error -> stop_skip
+        let sim = simulate_flow_with_variables(
+            &graph,
+            &file,
+            &lib.id,
+            &lib.name,
+            &lib.cache_dir,
+            &NodeCapabilities::default(),
+            &HashMap::new(),
+            &lib_vars,
+            &global_vars,
+        )
+        .unwrap();
+        assert_eq!(sim.final_outcome, "skip");
+        assert!(sim.visited_steps.iter().any(|s| s.block_type == "on_flow_error"));
+        assert!(sim
+            .visited_steps
+            .last()
+            .unwrap()
+            .summary
+            .contains("recovered:boom-clip-library-override"));
+
+        // Live execution must trigger On Flow Error, collect templated webhook, and recover via stop_skip
+        let (ptx, _prx) = mpsc::unbounded_channel();
+        let (ltx, _lrx) = mpsc::unbounded_channel();
+        let (_ctx_tx, crx) = watch::channel(false);
+        let out = execute_flow_with_context(
+            "job-gap12",
+            &graph,
+            &file,
+            &lib,
+            5,
+            &NodeCapabilities::default(),
+            &FlowRuntimeContext {
+                global_variables: global_vars,
+                ..Default::default()
+            },
+            ptx,
+            ltx,
+            crx,
+        )
+        .await
+        .unwrap();
+        match out {
+            FlowExecutionOutcome::Skip {
+                reason,
+                post_webhooks,
+                ..
+            } => {
+                assert_eq!(reason, "recovered:boom-clip-library-override");
+                assert_eq!(post_webhooks.len(), 1);
+                assert_eq!(post_webhooks[0].url, "https://example.invalid/err");
+                assert_eq!(
+                    post_webhooks[0].event_name,
+                    "err:boom-clip-library-override"
+                );
+            }
+            other => panic!("Expected Skip after On Flow Error recovery, got {other:?}"),
         }
 
         let _ = tokio::fs::remove_dir_all(&dir).await;

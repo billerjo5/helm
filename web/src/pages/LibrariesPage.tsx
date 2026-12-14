@@ -113,6 +113,7 @@ interface LibraryDraft {
   flowId: string;
   priorityText: string;
   queueOrder: '' | QueueOrder;
+  variableRows: Array<{ key: string; value: string }>;
 }
 
 function clampPriority(n: number): number {
@@ -148,6 +149,7 @@ function toDraft(lib?: Library): LibraryDraft {
       flowId: '',
       priorityText: '0',
       queueOrder: '',
+      variableRows: [],
     };
   }
   return {
@@ -178,6 +180,7 @@ function toDraft(lib?: Library): LibraryDraft {
     flowId: lib.flowId ?? '',
     priorityText: String(lib.priority ?? 0),
     queueOrder: lib.queueOrder ?? '',
+    variableRows: Object.entries(lib.variables ?? {}).map(([key, value]) => ({ key, value })),
   };
 }
 
@@ -310,6 +313,11 @@ export function LibrariesPage() {
         flowId: draft.flowId.trim() || null,
         priority: parsedPriority,
         queueOrder: draft.queueOrder ? draft.queueOrder : null,
+        variables: Object.fromEntries(
+          draft.variableRows
+            .map((r) => [r.key.trim(), r.value] as const)
+            .filter(([k]) => k.length > 0),
+        ),
       };
       const saved = draft.id
         ? await helmApi.updateLibrary(draft.id, payload)
@@ -602,6 +610,69 @@ export function LibrariesPage() {
                     Controls the order in which queued files from this library are claimed by workers.
                   </div>
                 </div>
+              </div>
+
+              {/* Library Flow Variables */}
+              <div className="space-y-2 rounded-xl border border-slate-800/80 bg-inset p-3">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <div className="text-[11px] font-medium text-slate-300">
+                      Library Flow Variables
+                    </div>
+                    <div className="text-[10.5px] text-slate-500">
+                      Accessible in Flows via <span className="font-mono text-slate-300">{'{{var.key}}'}</span> or{' '}
+                      <span className="font-mono text-slate-300">{'{{lib.key}}'}</span> (overrides matching global variables).
+                    </div>
+                  </div>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    onClick={() =>
+                      setDraft({
+                        ...draft,
+                        variableRows: [...draft.variableRows, { key: '', value: '' }],
+                      })
+                    }
+                  >
+                    <Plus className="h-3 w-3" /> Add Variable
+                  </Button>
+                </div>
+                {draft.variableRows.map((row, idx) => (
+                  <div key={idx} className="grid grid-cols-1 md:grid-cols-[1fr_2fr_auto] gap-2 items-center">
+                    <Input
+                      placeholder="key"
+                      value={row.key}
+                      className="font-mono text-xs"
+                      onChange={(e) => {
+                        const next = [...draft.variableRows];
+                        next[idx] = { ...next[idx], key: e.target.value };
+                        setDraft({ ...draft, variableRows: next });
+                      }}
+                    />
+                    <Input
+                      placeholder="value"
+                      value={row.value}
+                      className="font-mono text-xs"
+                      onChange={(e) => {
+                        const next = [...draft.variableRows];
+                        next[idx] = { ...next[idx], value: e.target.value };
+                        setDraft({ ...draft, variableRows: next });
+                      }}
+                    />
+                    <Button
+                      variant="danger"
+                      size="xs"
+                      onClick={() =>
+                        setDraft({
+                          ...draft,
+                          variableRows: draft.variableRows.filter((_, i) => i !== idx),
+                        })
+                      }
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </Button>
+                  </div>
+                ))}
               </div>
 
               {/* Source Paths */}

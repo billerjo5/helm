@@ -4,7 +4,7 @@ pub mod capacity;
 pub mod intake;
 pub mod telemetry;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -103,6 +103,7 @@ struct ActiveJob {
     job_type: JobType,
     uses_gpu: bool,
     finalizing: bool,
+    automation_item_id: Option<String>,
     control: JobControl,
 }
 
@@ -774,6 +775,9 @@ impl WorkerManager {
             .db
             .finish_job(job_id, JobStatus::Failed, None, Some(reason))
             .await;
+        if let Some(item_id) = job.automation_item_id.as_deref() {
+            let _ = self.db.requeue_automation_run_item(item_id).await;
+        }
         match job.job_type {
             JobType::Transcode => {
                 let _ = self
@@ -829,13 +833,23 @@ impl WorkerManager {
         let started = Instant::now();
         let libraries = self.db.list_libraries().await?;
         let mut capacity = capacity::Capacity::build(&self.db, &libraries, &samples).await?;
+        let all_libs_map: HashMap<String, Library> = libraries
+            .iter()
+            .map(|lib| (lib.id.clone(), lib.clone()))
+            .collect();
         let active_libs: HashMap<String, Library> = libraries
             .into_iter()
             .filter(|lib| !lib.paused && is_within_schedule(&lib.schedule))
             .map(|lib| (lib.id.clone(), lib))
             .collect();
 
-        if active_libs.is_empty() {
+        let queued_auto_items = self
+            .db
+            .list_queued_automation_run_items(100)
+            .await
+            .unwrap_or_default();
+
+        if active_libs.is_empty() && queued_auto_items.is_empty() {
             return Ok(());
         }
 
@@ -846,11 +860,13 @@ impl WorkerManager {
         // on any node.
         let mut flow_snapshots: HashMap<String, (FlowRecord, HashMap<String, FlowRecord>)> =
             HashMap::new();
-        let has_any_flow = active_libs
-            .values()
-            .any(|l| l.flow_id.as_deref().is_some_and(|s| !s.trim().is_empty()));
+        let mut all_flows: HashMap<String, FlowRecord> = HashMap::new();
+        let has_any_flow = !queued_auto_items.is_empty()
+            || active_libs
+                .values()
+                .any(|l| l.flow_id.as_deref().is_some_and(|s| !s.trim().is_empty()));
         if has_any_flow {
-            let all_flows: HashMap<String, FlowRecord> = self
+            all_flows = self
                 .db
                 .list_flows()
                 .await?
@@ -866,6 +882,7 @@ impl WorkerManager {
                 }
             }
         }
+        let mut remaining_auto_items: Vec<AutomationRunItem> = queued_auto_items;
 
         // Dispatch across all eligible nodes in priority order (highest priority first).
         let mut nodes = self.db.list_nodes().await?;
@@ -918,7 +935,7 @@ impl WorkerManager {
                 .map(|(k, v)| (k.clone(), v))
                 .collect();
 
-            if node_libs.is_empty() {
+            if node_libs.is_empty() && remaining_auto_items.is_empty() {
                 continue;
             }
 
@@ -942,6 +959,158 @@ impl WorkerManager {
                 }
                 (c, g, h)
             };
+
+            // 0. Scheduled / API Flow automation run items routed to this node
+            if !remaining_auto_items.is_empty() {
+                let mut next_remaining = Vec::with_capacity(remaining_auto_items.len());
+                for item in remaining_auto_items {
+                    if !item.allowed_node_ids.is_empty()
+                        && !item.allowed_node_ids.iter().any(|id| id == &node.id)
+                    {
+                        next_remaining.push(item);
+                        continue;
+                    }
+                    let Some(lib) = all_libs_map.get(&item.library_id).cloned() else {
+                        let _ = self
+                            .db
+                            .complete_automation_run_item(
+                                &item.id,
+                                "failed",
+                                None,
+                                Some("Target library no longer exists"),
+                            )
+                            .await;
+                        continue;
+                    };
+                    if !node.allowed_library_ids.is_empty()
+                        && !node.allowed_library_ids.iter().any(|id| id == &lib.id)
+                    {
+                        next_remaining.push(item);
+                        continue;
+                    }
+                    if !node.is_embedded && node.storage_mode == StorageMode::Direct {
+                        let cache_ok = translate_path(&lib.cache_dir, &node.path_mappings).is_some();
+                        let src_ok = !lib.source_paths.is_empty()
+                            && lib
+                                .source_paths
+                                .iter()
+                                .all(|sp| translate_path(sp, &node.path_mappings).is_some());
+                        if !cache_ok || !src_ok {
+                            next_remaining.push(item);
+                            continue;
+                        }
+                    }
+                    let Some(flow) = all_flows.get(&item.flow_id).cloned() else {
+                        let _ = self
+                            .db
+                            .complete_automation_run_item(
+                                &item.id,
+                                "failed",
+                                None,
+                                Some("Target flow no longer exists"),
+                            )
+                            .await;
+                        continue;
+                    };
+                    let subs = collect_sub_flow_snapshots(&flow.graph, &all_flows);
+                    if !node.is_embedded
+                        && flow_requires_embedded_node_with_subflows(&flow.graph, &subs)
+                    {
+                        next_remaining.push(item);
+                        continue;
+                    }
+                    if !flow_node_has_required_tools_with_subflows(&flow.graph, &subs, &node_caps) {
+                        next_remaining.push(item);
+                        continue;
+                    }
+                    let uses_gpu = flow_uses_gpu_with_subflows(&flow.graph, &subs, &node_caps);
+                    let has_slot = if uses_gpu {
+                        running_gpu < node.worker_limits.transcode_gpu
+                            && node.worker_limits.gpu_dispatch_allowed(&node.metrics)
+                    } else {
+                        running_cpu < node.worker_limits.transcode_cpu
+                    };
+                    if !has_slot || !capacity.allows(&lib.id) {
+                        next_remaining.push(item);
+                        continue;
+                    }
+                    let locked = self.locked_file_ids().await;
+                    if locked.iter().any(|id| id == &item.file_id) {
+                        next_remaining.push(item);
+                        continue;
+                    }
+                    let Some(file) = self.db.get_file(&item.file_id).await? else {
+                        let _ = self
+                            .db
+                            .complete_automation_run_item(
+                                &item.id,
+                                "failed",
+                                None,
+                                Some("Target media file no longer exists"),
+                            )
+                            .await;
+                        continue;
+                    };
+                    if file.quarantined_path.is_some() {
+                        let _ = self
+                            .db
+                            .complete_automation_run_item(
+                                &item.id,
+                                "skipped",
+                                None,
+                                Some("File is quarantined"),
+                            )
+                            .await;
+                        continue;
+                    }
+                    if !self.intake_ready(&file, &lib, JobType::Transcode).await? {
+                        next_remaining.push(item);
+                        continue;
+                    }
+                    if !self.db.claim_automation_run_item(&item.id).await? {
+                        continue;
+                    }
+                    capacity.reserve(&lib.id);
+                    if node.is_embedded {
+                        self.spawn_transcode_job(
+                            file,
+                            lib,
+                            Some(flow),
+                            subs,
+                            node_caps.clone(),
+                            uses_gpu,
+                            Some(item.id.clone()),
+                        )
+                        .await?;
+                        if uses_gpu {
+                            running_gpu += 1;
+                        } else {
+                            running_cpu += 1;
+                        }
+                    } else if self
+                        .spawn_remote_transcode_job(
+                            &node,
+                            file,
+                            lib,
+                            Some(flow),
+                            subs,
+                            uses_gpu,
+                            Some(item.id.clone()),
+                        )
+                        .await?
+                    {
+                        if uses_gpu {
+                            running_gpu += 1;
+                        } else {
+                            running_cpu += 1;
+                        }
+                    } else {
+                        let _ = self.db.requeue_automation_run_item(&item.id).await;
+                        next_remaining.push(item);
+                    }
+                }
+                remaining_auto_items = next_remaining;
+            }
 
             // 1. Health checks for this node (only when FFmpeg & ffprobe are installed)
             let can_health =
@@ -1075,11 +1244,20 @@ impl WorkerManager {
                             sub_flows,
                             node_caps.clone(),
                             true,
+                            None,
                         )
                         .await?;
                         running_gpu += 1;
                     } else if self
-                        .spawn_remote_transcode_job(&node, file, lib, flow_snap, sub_flows, true)
+                        .spawn_remote_transcode_job(
+                            &node,
+                            file,
+                            lib,
+                            flow_snap,
+                            sub_flows,
+                            true,
+                            None,
+                        )
                         .await?
                     {
                         running_gpu += 1;
@@ -1123,11 +1301,20 @@ impl WorkerManager {
                             sub_flows,
                             node_caps.clone(),
                             false,
+                            None,
                         )
                         .await?;
                         running_cpu += 1;
                     } else if self
-                        .spawn_remote_transcode_job(&node, file, lib, flow_snap, sub_flows, false)
+                        .spawn_remote_transcode_job(
+                            &node,
+                            file,
+                            lib,
+                            flow_snap,
+                            sub_flows,
+                            false,
+                            None,
+                        )
                         .await?
                     {
                         running_cpu += 1;
@@ -1181,6 +1368,7 @@ impl WorkerManager {
                 job_type: JobType::HealthCheck,
                 uses_gpu: false,
                 finalizing: false,
+                automation_item_id: None,
                 control: JobControl::Embedded { cancel_tx },
             },
         );
@@ -1359,6 +1547,7 @@ impl WorkerManager {
         sub_flows: HashMap<String, FlowRecord>,
         caps: NodeCapabilities,
         uses_gpu: bool,
+        automation_item_id: Option<String>,
     ) -> Result<()> {
         let job_id = Uuid::new_v4().to_string();
         let report_path = self.report_path(&job_id);
@@ -1401,6 +1590,7 @@ impl WorkerManager {
                 job_type: JobType::Transcode,
                 uses_gpu,
                 finalizing: false,
+                automation_item_id: automation_item_id.clone(),
                 control: JobControl::Embedded { cancel_tx },
             },
         );
@@ -1417,6 +1607,7 @@ impl WorkerManager {
                 caps,
                 report_path,
                 cancel_rx,
+                automation_item_id,
             )
             .await;
         });
@@ -1434,6 +1625,7 @@ impl WorkerManager {
         caps: NodeCapabilities,
         report_path: PathBuf,
         cancel_rx: watch::Receiver<bool>,
+        automation_item_id: Option<String>,
     ) {
         let profile = &lib.transcode_profile;
         let (ptx, mut prx) = mpsc::unbounded_channel::<helm_media::RunProgress>();
@@ -1514,6 +1706,16 @@ impl WorkerManager {
         match outcome {
             Ok((job_status, out_size)) => {
                 let _ = self.db.finish_job(&job_id, job_status, out_size, None).await;
+                if let Some(item_id) = automation_item_id.as_deref() {
+                    let item_status = match self.db.get_file(&file.id).await.ok().flatten() {
+                        Some(f) if f.status == FileStatus::Skipped => "skipped",
+                        _ => "completed",
+                    };
+                    let _ = self
+                        .db
+                        .complete_automation_run_item(item_id, item_status, Some(&job_id), None)
+                        .await;
+                }
                 let _ = self.events.send(LiveEvent::JobFinished {
                     job_id: job_id.clone(),
                     file_id: file.id.clone(),
@@ -1539,6 +1741,13 @@ impl WorkerManager {
                 error!(job_id = %job_id, file = %file.file_name, error = %msg, "Transcode job failed");
                 let _ = self.db.update_file_status(&file.id, fstatus, Some(&msg)).await;
                 let _ = self.db.finish_job(&job_id, status, None, Some(&msg)).await;
+                if let Some(item_id) = automation_item_id.as_deref() {
+                    let item_status = if cancelled { "cancelled" } else { "failed" };
+                    let _ = self
+                        .db
+                        .complete_automation_run_item(item_id, item_status, Some(&job_id), Some(&msg))
+                        .await;
+                }
                 let _ = self.events.send(LiveEvent::JobFinished {
                     job_id: job_id.clone(),
                     file_id: file.id.clone(),
@@ -1576,18 +1785,16 @@ impl WorkerManager {
             .await
             .map_err(|e| anyhow!("Source file unreadable before encode: {e}"))?;
 
-        // If this library is wired to a Flow Studio graph, execute the EXACT Flow snapshot
-        // that was inspected when choosing this worker's GPU/CPU slot.
-        if let Some(flow_id) = lib.flow_id.as_deref().filter(|s| !s.trim().is_empty()) {
-            let flow = flow_snapshot
-                .ok_or_else(|| anyhow!("Assigned flow '{flow_id}' was not found"))?;
-
+        // If this job carries a Flow snapshot (either library-assigned or automation-dispatched),
+        // execute the EXACT Flow snapshot inspected when choosing this worker's GPU/CPU slot.
+        if let Some(flow) = flow_snapshot {
             let _ = ltx.send(format!(
                 "[helm] Executing Flow '{}' (v{}) on {}",
                 flow.name, flow.version, file.file_name
             ));
 
             let installed_plugins = self.db.list_plugins().await.unwrap_or_default();
+            let global_variables = self.db.get_global_variables().await.unwrap_or_default();
             let runtime_ctx = FlowRuntimeContext {
                 plugins_dir: Some(self.data_dir.join("plugins")),
                 plugins: installed_plugins
@@ -1596,6 +1803,7 @@ impl WorkerManager {
                     .map(|p| (p.slug.clone(), p))
                     .collect(),
                 sub_flows: sub_flows.clone(),
+                global_variables,
                 allow_in_place_source_edits: !lib.staging_mode
                     && lib
                         .output_dir
@@ -1649,6 +1857,8 @@ impl WorkerManager {
                     message,
                     quality_metrics,
                     in_place_mutation,
+                    post_webhooks,
+                    post_integrations,
                 } => {
                     if let Some(qm) = quality_metrics.as_ref() {
                         let _ = self.db.set_job_quality_metrics(job_id, qm).await;
@@ -1656,6 +1866,9 @@ impl WorkerManager {
                     if let Some(mut_info) = in_place_mutation.as_ref() {
                         self.reconcile_in_place_mutation(file, mut_info, &ltx).await;
                     }
+                    fire_webhooks(&post_webhooks, &ltx, file, "failed", source_size, None).await;
+                    self.fire_integrations(&post_integrations, &ltx, file, "failed", source_size, None)
+                        .await;
                     Err(anyhow!(message))
                 }
                 FlowExecutionOutcome::Stage {
@@ -2861,6 +3074,7 @@ impl WorkerManager {
             library: lib.clone(),
             flow_snapshot: None,
             sub_flows: HashMap::new(),
+            global_variables: BTreeMap::new(),
             uses_gpu: false,
             storage_mode: node.storage_mode,
             path_mappings: node.path_mappings.clone(),
@@ -2878,6 +3092,7 @@ impl WorkerManager {
                 job_type: JobType::HealthCheck,
                 uses_gpu: false,
                 finalizing: false,
+                automation_item_id: None,
                 control: JobControl::Remote {
                     session_id,
                     storage_mode: node.storage_mode,
@@ -2919,6 +3134,7 @@ impl WorkerManager {
         flow_snapshot: Option<FlowRecord>,
         sub_flows: HashMap<String, FlowRecord>,
         uses_gpu: bool,
+        automation_item_id: Option<String>,
     ) -> Result<bool> {
         let (session_id, tx) = {
             let sessions = self.remote_nodes.read().await;
@@ -2989,6 +3205,7 @@ impl WorkerManager {
             .as_ref()
             .map(|f| flow_output_verification_spec_with_subflows(&f.graph, &sub_flows));
 
+        let global_variables = self.db.get_global_variables().await.unwrap_or_default();
         let assignment = RemoteJobAssignment {
             job_id: job_id.clone(),
             job_type: JobType::Transcode,
@@ -2996,6 +3213,7 @@ impl WorkerManager {
             library: lib.clone(),
             flow_snapshot,
             sub_flows,
+            global_variables,
             uses_gpu,
             storage_mode: node.storage_mode,
             path_mappings: node.path_mappings.clone(),
@@ -3013,6 +3231,7 @@ impl WorkerManager {
                 job_type: JobType::Transcode,
                 uses_gpu,
                 finalizing: false,
+                automation_item_id,
                 control: JobControl::Remote {
                     session_id,
                     storage_mode: node.storage_mode,
@@ -3670,6 +3889,7 @@ impl WorkerManager {
                     *source_mtime_ms,
                     file.clone(),
                     lib.clone(),
+                    job.automation_item_id.clone(),
                 ),
                 JobControl::Embedded { .. } => return,
             }
@@ -3684,6 +3904,7 @@ impl WorkerManager {
             source_mtime_ms,
             file,
             lib,
+            automation_item_id,
         ) = snapshot;
         let report_path = self.report_path(&job_id);
         let (ltx, mut lrx) = mpsc::unbounded_channel::<String>();
@@ -3835,6 +4056,16 @@ impl WorkerManager {
         match &final_outcome {
             Ok((job_status, out_size)) => {
                 let _ = self.db.finish_job(&job_id, *job_status, *out_size, None).await;
+                if let Some(item_id) = automation_item_id.as_deref() {
+                    let item_status = match self.db.get_file(&file.id).await.ok().flatten() {
+                        Some(f) if f.status == FileStatus::Skipped => "skipped",
+                        _ => "completed",
+                    };
+                    let _ = self
+                        .db
+                        .complete_automation_run_item(item_id, item_status, Some(&job_id), None)
+                        .await;
+                }
                 let _ = self.events.send(LiveEvent::JobFinished {
                     job_id: job_id.clone(),
                     file_id: file.id.clone(),
@@ -3866,6 +4097,13 @@ impl WorkerManager {
                     .db
                     .finish_job(&job_id, status, None, Some(&msg))
                     .await;
+                if let Some(item_id) = automation_item_id.as_deref() {
+                    let item_status = if cancelled { "cancelled" } else { "failed" };
+                    let _ = self
+                        .db
+                        .complete_automation_run_item(item_id, item_status, Some(&job_id), Some(&msg))
+                        .await;
+                }
                 let _ = self.events.send(LiveEvent::JobFinished {
                     job_id: job_id.clone(),
                     file_id: file.id.clone(),

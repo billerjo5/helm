@@ -955,6 +955,7 @@ async fn execute_local_media_work(
             plugins_dir: None,
             plugins: HashMap::new(),
             sub_flows: assignment.sub_flows.clone(),
+            global_variables: assignment.global_variables.clone(),
             allow_in_place_source_edits: false,
             expected_source_identity: None,
         };

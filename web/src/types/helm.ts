@@ -64,6 +64,7 @@ export interface Library {
   flowId: string | null;
   priority: number;
   queueOrder: QueueOrder | null;
+  variables?: Record<string, string>;
   createdAt: string;
   updatedAt: string;
 }
@@ -95,6 +96,7 @@ export interface CreateLibraryRequest {
   flowId?: string | null;
   priority?: number;
   queueOrder?: QueueOrder | null;
+  variables?: Record<string, string>;
 }
 
 export interface QualityMetricStats {
@@ -478,22 +480,47 @@ export interface AutomationRecord {
   id: string;
   name: string;
   enabled: boolean;
-  triggerType: 'manual' | 'interval' | 'event';
+  triggerType: 'manual' | 'interval' | 'cron' | 'startup' | 'event';
   triggerConfig: Record<string, unknown>;
   actionType:
     | 'scan_library'
     | 'requeue_errors'
     | 'queue_health_checks'
     | 'http_webhook'
-    | 'notify_integration';
+    | 'notify_integration'
+    | 'run_flow';
   targetLibraryId: string | null;
+  targetLibraryIds?: string[];
+  targetNodeIds?: string[];
   flowId: string | null;
   actionConfig: Record<string, unknown>;
+  allowOverlap?: boolean;
   lastRunAt: string | null;
   lastStatus: string | null;
   lastMessage: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface AutomationRunRecord {
+  id: string;
+  automationId: string;
+  triggerSource: string;
+  status: 'running' | 'ok' | 'error' | 'skipped_overlap' | string;
+  message: string;
+  targetFlowId: string | null;
+  targetLibraryIds: string[];
+  targetNodeIds: string[];
+  totalFiles: number;
+  completedFiles: number;
+  failedFiles: number;
+  skippedFiles: number;
+  startedAt: string;
+  finishedAt: string | null;
+}
+
+export interface GlobalVariablesPayload {
+  variables: Record<string, string>;
 }
 
 export type LiveEvent =

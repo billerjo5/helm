@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod automations;
+pub mod cron;
 pub mod nodes_ws;
 pub mod phase4_routes;
 pub mod scanner;
@@ -25,7 +26,7 @@ use helm_core::*;
 use helm_db::{Database, FileQuery};
 use helm_flow::{
     builtin_blocks, curated_profile_presets, find_registry_plugin, referenced_plugin_slugs,
-    referenced_sub_flow_ids, remap_sub_flow_ids, simulate_flow_with_subflows,
+    referenced_sub_flow_ids, remap_sub_flow_ids, simulate_flow_with_variables,
     starter_flow_templates, validate_flow_graph, validate_flow_references,
 };
 use helm_worker::WorkerManager;
@@ -275,11 +276,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/profiles/presets", get(list_profile_presets))
         .route("/profiles/validate", post(validate_profile_bundle))
         .route("/automations", get(list_automations).post(create_automation))
+        .route("/automation-runs", get(list_all_automation_runs))
         .route(
             "/automations/{id}",
             patch(update_automation).delete(delete_automation),
         )
         .route("/automations/{id}/run", post(run_automation_now))
+        .route("/automations/{id}/runs", get(list_automation_runs_by_id))
         .route("/nodes", get(list_nodes))
         .route("/nodes/ws", get(nodes_ws::node_ws_upgrade))
         .route(
@@ -307,6 +310,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/system/capabilities", get(get_capabilities))
         .route("/system/settings", get(get_settings).put(put_settings))
+        .route(
+            "/system/variables",
+            get(get_global_variables).put(put_global_variables),
+        )
         .route("/system/backup", post(create_backup))
         .route("/system/backups", get(phase4_routes::list_backups))
         .route(
@@ -822,6 +829,7 @@ async fn restore_library_revision(
         flow_id: Some(snapshot.flow_id),
         priority: Some(snapshot.priority),
         queue_order: Some(snapshot.queue_order),
+        variables: Some(snapshot.variables),
     };
     let summary = format!("Restored from revision #{revision}");
     apply_validated_library_update(&state, &id, req, Some(&summary)).await
@@ -1976,15 +1984,30 @@ async fn simulate_flow_handler(
         .get_file(&req.file_id)
         .await?
         .ok_or_else(|| ApiError::not_found("File not found"))?;
-    let cache_dir = state
-        .db
-        .get_library(&file.library_id)
-        .await?
-        .map(|l| l.cache_dir)
+    let lib = state.db.get_library(&file.library_id).await?;
+    let cache_dir = lib
+        .as_ref()
+        .map(|l| l.cache_dir.clone())
         .unwrap_or_else(|| "/tmp/helm-cache".to_string());
+    let lib_name = lib.as_ref().map(|l| l.name.as_str()).unwrap_or("");
+    let lib_vars = lib
+        .as_ref()
+        .map(|l| l.variables.clone())
+        .unwrap_or_default();
+    let global_vars = state.db.get_global_variables().await.unwrap_or_default();
     let caps = state.workers.capabilities().await;
-    let sim = simulate_flow_with_subflows(&graph, &file, &cache_dir, &caps, &all_flows)
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let sim = simulate_flow_with_variables(
+        &graph,
+        &file,
+        &file.library_id,
+        lib_name,
+        &cache_dir,
+        &caps,
+        &all_flows,
+        &lib_vars,
+        &global_vars,
+    )
+    .map_err(|e| ApiError::bad_request(e.to_string()))?;
     Ok(Json(sim))
 }
 
@@ -2331,9 +2354,54 @@ async fn validate_profile_bundle(
     }))
 }
 
-// Automations
+// Automations & Global Variables
+async fn get_global_variables(
+    State(state): State<AppState>,
+) -> ApiResult<GlobalVariablesPayload> {
+    let variables = state.db.get_global_variables().await?;
+    Ok(Json(GlobalVariablesPayload { variables }))
+}
+
+async fn put_global_variables(
+    State(state): State<AppState>,
+    Json(req): Json<GlobalVariablesPayload>,
+) -> ApiResult<GlobalVariablesPayload> {
+    let variables = state.db.set_global_variables(req.variables).await?;
+    Ok(Json(GlobalVariablesPayload { variables }))
+}
+
+#[derive(Debug, Deserialize)]
+struct RunsQuery {
+    limit: Option<i64>,
+}
+
 async fn list_automations(State(state): State<AppState>) -> ApiResult<Vec<AutomationRecord>> {
     Ok(Json(state.db.list_automations().await?))
+}
+
+async fn list_all_automation_runs(
+    State(state): State<AppState>,
+    Query(q): Query<RunsQuery>,
+) -> ApiResult<Vec<AutomationRunRecord>> {
+    Ok(Json(
+        state
+            .db
+            .list_automation_runs(None, q.limit.unwrap_or(50))
+            .await?,
+    ))
+}
+
+async fn list_automation_runs_by_id(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<RunsQuery>,
+) -> ApiResult<Vec<AutomationRunRecord>> {
+    Ok(Json(
+        state
+            .db
+            .list_automation_runs(Some(&id), q.limit.unwrap_or(50))
+            .await?,
+    ))
 }
 
 async fn create_automation(
@@ -2345,11 +2413,23 @@ async fn create_automation(
     }
     if let Err(msg) = validate_automation_request(
         &req.trigger_type,
+        &req.trigger_config,
         &req.action_type,
         req.target_library_id.as_deref(),
+        &req.target_library_ids,
+        req.flow_id.as_deref(),
         &req.action_config,
     ) {
         return Err(ApiError::bad_request(msg));
+    }
+    if req.action_type == "run_flow" {
+        if let Some(fid) = req.flow_id.as_deref() {
+            if state.db.get_flow(fid).await?.is_none() {
+                return Err(ApiError::bad_request(format!(
+                    "Target flow '{fid}' does not exist"
+                )));
+            }
+        }
     }
     Ok(Json(state.db.create_automation(req).await?))
 }
@@ -2365,14 +2445,49 @@ async fn update_automation(
         .await?
         .ok_or_else(|| ApiError::not_found("Automation not found"))?;
     let next_trigger = req.trigger_type.as_deref().unwrap_or(&existing.trigger_type);
+    let next_trigger_cfg = req
+        .trigger_config
+        .as_ref()
+        .unwrap_or(&existing.trigger_config);
     let next_action = req.action_type.as_deref().unwrap_or(&existing.action_type);
     let next_lib: Option<&str> = match &req.target_library_id {
         Some(opt) => opt.as_deref(),
         None => existing.target_library_id.as_deref(),
     };
+    let next_libs: Vec<String> = match &req.target_library_ids {
+        Some(v) => v.clone(),
+        None => {
+            if req.target_library_id.is_some() {
+                next_lib.map(|s| vec![s.to_string()]).unwrap_or_default()
+            } else {
+                existing.target_library_ids.clone()
+            }
+        }
+    };
+    let next_flow: Option<&str> = match &req.flow_id {
+        Some(opt) => opt.as_deref(),
+        None => existing.flow_id.as_deref(),
+    };
     let next_cfg = req.action_config.as_ref().unwrap_or(&existing.action_config);
-    if let Err(msg) = validate_automation_request(next_trigger, next_action, next_lib, next_cfg) {
+    if let Err(msg) = validate_automation_request(
+        next_trigger,
+        next_trigger_cfg,
+        next_action,
+        next_lib,
+        &next_libs,
+        next_flow,
+        next_cfg,
+    ) {
         return Err(ApiError::bad_request(msg));
+    }
+    if next_action == "run_flow" {
+        if let Some(fid) = next_flow {
+            if state.db.get_flow(fid).await?.is_none() {
+                return Err(ApiError::bad_request(format!(
+                    "Target flow '{fid}' does not exist"
+                )));
+            }
+        }
     }
     let updated = state
         .db
@@ -2402,10 +2517,14 @@ async fn run_automation_now(
         .get_automation(&id)
         .await?
         .ok_or_else(|| ApiError::not_found("Automation not found"))?;
-    let message = execute_automation(&state, &auto)
+    let (run, message) = execute_automation(&state, &auto, "api")
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
-    Ok(Json(json!({ "ok": true, "message": message })))
+    Ok(Json(json!({
+        "ok": run.status != "error",
+        "message": message,
+        "run": run,
+    })))
 }
 
 // Nodes & Enrollment Tokens
@@ -2877,6 +2996,7 @@ mod tests {
                 flow_id: None,
                 priority: 0,
                 queue_order: None,
+                variables: std::collections::BTreeMap::new(),
             })
             .await
             .unwrap();
@@ -3081,6 +3201,7 @@ mod tests {
                 flow_id: None,
                 priority: 0,
                 queue_order: None,
+                variables: std::collections::BTreeMap::new(),
             })
             .await
             .unwrap();
@@ -3228,6 +3349,7 @@ mod tests {
                 flow_id: None,
                 priority: 0,
                 queue_order: None,
+                variables: std::collections::BTreeMap::new(),
             })
             .await
             .unwrap();
@@ -3498,6 +3620,7 @@ mod tests {
                 flow_id: Some(mp4_flow.id.clone()),
                 priority: 0,
                 queue_order: None,
+                variables: std::collections::BTreeMap::new(),
             })
             .await
             .unwrap();
@@ -3729,6 +3852,7 @@ mod tests {
                 flow_id: Some(stage_only_flow.id.clone()),
                 priority: 0,
                 queue_order: None,
+                variables: std::collections::BTreeMap::new(),
             })
             .await
             .unwrap();
@@ -6339,6 +6463,221 @@ mod tests {
         assert_eq!(search_res.results.len(), 1);
         assert_eq!(search_res.results[0].job.id, j1_id);
         assert_eq!(search_res.results[0].matched_lines[0].line_number, 2);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cron_flow_automation_variables_and_overlap_guard_end_to_end() {
+        let tmp = TempDir::new().unwrap();
+        let media_dir = tmp.path().join("media");
+        let cache_dir = tmp.path().join("cache");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let clip_path = media_dir.join("sample.mkv");
+        std::fs::write(&clip_path, b"not-even-encoded-skipped-by-var").unwrap();
+
+        let db = Database::connect(&tmp.path().join("helm.db")).await.unwrap();
+        let (events_tx, _) = broadcast::channel::<LiveEvent>(256);
+        let workers = WorkerManager::new(
+            db.clone(),
+            events_tx.clone(),
+            tmp.path().to_path_buf(),
+            "test".into(),
+        )
+        .await
+        .unwrap();
+        let watchers = FolderWatchManager::new(
+            db.clone(),
+            events_tx.clone(),
+            Arc::new(|| {}),
+            workers.clone(),
+        );
+        let state = AppState {
+            db: db.clone(),
+            workers: workers.clone(),
+            watchers: watchers.clone(),
+            events: events_tx.clone(),
+            web_dir: None,
+            data_dir: tmp.path().to_path_buf(),
+            version: "test".into(),
+            started_at: Instant::now(),
+            login_limiter: auth::LoginRateLimiter::default(),
+            backups: BackupCoordinator::default(),
+        };
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 1. Set global variables via API
+        let vars_res: GlobalVariablesPayload = client
+            .put(format!("{base}/api/v1/system/variables"))
+            .json(&json!({ "variables": { "mode": "nightly", "owner": "global" } }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(vars_res.variables.get("mode").map(String::as_str), Some("nightly"));
+
+        // 2. Create paused library with library variable override + 1 file
+        let lib: Library = client
+            .post(format!("{base}/api/v1/libraries"))
+            .json(&json!({
+                "name": "Nightly Lib",
+                "sourcePaths": [media_dir.to_string_lossy()],
+                "cacheDir": cache_dir.to_string_lossy(),
+                "paused": true,
+                "healthCheckMode": "off",
+                "variables": { "owner": "lib-override" }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(lib.variables.get("owner").map(String::as_str), Some("lib-override"));
+
+        db.upsert_scanned_file(helm_db::UpsertScannedFile {
+            library_id: lib.id.clone(),
+            abs_path: clip_path.to_string_lossy().into_owned(),
+            relative_path: "sample.mkv".into(),
+            file_name: "sample.mkv".into(),
+            extension: "mkv".into(),
+            size_bytes: 31,
+            mtime_ms: 0,
+            initial_status: FileStatus::Queued,
+            initial_health_status: HealthStatus::Unscanned,
+            container: Some("matroska".into()),
+            video_codec: Some("h264".into()),
+            video_width: Some(1920),
+            video_height: Some(1080),
+            video_bit_depth: Some(8),
+            hdr_format: None,
+            audio_codecs: vec!["aac".into()],
+            subtitle_codecs: vec![],
+            duration_secs: Some(10.0),
+            bitrate_bps: Some(1000),
+            probe_json: None,
+        })
+        .await
+        .unwrap();
+
+        // 3. Create a Flow that checks var.owner == "lib-override" and skips cleanly (works without FFmpeg!)
+        let flow: FlowRecord = client
+            .post(format!("{base}/api/v1/flows"))
+            .json(&json!({
+                "name": "Nightly Var Check",
+                "description": "Tests variables in scheduled run_flow",
+                "graph": {
+                    "nodes": [
+                        {"id": "in", "blockType": "input_file", "label": "Input", "position": {"x": 0, "y": 0}, "config": {}},
+                        {"id": "cv", "blockType": "check_variable", "label": "Check Owner", "position": {"x": 200, "y": 0}, "config": {"key": "owner", "operator": "equals", "value": "lib-override"}},
+                        {"id": "sk", "blockType": "stop_skip", "label": "Done", "position": {"x": 400, "y": 0}, "config": {"reason": "matched-{{var.mode}}-{{var.owner}}"}}
+                    ],
+                    "edges": [
+                        {"id": "e1", "source": "in", "sourceHandle": "out", "target": "cv", "targetHandle": "in"},
+                        {"id": "e2", "source": "cv", "sourceHandle": "true", "target": "sk", "targetHandle": "in"}
+                    ]
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // 4. Invalid cron expression must be rejected with 400
+        let bad_cron = client
+            .post(format!("{base}/api/v1/automations"))
+            .json(&json!({
+                "name": "Bad Cron",
+                "triggerType": "cron",
+                "triggerConfig": { "cron": "99 * * * *" },
+                "actionType": "run_flow",
+                "targetLibraryIds": [lib.id],
+                "flowId": flow.id
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_cron.status(), StatusCode::BAD_REQUEST);
+
+        // 5. Create valid cron run_flow automation targeting the embedded node with allowOverlap=false
+        let auto: AutomationRecord = client
+            .post(format!("{base}/api/v1/automations"))
+            .json(&json!({
+                "name": "Nightly Flow",
+                "triggerType": "cron",
+                "triggerConfig": { "cron": "0 3 * * *" },
+                "actionType": "run_flow",
+                "targetLibraryIds": [lib.id],
+                "targetNodeIds": [helm_worker::EMBEDDED_NODE_ID],
+                "flowId": flow.id,
+                "actionConfig": { "fileScope": "queued" },
+                "allowOverlap": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(auto.trigger_type, "cron");
+        assert_eq!(auto.action_type, "run_flow");
+        assert!(!auto.allow_overlap);
+
+        // 6. Trigger via API -> creates a running AutomationRun; triggering again immediately while
+        //    running must record a `skipped_overlap` run instead of overlapping!
+        let run1: serde_json::Value = client
+            .post(format!("{base}/api/v1/automations/{}/run", auto.id))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(run1["run"]["status"], "running");
+        assert_eq!(run1["run"]["totalFiles"], 1);
+
+        let run2: serde_json::Value = client
+            .post(format!("{base}/api/v1/automations/{}/run", auto.id))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(run2["run"]["status"], "skipped_overlap");
+
+        // 7. Start workers and wait for the dispatched automation item to complete on embedded node
+        workers.start_background_loops();
+        workers.notify_work();
+        let mut finished_ok = false;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let runs: Vec<AutomationRunRecord> = client
+                .get(format!("{base}/api/v1/automations/{}/runs", auto.id))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if runs.iter().any(|r| r.id == run1["run"]["id"].as_str().unwrap() && r.status == "ok" && r.skipped_files == 1) {
+                finished_ok = true;
+                break;
+            }
+        }
+        assert!(finished_ok, "run_flow automation item should execute on embedded node and finalize automation_runs");
 
         server_task.abort();
     }

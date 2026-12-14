@@ -1135,6 +1135,7 @@ mod tests {
                 flow_id: None,
                 priority: 0,
                 queue_order: None,
+                variables: std::collections::BTreeMap::new(),
             })
             .await
             .unwrap();
@@ -1248,6 +1249,7 @@ mod tests {
                 flow_id: None,
                 priority: 0,
                 queue_order: None,
+                variables: std::collections::BTreeMap::new(),
             })
             .await
             .unwrap();
@@ -1281,6 +1283,7 @@ mod tests {
                 flow_id: None,
                 priority: 0,
                 queue_order: None,
+                variables: std::collections::BTreeMap::new(),
             })
             .await
             .unwrap();

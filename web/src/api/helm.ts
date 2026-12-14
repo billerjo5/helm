@@ -4,6 +4,7 @@ import type {
   ApiKeyScope,
   AuthStatusResponse,
   AutomationRecord,
+  AutomationRunRecord,
   BackupRecord,
   BackupScheduleConfig,
   BackupScheduleStatus,
@@ -24,6 +25,7 @@ import type {
   FlowRecord,
   FlowSimulationResult,
   FlowTemplateStatus,
+  GlobalVariablesPayload,
   ImportFlowBundleResponse,
   InstallFlowTemplatesResponse,
   InstallRegistryPluginResponse,
@@ -556,8 +558,22 @@ export const helmApi = {
       body: JSON.stringify(payload),
     }),
 
+  // Global Flow Variables
+  getGlobalVariables: () => apiFetch<GlobalVariablesPayload>('/api/v1/system/variables'),
+  setGlobalVariables: (variables: Record<string, string>) =>
+    apiFetch<GlobalVariablesPayload>('/api/v1/system/variables', {
+      method: 'PUT',
+      body: JSON.stringify({ variables }),
+    }),
+
   // Automations
   listAutomations: () => apiFetch<AutomationRecord[]>('/api/v1/automations'),
+  listAutomationRuns: (automationId?: string, limit = 50) =>
+    apiFetch<AutomationRunRecord[]>(
+      automationId
+        ? `/api/v1/automations/${encodeURIComponent(automationId)}/runs?limit=${limit}`
+        : `/api/v1/automation-runs?limit=${limit}`,
+    ),
   createAutomation: (body: {
     name: string;
     enabled?: boolean;
@@ -565,8 +581,11 @@ export const helmApi = {
     triggerConfig?: Record<string, unknown>;
     actionType: string;
     targetLibraryId?: string | null;
+    targetLibraryIds?: string[];
+    targetNodeIds?: string[];
     flowId?: string | null;
     actionConfig?: Record<string, unknown>;
+    allowOverlap?: boolean;
   }) =>
     apiFetch<AutomationRecord>('/api/v1/automations', {
       method: 'POST',
@@ -581,8 +600,11 @@ export const helmApi = {
       triggerConfig: Record<string, unknown>;
       actionType: string;
       targetLibraryId: string | null;
+      targetLibraryIds: string[];
+      targetNodeIds: string[];
       flowId: string | null;
       actionConfig: Record<string, unknown>;
+      allowOverlap: boolean;
     }>,
   ) =>
     apiFetch<AutomationRecord>(`/api/v1/automations/${encodeURIComponent(id)}`, {
@@ -594,7 +616,7 @@ export const helmApi = {
       method: 'DELETE',
     }),
   runAutomation: (id: string) =>
-    apiFetch<{ ok: boolean; message: string }>(
+    apiFetch<{ ok: boolean; message: string; run?: AutomationRunRecord }>(
       `/api/v1/automations/${encodeURIComponent(id)}/run`,
       { method: 'POST' },
     ),

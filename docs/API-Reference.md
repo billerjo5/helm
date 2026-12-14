@@ -101,10 +101,14 @@ Read `affected` and `results` even on HTTP 200. Each distinct ID returns `fileId
 | `GET` | `/api/v1/profiles/presets` | List curated Quick Transcode Profile presets for 1-click library configuration. |
 | `POST` | `/api/v1/profiles/validate` | Validate and normalize a `helm.profile` v1 bundle or raw `TranscodeProfile` JSON object. |
 | `GET` | `/api/v1/automations` | List all automation rules. |
-| `POST` | `/api/v1/automations` | Create an automation rule. |
+| `POST` | `/api/v1/automations` | Create an automation rule (`cron`, `startup`, `interval`, `event`, `manual`; supports `run_flow` across chosen libraries/nodes with `allowOverlap`). |
 | `PATCH` | `/api/v1/automations/{id}` | Update an automation rule. |
 | `DELETE` | `/api/v1/automations/{id}` | Delete an automation rule. |
-| `POST` | `/api/v1/automations/{id}/run` | Run an automation immediately. |
+| `POST` | `/api/v1/automations/{id}/run` | Run an automation immediately and return the created `AutomationRunRecord`. |
+| `GET` | `/api/v1/automations/{id}/runs` | List per-run history for a specific automation (`?limit=50`). |
+| `GET` | `/api/v1/automation-runs` | List recent automation runs across all automations (`?limit=50`). |
+| `GET` | `/api/v1/system/variables` | Fetch global Flow template variables. |
+| `PUT` | `/api/v1/system/variables` | Replace global Flow template variables (**admin-only**). |
 
 ## Worker Nodes & HTTP Relay
 

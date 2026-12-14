@@ -384,7 +384,34 @@ impl Database {
         .execute(&self.pool)
         .await?;
 
-        Ok(r1.rows_affected() + r2.rows_affected())
+        // Re-queue interrupted automation run items so in-flight scheduled Flow runs resume cleanly.
+        let r3 = sqlx::query(
+            "UPDATE automation_run_items SET status = 'queued', job_id = NULL, updated_at = ? WHERE status = 'running'",
+        )
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+
+        // Finalize any automation runs marked 'running' that have zero queued/running items remaining
+        // (e.g. a synchronous action interrupted mid-flight on crash/restart).
+        sqlx::query(
+            r#"
+            UPDATE automation_runs
+            SET status = 'error',
+                message = CASE WHEN message = '' THEN 'Interrupted by server restart' ELSE message END,
+                finished_at = COALESCE(finished_at, ?)
+            WHERE status = 'running'
+              AND NOT EXISTS (
+                  SELECT 1 FROM automation_run_items i
+                  WHERE i.run_id = automation_runs.id AND i.status IN ('queued', 'running')
+              )
+            "#,
+        )
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(r1.rows_affected() + r2.rows_affected() + r3.rows_affected())
     }
 
     // ─── Libraries ───────────────────────────────────────────────────────────
@@ -443,6 +470,7 @@ impl Database {
             flow_id: req.flow_id,
             priority: req.priority.clamp(-1000, 1000),
             queue_order: req.queue_order,
+            variables: sanitize_variables(req.variables),
             created_at: now.clone(),
             updated_at: now,
         };
@@ -458,8 +486,8 @@ impl Database {
                 max_staged_files, min_cache_free_mib, staging_auto_expire_hours, staging_expire_action,
                 quarantine_dir, auto_quarantine_corrupted,
                 schedule_json, health_check_mode, transcode_profile_json, flow_id,
-                priority, queue_order, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                priority, queue_order, variables_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&lib.id)
@@ -489,6 +517,7 @@ impl Database {
         .bind(&lib.flow_id)
         .bind(lib.priority)
         .bind(lib.queue_order.map(|q| q.as_str()))
+        .bind(serde_json::to_string(&lib.variables)?)
         .bind(&lib.created_at)
         .bind(&lib.updated_at)
         .execute(&mut *tx)
@@ -565,6 +594,7 @@ impl Database {
         if let Some(v) = req.flow_id { lib.flow_id = v; }
         if let Some(v) = req.priority { lib.priority = v.clamp(-1000, 1000); }
         if let Some(v) = req.queue_order { lib.queue_order = v; }
+        if let Some(v) = req.variables { lib.variables = sanitize_variables(v); }
         lib.updated_at = Utc::now().to_rfc3339();
 
         let mut tx = self.pool.begin().await?;
@@ -579,7 +609,7 @@ impl Database {
                 staging_auto_expire_hours = ?, staging_expire_action = ?,
                 quarantine_dir = ?, auto_quarantine_corrupted = ?,
                 schedule_json = ?, health_check_mode = ?, transcode_profile_json = ?,
-                flow_id = ?, priority = ?, queue_order = ?, updated_at = ?
+                flow_id = ?, priority = ?, queue_order = ?, variables_json = ?, updated_at = ?
             WHERE id = ?
             "#,
         )
@@ -609,6 +639,7 @@ impl Database {
         .bind(&lib.flow_id)
         .bind(lib.priority)
         .bind(lib.queue_order.map(|q| q.as_str()))
+        .bind(serde_json::to_string(&lib.variables)?)
         .bind(&lib.updated_at)
         .bind(&lib.id)
         .execute(&mut *tx)
@@ -680,6 +711,7 @@ impl Database {
             flow_id: Some(snapshot.flow_id.clone()),
             priority: Some(snapshot.priority),
             queue_order: Some(snapshot.queue_order),
+            variables: Some(snapshot.variables.clone()),
         };
         let label = format!("Restored from revision #{restored_from_rev}");
         self.update_library_with_summary(id, req, Some(&label)).await
@@ -2950,6 +2982,27 @@ impl Database {
         Ok(res.rows_affected() > 0)
     }
 
+    // ─── Global Flow Variables ───────────────────────────────────────────────
+
+    pub async fn get_global_variables(&self) -> Result<BTreeMap<String, String>> {
+        let raw = self.get_setting("global_variables").await?;
+        let Some(raw) = raw else {
+            return Ok(BTreeMap::new());
+        };
+        let parsed: BTreeMap<String, String> = serde_json::from_value(raw).unwrap_or_default();
+        Ok(sanitize_variables(parsed))
+    }
+
+    pub async fn set_global_variables(
+        &self,
+        vars: BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, String>> {
+        let clean = sanitize_variables(vars);
+        let val = serde_json::to_value(&clean)?;
+        self.set_setting("global_variables", &val).await?;
+        Ok(clean)
+    }
+
     // ─── Automations ─────────────────────────────────────────────────────────
 
     pub async fn list_automations(&self) -> Result<Vec<AutomationRecord>> {
@@ -2970,6 +3023,12 @@ impl Database {
     pub async fn create_automation(&self, req: CreateAutomationRequest) -> Result<AutomationRecord> {
         let now = Utc::now().to_rfc3339();
         let id = Uuid::new_v4().to_string();
+        let target_library_ids = normalize_string_id_list(req.target_library_ids, req.target_library_id.as_deref());
+        let target_library_id = req
+            .target_library_id
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| target_library_ids.first().cloned());
+        let target_node_ids = normalize_string_id_list(req.target_node_ids, None);
         let rec = AutomationRecord {
             id,
             name: req.name,
@@ -2981,13 +3040,16 @@ impl Database {
                 req.trigger_config
             },
             action_type: req.action_type,
-            target_library_id: req.target_library_id,
-            flow_id: req.flow_id,
+            target_library_id,
+            target_library_ids,
+            target_node_ids,
+            flow_id: req.flow_id.filter(|s| !s.trim().is_empty()),
             action_config: if req.action_config.is_null() {
                 serde_json::json!({})
             } else {
                 req.action_config
             },
+            allow_overlap: req.allow_overlap,
             last_run_at: None,
             last_status: None,
             last_message: None,
@@ -2998,9 +3060,10 @@ impl Database {
             r#"
             INSERT INTO automations (
                 id, name, enabled, trigger_type, trigger_config_json,
-                action_type, target_library_id, flow_id, action_config_json,
+                action_type, target_library_id, target_library_ids_json, target_node_ids_json,
+                flow_id, action_config_json, allow_overlap,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&rec.id)
@@ -3010,8 +3073,11 @@ impl Database {
         .bind(rec.trigger_config.to_string())
         .bind(&rec.action_type)
         .bind(&rec.target_library_id)
+        .bind(serde_json::to_string(&rec.target_library_ids)?)
+        .bind(serde_json::to_string(&rec.target_node_ids)?)
         .bind(&rec.flow_id)
         .bind(rec.action_config.to_string())
+        .bind(if rec.allow_overlap { 1i64 } else { 0i64 })
         .bind(&rec.created_at)
         .bind(&rec.updated_at)
         .execute(&self.pool)
@@ -3043,13 +3109,30 @@ impl Database {
             rec.action_type = v;
         }
         if let Some(v) = req.target_library_id {
-            rec.target_library_id = v;
+            rec.target_library_id = v.filter(|s| !s.trim().is_empty());
+            if req.target_library_ids.is_none() {
+                rec.target_library_ids = rec
+                    .target_library_id
+                    .iter()
+                    .cloned()
+                    .collect();
+            }
+        }
+        if let Some(v) = req.target_library_ids {
+            rec.target_library_ids = normalize_string_id_list(v, None);
+            rec.target_library_id = rec.target_library_ids.first().cloned();
+        }
+        if let Some(v) = req.target_node_ids {
+            rec.target_node_ids = normalize_string_id_list(v, None);
         }
         if let Some(v) = req.flow_id {
-            rec.flow_id = v;
+            rec.flow_id = v.filter(|s| !s.trim().is_empty());
         }
         if let Some(v) = req.action_config {
             rec.action_config = v;
+        }
+        if let Some(v) = req.allow_overlap {
+            rec.allow_overlap = v;
         }
         rec.updated_at = Utc::now().to_rfc3339();
 
@@ -3057,8 +3140,9 @@ impl Database {
             r#"
             UPDATE automations SET
                 name = ?, enabled = ?, trigger_type = ?, trigger_config_json = ?,
-                action_type = ?, target_library_id = ?, flow_id = ?, action_config_json = ?,
-                updated_at = ?
+                action_type = ?, target_library_id = ?, target_library_ids_json = ?,
+                target_node_ids_json = ?, flow_id = ?, action_config_json = ?,
+                allow_overlap = ?, updated_at = ?
             WHERE id = ?
             "#,
         )
@@ -3068,13 +3152,344 @@ impl Database {
         .bind(rec.trigger_config.to_string())
         .bind(&rec.action_type)
         .bind(&rec.target_library_id)
+        .bind(serde_json::to_string(&rec.target_library_ids)?)
+        .bind(serde_json::to_string(&rec.target_node_ids)?)
         .bind(&rec.flow_id)
         .bind(rec.action_config.to_string())
+        .bind(if rec.allow_overlap { 1i64 } else { 0i64 })
         .bind(&rec.updated_at)
         .bind(&rec.id)
         .execute(&self.pool)
         .await?;
         Ok(Some(rec))
+    }
+
+    pub async fn has_running_automation_run(&self, automation_id: &str) -> Result<bool> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM automation_runs WHERE automation_id = ? AND status = 'running'",
+        )
+        .bind(automation_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count > 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_automation_run(
+        &self,
+        automation_id: &str,
+        trigger_source: &str,
+        status: &str,
+        message: &str,
+        target_flow_id: Option<&str>,
+        target_library_ids: &[String],
+        target_node_ids: &[String],
+        total_files: i64,
+        finished: bool,
+    ) -> Result<AutomationRunRecord> {
+        let now = Utc::now().to_rfc3339();
+        let id = Uuid::new_v4().to_string();
+        let finished_at = if finished { Some(now.clone()) } else { None };
+        sqlx::query(
+            r#"
+            INSERT INTO automation_runs (
+                id, automation_id, trigger_source, status, message,
+                target_flow_id, target_library_ids_json, target_node_ids_json,
+                total_files, completed_files, failed_files, skipped_files,
+                started_at, finished_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?)
+            "#,
+        )
+        .bind(&id)
+        .bind(automation_id)
+        .bind(trigger_source)
+        .bind(status)
+        .bind(message)
+        .bind(target_flow_id)
+        .bind(serde_json::to_string(target_library_ids)?)
+        .bind(serde_json::to_string(target_node_ids)?)
+        .bind(total_files)
+        .bind(&now)
+        .bind(&finished_at)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(AutomationRunRecord {
+            id,
+            automation_id: automation_id.to_string(),
+            trigger_source: trigger_source.to_string(),
+            status: status.to_string(),
+            message: message.to_string(),
+            target_flow_id: target_flow_id.map(str::to_string),
+            target_library_ids: target_library_ids.to_vec(),
+            target_node_ids: target_node_ids.to_vec(),
+            total_files,
+            completed_files: 0,
+            failed_files: 0,
+            skipped_files: 0,
+            started_at: now,
+            finished_at,
+        })
+    }
+
+    pub async fn finish_automation_run(
+        &self,
+        run_id: &str,
+        status: &str,
+        message: &str,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE automation_runs SET status = ?, message = ?, finished_at = ? WHERE id = ?",
+        )
+        .bind(status)
+        .bind(message)
+        .bind(&now)
+        .bind(run_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_automation_runs(
+        &self,
+        automation_id: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<AutomationRunRecord>> {
+        let lim = limit.clamp(1, 200);
+        let rows = if let Some(aid) = automation_id {
+            sqlx::query(
+                "SELECT * FROM automation_runs WHERE automation_id = ? ORDER BY started_at DESC LIMIT ?",
+            )
+            .bind(aid)
+            .bind(lim)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query("SELECT * FROM automation_runs ORDER BY started_at DESC LIMIT ?")
+                .bind(lim)
+                .fetch_all(&self.pool)
+                .await?
+        };
+        rows.iter().map(row_to_automation_run).collect()
+    }
+
+    pub async fn list_files_for_automation_scope(
+        &self,
+        library_ids: &[String],
+        scope: &str,
+    ) -> Result<Vec<MediaFile>> {
+        if library_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ph = library_ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+        let status_clause = match scope.trim().to_ascii_lowercase().as_str() {
+            "all" | "all_eligible" => "status IN ('queued', 'completed', 'skipped', 'error')",
+            "errors" | "error" => "status = 'error'",
+            "unprocessed" => "status IN ('queued', 'error')",
+            _ => "status = 'queued'",
+        };
+        let sql = format!(
+            "SELECT * FROM media_files WHERE library_id IN ({ph}) AND {status_clause} AND quarantined_path IS NULL AND intake_since_ms IS NULL ORDER BY queue_priority DESC, created_at ASC, id ASC"
+        );
+        let mut q = sqlx::query(&sql);
+        for id in library_ids {
+            q = q.bind(id);
+        }
+        let rows = q.fetch_all(&self.pool).await?;
+        rows.iter().map(row_to_file).collect()
+    }
+
+    pub async fn enqueue_automation_run_items(
+        &self,
+        run_id: &str,
+        automation_id: &str,
+        flow_id: &str,
+        allowed_node_ids: &[String],
+        files: &[MediaFile],
+    ) -> Result<usize> {
+        let now = Utc::now().to_rfc3339();
+        let nodes_json = serde_json::to_string(allowed_node_ids)?;
+        let mut tx = self.pool.begin().await?;
+        for f in files {
+            let item_id = Uuid::new_v4().to_string();
+            sqlx::query(
+                r#"
+                INSERT INTO automation_run_items (
+                    id, run_id, automation_id, file_id, library_id, flow_id,
+                    allowed_node_ids_json, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
+                "#,
+            )
+            .bind(&item_id)
+            .bind(run_id)
+            .bind(automation_id)
+            .bind(&f.id)
+            .bind(&f.library_id)
+            .bind(flow_id)
+            .bind(&nodes_json)
+            .bind(&now)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query("UPDATE automation_runs SET total_files = ? WHERE id = ?")
+            .bind(files.len() as i64)
+            .bind(run_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(files.len())
+    }
+
+    pub async fn list_queued_automation_run_items(&self, limit: i64) -> Result<Vec<AutomationRunItem>> {
+        let rows = sqlx::query(
+            "SELECT * FROM automation_run_items WHERE status = 'queued' ORDER BY created_at ASC, id ASC LIMIT ?",
+        )
+        .bind(limit.clamp(1, 500))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(row_to_automation_run_item).collect()
+    }
+
+    pub async fn claim_automation_run_item(&self, item_id: &str) -> Result<bool> {
+        let now = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            "UPDATE automation_run_items SET status = 'running', updated_at = ? WHERE id = ? AND status = 'queued'",
+        )
+        .bind(&now)
+        .bind(item_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn requeue_automation_run_item(&self, item_id: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE automation_run_items SET status = 'queued', job_id = NULL, updated_at = ? WHERE id = ? AND status = 'running'",
+        )
+        .bind(&now)
+        .bind(item_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn complete_automation_run_item(
+        &self,
+        item_id: &str,
+        outcome: &str, // "completed" | "skipped" | "failed" | "cancelled"
+        job_id: Option<&str>,
+        error_message: Option<&str>,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            "SELECT run_id, automation_id FROM automation_run_items WHERE id = ?",
+        )
+        .bind(item_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            tx.commit().await?;
+            return Ok(());
+        };
+        let run_id: String = row.get("run_id");
+        let automation_id: String = row.get("automation_id");
+
+        sqlx::query(
+            "UPDATE automation_run_items SET status = ?, job_id = COALESCE(?, job_id), error_message = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(outcome)
+        .bind(job_id)
+        .bind(error_message)
+        .bind(&now)
+        .bind(item_id)
+        .execute(&mut *tx)
+        .await?;
+
+        let completed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM automation_run_items WHERE run_id = ? AND status = 'completed'",
+        )
+        .bind(&run_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let skipped: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM automation_run_items WHERE run_id = ? AND status = 'skipped'",
+        )
+        .bind(&run_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let failed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM automation_run_items WHERE run_id = ? AND status IN ('failed', 'cancelled')",
+        )
+        .bind(&run_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let remaining: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM automation_run_items WHERE run_id = ? AND status IN ('queued', 'running')",
+        )
+        .bind(&run_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let summary = format!(
+            "Flow run: {completed} completed, {skipped} skipped, {failed} failed ({remaining} remaining)"
+        );
+
+        if remaining == 0 {
+            let final_status = if failed > 0 { "error" } else { "ok" };
+            let final_msg = format!(
+                "Flow run finished: {completed} completed, {skipped} skipped, {failed} failed"
+            );
+            sqlx::query(
+                r#"
+                UPDATE automation_runs
+                SET completed_files = ?, skipped_files = ?, failed_files = ?,
+                    status = ?, message = ?, finished_at = ?
+                WHERE id = ?
+                "#,
+            )
+            .bind(completed)
+            .bind(skipped)
+            .bind(failed)
+            .bind(final_status)
+            .bind(&final_msg)
+            .bind(&now)
+            .bind(&run_id)
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                "UPDATE automations SET last_run_at = ?, last_status = ?, last_message = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(&now)
+            .bind(final_status)
+            .bind(&final_msg)
+            .bind(&now)
+            .bind(&automation_id)
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            sqlx::query(
+                r#"
+                UPDATE automation_runs
+                SET completed_files = ?, skipped_files = ?, failed_files = ?, message = ?
+                WHERE id = ?
+                "#,
+            )
+            .bind(completed)
+            .bind(skipped)
+            .bind(failed)
+            .bind(&summary)
+            .bind(&run_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn record_automation_run(
@@ -3336,6 +3751,12 @@ fn row_to_library(r: &sqlx::sqlite::SqliteRow) -> Result<Library> {
             .ok()
             .flatten()
             .and_then(|s| QueueOrder::from_str_strict(&s).ok()),
+        variables: r
+            .try_get::<String, _>("variables_json")
+            .ok()
+            .and_then(|s| serde_json::from_str::<BTreeMap<String, String>>(&s).ok())
+            .map(sanitize_variables)
+            .unwrap_or_default(),
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
     })
@@ -3682,6 +4103,9 @@ fn summarize_library_diff(before: &Library, after: &Library) -> String {
     if before.flow_id != after.flow_id {
         parts.push("flow assignment");
     }
+    if before.variables != after.variables {
+        parts.push("variables");
+    }
     if serde_json::to_string(&before.transcode_profile).ok()
         != serde_json::to_string(&after.transcode_profile).ok()
     {
@@ -3732,11 +4156,58 @@ fn row_to_flow(r: &sqlx::sqlite::SqliteRow) -> Result<FlowRecord> {
     })
 }
 
+fn sanitize_variables(vars: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    vars.into_iter()
+        .filter_map(|(k, v)| {
+            let key = k.trim().to_string();
+            if key.is_empty() || key.len() > 128 {
+                return None;
+            }
+            let val = if v.len() > 4096 {
+                v.chars().take(4096).collect()
+            } else {
+                v
+            };
+            Some((key, val))
+        })
+        .collect()
+}
+
+fn normalize_string_id_list(ids: Vec<String>, fallback_single: Option<&str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in ids {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    if let Some(single) = fallback_single.map(str::trim).filter(|s| !s.is_empty()) {
+        if !out.iter().any(|x| x == single) {
+            out.insert(0, single.to_string());
+        }
+    }
+    out
+}
+
 fn row_to_automation(r: &sqlx::sqlite::SqliteRow) -> Result<AutomationRecord> {
     let trigger_config = serde_json::from_str(r.get("trigger_config_json"))
         .unwrap_or_else(|_| serde_json::json!({}));
     let action_config = serde_json::from_str(r.get("action_config_json"))
         .unwrap_or_else(|_| serde_json::json!({}));
+    let target_library_id: Option<String> = r.get("target_library_id");
+    let raw_lib_ids: Vec<String> = r
+        .try_get::<String, _>("target_library_ids_json")
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let target_library_ids =
+        normalize_string_id_list(raw_lib_ids, target_library_id.as_deref());
+    let target_node_ids: Vec<String> = r
+        .try_get::<String, _>("target_node_ids_json")
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let allow_overlap = r.try_get::<i64, _>("allow_overlap").unwrap_or(0) != 0;
     Ok(AutomationRecord {
         id: r.get("id"),
         name: r.get("name"),
@@ -3744,12 +4215,57 @@ fn row_to_automation(r: &sqlx::sqlite::SqliteRow) -> Result<AutomationRecord> {
         trigger_type: r.get("trigger_type"),
         trigger_config,
         action_type: r.get("action_type"),
-        target_library_id: r.get("target_library_id"),
+        target_library_id,
+        target_library_ids,
+        target_node_ids,
         flow_id: r.get("flow_id"),
         action_config,
+        allow_overlap,
         last_run_at: r.get("last_run_at"),
         last_status: r.get("last_status"),
         last_message: r.get("last_message"),
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+    })
+}
+
+fn row_to_automation_run(r: &sqlx::sqlite::SqliteRow) -> Result<AutomationRunRecord> {
+    let target_library_ids: Vec<String> = serde_json::from_str(r.get("target_library_ids_json"))
+        .unwrap_or_default();
+    let target_node_ids: Vec<String> =
+        serde_json::from_str(r.get("target_node_ids_json")).unwrap_or_default();
+    Ok(AutomationRunRecord {
+        id: r.get("id"),
+        automation_id: r.get("automation_id"),
+        trigger_source: r.get("trigger_source"),
+        status: r.get("status"),
+        message: r.get("message"),
+        target_flow_id: r.get("target_flow_id"),
+        target_library_ids,
+        target_node_ids,
+        total_files: r.get("total_files"),
+        completed_files: r.get("completed_files"),
+        failed_files: r.get("failed_files"),
+        skipped_files: r.get("skipped_files"),
+        started_at: r.get("started_at"),
+        finished_at: r.get("finished_at"),
+    })
+}
+
+fn row_to_automation_run_item(r: &sqlx::sqlite::SqliteRow) -> Result<AutomationRunItem> {
+    let allowed_node_ids: Vec<String> =
+        serde_json::from_str(r.get("allowed_node_ids_json")).unwrap_or_default();
+    Ok(AutomationRunItem {
+        id: r.get("id"),
+        run_id: r.get("run_id"),
+        automation_id: r.get("automation_id"),
+        file_id: r.get("file_id"),
+        library_id: r.get("library_id"),
+        flow_id: r.get("flow_id"),
+        allowed_node_ids,
+        status: r.get("status"),
+        job_id: r.get("job_id"),
+        error_message: r.get("error_message"),
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
     })
@@ -3793,6 +4309,7 @@ mod tests {
                 flow_id: None,
                 priority: 0,
                 queue_order: None,
+                variables: BTreeMap::new(),
             })
             .await
             .unwrap();
@@ -3905,6 +4422,7 @@ mod tests {
                 flow_id: None,
                 priority: 0,
                 queue_order: None,
+                variables: BTreeMap::new(),
             })
             .await
             .unwrap();
@@ -4101,6 +4619,7 @@ mod tests {
                 flow_id: None,
                 priority: 10,
                 queue_order: Some(QueueOrder::LargestFirst),
+                variables: BTreeMap::new(),
             })
             .await
             .unwrap();
@@ -4133,6 +4652,7 @@ mod tests {
                 flow_id: None,
                 priority: -5,
                 queue_order: None, // inherits global setting
+                variables: BTreeMap::new(),
             })
             .await
             .unwrap();
@@ -4292,6 +4812,7 @@ mod tests {
                 flow_id: None,
                 priority: 10,
                 queue_order: Some(QueueOrder::LargestFirst),
+                variables: BTreeMap::new(),
             })
             .await
             .unwrap();
@@ -4324,6 +4845,7 @@ mod tests {
                 flow_id: None,
                 priority: 10,
                 queue_order: Some(QueueOrder::OldestFirst),
+                variables: BTreeMap::new(),
             })
             .await
             .unwrap();
@@ -4357,6 +4879,7 @@ mod tests {
                 flow_id: None,
                 priority: 0,
                 queue_order: Some(QueueOrder::BitrateDesc),
+                variables: BTreeMap::new(),
             })
             .await
             .unwrap();

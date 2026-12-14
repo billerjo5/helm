@@ -57,6 +57,11 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
   const [keyDays, setKeyDays] = useState('90');
   const [revealedKey, setRevealedKey] = useState<string | null>(null);
 
+  // Global Flow Variables state
+  const [globalVarRows, setGlobalVarRows] = useState<Array<{ key: string; value: string }>>([]);
+  const [globalVarsDirty, setGlobalVarsDirty] = useState(false);
+  const [savingGlobalVars, setSavingGlobalVars] = useState(false);
+
   const { data: health } = useQuery({
     queryKey: ['health'],
     queryFn: helmApi.health,
@@ -106,6 +111,39 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
     queryFn: helmApi.listBackups,
     enabled: isAdmin,
   });
+
+  const { data: globalVarsData } = useQuery({
+    queryKey: ['global-variables'],
+    queryFn: helmApi.getGlobalVariables,
+  });
+
+  useEffect(() => {
+    if (globalVarsData && !globalVarsDirty) {
+      setGlobalVarRows(
+        Object.entries(globalVarsData.variables).map(([key, value]) => ({ key, value })),
+      );
+    }
+  }, [globalVarsData, globalVarsDirty]);
+
+  const handleSaveGlobalVars = async () => {
+    setSavingGlobalVars(true);
+    try {
+      const next: Record<string, string> = {};
+      for (const row of globalVarRows) {
+        const k = row.key.trim();
+        if (k) next[k] = row.value;
+      }
+      const saved = await helmApi.setGlobalVariables(next);
+      setGlobalVarRows(Object.entries(saved.variables).map(([key, value]) => ({ key, value })));
+      setGlobalVarsDirty(false);
+      qc.invalidateQueries({ queryKey: ['global-variables'] });
+      notify('success', 'Global variables saved', `${Object.keys(saved.variables).length} variable(s)`);
+    } catch (e) {
+      notify('error', 'Failed to save global variables', e instanceof Error ? e.message : undefined);
+    } finally {
+      setSavingGlobalVars(false);
+    }
+  };
 
   const { data: backupSchedule } = useQuery({
     queryKey: ['system-backup-schedule'],
@@ -939,6 +977,88 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
           </div>
         </Panel>
       )}
+
+      {/* Global Flow Variables */}
+      <Panel>
+        <PanelHeader
+          title="Global Flow Variables"
+          subtitle="Reusable key/value variables available in Flow Studio via {{var.key}} or {{global.key}} (overridden by library variables of the same name)"
+          icon={<ListOrdered className="h-4 w-4 text-violet-400" />}
+          action={
+            isAdmin ? (
+              <div className="flex items-center gap-2">
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => {
+                    setGlobalVarRows([...globalVarRows, { key: '', value: '' }]);
+                    setGlobalVarsDirty(true);
+                  }}
+                >
+                  <Plus className="h-3.5 w-3.5" /> Add Variable
+                </Button>
+                <Button
+                  variant="primary"
+                  size="xs"
+                  disabled={savingGlobalVars}
+                  onClick={handleSaveGlobalVars}
+                >
+                  <Save className="h-3.5 w-3.5" /> {savingGlobalVars ? 'Saving…' : 'Save Variables'}
+                </Button>
+              </div>
+            ) : undefined
+          }
+        />
+        <div className="p-4 space-y-2">
+          {globalVarRows.length === 0 ? (
+            <div className="text-xs text-slate-500">
+              No global variables defined yet. Add variables like <span className="font-mono text-slate-300">webhook_url</span> or{' '}
+              <span className="font-mono text-slate-300">encode_tier</span> to reuse across flows.
+            </div>
+          ) : (
+            globalVarRows.map((row, idx) => (
+              <div key={idx} className="grid grid-cols-1 md:grid-cols-[1fr_2fr_auto] gap-2 items-center">
+                <Input
+                  placeholder="variable_key"
+                  value={row.key}
+                  disabled={!isAdmin}
+                  className="font-mono text-xs"
+                  onChange={(e) => {
+                    const copy = [...globalVarRows];
+                    copy[idx] = { ...copy[idx], key: e.target.value };
+                    setGlobalVarRows(copy);
+                    setGlobalVarsDirty(true);
+                  }}
+                />
+                <Input
+                  placeholder="value"
+                  value={row.value}
+                  disabled={!isAdmin}
+                  className="font-mono text-xs"
+                  onChange={(e) => {
+                    const copy = [...globalVarRows];
+                    copy[idx] = { ...copy[idx], value: e.target.value };
+                    setGlobalVarRows(copy);
+                    setGlobalVarsDirty(true);
+                  }}
+                />
+                {isAdmin && (
+                  <Button
+                    variant="danger"
+                    size="xs"
+                    onClick={() => {
+                      setGlobalVarRows(globalVarRows.filter((_, i) => i !== idx));
+                      setGlobalVarsDirty(true);
+                    }}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </Button>
+                )}
+              </div>
+            ))
+          )}
+        </div>
+      </Panel>
 
       {/* Host Media Diagnostics */}
       <Panel>

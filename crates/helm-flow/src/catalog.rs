@@ -1397,6 +1397,64 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
             ],
             outputs: vec![port("out", "Next", "cyan")],
         },
+        // ── Variables & Error Recovery ──────────────────────────────────────
+        BlockDefinition {
+            block_type: "on_flow_error".into(),
+            name: "On Flow Error".into(),
+            category: "entry".into(),
+            description: "Flow-wide error handler triggered when an unhandled failure occurs. Exposes {{error.message}} and can notify integrations, run a fallback path, or skip/fail.".into(),
+            has_input: false,
+            inputs: vec![
+                switch_field(
+                    "resetWorkingFile",
+                    "Reset Working File to Source",
+                    true,
+                    Some("Restore the working file reference back to the original source before running recovery blocks."),
+                ),
+            ],
+            outputs: vec![port("out", "On Error", "rose")],
+        },
+        BlockDefinition {
+            block_type: "set_variable".into(),
+            name: "Set Variable".into(),
+            category: "control".into(),
+            description: "Set a flow-scoped variable usable in downstream blocks via {{var.key}}. Supports templating like {{file.stem}} or {{lib.profile}}.".into(),
+            has_input: true,
+            inputs: vec![
+                text_field("key", "Variable Key", "", "target_tag", Some("Name of the variable (referenced downstream as {{var.target_tag}}).")),
+                text_field("value", "Value (supports {{...}})", "", "{{file.codec}}-{{lib.tier}}", Some("Supports {{var.*}}, {{lib.*}}, {{global.*}}, {{file.*}}, {{library.*}}, {{error.message}}.")),
+            ],
+            outputs: vec![port("out", "Next", "cyan")],
+        },
+        BlockDefinition {
+            block_type: "check_variable".into(),
+            name: "Check Variable".into(),
+            category: "condition".into(),
+            description: "Compare a flow, library, or global variable against an expected value and branch on match.".into(),
+            has_input: true,
+            inputs: vec![
+                text_field("key", "Variable Key", "", "encode_profile", Some("Resolves flow variable, then library variable, then global variable.")),
+                select_field(
+                    "operator",
+                    "Operator",
+                    "equals",
+                    vec![
+                        opt("equals", "Equals"),
+                        opt("not_equals", "Not Equals"),
+                        opt("contains", "Contains"),
+                        opt("exists", "Exists (non-empty)"),
+                        opt("gt", "Greater Than (numeric)"),
+                        opt("lt", "Less Than (numeric)"),
+                    ],
+                    None,
+                ),
+                text_field("value", "Expected Value", "", "archive", Some("Ignored when operator is 'exists'. Supports {{...}} templates.")),
+            ],
+            outputs: vec![
+                port("true", "Matches", "emerald"),
+                port("false", "No Match", "amber"),
+            ],
+        },
         // ── External Plugins ────────────────────────────────────────────────
         BlockDefinition {
             block_type: "external_plugin".into(),
@@ -1442,6 +1500,7 @@ pub fn validate_flow_graph(graph: &FlowGraph) -> Result<(), String> {
 
     let mut node_map: HashMap<&str, &helm_core::FlowNode> = HashMap::new();
     let mut input_nodes = 0usize;
+    let mut error_handler_nodes = 0usize;
 
     for node in &graph.nodes {
         if node.id.trim().is_empty() {
@@ -1455,6 +1514,20 @@ pub fn validate_flow_graph(graph: &FlowGraph) -> Result<(), String> {
         }
         if node.block_type == "input_file" {
             input_nodes += 1;
+        }
+        if node.block_type == "on_flow_error" {
+            error_handler_nodes += 1;
+        }
+        if node.block_type == "set_variable" || node.block_type == "check_variable" {
+            let key = node
+                .config
+                .get("key")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if key.is_empty() {
+                return Err(format!("Node '{}' requires a non-empty variable key", node.label));
+            }
         }
 
         // Validate block-specific inputs
@@ -1479,9 +1552,13 @@ pub fn validate_flow_graph(graph: &FlowGraph) -> Result<(), String> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim();
-            if !url.is_empty() && !url.starts_with("http://") && !url.starts_with("https://") {
+            if !url.is_empty()
+                && !url.starts_with("http://")
+                && !url.starts_with("https://")
+                && !url.contains("{{")
+            {
                 return Err(format!(
-                    "Webhook URL in node '{}' must start with http:// or https://",
+                    "Webhook URL in node '{}' must start with http:// or https:// (or use a {{var.*}} template)",
                     node.label
                 ));
             }
@@ -2110,6 +2187,11 @@ pub fn validate_flow_graph(graph: &FlowGraph) -> Result<(), String> {
             "Flow must contain exactly 1 Input File node (found {input_nodes})"
         ));
     }
+    if error_handler_nodes > 1 {
+        return Err(format!(
+            "Flow may contain at most 1 On Flow Error node (found {error_handler_nodes})"
+        ));
+    }
 
     let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut seen_source_ports: HashSet<(&str, &str)> = HashSet::new();
@@ -2640,6 +2722,9 @@ fn flow_uses_gpu_inner(
     let mut visited: HashSet<(&str, &'static str, String)> = HashSet::new();
     let mut stack: Vec<(&str, HwAccelPreference, String)> =
         vec![(entry.id.as_str(), HwAccelPreference::Auto, "hevc".to_string())];
+    if let Some(err_entry) = graph.nodes.iter().find(|n| n.block_type == "on_flow_error") {
+        stack.push((err_entry.id.as_str(), HwAccelPreference::Auto, "hevc".to_string()));
+    }
     let mut hit_cycle = false;
 
     while let Some((nid, mut ff_hw, mut ff_codec)) = stack.pop() {
@@ -2831,6 +2916,9 @@ fn flow_node_has_required_tools_inner(
 
     let mut visited: HashSet<&str> = HashSet::new();
     let mut stack: Vec<&str> = vec![entry.id.as_str()];
+    if let Some(err_entry) = graph.nodes.iter().find(|n| n.block_type == "on_flow_error") {
+        stack.push(err_entry.id.as_str());
+    }
     let mut hit_cycle = false;
 
     while let Some(nid) = stack.pop() {
@@ -3013,6 +3101,9 @@ fn flow_output_verification_spec_inner(
 
     let mut visited: HashSet<(&str, String)> = HashSet::new();
     let mut stack: Vec<(&str, String)> = vec![(entry.id.as_str(), "mkv".to_string())];
+    if let Some(err_entry) = graph.nodes.iter().find(|n| n.block_type == "on_flow_error") {
+        stack.push((err_entry.id.as_str(), "mkv".to_string()));
+    }
     let mut hit_cycle = false;
 
     while let Some((nid, mut ff_container)) = stack.pop() {
@@ -3177,6 +3268,9 @@ fn flow_requires_embedded_node_inner(
     }
     let mut visited: HashSet<&str> = HashSet::new();
     let mut stack: Vec<&str> = vec![entry.id.as_str()];
+    if let Some(err_entry) = graph.nodes.iter().find(|n| n.block_type == "on_flow_error") {
+        stack.push(err_entry.id.as_str());
+    }
     let mut hit_cycle = false;
     while let Some(nid) = stack.pop() {
         if !visited.insert(nid) {

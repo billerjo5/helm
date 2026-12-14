@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -466,6 +468,8 @@ pub struct Library {
     pub priority: i32,
     #[serde(default)]
     pub queue_order: Option<QueueOrder>,
+    #[serde(default)]
+    pub variables: BTreeMap<String, String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -520,6 +524,8 @@ pub struct CreateLibraryRequest {
     pub priority: i32,
     #[serde(default)]
     pub queue_order: Option<QueueOrder>,
+    #[serde(default)]
+    pub variables: BTreeMap<String, String>,
 }
 
 fn default_true() -> bool {
@@ -579,6 +585,8 @@ pub struct UpdateLibraryRequest {
     pub priority: Option<i32>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub queue_order: Option<Option<QueueOrder>>,
+    #[serde(default)]
+    pub variables: Option<BTreeMap<String, String>>,
 }
 
 /// A file remains ineligible for both queues until a successful stability check.
@@ -1049,12 +1057,18 @@ pub struct AutomationRecord {
     pub id: String,
     pub name: String,
     pub enabled: bool,
-    pub trigger_type: String, // "manual" | "interval" | "event"
+    pub trigger_type: String, // "manual" | "interval" | "cron" | "startup" | "event"
     pub trigger_config: serde_json::Value,
-    pub action_type: String, // "scan_library" | "requeue_errors" | "queue_health_checks" | "http_webhook"
+    pub action_type: String, // "scan_library" | "requeue_errors" | "queue_health_checks" | "http_webhook" | "notify_integration" | "run_flow"
     pub target_library_id: Option<String>,
+    #[serde(default)]
+    pub target_library_ids: Vec<String>,
+    #[serde(default)]
+    pub target_node_ids: Vec<String>,
     pub flow_id: Option<String>,
     pub action_config: serde_json::Value,
+    #[serde(default)]
+    pub allow_overlap: bool,
     pub last_run_at: Option<String>,
     pub last_status: Option<String>,
     pub last_message: Option<String>,
@@ -1073,9 +1087,15 @@ pub struct CreateAutomationRequest {
     pub trigger_config: serde_json::Value,
     pub action_type: String,
     pub target_library_id: Option<String>,
+    #[serde(default)]
+    pub target_library_ids: Vec<String>,
+    #[serde(default)]
+    pub target_node_ids: Vec<String>,
     pub flow_id: Option<String>,
     #[serde(default)]
     pub action_config: serde_json::Value,
+    #[serde(default)]
+    pub allow_overlap: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1088,9 +1108,58 @@ pub struct UpdateAutomationRequest {
     pub action_type: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub target_library_id: Option<Option<String>>,
+    pub target_library_ids: Option<Vec<String>>,
+    pub target_node_ids: Option<Vec<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub flow_id: Option<Option<String>>,
     pub action_config: Option<serde_json::Value>,
+    pub allow_overlap: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationRunRecord {
+    pub id: String,
+    pub automation_id: String,
+    pub trigger_source: String,
+    pub status: String, // "running" | "ok" | "error" | "skipped_overlap"
+    pub message: String,
+    pub target_flow_id: Option<String>,
+    #[serde(default)]
+    pub target_library_ids: Vec<String>,
+    #[serde(default)]
+    pub target_node_ids: Vec<String>,
+    pub total_files: i64,
+    pub completed_files: i64,
+    pub failed_files: i64,
+    pub skipped_files: i64,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationRunItem {
+    pub id: String,
+    pub run_id: String,
+    pub automation_id: String,
+    pub file_id: String,
+    pub library_id: String,
+    pub flow_id: String,
+    #[serde(default)]
+    pub allowed_node_ids: Vec<String>,
+    pub status: String,
+    pub job_id: Option<String>,
+    pub error_message: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalVariablesPayload {
+    #[serde(default)]
+    pub variables: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

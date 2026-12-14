@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -80,6 +80,8 @@ pub struct RemoteJobAssignment {
     pub flow_snapshot: Option<FlowRecord>,
     #[serde(default)]
     pub sub_flows: HashMap<String, FlowRecord>,
+    #[serde(default)]
+    pub global_variables: BTreeMap<String, String>,
     pub uses_gpu: bool,
     pub storage_mode: StorageMode,
     pub path_mappings: Vec<PathMapping>,
