@@ -447,6 +447,10 @@ pub struct Library {
     pub paused: bool,
     pub staging_mode: bool,
     #[serde(default)]
+    pub max_staged_files: u32,
+    #[serde(default)]
+    pub min_cache_free_mib: u32,
+    #[serde(default)]
     pub staging_auto_expire_hours: u32,
     #[serde(default)]
     pub staging_expire_action: StagingExpireAction,
@@ -493,6 +497,10 @@ pub struct CreateLibraryRequest {
     pub paused: bool,
     #[serde(default = "default_true")]
     pub staging_mode: bool,
+    #[serde(default)]
+    pub max_staged_files: u32,
+    #[serde(default)]
+    pub min_cache_free_mib: u32,
     #[serde(default)]
     pub staging_auto_expire_hours: u32,
     #[serde(default)]
@@ -556,6 +564,8 @@ pub struct UpdateLibraryRequest {
     pub scanner_threads: Option<u32>,
     pub paused: Option<bool>,
     pub staging_mode: Option<bool>,
+    pub max_staged_files: Option<u32>,
+    pub min_cache_free_mib: Option<u32>,
     pub staging_auto_expire_hours: Option<u32>,
     pub staging_expire_action: Option<StagingExpireAction>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
@@ -1148,8 +1158,28 @@ pub struct DirectoryListing {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BulkFileActionRequest {
+    /// The console binds a selection to the exact staged outputs that were reviewed.
+    #[serde(default)]
+    pub expected_staged_at: Option<std::collections::HashMap<String, String>>,
     pub file_ids: Vec<String>,
     pub action: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StagingDecision {
+    Approve,
+    Reject,
+    Fail,
+}
+
+impl From<bool> for StagingDecision {
+    fn from(approve: bool) -> Self {
+        if approve {
+            Self::Approve
+        } else {
+            Self::Reject
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -20,7 +20,9 @@ Each library in **Libraries** defines an independent processing policy:
 | **7×24 Weekly Schedule** | 168-slot hourly schedule grid controlling exactly when workers may dispatch jobs for this library. |
 | **Queue Priority** | Integer weight from `-1000` to `1000` (default `0`). Workers always drain queued transcode and health-check jobs from higher-priority libraries before lower-priority libraries. |
 | **Queue Dispatch Order** | Optional per-library ordering strategy (`oldest_first`, `newest_first`, `largest_first`, `smallest_first`, `path_asc`, `path_desc`, `bitrate_desc`, `modified_newest`). When unset (`null`), the library inherits the global default from **Settings → Queue & Scheduling Defaults**. |
-| **Staging Mode** | Holds completed outputs in cache (`status = staged`) for manual inspection and Approve/Reject before replacing the original. |
+| **Staging Mode** | Holds completed outputs in cache (`status = staged`) for manual inspection before you approve, reject or mark an output failed. |
+| **Pending output limit** | Pause new transcodes when staged files plus running transcodes reach this count. Zero disables the limit. |
+| **Free space reserve (MiB)** | Pause new transcodes at or below this much free space on the server cache volume. Zero disables the reserve. |
 | **Staged Auto-Expiry** | Optional per-library expiration timer (`stagingAutoExpireHours`, `0` = disabled, up to `8760`) with configurable `stagingExpireAction`: **Auto-Reject** (`reject`, default — deletes the staged cache file and marks the item `skipped` to reclaim space) or **Auto-Approve** (`approve` — atomically commits the staged output after the waiting period using the full source-identity safety guard). |
 | **Corrupted File Quarantine** | Optional isolated `quarantineDir` and opt-in `autoQuarantineCorrupted` toggle. Automatically (or manually from **Files**) moves corrupted files out of source folders while preserving subfolder structure, with 1-click **Restore** or **Permanent Delete**. |
 | **Assigned Flow vs Quick Profile** | Assign a visual DAG Flow from **Flows**, or fall back to the library's built-in Quick Transcode Profile. |
@@ -49,7 +51,21 @@ Files track `healthStatus` independently from transcode `status`: `unscanned`, `
 
 ---
 
+## Staging capacity
+
+Set limits in **Libraries → Staging capacity**. Both default to zero. In **Queues & Files → Staged**, check the number of staged and running files, the free space and any pause reason. The Dashboard also shows blocked caches.
+
+Helm applies the smallest nonzero pending limit and largest free space reserve across libraries using the same cache directory. For example, if the limit is 10 and there are 7 staged files and 2 transcodes running, one more transcode can start. Every transcode reserves a slot because a Flow can choose to stage an output. Health checks continue, and other caches can still dispatch. Reviewing files or freeing space lets work resume automatically.
+
+The reserve checks available space on the server before dispatch, including for remote jobs. For a new cache directory, Helm checks its nearest existing parent. If the free space check fails, new transcodes wait only on the affected cache and only if it has a reserve. Running jobs continue and can use more space, so allow headroom for their temporary files. Remote workers may also need local scratch space.
+
+When any limit is enabled, Helm resolves cache paths before checking space so different paths to the same directory share one budget. If a path cannot be resolved, Helm cannot tell which libraries share that cache. It pauses all new transcodes, shows the unresolved path and retries automatically. Health checks and running jobs continue.
+
 ## Staging Queue & Atomic Safety
+
+Select up to 200 outputs in **Queues & Files → Staged**. Choose **Approve**, **Reject** or **Mark failed** and confirm the listed paths. The results show each decision independently, including any file that was busy or had changed. A failed approval leaves the output available for review. If cleanup is pending, Helm retries removal of the discarded cache file in the background.
+
+Review pending outputs before changing source, output or cache paths, deleting a library, or requeuing or removing a staged file.
 
 When **Staging Mode** is enabled (or a Flow terminates at **Hold in Staging Queue**):
 
@@ -58,13 +74,15 @@ When **Staging Mode** is enabled (or a Flow terminates at **Hold in Staging Queu
    - Original size → Staged size delta
    - Color-coded `VMAF`, `SSIM2`, `CAMBI`, and `SSIM` badges (when measured)
    - Full File Inspector breakdown (Quality Metrics card, Audio & Subtitle Track inventory, Job History, raw `ffprobe` JSON)
-3. **Approve & Replace:**
+3. **Approve**
    - Re-checks that the source file has not been modified since encoding started.
    - Atomically replaces the original file (handling container changes like `.mp4` → `.mkv` cleanly and deleting the old file only after the new file is safely synced in place), or writes into `output_dir`.
    - Clears `staged_cache_path` and `staged_quality_metrics_json` and updates the indexed metadata from the new file's `ffprobe` summary.
-4. **Reject:**
+4. **Reject**
    - Deletes the staged cache file, clears staged metadata, and marks the file `skipped` (leaving the original untouched).
-5. **Staged Auto-Expiry:**
+5. **Mark failed**
+   - Discards the staged output, keeps the original, and records the review decision in **Errors**. Requeue the file to retry. The original job report remains intact.
+6. **Staged Auto-Expiry**
    - When `stagingAutoExpireHours > 0`, Helm's background sweep checks `staged_at` every minute and displays live countdown timers in **Files → Staged**.
    - **Auto-Reject** safely deletes expired cache files and marks items `skipped` to prevent unbounded cache growth.
    - **Auto-Approve** runs the exact same guarded atomic commit pipeline (re-verifying original file `(size_bytes, mtime_ms)` and probing the staged file). If auto-approve fails (e.g., original changed externally), the stale cache file is cleaned up and the item transitions to `error` with details instead of retrying indefinitely.
@@ -108,7 +126,7 @@ Workers dispatch both transcode and health-check jobs using a two-level determin
 
 ## Bulk File Actions
 
-In **Files**, select any rows and apply bulk actions:
+For files outside staging, select rows in **Queues & Files** and choose a bulk action.
 - **Requeue** — Resets eligible files to `queued` for transcoding.
 - **Health Check** — Queues selected files for health verification.
 - **Hold** — Pauses both transcodes and health checks until you release the hold.

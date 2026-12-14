@@ -78,6 +78,11 @@ const scannerInputs = [
   { field: 'scanIntervalSecs', label: 'Scan interval (seconds)', min: 0, max: Number.MAX_SAFE_INTEGER },
 ] as const;
 
+const capacityInputs = [
+  { field: 'maxStagedFiles', label: 'Pending output limit', min: 0, max: 4294967295 },
+  { field: 'minCacheFreeMib', label: 'Free space reserve (MiB)', min: 0, max: 4294967295 },
+] as const;
+
 interface LibraryDraft {
   id?: string;
   name: string;
@@ -94,6 +99,8 @@ interface LibraryDraft {
   skipHardlinks: boolean;
   paused: boolean;
   stagingMode: boolean;
+  maxStagedFiles: string;
+  minCacheFreeMib: string;
   stagingAutoExpireHoursText: string;
   stagingExpireAction: StagingExpireAction;
   quarantineDir: string;
@@ -127,6 +134,8 @@ function toDraft(lib?: Library): LibraryDraft {
       skipHardlinks: false,
       paused: false,
       stagingMode: true,
+      maxStagedFiles: '0',
+      minCacheFreeMib: '0',
       stagingAutoExpireHoursText: '0',
       stagingExpireAction: 'reject',
       quarantineDir: '',
@@ -155,6 +164,8 @@ function toDraft(lib?: Library): LibraryDraft {
     skipHardlinks: lib.skipHardlinks ?? false,
     paused: lib.paused,
     stagingMode: lib.stagingMode,
+    maxStagedFiles: String(lib.maxStagedFiles ?? 0),
+    minCacheFreeMib: String(lib.minCacheFreeMib ?? 0),
     stagingAutoExpireHoursText: String(lib.stagingAutoExpireHours ?? 0),
     stagingExpireAction: lib.stagingExpireAction ?? 'reject',
     quarantineDir: lib.quarantineDir ?? '',
@@ -235,7 +246,7 @@ export function LibrariesPage() {
       notify('error', 'Name, at least one source path, and cache directory are required');
       return;
     }
-    for (const { field, label, min, max } of scannerInputs) {
+    for (const { field, label, min, max } of [...scannerInputs, ...capacityInputs]) {
       const value = Number(draft[field]);
       if (!/^\d+$/.test(draft[field]) || value < min || value > max) {
         notify('error', `${label} must be a whole number from ${min} to ${max}`);
@@ -285,6 +296,8 @@ export function LibrariesPage() {
         skipHardlinks: draft.skipHardlinks,
         paused: draft.paused,
         stagingMode: draft.stagingMode,
+        maxStagedFiles: Number(draft.maxStagedFiles),
+        minCacheFreeMib: Number(draft.minCacheFreeMib),
         stagingAutoExpireHours: parsedExpireHours,
         stagingExpireAction: draft.stagingExpireAction,
         quarantineDir: draft.quarantineDir.trim() || null,
@@ -698,6 +711,26 @@ export function LibrariesPage() {
                   {draft.skipHardlinks && <p>Files with multiple hardlinks wait in Queues &amp; Files → Intake until only one link remains. Helm checks again on scans and every five minutes.</p>}
                 </div>
               </div>
+
+              <section className="space-y-3 rounded-xl border border-slate-800 bg-inset p-4">
+                <h3 className="text-xs font-semibold text-slate-100">Staging capacity</h3>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  {capacityInputs.map(({ field, label, min, max }) => (
+                    <label key={field} className="block space-y-1 text-[11px] font-medium text-slate-300">
+                      <span>{label}</span>
+                      <Input
+                        type="number" min={min} max={max} step={1}
+                        value={draft[field]}
+                        onChange={(event) => setDraft({ ...draft, [field]: event.target.value })}
+                      />
+                    </label>
+                  ))}
+                </div>
+                <div className="space-y-1 text-[11px] text-slate-400">
+                  <p>New transcodes pause when staged outputs plus running transcodes reach the limit, or free space falls to the reserve. Health checks continue. Set either value to 0 to disable that limit.</p>
+                  <p>Libraries sharing this cache use the strictest limits. Processing resumes automatically when capacity returns.</p>
+                </div>
+              </section>
 
               {/* Staged Auto-Expiry & Corrupted File Quarantine */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4 rounded-xl border border-slate-800 bg-inset p-4">

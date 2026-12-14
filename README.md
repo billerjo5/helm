@@ -14,7 +14,7 @@ Full guides live in [`docs/`](docs/Home.md) and are mirrored to the GitHub Wiki:
 |---|---|
 | **[Getting Started](docs/Getting-Started.md)** | Console themes, prerequisites, local build, Docker & GPU setup, systemd units, CLI flags |
 | **[Architecture](docs/Architecture.md)** | Rust workspace crates, SQLite WAL schema, SSE bus, scheduler, file safety |
-| **[Libraries & Staging](docs/Libraries-and-Staging.md)** | Multi-path libraries, folder watch, stable time, hardlink filtering, 7×24 schedules, health checks, Staging Queue |
+| **[Libraries & Staging](docs/Libraries-and-Staging.md)** | Multi-path libraries, folder watch, stable time, hardlink filtering, 7×24 schedules, health checks, staging limits and bulk review |
 | **[Flow Studio](docs/Flow-Studio.md)** | Visual DAG editor, Dry-Run Flow Simulator, all 31 built-in blocks, Automations |
 | **[Perceptual Quality Metrics](docs/Perceptual-Quality-Metrics.md)** | VMAF NEG, pure-Rust SSIMULACRA2, CAMBI, SSIM, sampling modes & quality gating |
 | **[Audio, Subtitles & Metadata](docs/Audio-Subtitle-and-Metadata.md)** | Language/commentary/SDH/bitmap filtering, Stereo/5.1 compat tracks, title cleanup |

@@ -52,6 +52,8 @@ export interface Library {
   skipHardlinks: boolean;
   paused: boolean;
   stagingMode: boolean;
+  maxStagedFiles: number;
+  minCacheFreeMib: number;
   stagingAutoExpireHours: number;
   stagingExpireAction: StagingExpireAction;
   quarantineDir: string | null;
@@ -81,6 +83,8 @@ export interface CreateLibraryRequest {
   skipHardlinks?: boolean;
   paused?: boolean;
   stagingMode?: boolean;
+  maxStagedFiles?: number;
+  minCacheFreeMib?: number;
   stagingAutoExpireHours?: number;
   stagingExpireAction?: StagingExpireAction;
   quarantineDir?: string | null;
@@ -650,4 +654,25 @@ export interface CuratedProfilePreset {
   category: string;
   description: string;
   profile: TranscodeProfile;
+}
+
+export interface CacheCapacity {
+  cacheDir: string;
+  libraryIds: string[];
+  maxStagedFiles: number;
+  minCacheFreeMib: number;
+  availableBytes: number | null;
+  staged: number;
+  processing: number;
+  blockedReason: string | null;
+}
+
+export type StagingDecision = 'approve' | 'reject' | 'fail';
+
+export interface StagingResult {
+  fileId: string;
+  ok: boolean;
+  status?: FileStatus;
+  cleanupPending?: boolean;
+  error?: string;
 }

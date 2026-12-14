@@ -1,0 +1,127 @@
+import { useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { AlertTriangle, CheckCircle2, XCircle } from 'lucide-react';
+import { helmApi } from '../api/helm';
+import type { Library, MediaFile, StagingDecision, StagingResult } from '../types/helm';
+import { formatBytes } from '../lib/format';
+import { Button, Modal } from './ui';
+
+export function StagingCapacity({ libraries, libraryId, showAll = false }: {
+  libraries: Library[];
+  libraryId?: string;
+  showAll?: boolean;
+}) {
+  const { data = [], isError } = useQuery({
+    queryKey: ['staging-capacity'],
+    queryFn: helmApi.stagingCapacity,
+    refetchInterval: 5000,
+  });
+  if (isError) return <p className="text-xs text-amber-300">Could not load cache capacity.</p>;
+  return data.filter(c => (showAll || c.blockedReason) && (!libraryId || c.libraryIds.includes(libraryId)))
+    .map(c => (
+      <section key={c.cacheDir} className={`rounded-xl border px-4 py-3 text-xs ${c.blockedReason
+        ? 'border-amber-500/30 bg-amber-500/10 text-amber-200'
+        : 'border-slate-800 bg-panel text-slate-300'}`}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <strong>{c.blockedReason ? 'Transcodes paused · ' + c.blockedReason : 'Staging capacity'}</strong>
+          <span className="tabular-nums">
+            {c.staged} staged · {c.processing} running
+            {c.maxStagedFiles > 0 && ` · limit ${c.maxStagedFiles}`}
+            {c.availableBytes != null && ` · ${formatBytes(c.availableBytes)} free`}
+            {c.minCacheFreeMib > 0 && ` · ${formatBytes(c.minCacheFreeMib * 1048576)} reserve`}
+          </span>
+        </div>
+        <div className="mt-1 break-all text-[11px]">
+          {libraries.filter(l => c.libraryIds.includes(l.id)).map(l => l.name).join(', ')} · {c.cacheDir}
+        </div>
+        {c.blockedReason && <p className="mt-1">Health checks continue. New transcodes resume automatically when capacity returns.</p>}
+      </section>
+    ));
+}
+
+export type ReviewFile = Pick<MediaFile, 'id' | 'absPath' | 'status' | 'stagedAt'>;
+
+const decisions = {
+  approve: { label: 'Approve', icon: CheckCircle2, variant: 'emerald', done: 'Approved',
+    detail: 'Commit the selected outputs. Libraries without an output directory will replace their originals.' },
+  reject: { label: 'Reject', icon: XCircle, variant: 'secondary', done: 'Rejected',
+    detail: 'Discard the selected outputs and mark the files skipped. Originals stay unchanged.' },
+  fail: { label: 'Mark failed', icon: AlertTriangle, variant: 'danger', done: 'Marked failed',
+    detail: 'Discard the selected outputs and move the files to Errors for investigation or retry. Originals stay unchanged.' },
+} as const;
+
+export function useStagingReview(onReviewed?: (ids: string[]) => void) {
+  const qc = useQueryClient();
+  const [batch, setBatch] = useState<{ action: StagingDecision; files: ReviewFile[] }>();
+  const [pending, setPending] = useState(false);
+  const [results, setResults] = useState<StagingResult[]>();
+  const [error, setError] = useState('');
+  const close = () => {
+    if (pending) return;
+    setBatch(undefined);
+    setResults(undefined);
+    setError('');
+  };
+
+  const submit = async () => {
+    if (!batch || pending) return;
+    setPending(true);
+    try {
+      const versions = Object.fromEntries(batch.files.map(f => [f.id, f.stagedAt ?? '']));
+      const response = await helmApi.reviewStaged(batch.action, versions);
+      setResults(response.results);
+      onReviewed?.(batch.files.map(f => f.id));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not confirm the review results.');
+    } finally {
+      setPending(false);
+      for (const key of ['files', 'dashboard', 'staging-capacity', 'analytics']) {
+        qc.invalidateQueries({ queryKey: [key] });
+      }
+    }
+  };
+
+  const buttons = (files: ReviewFile[], compact = false) =>
+    (Object.keys(decisions) as StagingDecision[]).map(action => {
+      const { icon: Icon, label, variant } = decisions[action];
+      return (
+        <Button key={action} size="xs" variant={variant} title={label} aria-label={label}
+          disabled={pending || files.length > 200} onClick={() => setBatch({ action, files })}>
+          <Icon className="h-3.5 w-3.5" />{!compact && label}
+        </Button>
+      );
+    });
+
+  const dialog = batch && (
+    <Modal open title={results ? 'Review results' : decisions[batch.action].label + ' staged outputs'} onClose={close} maxWidth="max-w-2xl">
+      <div className="space-y-4 text-xs text-slate-300">
+        <p role="status">{results
+          ? `${results.filter(r => r.ok).length} of ${results.length} decisions applied`
+          : decisions[batch.action].detail}</p>
+        {error && <p role="alert" className="text-rose-300">{error} Refresh the file list before retrying.</p>}
+        <ul className="max-h-72 divide-y divide-slate-800 overflow-y-auto rounded-lg bg-inset px-3">
+          {batch.files.map(f => {
+            const result = results?.find(r => r.fileId === f.id);
+            return (
+              <li key={f.id} className="flex flex-wrap justify-between gap-2 py-2">
+                <span className="break-all">{f.absPath}</span>
+                {result && (result.ok
+                  ? <span className="text-emerald-300">{decisions[batch.action].done}{result.cleanupPending && ' · cache cleanup pending'}</span>
+                  : <span className="break-words text-rose-300">{result.error}</span>)}
+              </li>
+            );
+          })}
+        </ul>
+        <div className="flex justify-end gap-2">
+          <Button size="sm" variant="secondary" disabled={pending} onClick={close}>{results || error ? 'Done' : 'Cancel'}</Button>
+          {!results && !error && (
+            <Button size="sm" variant={batch.action === 'approve' ? 'emerald' : 'danger'} disabled={pending} onClick={submit}>
+              {pending ? 'Applying…' : `${decisions[batch.action].label} (${batch.files.length})`}
+            </Button>
+          )}
+        </div>
+      </div>
+    </Modal>
+  );
+  return { buttons, dialog };
+}

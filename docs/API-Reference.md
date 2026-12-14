@@ -29,14 +29,17 @@ When local authentication is enabled, authenticate using either a session cookie
 
 Library creation and updates accept `intakeDelaySecs` (0–2592000, default 0), `skipHardlinks` (default false), `scanOnStart` (default false) and `scannerThreads` (1–32, default 4). Set `scanIntervalSecs` to 0 to disable periodic scans. Intake rechecks run independently.
 
+Set `maxStagedFiles` and `minCacheFreeMib` on library creation or update. Both accept nonnegative 32-bit integers and default to 0 (disabled). Libraries sharing a cache directory use the lowest enabled count and highest reserve. New transcodes pause when running plus staged files meet the limit, or when free bytes are at or below the reserve. Health checks continue.
+
 ## Files & Staging Queue
 
 Use `status=intake` to list files waiting for a stable source or a single hardlink. The optional `intake` object contains `sinceMs` and `checkAtMs` in Unix milliseconds, a nullable `hardlinks` count and a `retry` flag for unsuccessful source checks. Queue intent stays in `status` and `healthStatus`. Both queue filters exclude files awaiting intake. A manual `hold` also blocks both queues until released.
 
 | Method | Path | Description |
 |---|---|---|
+| `GET` | `/api/v1/staging/capacity` | One entry per cache with enabled limits. Returns `cacheDir`, `libraryIds`, effective limits, `availableBytes`, `staged`, `processing` and nullable `blockedReason`. If a cache path cannot be resolved, one entry reports the unresolved path and all paused library IDs. |
 | `GET` | `/api/v1/files` | Paginated file query (`status`, `healthStatus`, `quarantined`, `libraryId`, `search`, `videoCodec`, `container`, `hdr`, `minHeight`, `maxHeight`, `minSizeMb`, `maxSizeMb`, `pathPrefix`, `sortBy`, `sortDir`, `limit`, `offset`). `sortBy=queue_order` previews worker dispatch priority and per-library queue order across matching libraries. |
-| `POST` | `/api/v1/files/bulk` | Bulk action (`requeue`, `health_check`, `hold`, `skip`, `delete`) over `{ fileIds, action }`. |
+| `POST` | `/api/v1/files/bulk` | Apply `requeue`, `health_check`, `hold`, `skip` or `delete` to eligible files. Staging decisions use `approve`, `reject` or `fail`. |
 | `GET` | `/api/v1/files/{id}` | Get file record including `probeJson`, `stagedQualityMetrics`, `stagedAt`, and quarantine metadata. |
 | `DELETE` | `/api/v1/files/{id}` | Remove file record from database (blocked while quarantined so disk files are not orphaned). |
 | `POST` | `/api/v1/files/{id}/requeue` | Requeue a file for transcoding. |
@@ -47,6 +50,23 @@ Use `status=intake` to list files waiting for a stable source or a single hardli
 | `POST` | `/api/v1/files/{id}/quarantine` | Move a file into its library's `quarantineDir` (`{ reason? }`) and place in `hold`. |
 | `POST` | `/api/v1/files/{id}/quarantine/restore` | Restore a quarantined file back to its original path (refuses overwrite, sets `hold` + `unscanned`). |
 | `DELETE` | `/api/v1/files/{id}/quarantine` | Permanently delete a verified quarantined file from disk and remove its DB record. |
+
+### Reviewing staged files
+
+Send 1–200 file IDs to `POST /api/v1/files/bulk`. Include the `stagedAt` value returned for each selection to prevent decisions on replacement outputs. Without `expectedStagedAt`, the server snapshots current staging times at the start of the request.
+
+```json
+{
+  "action": "fail",
+  "fileIds": ["file-a", "file-b"],
+  "expectedStagedAt": {
+    "file-a": "2026-01-10T12:30:00+00:00",
+    "file-b": "2026-01-10T12:32:00+00:00"
+  }
+}
+```
+
+Read `affected` and `results` even on HTTP 200. Each distinct ID returns `fileId` and `ok`, plus either `status` and `cleanupPending` or an `error` message. A successful `fail` decision sets `status` to `error` and keeps the source. A successful `reject` sets it to `skipped`. Successful decisions stand if a later item fails. After a disconnect, check current file states before retrying.
 
 ## Jobs & Reports
 

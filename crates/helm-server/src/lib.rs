@@ -194,6 +194,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/libraries/{id}/scan", post(trigger_library_scan))
         .route("/files", get(list_files))
         .route("/files/bulk", post(bulk_file_action))
+        .route("/staging/capacity", get(staging_capacity))
         .route("/files/{id}", get(get_file).delete(delete_file))
         .route("/files/{id}/requeue", post(requeue_file))
         .route("/files/{id}/health-check", post(queue_health_check))
@@ -571,7 +572,11 @@ async fn create_library(
         }
     }
 
-    let lib = state.db.create_library(req).await?;
+    let lib = {
+        // A new library can tighten the limits of a cache already used by other libraries.
+        let _guard = state.workers.lock_state().await;
+        state.db.create_library(req).await?
+    };
     let _ = state.watchers.sync_watchers().await;
     state.workers.notify_work();
     Ok(Json(lib))
@@ -597,6 +602,15 @@ async fn update_library(
         Some(opt) => opt.as_deref(),
         None => existing.output_dir.as_deref(),
     };
+    if (next_cache != existing.cache_dir
+        || next_out != existing.output_dir.as_deref()
+        || next_sources != existing.source_paths)
+        && (state.workers.is_library_active(&id).await || state.db.has_staged_files(&id).await?)
+    {
+        return Err(ApiError::conflict(
+            "Finish active jobs and review staged outputs before changing source, cache or output paths",
+        ));
+    }
     let next_quarantine: Option<&str> = match &req.quarantine_dir {
         Some(opt) => opt.as_deref(),
         None => existing.quarantine_dir.as_deref(),
@@ -682,6 +696,11 @@ async fn delete_library(
         }
         if state.db.has_quarantined_files(&id).await? {
             return Err(ApiError::conflict("Restore or permanently delete quarantined files before deleting this library"));
+        }
+        if state.db.has_staged_files(&id).await? {
+            return Err(ApiError::conflict(
+                "Review staged outputs before deleting this library",
+            ));
         }
         let deleted = state.db.delete_library(&id).await?;
         if !deleted {
@@ -875,6 +894,9 @@ async fn delete_file(
         .await?
         .ok_or_else(|| ApiError::not_found("File not found"))?;
     ensure_file_not_active(&state, &file).await?;
+    if file.status == FileStatus::Staged {
+        return Err(ApiError::conflict("Review the staged output first"));
+    }
     if file.quarantined_path.is_some() {
         return Err(ApiError::conflict(
             "File is currently quarantined; restore it or permanently delete it from Quarantine instead",
@@ -902,6 +924,9 @@ async fn requeue_file(
             .await?
             .ok_or_else(|| ApiError::not_found("File not found"))?;
         ensure_file_not_active(&state, &file).await?;
+        if file.status == FileStatus::Staged {
+            return Err(ApiError::conflict("Review the staged output first"));
+        }
         if file.quarantined_path.is_some() {
             return Err(ApiError::conflict(
                 "File is currently quarantined; restore it from Quarantine before requeuing",
@@ -1035,10 +1060,83 @@ async fn delete_quarantined_file_handler(
     Ok(Json(json!({ "deleted": true })))
 }
 
+async fn staging_capacity(
+    State(state): State<AppState>,
+) -> ApiResult<Vec<helm_worker::capacity::CacheCapacity>> {
+    Ok(Json(state.workers.staging_capacity().await?))
+}
+
+async fn review_staged_batch(
+    state: &AppState,
+    req: BulkFileActionRequest,
+    decision: StagingDecision,
+) -> ApiResult<serde_json::Value> {
+    if req.file_ids.is_empty() || req.file_ids.len() > 200 {
+        return Err(ApiError::bad_request(
+            "Select between 1 and 200 staged outputs",
+        ));
+    }
+
+    // Capture the selection before any slow approvals. A file can be re-staged under
+    // the same ID while earlier decisions are running.
+    let mut seen = HashSet::new();
+    let mut selected = Vec::new();
+    for id in req.file_ids {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let expected = match &req.expected_staged_at {
+            Some(versions) => versions.get(&id).cloned(),
+            None => state
+                .db
+                .get_file(&id)
+                .await?
+                .filter(|f| f.status == FileStatus::Staged)
+                .and_then(|f| f.staged_at),
+        };
+        selected.push((id, expected));
+    }
+
+    let mut affected = 0;
+    let mut results = Vec::new();
+    for (id, expected) in selected {
+        let outcome = match expected {
+            Some(version) => {
+                state
+                    .workers
+                    .review_staged(&id, decision, Some(&version))
+                    .await
+            }
+            None => Err(anyhow::anyhow!("No staged output selected for this file")),
+        };
+        match outcome {
+            Ok(file) => {
+                affected += 1;
+                results.push(json!({
+                    "fileId": id, "ok": true, "status": file.status,
+                    "cleanupPending": file.staged_cache_path.is_some(),
+                }));
+            }
+            Err(err) => results.push(json!({"fileId": id, "ok": false, "error": err.to_string()})),
+        }
+    }
+    Ok(Json(json!({ "affected": affected, "results": results })))
+}
+
 async fn bulk_file_action(
     State(state): State<AppState>,
     Json(req): Json<BulkFileActionRequest>,
 ) -> ApiResult<serde_json::Value> {
+    let decision = match req.action.as_str() {
+        "approve" => Some(StagingDecision::Approve),
+        "reject" => Some(StagingDecision::Reject),
+        "fail" => Some(StagingDecision::Fail),
+        _ => None,
+    };
+    if let Some(decision) = decision {
+        return review_staged_batch(&state, req, decision).await;
+    }
+
     let valid_action = matches!(
         req.action.as_str(),
         "requeue" | "skip" | "hold" | "health_check" | "delete"
@@ -1050,10 +1148,11 @@ async fn bulk_file_action(
         )));
     }
 
-    let (affected, active_count) = {
+    let (affected, active_count, staged_count) = {
         let _guard = state.workers.lock_state().await;
 
         let mut active_count = 0usize;
+        let mut staged_count = 0usize;
         let mut eligible = Vec::with_capacity(req.file_ids.len());
         for id in &req.file_ids {
             if let Some(f) = state.db.get_file(id).await? {
@@ -1062,12 +1161,19 @@ async fn bulk_file_action(
                     || f.quarantined_path.is_some()
                 {
                     active_count += 1;
+                } else if f.status == FileStatus::Staged && req.action != "health_check" {
+                    staged_count += 1;
                 } else {
                     eligible.push((id.clone(), f.abs_path));
                 }
             }
         }
 
+        if staged_count > 0 && eligible.is_empty() {
+            return Err(ApiError::conflict(
+                "Review staged outputs before changing file status or removing records",
+            ));
+        }
         if active_count > 0 && eligible.is_empty() {
             return Err(ApiError::conflict(format!(
                 "All {active_count} selected file(s) are busy or quarantined"
@@ -1119,12 +1225,13 @@ async fn bulk_file_action(
                 _ => unreachable!(),
             }
         }
-        (affected, active_count)
+        (affected, active_count, staged_count)
     };
     state.workers.notify_work();
     Ok(Json(json!({
         "affected": affected,
         "skippedActive": active_count,
+        "skippedStaged": staged_count,
     })))
 }
 
@@ -2216,6 +2323,8 @@ mod tests {
                 scanner_threads: 4,
                 paused: false,
                 staging_mode: true,
+                max_staged_files: 0,
+                min_cache_free_mib: 0,
                 staging_auto_expire_hours: 0,
                 staging_expire_action: StagingExpireAction::Reject,
                 quarantine_dir: None,
@@ -2417,6 +2526,8 @@ mod tests {
                 scanner_threads: 4,
                 paused: false,
                 staging_mode: true,
+                max_staged_files: 0,
+                min_cache_free_mib: 0,
                 staging_auto_expire_hours: 0,
                 staging_expire_action: StagingExpireAction::Reject,
                 quarantine_dir: None,
@@ -2562,6 +2673,8 @@ mod tests {
                 scanner_threads: 4,
                 paused: false,
                 staging_mode: true,
+                max_staged_files: 0,
+                min_cache_free_mib: 0,
                 staging_auto_expire_hours: 0,
                 staging_expire_action: StagingExpireAction::Reject,
                 quarantine_dir: None,
@@ -2830,6 +2943,8 @@ mod tests {
                 scanner_threads: 4,
                 paused: false,
                 staging_mode: true,
+                max_staged_files: 0,
+                min_cache_free_mib: 0,
                 staging_auto_expire_hours: 0,
                 staging_expire_action: StagingExpireAction::Reject,
                 quarantine_dir: None,
@@ -3059,6 +3174,8 @@ mod tests {
                 scanner_threads: 4,
                 paused: false,
                 staging_mode: true,
+                max_staged_files: 0,
+                min_cache_free_mib: 0,
                 staging_auto_expire_hours: 0,
                 staging_expire_action: StagingExpireAction::Reject,
                 quarantine_dir: None,
@@ -4291,6 +4408,133 @@ mod tests {
         assert_eq!(workers.cleanup_orphan_staged_cache_files().await.unwrap(), 1);
         assert!(!staged_cache_a.exists());
         assert!(db.get_file(&file_a.id).await.unwrap().unwrap().staged_cache_path.is_none());
+
+        // Bulk decisions bind to a reviewed version, report partial failures and
+        // release a cache slot without touching the source or historical job.
+        let url = format!("{base}/api/v1/libraries/{}", lib.id);
+        client
+            .patch(&url)
+            .json(&json!({"maxStagedFiles": 1, "minCacheFreeMib": 1}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        std::fs::write(&staged_cache_a, b"new-output").unwrap();
+        db.set_file_staged(&file_a.id, &staged_cache_a.to_string_lossy(), 10, 10, 1000)
+            .await
+            .unwrap();
+        let capacity = workers.staging_capacity().await.unwrap();
+        assert_eq!(capacity[0].max_staged_files, 1);
+        assert_eq!(capacity[0].min_cache_free_mib, 1);
+        assert_eq!(capacity[0].staged, 1);
+        assert!(capacity[0].blocked_reason.is_some());
+        let moved = client
+            .patch(&url)
+            .json(&json!({"cacheDir": dir.path().join("another-cache")}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(moved.status(), StatusCode::CONFLICT);
+
+        let batch = format!("{base}/api/v1/files/bulk");
+        // A selection made before staging cannot discard the newly staged output.
+        for action in ["hold", "skip", "delete", "requeue"] {
+            let response = client
+                .post(&batch)
+                .json(&json!({
+                    "fileIds": [file_a.id], "action": action
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+        }
+        let file_url = format!("{base}/api/v1/files/{}", file_a.id);
+        for request in [
+            client.delete(&url),
+            client
+                .patch(&url)
+                .json(&json!({"outputDir": dir.path().join("redirect")})),
+            client.post(format!("{file_url}/requeue")),
+            client.delete(&file_url),
+        ] {
+            assert_eq!(request.send().await.unwrap().status(), StatusCode::CONFLICT);
+        }
+        std::fs::write(&staged_cache_a, b"changed").unwrap();
+        let changed: serde_json::Value = client
+            .post(&batch)
+            .json(&json!({
+                "fileIds": [file_a.id], "action": "approve"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(changed["results"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("size changed"));
+        assert_eq!(
+            db.get_file(&file_a.id).await.unwrap().unwrap().status,
+            FileStatus::Staged
+        );
+        let stale: serde_json::Value = client
+            .post(&batch)
+            .json(&json!({
+                "fileIds": [file_a.id], "action": "reject",
+                "expectedStagedAt": { (file_a.id.clone()): two_hours_ago }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(stale["affected"], 0);
+        assert!(stale["results"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("changed"));
+        assert!(staged_cache_a.exists());
+        let lease = workers.acquire_file_lease(&file_a.id).await.unwrap();
+        let busy: serde_json::Value = client
+            .post(&batch)
+            .json(&json!({
+                "fileIds": [file_a.id], "action": "approve"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(busy["results"][0]["ok"], false);
+        drop(lease);
+        let verdicts: serde_json::Value = client
+            .post(&batch)
+            .json(&json!({
+                "fileIds": ["missing", file_a.id, file_a.id], "action": "fail"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(verdicts["affected"], 1);
+        assert_eq!(verdicts["results"].as_array().unwrap().len(), 2);
+        assert_eq!(verdicts["results"][0]["ok"], false);
+        assert_eq!(verdicts["results"][1]["status"], "error");
+        assert_eq!(std::fs::read(&src_a).unwrap(), b"original-a");
+        assert!(!staged_cache_a.exists());
+        let failed = db.get_file(&file_a.id).await.unwrap().unwrap();
+        assert!(failed.last_error.unwrap().contains("marked failed"));
+        assert!(workers.staging_capacity().await.unwrap()[0]
+            .blocked_reason
+            .is_none());
 
         // 4. Staged Auto-Expiry (Approve) failure on changed source cleans up cache & marks Error
         client
