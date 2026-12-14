@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use clap::{Args, Subcommand};
+use helm_core::DashboardSummary;
 use serde_json::{json, Value};
 use url::Url;
 
@@ -150,6 +151,7 @@ impl HelmCtlClient {
         }
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Self {
             base,
@@ -237,9 +239,11 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
             let health = client
                 .request_json(reqwest::Method::GET, &["health"], &[], None)
                 .await?;
-            let dashboard = client
+            let dashboard_raw = client
                 .request_json(reqwest::Method::GET, &["api", "v1", "dashboard"], &[], None)
                 .await?;
+            let dashboard: DashboardSummary = serde_json::from_value(dashboard_raw.clone())
+                .context("Failed to decode DashboardSummary from /api/v1/dashboard")?;
             let waiting = client
                 .request_json(
                     reqwest::Method::GET,
@@ -254,37 +258,18 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
                 .get("version")
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown");
-            let queued = dashboard
-                .get("queuedFiles")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            let processing = dashboard
-                .get("processingFiles")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            let staged = dashboard
-                .get("stagedFiles")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            let active_jobs = dashboard
-                .get("activeJobs")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            let errors = dashboard
-                .get("errorFiles")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            let online_nodes = dashboard
-                .get("onlineNodes")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
 
             let mut lines = vec![
                 format!("Helm Server {} ({})", version, args.server),
-                format!("  Online Nodes : {online_nodes}"),
-                format!("  Active Jobs  : {active_jobs}"),
+                format!("  Online Nodes : {}", dashboard.online_nodes),
+                format!("  Active Jobs  : {}", dashboard.active_jobs.len()),
                 format!(
-                    "  Files        : {queued} queued · {processing} processing · {staged} staged · {errors} error"
+                    "  Files        : {} queued transcode · {} queued health · {} processing · {} staged · {} error",
+                    dashboard.queued_transcode,
+                    dashboard.health_queued,
+                    dashboard.processing,
+                    dashboard.staged,
+                    dashboard.transcode_errors + dashboard.health_errors
                 ),
             ];
             if let Some(arr) = waiting.as_array() {
@@ -303,7 +288,7 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
             Ok(CtlOutput {
                 json: json!({
                     "health": health,
-                    "dashboard": dashboard,
+                    "dashboard": dashboard_raw,
                     "waitingReasons": waiting,
                 }),
                 human: lines.join("\n"),
@@ -482,16 +467,15 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
             } => {
                 let started = Instant::now();
                 let poll_dur = Duration::from_secs(poll.clamp(1, 60));
-                let baseline_dash = client
+                let baseline_raw = client
                     .request_json(reqwest::Method::GET, &["api", "v1", "dashboard"], &[], None)
                     .await?;
-                let baseline_errors = baseline_dash
-                    .get("errorFiles")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
+                let baseline_dash: DashboardSummary = serde_json::from_value(baseline_raw)
+                    .context("Failed to decode DashboardSummary from /api/v1/dashboard")?;
+                let baseline_errors = baseline_dash.transcode_errors + baseline_dash.health_errors;
 
                 loop {
-                    let dash = client
+                    let dash_raw = client
                         .request_json(
                             reqwest::Method::GET,
                             &["api", "v1", "dashboard"],
@@ -499,25 +483,27 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
                             None,
                         )
                         .await?;
-                    let active_jobs = dash
-                        .get("activeJobs")
-                        .and_then(|v| v.as_i64())
+                    let dash: DashboardSummary = serde_json::from_value(dash_raw.clone())
+                        .context("Failed to decode DashboardSummary from /api/v1/dashboard")?;
+                    let active_handoffs = client
+                        .request_json(reqwest::Method::GET, &["api", "v1", "handoffs"], &[], None)
+                        .await
+                        .ok()
+                        .and_then(|v| v.as_array().map(|a| a.len()))
                         .unwrap_or(0);
-                    let queued_files = dash
-                        .get("queuedFiles")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0);
-                    let processing_files = dash
-                        .get("processingFiles")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0);
-                    let error_files = dash
-                        .get("errorFiles")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0);
+                    let active_jobs = dash.active_jobs.len();
+                    let queued_transcode = dash.queued_transcode;
+                    let queued_health = dash.health_queued;
+                    let processing = dash.processing;
+                    let total_errors = dash.transcode_errors + dash.health_errors;
 
-                    if active_jobs == 0 && queued_files == 0 && processing_files == 0 {
-                        let new_errors = (error_files - baseline_errors).max(0);
+                    if active_jobs == 0
+                        && queued_transcode == 0
+                        && queued_health == 0
+                        && processing == 0
+                        && active_handoffs == 0
+                    {
+                        let new_errors = (total_errors - baseline_errors).max(0);
                         let elapsed = started.elapsed().as_secs();
                         if new_errors > 0 && !ignore_errors {
                             return Err(anyhow!(
@@ -529,7 +515,7 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
                                 "drained": true,
                                 "elapsedSecs": elapsed,
                                 "newErrors": new_errors,
-                                "dashboard": dash,
+                                "dashboard": dash_raw,
                             }),
                             human: format!(
                                 "Queue drained in {elapsed}s (0 active jobs, {new_errors} new errors)"
@@ -539,7 +525,7 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
 
                     if timeout > 0 && started.elapsed() >= Duration::from_secs(timeout) {
                         return Err(anyhow!(
-                            "Timed out after {}s waiting for queue to drain (activeJobs={active_jobs}, queuedFiles={queued_files}, processingFiles={processing_files})",
+                            "Timed out after {}s waiting for queue to drain (activeJobs={active_jobs}, queuedTranscode={queued_transcode}, queuedHealth={queued_health}, processing={processing}, activeHandoffs={active_handoffs})",
                             timeout
                         ));
                     }
@@ -787,6 +773,68 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(b_list.json.as_array().unwrap().len(), 1);
+
+        // Regression test (Astra #20): when a queued file exists, `jobs wait --timeout 1`
+        // MUST NOT report drained immediately — it must time out with non-zero error.
+        let lib_dir = tmp.path().join("media");
+        let cache_dir = tmp.path().join("cache");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let lib_req: helm_core::CreateLibraryRequest = serde_json::from_value(json!({
+            "name": "CLI Busy Lib",
+            "sourcePaths": [lib_dir.to_string_lossy()],
+            "cacheDir": cache_dir.to_string_lossy(),
+            "folderWatch": false,
+            "scanOnStart": false,
+            "paused": true,
+            "stagingMode": true
+        }))
+        .unwrap();
+        let lib = db.create_library(lib_req).await.unwrap();
+        let fpath = lib_dir.join("busy.mkv");
+        std::fs::write(&fpath, b"busy").unwrap();
+        db.upsert_scanned_file(helm_db::UpsertScannedFile {
+            library_id: lib.id.clone(),
+            abs_path: fpath.to_string_lossy().into_owned(),
+            relative_path: "busy.mkv".into(),
+            file_name: "busy.mkv".into(),
+            extension: "mkv".into(),
+            size_bytes: 4,
+            mtime_ms: 1000,
+            initial_status: helm_core::FileStatus::Queued,
+            initial_health_status: helm_core::HealthStatus::Unscanned,
+            container: Some("matroska".into()),
+            video_codec: Some("h264".into()),
+            video_width: Some(1920),
+            video_height: Some(1080),
+            video_bit_depth: Some(8),
+            hdr_format: None,
+            audio_codecs: vec!["aac".into()],
+            subtitle_codecs: vec![],
+            duration_secs: Some(10.0),
+            bitrate_bps: Some(1000),
+            probe_json: None,
+        })
+        .await
+        .unwrap();
+
+        let busy_wait = execute_ctl(CtlArgs {
+            server: base.clone(),
+            api_key: Some(created_key.api_key.clone()),
+            json: true,
+            action: CtlAction::Jobs {
+                cmd: JobsCmd::Wait {
+                    timeout: 1,
+                    poll: 1,
+                    ignore_errors: false,
+                },
+            },
+        })
+        .await;
+        assert!(
+            busy_wait.is_err(),
+            "jobs wait must not report drained when queued_transcode > 0"
+        );
 
         server_task.abort();
     }

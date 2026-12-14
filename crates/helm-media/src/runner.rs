@@ -853,6 +853,17 @@ pub async fn measure_loudnorm_pass1(
     input: &Path,
     params: &LoudnormParams,
     log_tx: &mpsc::UnboundedSender<String>,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<Option<LoudnormMeasurement>> {
+    measure_loudnorm_pass1_stream(input, "0:a:0?", params, log_tx, cancel_rx).await
+}
+
+/// Run pass-1 EBU R128 loudness analysis on a specific FFmpeg input stream specifier (e.g. `0:a:0?` or `0:2`).
+pub async fn measure_loudnorm_pass1_stream(
+    input: &Path,
+    stream_spec: &str,
+    params: &LoudnormParams,
+    log_tx: &mpsc::UnboundedSender<String>,
     mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<Option<LoudnormMeasurement>> {
     let i = params.target_i.clamp(-70.0, -5.0);
@@ -865,7 +876,7 @@ pub async fn measure_loudnorm_pass1(
         "-i".to_string(),
         input.to_string_lossy().to_string(),
         "-map".to_string(),
-        "0:a:0?".to_string(),
+        stream_spec.to_string(),
         "-vn".to_string(),
         "-sn".to_string(),
         "-af".to_string(),
@@ -874,7 +885,10 @@ pub async fn measure_loudnorm_pass1(
         "null".to_string(),
         "-".to_string(),
     ];
-    let _ = log_tx.send(format!("[helm:loudnorm] Pass 1 measurement: $ ffmpeg {}", shell_join(&args)));
+    let _ = log_tx.send(format!(
+        "[helm:loudnorm] Pass 1 measurement ({stream_spec}): $ ffmpeg {}",
+        shell_join(&args)
+    ));
 
     let mut child = Command::new("ffmpeg")
         .args(&args)

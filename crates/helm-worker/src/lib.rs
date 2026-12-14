@@ -85,9 +85,13 @@ enum JobControl {
         storage_mode: StorageMode,
         relay_token_hash: Option<String>,
         relay_source_override: Option<PathBuf>,
+        incoming_handoff_cache_path: Option<PathBuf>,
         relay_upload_path: Option<PathBuf>,
         in_flight_relay_parts: HashMap<String, PathBuf>,
         flow_verify_spec: Option<FlowOutputVerificationSpec>,
+        flow_snapshot: Option<FlowRecord>,
+        sub_flows: HashMap<String, FlowRecord>,
+        allowed_node_ids: Vec<String>,
         flow_id: Option<String>,
         source_size_bytes: i64,
         source_mtime_ms: i64,
@@ -782,11 +786,12 @@ impl WorkerManager {
             .db
             .finish_job(job_id, JobStatus::Failed, None, Some(reason))
             .await;
-        if let Some(item_id) = job.automation_item_id.as_deref() {
-            let _ = self.db.requeue_automation_run_item(item_id).await;
-        }
         if let Some(hid) = job.handoff_id.as_deref() {
-            let _ = self.db.requeue_flow_handoff(hid).await;
+            // Only requeue the active handoff checkpoint — its parent automation item remains
+            // in 'handed_off' state so recovery never restarts the flow from scratch.
+            let _ = self.db.requeue_flow_handoff(hid, &job.file_id).await;
+        } else if let Some(item_id) = job.automation_item_id.as_deref() {
+            let _ = self.db.requeue_automation_run_item(item_id, &job.file_id).await;
         }
         match job.job_type {
             JobType::Transcode => {
@@ -808,6 +813,7 @@ impl WorkerManager {
             status: JobStatus::Failed,
             output_size_bytes: None,
             error_summary: Some(reason.to_string()),
+            from_automation: job.automation_item_id.is_some(),
         });
         let _ = self.events.send(LiveEvent::FileUpdated {
             file_id: job.file_id,
@@ -855,12 +861,12 @@ impl WorkerManager {
 
         let queued_auto_items = self
             .db
-            .list_queued_automation_run_items(100)
+            .list_queued_automation_run_items(2000)
             .await
             .unwrap_or_default();
         let mut remaining_handoffs = self
             .db
-            .list_waiting_flow_handoffs(100)
+            .list_waiting_flow_handoffs(2000)
             .await
             .unwrap_or_default();
 
@@ -994,14 +1000,37 @@ impl WorkerManager {
                         next_handoffs.push(h);
                         continue;
                     }
+                    if !h.allowed_node_ids.is_empty()
+                        && !h.allowed_node_ids.iter().any(|id| id == &node.id)
+                    {
+                        next_handoffs.push(h);
+                        continue;
+                    }
                     if !node_matches_required_tags(&node.tags, &h.required_tags) {
                         next_handoffs.push(h);
                         continue;
                     }
                     let Some(lib) = all_libs_map.get(&h.library_id).cloned() else {
                         let _ = self.db.finish_flow_handoff(&h.id, "failed").await;
+                        if let Some(ref cp) = h.working_cache_path {
+                            let _ = fs::remove_file(cp).await;
+                        }
+                        if let Some(ref aid) = h.automation_item_id {
+                            let _ = self
+                                .db
+                                .complete_automation_run_item(aid, "failed", None, Some("Library removed before handoff"))
+                                .await;
+                        }
                         continue;
                     };
+                    // Enforce node-library authorization on every handoff leg!
+                    // (Node tag requirement for this leg is explicitly `h.required_tags` from `require_node_tag`.)
+                    if !node.allowed_library_ids.is_empty()
+                        && !node.allowed_library_ids.iter().any(|id| id == &lib.id)
+                    {
+                        next_handoffs.push(h);
+                        continue;
+                    }
                     if !node.is_embedded && node.storage_mode == StorageMode::Direct {
                         let cache_ok = translate_path(&lib.cache_dir, &node.path_mappings).is_some();
                         let src_ok = !lib.source_paths.is_empty()
@@ -1014,11 +1043,78 @@ impl WorkerManager {
                             continue;
                         }
                     }
-                    let Some(flow) = all_flows.get(&h.flow_id).cloned() else {
-                        let _ = self.db.finish_flow_handoff(&h.id, "failed").await;
-                        continue;
+                    // Prefer the pinned flow & sub-flow snapshots captured at handoff creation so
+                    // mid-flight Flow edits can never panic or mutate the remaining leg.
+                    let (flow, subs) = if let Some(ref raw_flow) = h.flow_snapshot_json {
+                        match serde_json::from_str::<FlowRecord>(raw_flow) {
+                            Ok(pinned_flow) => {
+                                let pinned_subs: HashMap<String, FlowRecord> = h
+                                    .sub_flows_snapshot_json
+                                    .as_deref()
+                                    .and_then(|s| serde_json::from_str(s).ok())
+                                    .unwrap_or_else(|| {
+                                        collect_sub_flow_snapshots(&pinned_flow.graph, &all_flows)
+                                    });
+                                (pinned_flow, pinned_subs)
+                            }
+                            Err(_) => {
+                                let _ = self.db.finish_flow_handoff(&h.id, "failed").await;
+                                if let Some(ref cp) = h.working_cache_path {
+                                    let _ = fs::remove_file(cp).await;
+                                }
+                                if let Some(ref aid) = h.automation_item_id {
+                                    let _ = self
+                                        .db
+                                        .complete_automation_run_item(aid, "failed", None, Some("Corrupt pinned flow snapshot on handoff"))
+                                        .await;
+                                }
+                                continue;
+                            }
+                        }
+                    } else {
+                        let Some(f) = all_flows.get(&h.flow_id).cloned() else {
+                            let _ = self.db.finish_flow_handoff(&h.id, "failed").await;
+                            if let Some(ref cp) = h.working_cache_path {
+                                let _ = fs::remove_file(cp).await;
+                            }
+                            if let Some(ref aid) = h.automation_item_id {
+                                let _ = self
+                                    .db
+                                    .complete_automation_run_item(aid, "failed", None, Some("Flow deleted before handoff resumed"))
+                                    .await;
+                            }
+                            continue;
+                        };
+                        let s = collect_sub_flow_snapshots(&f.graph, &all_flows);
+                        (f, s)
                     };
-                    let subs = collect_sub_flow_snapshots(&flow.graph, &all_flows);
+                    // Validate resume node still exists & is a require_node_tag boundary
+                    let resume_ok = flow
+                        .graph
+                        .nodes
+                        .iter()
+                        .any(|n| n.id == h.resume_node_id && n.block_type == "require_node_tag");
+                    if !resume_ok {
+                        let _ = self.db.finish_flow_handoff(&h.id, "failed").await;
+                        let _ = self
+                            .db
+                            .update_file_status(
+                                &h.file_id,
+                                FileStatus::Error,
+                                Some("Handoff resume node no longer exists or changed block type"),
+                            )
+                            .await;
+                        if let Some(ref cp) = h.working_cache_path {
+                            let _ = fs::remove_file(cp).await;
+                        }
+                        if let Some(ref aid) = h.automation_item_id {
+                            let _ = self
+                                .db
+                                .complete_automation_run_item(aid, "failed", None, Some("Handoff resume node invalid"))
+                                .await;
+                        }
+                        continue;
+                    }
                     // Preserve server-only handling of credentials & external plugins on resumed leg
                     if !node.is_embedded
                         && flow_requires_embedded_node_from(
@@ -1041,7 +1137,7 @@ impl WorkerManager {
                     } else {
                         running_cpu < node.worker_limits.transcode_cpu
                     };
-                    if !has_slot {
+                    if !has_slot || !capacity.allows(&lib.id) {
                         next_handoffs.push(h);
                         continue;
                     }
@@ -1052,11 +1148,19 @@ impl WorkerManager {
                     }
                     let Some(file) = self.db.get_file(&h.file_id).await? else {
                         let _ = self.db.finish_flow_handoff(&h.id, "failed").await;
+                        if let Some(ref cp) = h.working_cache_path {
+                            let _ = fs::remove_file(cp).await;
+                        }
                         continue;
                     };
-                    if !self.db.claim_flow_handoff(&h.id).await? {
+                    if file.quarantined_path.is_some() || file.status == FileStatus::Hold {
+                        next_handoffs.push(h);
                         continue;
                     }
+                    if !self.db.claim_flow_handoff(&h.id, &h.file_id).await? {
+                        continue;
+                    }
+                    capacity.reserve(&lib.id);
                     let auto_item = h.automation_item_id.clone();
                     if node.is_embedded {
                         self.spawn_transcode_job(
@@ -1095,7 +1199,7 @@ impl WorkerManager {
                             running_cpu += 1;
                         }
                     } else {
-                        let _ = self.db.requeue_flow_handoff(&h.id).await;
+                        let _ = self.db.requeue_flow_handoff(&h.id, &h.file_id).await;
                         next_handoffs.push(h);
                     }
                 }
@@ -1197,24 +1301,40 @@ impl WorkerManager {
                             .await;
                         continue;
                     };
-                    if file.quarantined_path.is_some() {
-                        let _ = self
-                            .db
-                            .complete_automation_run_item(
-                                &item.id,
-                                "skipped",
-                                None,
-                                Some("File is quarantined"),
-                            )
-                            .await;
-                        continue;
-                    }
                     if !self.intake_ready(&file, &lib, JobType::Transcode).await? {
                         next_remaining.push(item);
                         continue;
                     }
-                    if !self.db.claim_automation_run_item(&item.id).await? {
-                        continue;
+                    match self
+                        .db
+                        .claim_automation_run_item_with_file(
+                            &item.id,
+                            &item.file_id,
+                            &item.file_scope,
+                        )
+                        .await?
+                    {
+                        Ok(()) => {}
+                        Err("busy") => {
+                            next_remaining.push(item);
+                            continue;
+                        }
+                        Err("already_claimed") => {
+                            continue;
+                        }
+                        Err(reason) => {
+                            let msg = match reason {
+                                "quarantined" => "File is quarantined",
+                                "ineligible_status" => "File is held or staged",
+                                "ineligible_scope" => "File status no longer matches automation scope",
+                                _ => "Target media file no longer exists",
+                            };
+                            let _ = self
+                                .db
+                                .complete_automation_run_item(&item.id, "skipped", None, Some(msg))
+                                .await;
+                            continue;
+                        }
                     }
                     capacity.reserve(&lib.id);
                     if node.is_embedded {
@@ -1254,7 +1374,10 @@ impl WorkerManager {
                             running_cpu += 1;
                         }
                     } else {
-                        let _ = self.db.requeue_automation_run_item(&item.id).await;
+                        let _ = self
+                            .db
+                            .requeue_automation_run_item(&item.id, &item.file_id)
+                            .await;
                         next_remaining.push(item);
                     }
                 }
@@ -1707,6 +1830,7 @@ impl WorkerManager {
                     status: JobStatus::Completed,
                     output_size_bytes: None,
                     error_summary: None,
+                    from_automation: false,
                 });
             }
             Err(err) => {
@@ -1739,6 +1863,7 @@ impl WorkerManager {
                     status,
                     output_size_bytes: None,
                     error_summary: Some(msg.clone()),
+                    from_automation: false,
                 });
                 if confirmed_corrupted {
                     auto_quarantine_reason = Some(msg);
@@ -1947,10 +2072,31 @@ impl WorkerManager {
         let _ = log_task.await;
 
         match outcome {
-            Ok((job_status, out_size, handed_off)) => {
+            Ok((job_status, out_size, new_handoff_cache)) => {
+                let handed_off = new_handoff_cache.is_some();
                 let _ = self.db.finish_job(&job_id, job_status, out_size, None).await;
                 if let Some(ref h) = resume_handoff {
                     let _ = self.db.finish_flow_handoff(&h.id, "completed").await;
+                    // Delete superseded checkpoint cache file unless it is still referenced by
+                    // the newly staged file or the next handoff checkpoint.
+                    if let Some(ref old_cp) = h.working_cache_path {
+                        let still_staged = self
+                            .db
+                            .get_file(&file.id)
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(|f| f.staged_cache_path)
+                            .as_deref()
+                            == Some(old_cp.as_str());
+                        let still_handed_off = new_handoff_cache
+                            .as_ref()
+                            .and_then(|opt| opt.as_deref())
+                            == Some(old_cp.as_str());
+                        if !still_staged && !still_handed_off {
+                            let _ = fs::remove_file(old_cp).await;
+                        }
+                    }
                 }
                 if !handed_off {
                     if let Some(item_id) = automation_item_id.as_deref() {
@@ -1958,10 +2104,13 @@ impl WorkerManager {
                             Some(f) if f.status == FileStatus::Skipped => "skipped",
                             _ => "completed",
                         };
-                        let _ = self
+                        if let Err(e) = self
                             .db
                             .complete_automation_run_item(item_id, item_status, Some(&job_id), None)
-                            .await;
+                            .await
+                        {
+                            warn!(item_id, error = %e, "Failed to finalize automation run item");
+                        }
                     }
                 }
                 let _ = self.events.send(LiveEvent::JobFinished {
@@ -1970,6 +2119,7 @@ impl WorkerManager {
                     status: job_status,
                     output_size_bytes: out_size,
                     error_summary: None,
+                    from_automation: automation_item_id.is_some(),
                 });
             }
             Err(err) => {
@@ -1997,10 +2147,13 @@ impl WorkerManager {
                 }
                 if let Some(item_id) = automation_item_id.as_deref() {
                     let item_status = if cancelled { "cancelled" } else { "failed" };
-                    let _ = self
+                    if let Err(e) = self
                         .db
                         .complete_automation_run_item(item_id, item_status, Some(&job_id), Some(&msg))
-                        .await;
+                        .await
+                    {
+                        warn!(item_id, error = %e, "Failed to finalize failed automation run item");
+                    }
                 }
                 let _ = self.events.send(LiveEvent::JobFinished {
                     job_id: job_id.clone(),
@@ -2008,6 +2161,7 @@ impl WorkerManager {
                     status,
                     output_size_bytes: None,
                     error_summary: Some(msg),
+                    from_automation: automation_item_id.is_some(),
                 });
             }
         }
@@ -2036,11 +2190,30 @@ impl WorkerManager {
         ptx: mpsc::UnboundedSender<helm_media::RunProgress>,
         ltx: mpsc::UnboundedSender<String>,
         cancel_rx: watch::Receiver<bool>,
-    ) -> Result<(JobStatus, Option<i64>, bool)> {
-        // Snapshot the source file's current size & mtime before encoding begins
-        let (source_size, source_mtime_ms) = snapshot_source_identity(Path::new(&file.abs_path))
-            .await
-            .map_err(|e| anyhow!("Source file unreadable before encode: {e}"))?;
+    ) -> Result<(JobStatus, Option<i64>, Option<Option<String>>)> {
+        // Snapshot the source file's current size & mtime before encoding begins, and on resumed
+        // handoffs verify the original source has not changed since leg 1 began.
+        let (cur_source_size, cur_source_mtime_ms) =
+            snapshot_source_identity(Path::new(&file.abs_path))
+                .await
+                .map_err(|e| anyhow!("Source file unreadable before encode: {e}"))?;
+        let (source_size, source_mtime_ms) = match resume_handoff
+            .and_then(|h| h.source_size_bytes.zip(h.source_mtime_ms))
+        {
+            Some((orig_sz, orig_mt)) => {
+                if cur_source_size != orig_sz || cur_source_mtime_ms != orig_mt {
+                    return Err(anyhow!(
+                        "Source media changed on disk while handoff waited (was {} bytes @ {}, now {} bytes @ {}); aborting stale checkpoint",
+                        orig_sz,
+                        orig_mt,
+                        cur_source_size,
+                        cur_source_mtime_ms
+                    ));
+                }
+                (orig_sz, orig_mt)
+            }
+            None => (cur_source_size, cur_source_mtime_ms),
+        };
 
         // If this job carries a Flow snapshot (either library-assigned or automation-dispatched),
         // execute the EXACT Flow snapshot inspected when choosing this worker's GPU/CPU slot.
@@ -2126,7 +2299,7 @@ impl WorkerManager {
                     fire_webhooks(&post_webhooks, &ltx, file, "skipped", source_size, Some(out_size)).await;
                     self.fire_integrations(&post_integrations, &ltx, file, "skipped", source_size, Some(out_size))
                         .await;
-                    Ok((JobStatus::Completed, Some(out_size), false))
+                    Ok((JobStatus::Completed, Some(out_size), None))
                 }
                 FlowExecutionOutcome::Handoff {
                     resume_node_id,
@@ -2140,6 +2313,18 @@ impl WorkerManager {
                     post_integrations,
                 } => {
                     let cache_path_str = cache_file.as_ref().map(|p| p.to_string_lossy().into_owned());
+                    let allowed_nodes = if let Some(h) = resume_handoff {
+                        h.allowed_node_ids.clone()
+                    } else if let Some(aid) = automation_item_id {
+                        self.db
+                            .get_automation_item_allowed_nodes(aid)
+                            .await
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let flow_snap_json = serde_json::to_string(flow).ok();
+                    let subs_snap_json = serde_json::to_string(sub_flows).ok();
                     self.db
                         .create_flow_handoff(
                             &file.id,
@@ -2153,6 +2338,11 @@ impl WorkerManager {
                             working_is_modified,
                             &flow_variables,
                             automation_item_id,
+                            Some(source_size),
+                            Some(source_mtime_ms),
+                            flow_snap_json.as_deref(),
+                            subs_snap_json.as_deref(),
+                            &allowed_nodes,
                         )
                         .await?;
                     // Leave file queued (excluded from fresh claims while handoff is active)
@@ -2168,7 +2358,7 @@ impl WorkerManager {
                     fire_webhooks(&post_webhooks, &ltx, file, "handoff", source_size, None).await;
                     self.fire_integrations(&post_integrations, &ltx, file, "handoff", source_size, None)
                         .await;
-                    Ok((JobStatus::Completed, None, true))
+                    Ok((JobStatus::Completed, None, Some(cache_path_str)))
                 }
                 FlowExecutionOutcome::Fail {
                     message,
@@ -2239,7 +2429,7 @@ impl WorkerManager {
                         Some(size_bytes),
                     )
                     .await;
-                    Ok((JobStatus::Staged, Some(size_bytes), false))
+                    Ok((JobStatus::Staged, Some(size_bytes), None))
                 }
                 FlowExecutionOutcome::Replace {
                     cache_file,
@@ -2295,7 +2485,7 @@ impl WorkerManager {
                         Some(size_bytes),
                     )
                     .await;
-                    Ok((JobStatus::Completed, Some(size_bytes), false))
+                    Ok((JobStatus::Completed, Some(size_bytes), None))
                 }
                 FlowExecutionOutcome::InPlaceUpdated {
                     size_bytes,
@@ -2377,7 +2567,7 @@ impl WorkerManager {
                         Some(final_size),
                     )
                     .await;
-                    Ok((JobStatus::Completed, Some(final_size), false))
+                    Ok((JobStatus::Completed, Some(final_size), None))
                 }
             };
         }
@@ -2396,7 +2586,7 @@ impl WorkerManager {
                 self.db
                     .update_file_status(&file.id, FileStatus::Skipped, None)
                     .await?;
-                return Ok((JobStatus::Completed, Some(file.size_bytes), false));
+                return Ok((JobStatus::Completed, Some(file.size_bytes), None));
             }
         }
 
@@ -2479,7 +2669,7 @@ impl WorkerManager {
                     source_mtime_ms,
                 )
                 .await?;
-            return Ok((JobStatus::Staged, Some(verified.size_bytes), false));
+            return Ok((JobStatus::Staged, Some(verified.size_bytes), None));
         }
 
         if let Err(err) = self
@@ -2500,7 +2690,7 @@ impl WorkerManager {
         }
 
         let _ = ltx.send("[helm] Safely committed output file".to_string());
-        Ok((JobStatus::Completed, Some(verified.size_bytes), false))
+        Ok((JobStatus::Completed, Some(verified.size_bytes), None))
     }
 
     /// Compute visible waiting reasons for libraries and mid-flow handoffs whose tag or GPU-health
@@ -3532,6 +3722,7 @@ impl WorkerManager {
             path_mappings: node.path_mappings.clone(),
             source_size_bytes: source_size,
             source_mtime_ms,
+            transfer_size_bytes: None,
             relay_token,
         };
 
@@ -3551,9 +3742,13 @@ impl WorkerManager {
                     storage_mode: node.storage_mode,
                     relay_token_hash,
                     relay_source_override: None,
+                    incoming_handoff_cache_path: None,
                     relay_upload_path: None,
                     in_flight_relay_parts: HashMap::new(),
                     flow_verify_spec: None,
+                    flow_snapshot: None,
+                    sub_flows: HashMap::new(),
+                    allowed_node_ids: Vec::new(),
                     flow_id: None,
                     source_size_bytes: source_size,
                     source_mtime_ms,
@@ -3604,7 +3799,7 @@ impl WorkerManager {
             (sess.session_id, sess.tx.clone())
         };
 
-        let (source_size, source_mtime_ms) = match snapshot_source_identity(Path::new(&file.abs_path)).await {
+        let (cur_source_size, cur_source_mtime_ms) = match snapshot_source_identity(Path::new(&file.abs_path)).await {
             Ok(id) => id,
             Err(e) => {
                 let msg = format!("Source file unreadable before remote encode: {e}");
@@ -3612,8 +3807,52 @@ impl WorkerManager {
                     .db
                     .update_file_status(&file.id, FileStatus::Error, Some(&msg))
                     .await;
+                if let Some(ref h) = resume_handoff {
+                    let _ = self.db.finish_flow_handoff(&h.id, "failed").await;
+                    if let Some(ref cp) = h.working_cache_path {
+                        let _ = fs::remove_file(cp).await;
+                    }
+                }
+                if let Some(ref aid) = automation_item_id {
+                    let _ = self
+                        .db
+                        .complete_automation_run_item(aid, "failed", None, Some(&msg))
+                        .await;
+                }
                 return Ok(false);
             }
+        };
+        let (source_size, source_mtime_ms) = match resume_handoff
+            .as_ref()
+            .and_then(|h| h.source_size_bytes.zip(h.source_mtime_ms))
+        {
+            Some((orig_sz, orig_mt)) => {
+                if cur_source_size != orig_sz || cur_source_mtime_ms != orig_mt {
+                    let msg = format!(
+                        "Source media changed on disk while handoff waited (was {} bytes @ {}, now {} bytes @ {}); aborting stale checkpoint",
+                        orig_sz, orig_mt, cur_source_size, cur_source_mtime_ms
+                    );
+                    let _ = self
+                        .db
+                        .update_file_status(&file.id, FileStatus::Error, Some(&msg))
+                        .await;
+                    if let Some(ref h) = resume_handoff {
+                        let _ = self.db.finish_flow_handoff(&h.id, "failed").await;
+                        if let Some(ref cp) = h.working_cache_path {
+                            let _ = fs::remove_file(cp).await;
+                        }
+                    }
+                    if let Some(ref aid) = automation_item_id {
+                        let _ = self
+                            .db
+                            .complete_automation_run_item(aid, "failed", None, Some(&msg))
+                            .await;
+                    }
+                    return Ok(false);
+                }
+                (orig_sz, orig_mt)
+            }
+            None => (cur_source_size, cur_source_mtime_ms),
         };
 
         let job_id = Uuid::new_v4().to_string();
@@ -3664,10 +3903,54 @@ impl WorkerManager {
         let global_variables = self.db.get_global_variables().await.unwrap_or_default();
         let flow_id = flow_snapshot.as_ref().map(|f| f.id.clone());
         let handoff_id = resume_handoff.as_ref().map(|h| h.id.clone());
+        let allowed_node_ids = if let Some(ref h) = resume_handoff {
+            h.allowed_node_ids.clone()
+        } else if let Some(ref aid) = automation_item_id {
+            self.db
+                .get_automation_item_allowed_nodes(aid)
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let incoming_handoff_cache_path = resume_handoff
+            .as_ref()
+            .and_then(|h| h.working_cache_path.as_ref().map(PathBuf::from));
         let relay_source_override = resume_handoff
             .as_ref()
             .filter(|h| h.working_is_modified)
             .and_then(|h| h.working_cache_path.as_ref().map(PathBuf::from));
+        let transfer_size_bytes = if let Some(ref ov) = relay_source_override {
+            match fs::metadata(ov).await {
+                Ok(m) => Some(m.len() as i64),
+                Err(e) => {
+                    let msg = format!(
+                        "Handoff checkpoint cache file missing before remote dispatch ({}): {e}",
+                        ov.display()
+                    );
+                    let _ = self
+                        .db
+                        .finish_job(&job_id, JobStatus::Failed, None, Some(&msg))
+                        .await;
+                    let _ = self
+                        .db
+                        .update_file_status(&file.id, FileStatus::Error, Some(&msg))
+                        .await;
+                    if let Some(ref h) = resume_handoff {
+                        let _ = self.db.finish_flow_handoff(&h.id, "failed").await;
+                    }
+                    if let Some(ref aid) = automation_item_id {
+                        let _ = self
+                            .db
+                            .complete_automation_run_item(aid, "failed", Some(&job_id), Some(&msg))
+                            .await;
+                    }
+                    return Ok(false);
+                }
+            }
+        } else {
+            None
+        };
         let mut remote_file = file.clone();
         if node.storage_mode == StorageMode::Direct {
             if let Some(ref ov) = relay_source_override {
@@ -3685,8 +3968,8 @@ impl WorkerManager {
             job_type: JobType::Transcode,
             file: remote_file,
             library: lib.clone(),
-            flow_snapshot,
-            sub_flows,
+            flow_snapshot: flow_snapshot.clone(),
+            sub_flows: sub_flows.clone(),
             global_variables,
             node_tags: node.tags.clone(),
             resume_handoff: remote_handoff,
@@ -3695,6 +3978,7 @@ impl WorkerManager {
             path_mappings: node.path_mappings.clone(),
             source_size_bytes: source_size,
             source_mtime_ms,
+            transfer_size_bytes,
             relay_token,
         };
 
@@ -3714,9 +3998,13 @@ impl WorkerManager {
                     storage_mode: node.storage_mode,
                     relay_token_hash,
                     relay_source_override,
+                    incoming_handoff_cache_path,
                     relay_upload_path: None,
                     in_flight_relay_parts: HashMap::new(),
                     flow_verify_spec,
+                    flow_snapshot,
+                    sub_flows,
+                    allowed_node_ids,
                     flow_id,
                     source_size_bytes: source_size,
                     source_mtime_ms,
@@ -4356,8 +4644,12 @@ impl WorkerManager {
             match &job.control {
                 JobControl::Remote {
                     storage_mode,
+                    incoming_handoff_cache_path,
                     relay_upload_path,
                     flow_verify_spec,
+                    flow_snapshot,
+                    sub_flows,
+                    allowed_node_ids,
                     flow_id,
                     source_size_bytes,
                     source_mtime_ms,
@@ -4367,8 +4659,12 @@ impl WorkerManager {
                 } => (
                     job.job_type,
                     *storage_mode,
+                    incoming_handoff_cache_path.clone(),
                     relay_upload_path.clone(),
                     flow_verify_spec.clone(),
+                    flow_snapshot.clone(),
+                    sub_flows.clone(),
+                    allowed_node_ids.clone(),
                     flow_id.clone(),
                     *source_size_bytes,
                     *source_mtime_ms,
@@ -4384,8 +4680,12 @@ impl WorkerManager {
         let (
             job_type,
             storage_mode,
+            incoming_handoff_cache_path,
             relay_upload_path,
             flow_verify_spec,
+            flow_snapshot,
+            sub_flows,
+            allowed_node_ids,
             flow_id,
             source_size,
             source_mtime_ms,
@@ -4418,7 +4718,7 @@ impl WorkerManager {
         });
 
         let mut remote_corrupted_reason: Option<String> = None;
-        let mut remote_handed_off = false;
+        let mut remote_handed_off_cache: Option<Option<PathBuf>> = None;
         let final_outcome: Result<(JobStatus, Option<i64>)> = match (job_type, result) {
             (JobType::HealthCheck, RemoteJobResult::HealthOk) => {
                 let _ = self
@@ -4518,8 +4818,8 @@ impl WorkerManager {
                 JobType::Transcode,
                 RemoteJobResult::Handoff {
                     resume_node_id,
-                    required_tags,
-                    require_embedded,
+                    required_tags: _worker_tags,
+                    require_embedded: _worker_embedded,
                     target_container,
                     working_is_modified,
                     cache_file_name,
@@ -4528,76 +4828,189 @@ impl WorkerManager {
                     post_webhooks,
                 },
             ) => {
-                let fid = flow_id
-                    .as_deref()
-                    .or(lib.flow_id.as_deref())
-                    .unwrap_or("");
-                if fid.is_empty() {
-                    Err(anyhow!("Remote handoff missing flow identifier"))
-                } else {
-                    let resolved_cache: Result<Option<PathBuf>> = if !working_is_modified {
-                        Ok(None)
-                    } else if storage_mode == StorageMode::Relay {
-                        if uploaded_to_relay {
-                            relay_upload_path
-                                .clone()
-                                .ok_or_else(|| anyhow!("Remote relay handoff missing uploaded artifact"))
-                                .map(Some)
-                        } else {
-                            Err(anyhow!("Remote relay handoff did not upload modified working file"))
-                        }
-                    } else if let Some(fname) = cache_file_name.as_deref() {
-                        validate_direct_job_filename(fname, &job_id)
-                            .map(|clean| Some(PathBuf::from(&lib.cache_dir).join(clean)))
+                // Validate handoff boundary, routing policy, container, and media artifact strictly
+                // server-side against the dispatched Flow snapshot (never trust worker claims).
+                let verified_handoff: Result<(String, Vec<String>, bool, String, Option<PathBuf>, String, String)> = async {
+                    let flow = flow_snapshot
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("Remote handoff rejected: job was not dispatched with a Flow snapshot"))?;
+                    let resume_node = flow
+                        .graph
+                        .nodes
+                        .iter()
+                        .find(|n| n.id == resume_node_id && n.block_type == "require_node_tag")
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "Remote handoff rejected: node '{resume_node_id}' is not a valid require_node_tag boundary in Flow '{}'",
+                                flow.name
+                            )
+                        })?;
+                    let raw_tags = resume_node
+                        .config
+                        .get("tags")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let server_required_tags =
+                        helm_core::normalize_node_tags(vec![raw_tags.to_string()]);
+                    let server_require_embedded = resume_node
+                        .config
+                        .get("requireEmbedded")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let canonical_container = sanitize_strict_container(&target_container)?;
+
+                    let cache_path = if !working_is_modified {
+                        None
                     } else {
-                        Err(anyhow!("Remote direct handoff missing cache filename"))
-                    };
-                    match resolved_cache {
-                        Ok(cache_path) => {
-                            let cache_str = cache_path.as_ref().map(|p| p.to_string_lossy().into_owned());
-                            match self
-                                .db
-                                .create_flow_handoff(
-                                    &file.id,
-                                    &lib.id,
-                                    fid,
-                                    &resume_node_id,
-                                    required_tags.clone(),
-                                    require_embedded,
-                                    cache_str.as_deref(),
-                                    Some(&target_container),
-                                    working_is_modified,
-                                    &flow_variables,
-                                    automation_item_id.as_deref(),
-                                )
-                                .await
+                        if let Some(spec) = flow_verify_spec.as_ref() {
+                            if !spec.allowed_containers.is_empty()
+                                && !spec.allowed_containers.contains(&canonical_container)
                             {
-                                Ok(_) => {
-                                    remote_handed_off = true;
-                                    let _ = self
-                                        .db
-                                        .update_file_status(&file.id, FileStatus::Queued, None)
-                                        .await;
-                                    let _ = ltx.send(format!(
-                                        "[helm:server] Remote node handed off flow at '{resume_node_id}' waiting for tags [{}]{}",
-                                        required_tags.join(", "),
-                                        if require_embedded { " + embedded" } else { "" }
-                                    ));
-                                    let hooks: Vec<PendingWebhook> = post_webhooks
-                                        .into_iter()
-                                        .map(|w| PendingWebhook {
-                                            url: w.url,
-                                            event_name: w.event_name,
-                                        })
-                                        .collect();
-                                    fire_webhooks(&hooks, &ltx, &file, "handoff", source_size, None).await;
-                                    Ok((JobStatus::Completed, None))
-                                }
-                                Err(e) => Err(e),
+                                return Err(anyhow!(
+                                    "Remote handoff produced unexpected container '{canonical_container}' (expected one of {:?})",
+                                    spec.allowed_containers
+                                ));
                             }
                         }
-                        Err(e) => Err(e),
+                        let isolated_path: PathBuf = match storage_mode {
+                            StorageMode::Relay => {
+                                if !uploaded_to_relay {
+                                    return Err(anyhow!(
+                                        "Remote relay handoff did not upload modified working file"
+                                    ));
+                                }
+                                relay_upload_path
+                                    .clone()
+                                    .ok_or_else(|| anyhow!("Remote relay handoff missing uploaded artifact"))?
+                            }
+                            StorageMode::Direct => {
+                                let fname = validate_direct_job_filename(
+                                    &job_id,
+                                    cache_file_name.as_deref().unwrap_or(""),
+                                )?;
+                                let candidate = PathBuf::from(&lib.cache_dir).join(fname);
+                                let meta = fs::symlink_metadata(&candidate).await.map_err(|e| {
+                                    anyhow!(
+                                        "Direct handoff cache file missing at {}: {e}",
+                                        candidate.display()
+                                    )
+                                })?;
+                                if meta.file_type().is_symlink() || !meta.is_file() {
+                                    return Err(anyhow!(
+                                        "Refusing non-regular or symlink direct handoff artifact at {}",
+                                        candidate.display()
+                                    ));
+                                }
+                                let server_owned = PathBuf::from(&lib.cache_dir).join(format!(
+                                    "helm-srv-{job_id}-handoff-{}.{canonical_container}",
+                                    Uuid::new_v4().simple()
+                                ));
+                                fs::rename(&candidate, &server_owned).await.map_err(|e| {
+                                    anyhow!("Failed to isolate direct handoff artifact: {e}")
+                                })?;
+                                server_owned
+                            }
+                        };
+                        let tol = flow_verify_spec
+                            .as_ref()
+                            .map(|s| s.duration_tolerance_pct)
+                            .unwrap_or(lib.transcode_profile.duration_tolerance_pct);
+                        let vp = TranscodeProfile {
+                            target_container: canonical_container.clone(),
+                            duration_tolerance_pct: tol,
+                            reject_if_larger: false,
+                            ..Default::default()
+                        };
+                        if let Err(err) =
+                            verify_output_file(&isolated_path, source_size, file.duration_secs, &vp)
+                                .await
+                        {
+                            let _ = fs::remove_file(&isolated_path).await;
+                            return Err(anyhow!("Remote handoff artifact failed verification: {err}"));
+                        }
+                        Some(isolated_path)
+                    };
+
+                    let flow_snap_json = serde_json::to_string(flow)?;
+                    let subs_snap_json = serde_json::to_string(&sub_flows)?;
+                    let fid = flow_id
+                        .clone()
+                        .unwrap_or_else(|| flow.id.clone());
+                    Ok((
+                        fid,
+                        server_required_tags,
+                        server_require_embedded,
+                        canonical_container,
+                        cache_path,
+                        flow_snap_json,
+                        subs_snap_json,
+                    ))
+                }
+                .await;
+
+                match verified_handoff {
+                    Ok((
+                        fid,
+                        server_required_tags,
+                        server_require_embedded,
+                        canonical_container,
+                        cache_path,
+                        flow_snap_json,
+                        subs_snap_json,
+                    )) => {
+                        let cache_str = cache_path.as_ref().map(|p| p.to_string_lossy().into_owned());
+                        match self
+                            .db
+                            .create_flow_handoff(
+                                &file.id,
+                                &lib.id,
+                                &fid,
+                                &resume_node_id,
+                                server_required_tags.clone(),
+                                server_require_embedded,
+                                cache_str.as_deref(),
+                                Some(&canonical_container),
+                                working_is_modified,
+                                &flow_variables,
+                                automation_item_id.as_deref(),
+                                Some(source_size),
+                                Some(source_mtime_ms),
+                                Some(&flow_snap_json),
+                                Some(&subs_snap_json),
+                                &allowed_node_ids,
+                            )
+                            .await
+                        {
+                            Ok(_) => {
+                                remote_handed_off_cache = Some(cache_path);
+                                let _ = self
+                                    .db
+                                    .update_file_status(&file.id, FileStatus::Queued, None)
+                                    .await;
+                                let _ = ltx.send(format!(
+                                    "[helm:server] Remote node handed off flow at '{resume_node_id}' waiting for tags [{}]{}",
+                                    server_required_tags.join(", "),
+                                    if server_require_embedded { " + embedded" } else { "" }
+                                ));
+                                let hooks: Vec<PendingWebhook> = post_webhooks
+                                    .into_iter()
+                                    .map(|w| PendingWebhook {
+                                        url: w.url,
+                                        event_name: w.event_name,
+                                    })
+                                    .collect();
+                                fire_webhooks(&hooks, &ltx, &file, "handoff", source_size, None).await;
+                                Ok((JobStatus::Completed, None))
+                            }
+                            Err(e) => {
+                                if let Some(ref p) = cache_path {
+                                    let _ = fs::remove_file(p).await;
+                                }
+                                Err(e)
+                            }
+                        }
                     }
+                    Err(e) => Err(e),
                 }
             }
             (_, RemoteJobResult::Failed { error, cancelled, quality_metrics }) => {
@@ -4628,11 +5041,31 @@ impl WorkerManager {
         drop(ltx);
         let _ = log_task.await;
 
+        let remote_handed_off = remote_handed_off_cache.is_some();
         match &final_outcome {
             Ok((job_status, out_size)) => {
                 let _ = self.db.finish_job(&job_id, *job_status, *out_size, None).await;
                 if let Some(hid) = handoff_id.as_deref() {
                     let _ = self.db.finish_flow_handoff(hid, "completed").await;
+                }
+                if let Some(ref old_cp) = incoming_handoff_cache_path {
+                    let old_str = old_cp.to_string_lossy();
+                    let still_staged = self
+                        .db
+                        .get_file(&file.id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|f| f.staged_cache_path)
+                        .as_deref()
+                        == Some(old_str.as_ref());
+                    let still_handed_off = remote_handed_off_cache
+                        .as_ref()
+                        .and_then(|opt| opt.as_ref())
+                        .is_some_and(|p| p == old_cp);
+                    if !still_staged && !still_handed_off {
+                        let _ = fs::remove_file(old_cp).await;
+                    }
                 }
                 if !remote_handed_off {
                     if let Some(item_id) = automation_item_id.as_deref() {
@@ -4640,10 +5073,13 @@ impl WorkerManager {
                             Some(f) if f.status == FileStatus::Skipped => "skipped",
                             _ => "completed",
                         };
-                        let _ = self
+                        if let Err(e) = self
                             .db
                             .complete_automation_run_item(item_id, item_status, Some(&job_id), None)
-                            .await;
+                            .await
+                        {
+                            warn!(item_id, error = %e, "Failed to finalize remote automation run item");
+                        }
                     }
                 }
                 let _ = self.events.send(LiveEvent::JobFinished {
@@ -4652,6 +5088,7 @@ impl WorkerManager {
                     status: *job_status,
                     output_size_bytes: *out_size,
                     error_summary: None,
+                    from_automation: automation_item_id.is_some(),
                 });
             }
             Err(err) => {
@@ -4680,12 +5117,18 @@ impl WorkerManager {
                 if let Some(hid) = handoff_id.as_deref() {
                     let _ = self.db.finish_flow_handoff(hid, "failed").await;
                 }
+                if let Some(ref old_cp) = incoming_handoff_cache_path {
+                    let _ = fs::remove_file(old_cp).await;
+                }
                 if let Some(item_id) = automation_item_id.as_deref() {
                     let item_status = if cancelled { "cancelled" } else { "failed" };
-                    let _ = self
+                    if let Err(e) = self
                         .db
                         .complete_automation_run_item(item_id, item_status, Some(&job_id), Some(&msg))
-                        .await;
+                        .await
+                    {
+                        warn!(item_id, error = %e, "Failed to finalize failed remote automation run item");
+                    }
                 }
                 let _ = self.events.send(LiveEvent::JobFinished {
                     job_id: job_id.clone(),
@@ -4693,6 +5136,7 @@ impl WorkerManager {
                     status,
                     output_size_bytes: None,
                     error_summary: Some(msg),
+                    from_automation: automation_item_id.is_some(),
                 });
             }
         }

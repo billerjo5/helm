@@ -1076,16 +1076,18 @@ impl Database {
                         }
                         continue;
                     }
-                    // Preserve live users & API keys unless explicit auth rollback was requested
-                    if !include_auth && matches!(tbl.as_str(), "users" | "api_keys") {
+                    // Preserve live users, API keys & OIDC identity bindings unless explicit auth rollback was requested
+                    if !include_auth && matches!(tbl.as_str(), "users" | "api_keys" | "oidc_identities") {
                         continue;
                     }
 
                     let q_tbl = quote_ident(tbl);
                     if !include_auth && tbl == "settings" {
-                        // Preserve live `auth_enabled` setting while restoring all other settings
-                        conn.execute("DELETE FROM main.\"settings\" WHERE key != 'auth_enabled'")
-                            .await?;
+                        // Preserve live auth/OIDC settings while restoring all other settings
+                        conn.execute(
+                            "DELETE FROM main.\"settings\" WHERE key NOT IN ('auth_enabled', 'oidc_config')",
+                        )
+                        .await?;
                         if let Some(cols) = table_cols.get(tbl) {
                             let col_list = cols
                                 .iter()
@@ -1093,7 +1095,7 @@ impl Database {
                                 .collect::<Vec<_>>()
                                 .join(", ");
                             let sql = format!(
-                                "INSERT INTO main.\"settings\" ({col_list}) SELECT {col_list} FROM restore_src.\"settings\" WHERE key != 'auth_enabled'"
+                                "INSERT INTO main.\"settings\" ({col_list}) SELECT {col_list} FROM restore_src.\"settings\" WHERE key NOT IN ('auth_enabled', 'oidc_config')"
                             );
                             conn.execute(sql.as_str()).await?;
                             restored_tables += 1;
@@ -1115,6 +1117,15 @@ impl Database {
                         conn.execute(sql.as_str()).await?;
                         restored_tables += 1;
                     }
+                }
+                let fk_violations = sqlx::query("PRAGMA main.foreign_key_check")
+                    .fetch_all(&mut *conn)
+                    .await?;
+                if !fk_violations.is_empty() {
+                    return Err(anyhow!(
+                        "Backup restore aborted: {} foreign key violation(s) detected",
+                        fk_violations.len()
+                    ));
                 }
                 Ok(restored_tables)
             }
@@ -1144,6 +1155,14 @@ impl Database {
             }
         } else {
             let _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").await;
+        }
+
+        if copy_result.is_ok() {
+            // Re-run batched track-metadata backfill if restoring from a snapshot created prior
+            // to migration 0013 (where the backfill marker setting was absent).
+            if let Err(err) = self.backfill_track_filter_metadata().await {
+                tracing::warn!(%err, "Post-restore track filter metadata backfill failed");
+            }
         }
 
         copy_result

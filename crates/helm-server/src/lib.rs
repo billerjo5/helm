@@ -541,10 +541,19 @@ async fn get_analytics(
 }
 
 fn csv_escape(field: &str) -> String {
-    if field.contains(',') || field.contains('"') || field.contains('\n') || field.contains('\r') {
-        format!("\"{}\"", field.replace('"', "\"\""))
+    // Neutralize spreadsheet formula injection (Excel / Calc / Sheets) including leading whitespace/control chars
+    let trimmed_start = field.trim_start_matches([' ', '\t', '\r', '\n']);
+    let dangerous = field.starts_with(['=', '+', '-', '@', '\t', '\r'])
+        || trimmed_start.starts_with(['=', '+', '-', '@']);
+    let safe = if dangerous {
+        format!("'{field}")
     } else {
         field.to_string()
+    };
+    if safe.contains(',') || safe.contains('"') || safe.contains('\n') || safe.contains('\r') {
+        format!("\"{}\"", safe.replace('"', "\"\""))
+    } else {
+        safe
     }
 }
 
@@ -627,29 +636,45 @@ async fn get_duplicates(
     ))
 }
 
+fn metadata_mtime_ms(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn metadata_inode_key(meta: &std::fs::Metadata) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(format!("{}:{}", meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
 fn compute_file_fingerprint_blocking(
     path: &Path,
     full_mode: bool,
-) -> std::io::Result<(Option<String>, String)> {
+) -> std::io::Result<(Option<String>, String, &'static str, i64, i64)> {
     use sha2::{Digest, Sha256};
     use std::io::{Read, Seek, SeekFrom};
 
-    let meta = std::fs::metadata(path)?;
-    let len = meta.len();
-
-    #[cfg(unix)]
-    let inode_key = {
-        use std::os::unix::fs::MetadataExt;
-        Some(format!("{}:{}", meta.dev(), meta.ino()))
-    };
-    #[cfg(not(unix))]
-    let inode_key: Option<String> = None;
-
+    // Open descriptor first and compare identity before & after hashing so concurrent replacement
+    // or writes cannot store a stale fingerprint for a newer file version.
     let mut file = std::fs::File::open(path)?;
+    let before = file.metadata()?;
+    let len = before.len();
+    let mtime_before = metadata_mtime_ms(&before);
+    let inode_before = metadata_inode_key(&before);
+
     let mut hasher = Sha256::new();
     const SAMPLE_CHUNK: usize = 64 * 1024;
-
-    if full_mode || len <= (SAMPLE_CHUNK as u64) * 3 {
+    let effective_mode = if full_mode || len <= (SAMPLE_CHUNK as u64) * 3 {
         let mut buf = vec![0u8; 256 * 1024];
         loop {
             let n = file.read(&mut buf)?;
@@ -658,11 +683,16 @@ fn compute_file_fingerprint_blocking(
             }
             hasher.update(&buf[..n]);
         }
+        "full"
     } else {
         // Sampled fingerprint: size header + first 64 KiB + middle 64 KiB + last 64 KiB
         hasher.update(len.to_le_bytes());
         let mut buf = vec![0u8; SAMPLE_CHUNK];
-        let offsets = [0u64, (len / 2).saturating_sub((SAMPLE_CHUNK / 2) as u64), len - SAMPLE_CHUNK as u64];
+        let offsets = [
+            0u64,
+            (len / 2).saturating_sub((SAMPLE_CHUNK / 2) as u64),
+            len - SAMPLE_CHUNK as u64,
+        ];
         for off in offsets {
             file.seek(SeekFrom::Start(off))?;
             let mut remaining = SAMPLE_CHUNK;
@@ -675,9 +705,31 @@ fn compute_file_fingerprint_blocking(
                 remaining -= n;
             }
         }
+        "sampled"
+    };
+
+    let after_fd = file.metadata()?;
+    let after_path = std::fs::metadata(path)?;
+    if after_fd.len() != len
+        || metadata_mtime_ms(&after_fd) != mtime_before
+        || metadata_inode_key(&after_fd) != inode_before
+        || after_path.len() != len
+        || metadata_mtime_ms(&after_path) != mtime_before
+        || metadata_inode_key(&after_path) != inode_before
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "File changed during fingerprint hashing",
+        ));
     }
 
-    Ok((inode_key, hex::encode(hasher.finalize())))
+    Ok((
+        inode_before,
+        hex::encode(hasher.finalize()),
+        effective_mode,
+        len as i64,
+        mtime_before,
+    ))
 }
 
 async fn scan_duplicates(
@@ -705,7 +757,7 @@ async fn scan_duplicates(
     let mut hashed_files = 0usize;
     let mut skipped_unreadable = 0usize;
 
-    for (file_id, abs_path, _size) in files {
+    for (file_id, abs_path, expected_size, expected_mtime) in files {
         let p = PathBuf::from(&abs_path);
         let fp_res = tokio::task::spawn_blocking(move || {
             compute_file_fingerprint_blocking(&p, full_mode)
@@ -713,12 +765,27 @@ async fn scan_duplicates(
         .await
         .map_err(|e| anyhow::anyhow!("Fingerprint task panicked: {e}"))?;
         match fp_res {
-            Ok((inode_key, hash)) => {
-                state
+            Ok((inode_key, hash, eff_mode, actual_size, actual_mtime)) => {
+                if actual_size != expected_size || actual_mtime != expected_mtime {
+                    skipped_unreadable += 1;
+                    continue;
+                }
+                if state
                     .db
-                    .update_file_fingerprint(&file_id, inode_key.as_deref(), Some(&hash), Some(mode))
-                    .await?;
-                hashed_files += 1;
+                    .update_file_fingerprint_if_unchanged(
+                        &file_id,
+                        expected_size,
+                        expected_mtime,
+                        inode_key.as_deref(),
+                        Some(&hash),
+                        Some(eff_mode),
+                    )
+                    .await?
+                {
+                    hashed_files += 1;
+                } else {
+                    skipped_unreadable += 1;
+                }
             }
             Err(_) => {
                 skipped_unreadable += 1;
@@ -1301,23 +1368,18 @@ async fn update_file_priority(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<UpdateFilePriorityRequest>,
 ) -> ApiResult<MediaFile> {
-    let existing = state
-        .db
-        .get_file(&id)
-        .await?
-        .ok_or_else(|| ApiError::not_found("File not found"))?;
-    let next_priority = if let Some(p) = req.priority {
+    let updated = if let Some(p) = req.priority {
         if !(-1000..=1000).contains(&p) {
             return Err(ApiError::bad_request(
                 "File queue priority must be between -1000 and 1000",
             ));
         }
-        p
+        state.db.update_file_queue_priority(&id, p).await?
     } else if let Some(action) = req.action.as_deref().map(str::trim) {
         match action {
-            "bump" => (existing.queue_priority + 100).clamp(-1000, 1000),
-            "defer" => (existing.queue_priority - 100).clamp(-1000, 1000),
-            "reset" => 0,
+            "bump" => state.db.adjust_file_queue_priority(&id, 100).await?,
+            "defer" => state.db.adjust_file_queue_priority(&id, -100).await?,
+            "reset" => state.db.update_file_queue_priority(&id, 0).await?,
             other => {
                 return Err(ApiError::bad_request(format!(
                     "Unknown priority action '{other}' (expected bump, defer, or reset)"
@@ -1328,13 +1390,8 @@ async fn update_file_priority(
         return Err(ApiError::bad_request(
             "Provide either 'priority' (-1000..=1000) or 'action' (bump, defer, reset)",
         ));
-    };
-
-    let updated = state
-        .db
-        .update_file_queue_priority(&id, next_priority)
-        .await?
-        .ok_or_else(|| ApiError::not_found("File not found"))?;
+    }
+    .ok_or_else(|| ApiError::not_found("File not found"))?;
     let _ = state.events.send(LiveEvent::FileUpdated {
         file_id: updated.id.clone(),
         library_id: updated.library_id.clone(),
@@ -1789,74 +1846,76 @@ async fn search_job_logs(
             500,
         )
         .await?;
-    let scanned_jobs = jobs.len();
     let reports_dir = state.workers.reports_dir();
     let query_lower = query_str.to_ascii_lowercase();
 
-    let results = tokio::task::spawn_blocking(move || -> Vec<JobLogSearchMatch> {
-        use std::io::{BufRead, Read};
+    let (results, scanned_jobs) =
+        tokio::task::spawn_blocking(move || -> (Vec<JobLogSearchMatch>, usize) {
+            use std::io::{BufRead, Read};
 
-        const MAX_LOG_BYTES_PER_JOB: u64 = 2 * 1024 * 1024;
-        const MAX_SNIPPETS_PER_JOB: usize = 5;
+            const MAX_LOG_BYTES_PER_JOB: u64 = 2 * 1024 * 1024;
+            const MAX_SNIPPETS_PER_JOB: usize = 5;
 
-        let canon_dir = std::fs::canonicalize(&reports_dir).ok();
-        let mut matches = Vec::new();
+            let canon_dir = std::fs::canonicalize(&reports_dir).ok();
+            let mut matches = Vec::new();
+            let mut examined = 0usize;
 
-        for job in jobs {
-            if matches.len() >= max_results {
-                break;
-            }
-            let mut matched_lines: Vec<JobLogMatchedLine> = Vec::new();
-            let mut total_matches = 0usize;
+            for job in jobs {
+                if matches.len() >= max_results {
+                    break;
+                }
+                examined += 1;
+                let mut matched_lines: Vec<JobLogMatchedLine> = Vec::new();
+                let mut total_matches = 0usize;
 
-            // Check error_summary & command_preview first as line 0 fallback if log file is absent or empty
-            if let Some(err) = job.error_summary.as_deref() {
-                if err.to_ascii_lowercase().contains(&query_lower) {
-                    total_matches += 1;
-                    if matched_lines.len() < MAX_SNIPPETS_PER_JOB {
-                        matched_lines.push(JobLogMatchedLine {
-                            line_number: 0,
-                            text: format!("[error] {}", err.chars().take(240).collect::<String>()),
-                        });
+                // Check error_summary & command_preview first as line 0 fallback if log file is absent or empty
+                if let Some(err) = job.error_summary.as_deref() {
+                    if err.to_ascii_lowercase().contains(&query_lower) {
+                        total_matches += 1;
+                        if matched_lines.len() < MAX_SNIPPETS_PER_JOB {
+                            matched_lines.push(JobLogMatchedLine {
+                                line_number: 0,
+                                text: format!("[error] {}", err.chars().take(240).collect::<String>()),
+                            });
+                        }
                     }
                 }
-            }
 
-            if let (Some(cdir), Ok(parsed_uuid)) = (canon_dir.as_ref(), Uuid::parse_str(&job.id)) {
-                let candidate = reports_dir.join(format!("{parsed_uuid}.log"));
-                if let Ok(canon_file) = std::fs::canonicalize(&candidate) {
-                    if canon_file.starts_with(cdir) {
-                        if let Ok(file) = std::fs::File::open(&canon_file) {
-                            let reader = std::io::BufReader::new(file.take(MAX_LOG_BYTES_PER_JOB));
-                            for (idx, line_res) in reader.lines().enumerate() {
-                                let Ok(line) = line_res else { break };
-                                if line.to_ascii_lowercase().contains(&query_lower) {
-                                    total_matches += 1;
-                                    if matched_lines.len() < MAX_SNIPPETS_PER_JOB {
-                                        matched_lines.push(JobLogMatchedLine {
-                                            line_number: idx + 1,
-                                            text: line.chars().take(280).collect(),
-                                        });
+                if let (Some(cdir), Ok(parsed_uuid)) = (canon_dir.as_ref(), Uuid::parse_str(&job.id)) {
+                    let candidate = reports_dir.join(format!("{parsed_uuid}.log"));
+                    if let Ok(canon_file) = std::fs::canonicalize(&candidate) {
+                        if canon_file.starts_with(cdir) {
+                            if let Ok(file) = std::fs::File::open(&canon_file) {
+                                let reader = std::io::BufReader::new(file.take(MAX_LOG_BYTES_PER_JOB));
+                                for (idx, line_res) in reader.lines().enumerate() {
+                                    let Ok(line) = line_res else { break };
+                                    if line.to_ascii_lowercase().contains(&query_lower) {
+                                        total_matches += 1;
+                                        if matched_lines.len() < MAX_SNIPPETS_PER_JOB {
+                                            matched_lines.push(JobLogMatchedLine {
+                                                line_number: idx + 1,
+                                                text: line.chars().take(280).collect(),
+                                            });
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
-            }
 
-            if total_matches > 0 {
-                matches.push(JobLogSearchMatch {
-                    job,
-                    matched_lines,
-                    total_matches_in_job: total_matches,
-                });
+                if total_matches > 0 {
+                    matches.push(JobLogSearchMatch {
+                        job,
+                        matched_lines,
+                        total_matches_in_job: total_matches,
+                    });
+                }
             }
-        }
-        matches
-    })
-    .await
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            (matches, examined)
+        })
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     Ok(Json(JobLogSearchResponse {
         query: query_str,
@@ -2886,10 +2945,20 @@ async fn get_capabilities(State(state): State<AppState>) -> ApiResult<NodeCapabi
     Ok(Json(state.workers.capabilities().await))
 }
 
+fn filter_public_settings(
+    mut map: serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    // Never expose secret-bearing auth settings via the generic settings endpoint.
+    map.remove("oidc_config");
+    map
+}
+
 async fn get_settings(
     State(state): State<AppState>,
 ) -> ApiResult<serde_json::Map<String, serde_json::Value>> {
-    Ok(Json(state.db.list_settings().await?))
+    Ok(Json(filter_public_settings(
+        state.db.list_settings().await?,
+    )))
 }
 
 async fn put_settings(
@@ -2897,6 +2966,11 @@ async fn put_settings(
     Json(mut body): Json<serde_json::Map<String, serde_json::Value>>,
 ) -> ApiResult<serde_json::Map<String, serde_json::Value>> {
     let mut notify_workers = false;
+    if body.contains_key("oidc_config") {
+        return Err(ApiError::bad_request(
+            "OIDC configuration must be managed via /api/v1/auth/oidc/config",
+        ));
+    }
     if let Some(raw_order) = body.get("queue_order") {
         let Some(s) = raw_order.as_str() else {
             return Err(ApiError::bad_request(
@@ -2931,7 +3005,9 @@ async fn put_settings(
     if notify_workers {
         state.workers.notify_work();
     }
-    Ok(Json(state.db.list_settings().await?))
+    Ok(Json(filter_public_settings(
+        state.db.list_settings().await?,
+    )))
 }
 
 async fn create_backup(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
@@ -7232,6 +7308,7 @@ mod tests {
             (&f_prop2, "mp4", 6_000, 300.4),
         ] {
             let fname = path.file_name().unwrap().to_string_lossy().into_owned();
+            let real_mtime_ms = metadata_mtime_ms(&std::fs::metadata(path).unwrap());
             let (rec, _) = db
                 .upsert_scanned_file(helm_db::UpsertScannedFile {
                     library_id: lib.id.clone(),
@@ -7240,7 +7317,7 @@ mod tests {
                     file_name: fname,
                     extension: ext.into(),
                     size_bytes: size,
-                    mtime_ms: 1000,
+                    mtime_ms: real_mtime_ms,
                     initial_status: FileStatus::Completed,
                     initial_health_status: HealthStatus::Healthy,
                     container: Some(ext.into()),
@@ -7723,6 +7800,98 @@ mod tests {
             !changed_resp.has_client_secret,
             "Changing issuerUrl must clear previous clientSecret"
         );
+
+        // Astra #1: Generic GET /api/v1/system/settings MUST NEVER expose `oidc_config` (neither to
+        // admins nor to viewers / read-scoped keys), and PUT /system/settings must reject it.
+        let read_key = db
+            .create_api_key(
+                CreateApiKeyRequest {
+                    name: "viewer-key".into(),
+                    scope: ApiKeyScope::Read,
+                    expires_in_days: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let settings_via_read: serde_json::Map<String, serde_json::Value> = client
+            .get(format!("{base}/api/v1/system/settings"))
+            .header("X-API-Key", &read_key.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            !settings_via_read.contains_key("oidc_config"),
+            "GET /system/settings must never expose oidc_config"
+        );
+        let put_oidc_generic = client
+            .put(format!("{base}/api/v1/system/settings"))
+            .header(header::COOKIE, &admin_cookie)
+            .json(&json!({ "oidc_config": { "enabled": true } }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_oidc_generic.status(), StatusCode::BAD_REQUEST);
+
+        // Astra #18: Non-loopback plain HTTP OIDC issuer URL must be rejected
+        let insecure_oidc = client
+            .put(format!("{base}/api/v1/auth/oidc/config"))
+            .header(header::COOKIE, &admin_cookie)
+            .json(&json!({
+                "enabled": true,
+                "providerName": "BadHTTP",
+                "issuerUrl": "http://idp.example.com/o/helm",
+                "clientId": "helm-client",
+                "redirectUri": "",
+                "scopes": "openid",
+                "roleClaim": "groups",
+                "adminGroups": [],
+                "operatorGroups": [],
+                "defaultRole": "viewer",
+                "autoProvisionUsers": true,
+                "syncRoleOnLogin": true,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(insecure_oidc.status(), StatusCode::BAD_REQUEST);
+
+        // Astra #19: Scalar string group claim "Media Admin" must NOT match admin group "Admin"
+        let role_cfg = OidcStoredConfig {
+            role_claim: "groups".into(),
+            admin_groups: vec!["Admin".into()],
+            operator_groups: vec!["Media Admin".into()],
+            default_role: UserRole::Viewer,
+            ..Default::default()
+        };
+        assert_eq!(
+            oidc::map_oidc_role(&role_cfg, &json!({ "groups": "Media Admin" })),
+            UserRole::Operator
+        );
+
+        // Astra #5: Backup restore with include_auth=false must preserve live oidc_config & oidc_identities
+        let backup_path = tmp.path().join("pre-restore-test.db");
+        db.backup_to(&backup_path).await.unwrap();
+        // Change live OIDC provider name AFTER taking backup, then restore with include_auth=false
+        let mut live_cfg = db.get_oidc_config().await.unwrap();
+        live_cfg.provider_name = "LivePreservedIdP".into();
+        db.set_oidc_config(&live_cfg).await.unwrap();
+        db.restore_from(&backup_path, false).await.unwrap();
+        assert_eq!(
+            db.get_oidc_config().await.unwrap().provider_name,
+            "LivePreservedIdP",
+            "include_auth=false restore must preserve live oidc_config"
+        );
+
+        // Astra #26: CSV formula injection neutralization
+        assert_eq!(csv_escape("=cmd|' /C calc'!A0"), "'=cmd|' /C calc'!A0");
+        assert_eq!(csv_escape(" +1+1"), "' +1+1");
+        assert_eq!(csv_escape("@SUM(A1:A2)"), "'@SUM(A1:A2)");
+        assert_eq!(csv_escape("-2+3"), "'-2+3");
+        assert_eq!(csv_escape("Movies, 4K"), "\"Movies, 4K\"");
 
         server_task.abort();
         idp_task.abort();

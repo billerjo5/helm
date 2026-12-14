@@ -963,6 +963,16 @@ pub struct FlowHandoffRecord {
     #[serde(default)]
     pub flow_variables: serde_json::Map<String, serde_json::Value>,
     pub automation_item_id: Option<String>,
+    #[serde(default)]
+    pub source_size_bytes: Option<i64>,
+    #[serde(default)]
+    pub source_mtime_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_snapshot_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_flows_snapshot_json: Option<String>,
+    #[serde(default)]
+    pub allowed_node_ids: Vec<String>,
     pub status: String, // "waiting" | "running" | "completed" | "failed"
     pub created_at: String,
     pub updated_at: String,
@@ -1230,11 +1240,19 @@ pub struct AutomationRunItem {
     pub flow_id: String,
     #[serde(default)]
     pub allowed_node_ids: Vec<String>,
+    #[serde(default)]
+    pub seq: i64,
+    #[serde(default = "default_file_scope")]
+    pub file_scope: String,
     pub status: String,
     pub job_id: Option<String>,
     pub error_message: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+fn default_file_scope() -> String {
+    "queued".to_string()
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

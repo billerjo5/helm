@@ -295,30 +295,24 @@ async fn execute_run_flow_automation(
         files.len(),
         libs.len()
     );
-    let mut run = state
+    let run = state
         .db
-        .create_automation_run(
+        .create_automation_run_with_items(
             &auto.id,
             trigger_source,
-            "running",
             &msg,
-            Some(&flow.id),
+            &flow.id,
             libs,
             &auto.target_node_ids,
-            files.len() as i64,
-            false,
+            scope,
+            &files,
         )
-        .await?;
-    state
-        .db
-        .enqueue_automation_run_items(&run.id, &auto.id, &flow.id, &auto.target_node_ids, &files)
         .await?;
     let _ = state
         .db
         .record_automation_run(&auto.id, "running", &msg)
         .await;
     state.workers.notify_work();
-    run.total_files = files.len() as i64;
     info!(
         automation = %auto.name,
         flow = %flow.name,
@@ -595,10 +589,19 @@ pub fn spawn_automation_loops(state: AppState) {
                 continue;
             };
             let matched_event: Option<&'static str> = match &ev {
-                LiveEvent::JobFinished { status, .. } if *status == JobStatus::Completed => {
+                // Suppress self-triggering recursion when jobs were dispatched by an automation
+                LiveEvent::JobFinished {
+                    status,
+                    from_automation,
+                    ..
+                } if *status == JobStatus::Completed && !*from_automation => {
                     Some("on_job_completed")
                 }
-                LiveEvent::JobFinished { status, .. } if *status == JobStatus::Failed => {
+                LiveEvent::JobFinished {
+                    status,
+                    from_automation,
+                    ..
+                } if *status == JobStatus::Failed && !*from_automation => {
                     Some("on_job_failed")
                 }
                 LiveEvent::ScanStatus { running, added, .. } if !*running && *added > 0 => {

@@ -2446,6 +2446,67 @@ pub fn validate_flow_graph(graph: &FlowGraph) -> Result<(), String> {
         }
     }
 
+    // Validate that `require_node_tag` handoff boundaries are never placed inside an unfinished
+    // FFmpeg builder sequence or after a terminal commit/stage block (since handoff checkpoints
+    // transfer the working file + variables, not partial in-flight builder/commit state).
+    let mut visited_states: HashSet<(&str, bool, bool)> = HashSet::new();
+    let mut state_stack: Vec<(&str, bool, bool)> = Vec::new();
+    for n in &graph.nodes {
+        if n.block_type == "input_file" || n.block_type == "on_flow_error" {
+            state_stack.push((n.id.as_str(), false, false));
+        }
+    }
+    while let Some((nid, mut builder_active, mut committed)) = state_stack.pop() {
+        if !visited_states.insert((nid, builder_active, committed)) {
+            continue;
+        }
+        let Some(node) = node_map.get(nid) else {
+            continue;
+        };
+        match node.block_type.as_str() {
+            "ffmpeg_begin"
+            | "ffmpeg_video"
+            | "ffmpeg_audio"
+            | "ffmpeg_subtitles"
+            | "ffmpeg_audio_tracks"
+            | "ffmpeg_subtitle_tracks"
+            | "ffmpeg_metadata"
+            | "ffmpeg_hdr_options"
+            | "ffmpeg_loudnorm"
+            | "ffmpeg_auto_crop"
+            | "ffmpeg_live_size_guard"
+            | "ffmpeg_custom_args" => {
+                builder_active = true;
+            }
+            "ffmpeg_execute" | "ffmpeg_quality_stepdown" => {
+                builder_active = false;
+            }
+            "replace_original" | "stage_for_approval" => {
+                committed = true;
+            }
+            "require_node_tag" => {
+                if builder_active {
+                    return Err(format!(
+                        "Node '{}' (require_node_tag) cannot be placed inside an unfinished FFmpeg builder sequence; place it before ffmpeg_begin or after ffmpeg_execute",
+                        node.label
+                    ));
+                }
+                if committed {
+                    return Err(format!(
+                        "Node '{}' (require_node_tag) cannot be placed after replace_original or stage_for_approval",
+                        node.label
+                    ));
+                }
+            }
+            _ => {}
+        }
+        if let Some(nexts) = adj.get(nid) {
+            for &next_id in nexts {
+                state_stack.push((next_id, builder_active, committed));
+            }
+        }
+    }
+
     Ok(())
 }
 

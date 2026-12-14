@@ -27,6 +27,8 @@ pub enum LiveEvent {
         status: JobStatus,
         output_size_bytes: Option<i64>,
         error_summary: Option<String>,
+        #[serde(default)]
+        from_automation: bool,
     },
     FileUpdated {
         file_id: String,

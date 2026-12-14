@@ -13,14 +13,14 @@ use helm_core::{
 use helm_media::{
     build_ffmpeg_command_with_tracks, build_loudnorm_filter, build_mkvpropedit_command,
     build_transcode_command, detect_black_bars_crop, inspect_video_metadata,
-    is_live_size_limit_exceeded, is_missing_compat_track, measure_loudnorm_pass1,
+    is_live_size_limit_exceeded, is_missing_compat_track, measure_loudnorm_pass1_stream,
     measure_video_quality, normalize_subtitle_codec, parse_language_list, parse_track_inventory,
-    probe_file, resolve_ffmpeg_video_encoder, run_health_check, run_mkvpropedit, run_transcode,
-    run_transcode_with_guard, verify_output_file, AudioTrackFilterConfig, CompatPlacement,
-    CompatTrackMode, CropRect, LiveSizeGuard, LoudnormMeasurement, LoudnormParams,
-    MediaProbeSummary, MetadataCleanupConfig, MkvPropEditOptions, QualityMeasureOptions,
-    RunProgress, SamplingMode, SubtitleDefaultMode, SubtitleTrackFilterConfig, TrackInventory,
-    TrackProcessingPlan, VideoMetadataDetails,
+    probe_file, resolve_ffmpeg_video_encoder, resolve_track_mapping, run_health_check,
+    run_mkvpropedit, run_transcode, run_transcode_with_guard, verify_output_file,
+    AudioTrackFilterConfig, CompatPlacement, CompatTrackMode, CropRect, LiveSizeGuard,
+    LoudnormMeasurement, LoudnormParams, MediaProbeSummary, MetadataCleanupConfig,
+    MkvPropEditOptions, QualityMeasureOptions, RunProgress, SamplingMode, SubtitleDefaultMode,
+    SubtitleTrackFilterConfig, TrackInventory, TrackProcessingPlan, VideoMetadataDetails,
 };
 use regex::RegexBuilder;
 use serde_json::json;
@@ -183,7 +183,8 @@ struct FfmpegHdrOptions {
 struct FfmpegLoudnormState {
     params: LoudnormParams,
     fallback_audio_mode: String,
-    measured: Option<LoudnormMeasurement>,
+    /// Per output audio stream measurements (output index 0, 1, ...). Empty when unmeasured/single-pass.
+    per_stream_measured: Vec<Option<LoudnormMeasurement>>,
     has_audio: bool,
 }
 
@@ -203,6 +204,7 @@ struct FfmpegLiveSizeGuardState {
 
 #[derive(Debug, Clone)]
 struct FfmpegBuilderState {
+    builder_active: bool,
     container: String,
     hw_accel: HwAccelPreference,
     codec: String,
@@ -223,6 +225,7 @@ struct FfmpegBuilderState {
 impl Default for FfmpegBuilderState {
     fn default() -> Self {
         Self {
+            builder_active: false,
             container: "mkv".to_string(),
             hw_accel: HwAccelPreference::Auto,
             codec: "hevc".to_string(),
@@ -428,6 +431,33 @@ impl FfmpegBuilderState {
                 || a.starts_with("-c:a:")
                 || a.starts_with("-codec:a:")
         })
+    }
+
+    fn has_custom_audio_codec(&self) -> bool {
+        self.extra_args.iter().any(|a| {
+            matches!(a.as_str(), "-c:a" | "-acodec" | "-codec:a" | "-an")
+                || a.starts_with("-c:a:")
+                || a.starts_with("-codec:a:")
+        })
+    }
+
+    fn has_custom_audio_copy(&self) -> bool {
+        let mut i = 0;
+        while i < self.extra_args.len() {
+            let a = self.extra_args[i].as_str();
+            if (matches!(a, "-c:a" | "-acodec" | "-codec:a")
+                || a.starts_with("-c:a:")
+                || a.starts_with("-codec:a:"))
+                && self
+                    .extra_args
+                    .get(i + 1)
+                    .is_some_and(|v| v.eq_ignore_ascii_case("copy"))
+            {
+                return true;
+            }
+            i += 1;
+        }
+        false
     }
 
     #[cfg(test)]
@@ -692,15 +722,19 @@ impl FfmpegBuilderState {
                         "Cannot combine FFmpeg Audio Loudness Normalization with a custom -filter_complex graph"
                     ));
                 }
-                let ln_filter = build_loudnorm_filter(&ln.params, ln.measured.as_ref());
-                let mut merged_extra: Vec<String> = Vec::with_capacity(extra.len() + 2);
-                let mut af_parts: Vec<String> = Vec::new();
+                if self.has_custom_audio_copy() {
+                    return Err(anyhow!(
+                        "Cannot combine FFmpeg Audio Loudness Normalization with custom audio stream copy (-c:a copy)"
+                    ));
+                }
+                let mut merged_extra: Vec<String> = Vec::with_capacity(extra.len() + 4);
+                let mut existing_af: Vec<String> = Vec::new();
                 let mut i = 0;
                 while i < extra.len() {
                     if (extra[i] == "-af" || extra[i] == "-filter:a") && i + 1 < extra.len() {
                         let v = extra[i + 1].trim();
                         if !v.is_empty() {
-                            af_parts.push(v.to_string());
+                            existing_af.push(v.to_string());
                         }
                         i += 2;
                         continue;
@@ -708,12 +742,26 @@ impl FfmpegBuilderState {
                     merged_extra.push(extra[i].clone());
                     i += 1;
                 }
-                af_parts.push(ln_filter);
-                merged_extra.push("-af".to_string());
-                merged_extra.push(af_parts.join(","));
+                if ln.per_stream_measured.len() > 1 {
+                    // Emit independent per-stream loudnorm filters so multi-track movies never
+                    // apply track 0's gain measurements to commentary or secondary languages.
+                    for (out_idx, meas) in ln.per_stream_measured.iter().enumerate() {
+                        let mut parts = existing_af.clone();
+                        parts.push(build_loudnorm_filter(&ln.params, meas.as_ref()));
+                        merged_extra.push(format!("-filter:a:{out_idx}"));
+                        merged_extra.push(parts.join(","));
+                    }
+                } else {
+                    let single_meas = ln.per_stream_measured.first().and_then(|m| m.as_ref());
+                    let mut parts = existing_af;
+                    parts.push(build_loudnorm_filter(&ln.params, single_meas));
+                    merged_extra.push("-af".to_string());
+                    merged_extra.push(parts.join(","));
+                }
                 extra = merged_extra;
 
-                if effective_audio_mode.eq_ignore_ascii_case("copy") && !self.has_custom_audio_args()
+                if effective_audio_mode.eq_ignore_ascii_case("copy")
+                    && !self.has_custom_audio_codec()
                 {
                     effective_audio_mode = ln.fallback_audio_mode.clone();
                 }
@@ -1167,9 +1215,124 @@ fn parse_ffmpeg_loudnorm_node(node: &FlowNode, has_audio: bool) -> FfmpegLoudnor
             dual_pass: cfg_bool(node, "dualPass", true),
         },
         fallback_audio_mode: fallback,
-        measured: None,
+        per_stream_measured: Vec::new(),
         has_audio,
     }
+}
+
+/// Split a trusted FFmpeg custom-args template on whitespace FIRST, then interpolate variables
+/// inside each argument token individually so whitespace or flags inside media filenames/variables
+/// can never inject extra FFmpeg options or output destinations.
+fn render_custom_ffmpeg_args<F>(template: &str, mut render_fn: F) -> Result<Vec<String>>
+where
+    F: FnMut(&str) -> String,
+{
+    let mut out = Vec::new();
+    for raw_tok in template.split_whitespace() {
+        if raw_tok == "-i" || raw_tok == "-y" || raw_tok == "-n" {
+            return Err(anyhow!(
+                "FFmpeg Extra Output Args does not permit '{raw_tok}'"
+            ));
+        }
+        let rendered = if raw_tok.contains("{{") {
+            let val = render_fn(raw_tok);
+            if val.contains('\0') {
+                return Err(anyhow!(
+                    "Interpolated FFmpeg argument contains an invalid NUL byte"
+                ));
+            }
+            if !raw_tok.starts_with('-') && val.trim_start().starts_with('-') {
+                return Err(anyhow!(
+                    "Interpolated variable value '{val}' cannot introduce a new FFmpeg flag"
+                ));
+            }
+            val
+        } else {
+            raw_tok.to_string()
+        };
+        if !rendered.is_empty() {
+            out.push(rendered);
+        }
+    }
+    Ok(out)
+}
+
+/// Measure per-stream EBU R128 pass-1 loudness for every mapped audio output stream (up to 4
+/// streams; remaining streams or failed measurements safely fall back to single-pass loudnorm).
+async fn populate_loudnorm_measurements(
+    exec_ff: &mut FfmpegBuilderState,
+    input_path: &Path,
+    audio_stream_count: usize,
+    track_inv: Option<&TrackInventory>,
+    ltx: &mpsc::UnboundedSender<String>,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<()> {
+    let Some(ln) = exec_ff.loudnorm.as_mut() else {
+        return Ok(());
+    };
+    if !ln.has_audio || !ln.params.dual_pass {
+        return Ok(());
+    }
+    let specs: Vec<String> = if exec_ff.track_plan.is_active() {
+        if let Some(inv) = track_inv {
+            let resolved = resolve_track_mapping(
+                inv,
+                &exec_ff.track_plan,
+                &exec_ff.container,
+                exec_ff.strip_subtitles,
+            );
+            resolved
+                .audio_outputs
+                .iter()
+                .map(|a| format!("0:{}", a.source_stream_index))
+                .collect()
+        } else {
+            (0..audio_stream_count)
+                .map(|i| format!("0:a:{i}?"))
+                .collect()
+        }
+    } else {
+        (0..audio_stream_count)
+            .map(|i| format!("0:a:{i}?"))
+            .collect()
+    };
+
+    if specs.is_empty() {
+        ln.has_audio = false;
+        return Ok(());
+    }
+
+    const MAX_DUAL_PASS_STREAMS: usize = 4;
+    let mut measurements: Vec<Option<LoudnormMeasurement>> = Vec::with_capacity(specs.len());
+    for (idx, spec) in specs.iter().enumerate() {
+        if idx >= MAX_DUAL_PASS_STREAMS {
+            measurements.push(None);
+            continue;
+        }
+        match measure_loudnorm_pass1_stream(input_path, spec, &ln.params, ltx, cancel_rx.clone())
+            .await
+        {
+            Ok(m) => {
+                if m.is_none() {
+                    let _ = ltx.send(format!(
+                        "[helm:loudnorm] Pass 1 measurement unavailable for stream {spec}; falling back to single-pass loudnorm"
+                    ));
+                }
+                measurements.push(m);
+            }
+            Err(err) => {
+                if err.to_string().contains("cancelled") || *cancel_rx.borrow() {
+                    return Err(err);
+                }
+                let _ = ltx.send(format!(
+                    "[helm:loudnorm] Pass 1 failed for stream {spec} ({err}); falling back to single-pass loudnorm"
+                ));
+                measurements.push(None);
+            }
+        }
+    }
+    ln.per_stream_measured = measurements;
+    Ok(())
 }
 
 fn parse_ffmpeg_auto_crop_node(node: &FlowNode) -> FfmpegAutoCropState {
@@ -2672,10 +2835,16 @@ fn simulate_graph_inner(
                 current_id = next_node_id(&edges_by_src, nid, "out");
             }
             "ffmpeg_custom_args" => {
-                let raw = render(cfg_str(node, "args", ""), ctx);
-                let tokens: Vec<String> = raw.split_whitespace().map(str::to_string).collect();
-                ff.extra_args.extend(tokens.clone());
-                summary = format!("Appended {} extra arg(s)", tokens.len());
+                match render_custom_ffmpeg_args(cfg_str(node, "args", ""), |tok| render(tok, ctx)) {
+                    Ok(tokens) => {
+                        ff.extra_args.extend(tokens.clone());
+                        summary = format!("Appended {} extra arg(s)", tokens.len());
+                    }
+                    Err(err) => {
+                        summary = format!("Invalid FFmpeg custom args: {err}");
+                        ctx.warnings.push(summary.clone());
+                    }
+                }
                 branch_taken = Some("out".into());
                 current_id = next_node_id(&edges_by_src, nid, "out");
             }
@@ -3445,18 +3614,27 @@ pub async fn execute_flow_with_context(
 
     let mut initial_st = WorkingState::from_media_file(file, source_size_bytes);
     if let Some((ref cache_path, ref ext, is_mod)) = runtime_ctx.initial_working_file {
-        if is_mod && cache_path.exists() {
-            let size = fs::metadata(cache_path)
-                .await
-                .map(|m| m.len() as i64)
-                .unwrap_or(source_size_bytes);
+        if is_mod {
+            // Require the handoff checkpoint artifact to exist and probe cleanly; never silently
+            // fall back to the original source file if a modified handoff artifact disappeared.
+            let meta = fs::metadata(cache_path).await.map_err(|e| {
+                anyhow!(
+                    "Handoff working cache file missing or unreadable ({}): {e}",
+                    cache_path.display()
+                )
+            })?;
+            let size = meta.len() as i64;
+            let probe = probe_file(cache_path).await.map_err(|e| {
+                anyhow!(
+                    "Handoff working cache file failed ffprobe verification ({}): {e}",
+                    cache_path.display()
+                )
+            })?;
             initial_st.path = cache_path.clone();
             initial_st.extension = ext.clone();
             initial_st.size_bytes = size;
             initial_st.is_modified = true;
-            if let Ok(p) = probe_file(cache_path).await {
-                initial_st.apply_in_place_probed(size, p);
-            }
+            initial_st.apply_in_place_probed(size, probe);
         }
     }
 
@@ -3721,6 +3899,17 @@ fn execute_graph_inner<'a>(
         }
 
         let entry_id = if let Some(eid) = entry_node_id {
+            let Some(resume_node) = node_map.get(eid) else {
+                return Err(anyhow!(
+                    "Handoff resume node '{eid}' no longer exists in flow graph"
+                ));
+            };
+            if resume_node.block_type != "require_node_tag" && resume_node.block_type != "on_flow_error" {
+                return Err(anyhow!(
+                    "Handoff resume node '{eid}' has unexpected block type '{}' (expected require_node_tag)",
+                    resume_node.block_type
+                ));
+            }
             eid
         } else {
             graph
@@ -3761,7 +3950,11 @@ fn execute_graph_inner<'a>(
             }
 
             let steps = state.steps;
-            let node = node_map[nid];
+            let Some(&node) = node_map.get(nid) else {
+                return Err(anyhow!(
+                    "Flow node '{nid}' no longer exists in graph"
+                ));
+            };
             let _ = ltx.send(format!(
                 "[helm:flow] {depth_prefix}Step {steps}: {} ({})",
                 node.label, node.block_type
@@ -3833,6 +4026,14 @@ fn execute_graph_inner<'a>(
                     } else if state.in_place_mutation.is_some() {
                         return Err(anyhow!(
                             "Cannot hand off to another worker after a direct in-place MKVPropEdit"
+                        ));
+                    } else if ff.builder_active {
+                        return Err(anyhow!(
+                            "Cannot hand off mid-flow inside an unfinished FFmpeg builder sequence; place require_node_tag before ffmpeg_begin or after ffmpeg_execute"
+                        ));
+                    } else if pending_commit.is_some() {
+                        return Err(anyhow!(
+                            "Cannot hand off mid-flow after replace_original or stage_for_approval"
                         ));
                     } else {
                         let _ = ltx.send(format!(
@@ -4375,6 +4576,7 @@ fn execute_graph_inner<'a>(
                 }
                 "ffmpeg_begin" => {
                     ff = FfmpegBuilderState {
+                        builder_active: true,
                         container: cfg_str(node, "container", "mkv").to_lowercase(),
                         hw_accel: parse_hw_pref(cfg_str(node, "hwAccel", "auto")),
                         ..Default::default()
@@ -4382,6 +4584,7 @@ fn execute_graph_inner<'a>(
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
                 "ffmpeg_video" => {
+                    ff.builder_active = true;
                     ff.codec = cfg_str(node, "codec", "hevc").to_string();
                     let base_q = cfg_f64(node, "quality", 24.0).clamp(0.0, 51.0) as u8;
                     if !ff.codec.eq_ignore_ascii_case("copy") {
@@ -4402,30 +4605,37 @@ fn execute_graph_inner<'a>(
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
                 "ffmpeg_audio" => {
+                    ff.builder_active = true;
                     ff.audio_mode = cfg_str(node, "audioMode", "copy").to_string();
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
                 "ffmpeg_subtitles" => {
+                    ff.builder_active = true;
                     ff.strip_subtitles = cfg_bool(node, "stripSubtitles", false);
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
                 "ffmpeg_audio_tracks" => {
+                    ff.builder_active = true;
                     ff.track_plan.audio = Some(parse_audio_track_filter_node(node)?);
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
                 "ffmpeg_subtitle_tracks" => {
+                    ff.builder_active = true;
                     ff.track_plan.subtitles = Some(parse_subtitle_track_filter_node(node)?);
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
                 "ffmpeg_metadata" => {
+                    ff.builder_active = true;
                     ff.track_plan.metadata = Some(parse_metadata_cleanup_node(node));
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
                 "ffmpeg_hdr_options" => {
+                    ff.builder_active = true;
                     ff.hdr_options = Some(parse_ffmpeg_hdr_options_node(node));
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
                 "ffmpeg_loudnorm" => {
+                    ff.builder_active = true;
                     if state.st.audio_codecs.is_empty() && state.st.latest_probe.is_none() {
                         if let Ok(live_probe) = probe_file(&state.st.path).await {
                             state.st.audio_codecs = live_probe.audio_codecs.clone();
@@ -4433,36 +4643,9 @@ fn execute_graph_inner<'a>(
                             state.st.latest_probe = Some(live_probe);
                         }
                     }
-                    let mut lcfg =
+                    let lcfg =
                         parse_ffmpeg_loudnorm_node(node, !state.st.audio_codecs.is_empty());
-                    if lcfg.has_audio && lcfg.params.dual_pass {
-                        match measure_loudnorm_pass1(
-                            &state.st.path,
-                            &lcfg.params,
-                            &ltx,
-                            cancel_rx.clone(),
-                        )
-                        .await
-                        {
-                            Ok(m) => {
-                                if m.is_none() {
-                                    let _ = ltx.send(
-                                        "[helm:loudnorm] Pass 1 measurement unavailable; falling back to single-pass loudnorm"
-                                            .to_string(),
-                                    );
-                                }
-                                lcfg.measured = m;
-                            }
-                            Err(err) => {
-                                if err.to_string().contains("cancelled") || *cancel_rx.borrow() {
-                                    return Err(err);
-                                }
-                                let _ = ltx.send(format!(
-                                    "[helm:loudnorm] Pass 1 failed ({err}); falling back to single-pass loudnorm"
-                                ));
-                            }
-                        }
-                    } else if !lcfg.has_audio {
+                    if !lcfg.has_audio {
                         let _ = ltx.send(
                             "[helm:loudnorm] Working file has no audio streams; skipping loudnorm"
                                 .to_string(),
@@ -4472,6 +4655,7 @@ fn execute_graph_inner<'a>(
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
                 "ffmpeg_auto_crop" => {
+                    ff.builder_active = true;
                     if (state.st.video_width.is_none() || state.st.video_height.is_none())
                         && state.st.latest_probe.is_none()
                     {
@@ -4513,6 +4697,7 @@ fn execute_graph_inner<'a>(
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
                 "ffmpeg_live_size_guard" => {
+                    ff.builder_active = true;
                     let gcfg = parse_ffmpeg_live_size_guard_node(node);
                     let _ = ltx.send(format!(
                         "[helm:guard] Armed live output-size guard: max {:.1}% of source (projection >= {:.0}% progress)",
@@ -4522,12 +4707,14 @@ fn execute_graph_inner<'a>(
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
                 "ffmpeg_custom_args" => {
-                    let raw = render(cfg_str(node, "args", ""), state);
-                    ff.extra_args
-                        .extend(raw.split_whitespace().map(str::to_string));
+                    ff.builder_active = true;
+                    let tokens =
+                        render_custom_ffmpeg_args(cfg_str(node, "args", ""), |tok| render(tok, state))?;
+                    ff.extra_args.extend(tokens);
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
                 "ffmpeg_execute" => {
+                    ff.builder_active = false;
                     if state.in_place_mutation.is_some() {
                         let err = anyhow!(
                             "Cannot run FFmpeg Execute after a Direct In-Place MKVPropEdit already modified the source file; switch editMode to 'Working Copy in Cache'"
@@ -4553,15 +4740,31 @@ fn execute_graph_inner<'a>(
                             }
                         }
                     }
-                    if exec_ff.hdr_options.is_some()
+                    if (exec_ff.hdr_options.is_some()
+                        || exec_ff.track_plan.is_active()
+                        || exec_ff.loudnorm.is_some())
                         && state.st.latest_probe.is_none()
-                        && state.st.current_probe_json.is_none()
                     {
                         if let Ok(live_probe) = probe_file(&state.st.path).await {
+                            state.st.audio_codecs = live_probe.audio_codecs.clone();
                             state.st.current_probe_json = Some(live_probe.raw_json.clone());
                             state.st.latest_probe = Some(live_probe);
                         }
                     }
+                    let track_inv_for_exec = state
+                        .st
+                        .latest_probe
+                        .as_ref()
+                        .map(|p| parse_track_inventory(&p.raw_json));
+                    populate_loudnorm_measurements(
+                        &mut exec_ff,
+                        &state.st.path,
+                        state.st.audio_codecs.len(),
+                        track_inv_for_exec.as_ref(),
+                        &ltx,
+                        cancel_rx.clone(),
+                    )
+                    .await?;
                     let src_meta = state.st.video_metadata();
                     let prof = match exec_ff.to_profile_with_context(
                         state.st.video_height,
@@ -4677,6 +4880,7 @@ fn execute_graph_inner<'a>(
                     }
                 }
                 "ffmpeg_quality_stepdown" => {
+                    ff.builder_active = false;
                     if state.in_place_mutation.is_some() {
                         let err = anyhow!(
                             "Cannot run FFmpeg Adaptive Quality Step-Down after a Direct In-Place MKVPropEdit already modified the source file; switch editMode to 'Working Copy in Cache'"
@@ -4755,11 +4959,12 @@ fn execute_graph_inner<'a>(
                             return Err(err);
                         }
                     };
-                    let track_inv_opt = if ff.track_plan.is_active() {
+                    let track_inv_opt = if ff.track_plan.is_active() || ff.loudnorm.is_some() {
                         let live_probe = if let Some(p) = &state.st.latest_probe {
                             p.clone()
                         } else {
                             let p = probe_file(&state.st.path).await?;
+                            state.st.audio_codecs = p.audio_codecs.clone();
                             state.st.current_probe_json = Some(p.raw_json.clone());
                             state.st.latest_probe = Some(p.clone());
                             p
@@ -4768,6 +4973,15 @@ fn execute_graph_inner<'a>(
                     } else {
                         None
                     };
+                    populate_loudnorm_measurements(
+                        &mut ff,
+                        &state.st.path,
+                        state.st.audio_codecs.len(),
+                        track_inv_opt.as_ref(),
+                        &ltx,
+                        cancel_rx.clone(),
+                    )
+                    .await?;
 
                     struct StepdownCandidate {
                         path: PathBuf,
@@ -9380,5 +9594,55 @@ mod tests {
         }
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn astra_regressions_custom_args_injection_and_handoff_builder_validation() {
+        // Astra #6: Spaces in interpolated filenames stay inside one token; flag injection is blocked
+        let tokens = render_custom_ffmpeg_args("-metadata title={{file.stem}} -g 240", |tok| {
+            tok.replace("{{file.stem}}", "My Movie (2026) -x -f rawvideo /tmp/pwn")
+        })
+        .unwrap();
+        assert_eq!(
+            tokens,
+            vec![
+                "-metadata",
+                "title=My Movie (2026) -x -f rawvideo /tmp/pwn",
+                "-g",
+                "240"
+            ]
+        );
+        assert!(
+            render_custom_ffmpeg_args("-metadata {{var.evil}}", |tok| {
+                tok.replace("{{var.evil}}", "-y")
+            })
+            .is_err(),
+            "Interpolated variable must not introduce a new FFmpeg flag"
+        );
+        assert!(
+            render_custom_ffmpeg_args("-i /etc/passwd", |tok| tok.to_string()).is_err(),
+            "Custom output args must reject -i"
+        );
+
+        // Astra #14: require_node_tag inside an unfinished FFmpeg builder must fail validation
+        let invalid_handoff = FlowGraph {
+            nodes: vec![
+                mk_node("n1", "input_file", json!({})),
+                mk_node("n2", "ffmpeg_begin", json!({"container": "mkv"})),
+                mk_node("n3", "ffmpeg_video", json!({"codec": "hevc", "quality": 22})),
+                mk_node("n4", "require_node_tag", json!({"tags": "gpu"})),
+                mk_node("n5", "ffmpeg_execute", json!({})),
+            ],
+            edges: vec![
+                mk_edge("e1", "n1", "out", "n2"),
+                mk_edge("e2", "n2", "out", "n3"),
+                mk_edge("e3", "n3", "out", "n4"),
+                mk_edge("e4", "n4", "out", "n5"),
+            ],
+        };
+        assert!(
+            validate_flow_graph(&invalid_handoff).is_err(),
+            "require_node_tag between ffmpeg_begin and ffmpeg_execute must fail graph validation"
+        );
     }
 }

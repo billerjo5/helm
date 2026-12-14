@@ -20,7 +20,11 @@ export function ReportsPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void
     enabled: !submittedLogQuery,
   });
 
-  const { data: searchResp, isFetching: searchingLogs } = useQuery({
+  const {
+    data: searchResp,
+    isFetching: searchingLogs,
+    error: searchError,
+  } = useQuery({
     queryKey: ['jobs', 'log-search', { q: submittedLogQuery, status }],
     queryFn: () =>
       helmApi.searchJobLogs({
@@ -29,6 +33,7 @@ export function ReportsPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void
         limit: 100,
       }),
     enabled: Boolean(submittedLogQuery),
+    retry: false,
   });
 
   const handleCancel = async (job: Job) => {
@@ -66,6 +71,7 @@ export function ReportsPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void
               <Search className="h-3.5 w-3.5 text-slate-500 absolute left-2.5 top-2.5" />
               <Input
                 className="!pl-8"
+                maxLength={256}
                 placeholder="Search archived logs (e.g. nvenc, error)…"
                 value={logQueryInput}
                 onChange={(e) => setLogQueryInput(e.target.value)}
@@ -112,6 +118,10 @@ export function ReportsPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void
           {searchingLogs ? (
             <div className="py-10 text-center text-xs font-mono text-slate-400">
               Searching archived job logs…
+            </div>
+          ) : searchError ? (
+            <div className="p-6 text-center text-xs text-rose-300">
+              Log search failed: {searchError instanceof Error ? searchError.message : 'Request error'}
             </div>
           ) : !searchResp || searchResp.results.length === 0 ? (
             <EmptyState

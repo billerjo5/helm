@@ -836,9 +836,12 @@ async fn run_remote_job_inner(
                     file.extension.trim().trim_start_matches('.')
                 };
                 let local_input = work_dir.join(format!("source.{in_ext}"));
+                let expected_download_size = assignment
+                    .transfer_size_bytes
+                    .unwrap_or(assignment.source_size_bytes);
                 let _ = ltx.send(format!(
                     "[helm:relay] Pulling source {} ({} bytes)...",
-                    file.file_name, assignment.source_size_bytes
+                    file.file_name, expected_download_size
                 ));
                 let _ = ws_tx.send(NodeToServerMsg::JobProgress {
                     job_id: job_id.clone(),
@@ -855,7 +858,7 @@ async fn run_remote_job_inner(
                     http_base,
                     job_id,
                     relay_tok,
-                    assignment.source_size_bytes,
+                    expected_download_size,
                     &local_input,
                     &cancel_rx,
                 )

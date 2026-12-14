@@ -102,6 +102,8 @@ pub struct RemoteJobAssignment {
     pub path_mappings: Vec<PathMapping>,
     pub source_size_bytes: i64,
     pub source_mtime_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_size_bytes: Option<i64>,
     pub relay_token: Option<String>,
 }
 

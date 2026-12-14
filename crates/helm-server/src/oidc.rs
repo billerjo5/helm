@@ -108,13 +108,27 @@ fn normalize_issuer(raw: &str) -> String {
     raw.trim().trim_end_matches('/').to_string()
 }
 
-fn validate_http_url(raw: &str, field: &str) -> Result<Url, String> {
+fn is_loopback_host(host: &str) -> bool {
+    matches!(
+        host.trim().to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "::1" | "[::1]"
+    )
+}
+
+fn validate_oidc_url(raw: &str, field: &str) -> Result<Url, String> {
     let trimmed = raw.trim();
     let parsed = Url::parse(trimmed).map_err(|_| format!("{field} must be a valid URL"))?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-        return Err(format!("{field} must use http:// or https:// with a valid host"));
+    let Some(host) = parsed.host_str() else {
+        return Err(format!("{field} must include a valid host"));
+    };
+    match parsed.scheme() {
+        "https" => Ok(parsed),
+        "http" if is_loopback_host(host) => Ok(parsed),
+        "http" => Err(format!(
+            "{field} must use https:// (plain http:// is permitted only for loopback hosts)"
+        )),
+        _ => Err(format!("{field} must use https://")),
     }
-    Ok(parsed)
 }
 
 fn build_oidc_state_cookie(value: &str, max_age_secs: i64, secure: bool) -> HeaderValue {
@@ -151,7 +165,7 @@ fn redirect_with_error(msg: &str, secure: bool) -> Response {
 fn resolve_redirect_uri(cfg: &OidcStoredConfig, headers: &HeaderMap) -> Result<String> {
     let configured = cfg.redirect_uri.trim();
     if !configured.is_empty() {
-        validate_http_url(configured, "redirectUri").map_err(|e| anyhow!(e))?;
+        validate_oidc_url(configured, "redirectUri").map_err(|e| anyhow!(e))?;
         return Ok(configured.to_string());
     }
     let host = headers
@@ -166,7 +180,7 @@ fn resolve_redirect_uri(cfg: &OidcStoredConfig, headers: &HeaderMap) -> Result<S
         "http"
     };
     let derived = format!("{scheme}://{host}/api/v1/auth/oidc/callback");
-    validate_http_url(&derived, "redirectUri").map_err(|e| anyhow!(e))?;
+    validate_oidc_url(&derived, "redirectUri").map_err(|e| anyhow!(e))?;
     Ok(derived)
 }
 
@@ -203,10 +217,10 @@ async fn fetch_discovery(client: &reqwest::Client, issuer_url: &str) -> Result<O
             base
         ));
     }
-    validate_http_url(&doc.authorization_endpoint, "authorization_endpoint")
+    validate_oidc_url(&doc.authorization_endpoint, "authorization_endpoint")
         .map_err(|e| anyhow!(e))?;
-    validate_http_url(&doc.token_endpoint, "token_endpoint").map_err(|e| anyhow!(e))?;
-    validate_http_url(&doc.jwks_uri, "jwks_uri").map_err(|e| anyhow!(e))?;
+    validate_oidc_url(&doc.token_endpoint, "token_endpoint").map_err(|e| anyhow!(e))?;
+    validate_oidc_url(&doc.jwks_uri, "jwks_uri").map_err(|e| anyhow!(e))?;
     Ok(doc)
 }
 
@@ -249,12 +263,16 @@ fn extract_claim_groups(claims: &serde_json::Value, claim_name: &str) -> Vec<Str
             .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
             .filter(|s| !s.is_empty())
             .collect(),
-        serde_json::Value::String(s) => s
-            .split([',', ' '])
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .map(str::to_string)
-            .collect(),
+        // Treat scalar string claims as a single exact group name (never split on spaces/commas)
+        // so a group like "Media Admin" cannot accidentally match an "Admin" rule.
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Vec::new()
+            } else {
+                vec![trimmed.to_string()]
+            }
+        }
         _ => Vec::new(),
     }
 }
@@ -311,17 +329,17 @@ pub async fn update_oidc_config(
     };
 
     if req.enabled {
-        validate_http_url(&issuer, "issuerUrl").map_err(ApiError::bad_request)?;
+        validate_oidc_url(&issuer, "issuerUrl").map_err(ApiError::bad_request)?;
         if client_id.is_empty() {
             return Err(ApiError::bad_request(
                 "clientId is required when OIDC is enabled",
             ));
         }
         if !redirect_uri.is_empty() {
-            validate_http_url(&redirect_uri, "redirectUri").map_err(ApiError::bad_request)?;
+            validate_oidc_url(&redirect_uri, "redirectUri").map_err(ApiError::bad_request)?;
         }
     } else if !issuer.is_empty() {
-        validate_http_url(&issuer, "issuerUrl").map_err(ApiError::bad_request)?;
+        validate_oidc_url(&issuer, "issuerUrl").map_err(ApiError::bad_request)?;
     }
 
     let endpoint_changed =

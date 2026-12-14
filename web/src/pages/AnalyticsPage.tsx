@@ -106,7 +106,9 @@ export function AnalyticsPage() {
               <Badge variant={g.reclaimableBytes > 0 ? 'amber' : 'neutral'}>
                 {g.reclaimableBytes > 0
                   ? `Est. reclaimable: ${formatBytes(g.reclaimableBytes)}`
-                  : '0 extra bytes (shared inode)'}
+                  : g.kind === 'sampled_hash'
+                    ? 'Candidate (run Full SHA-256 to verify)'
+                    : '0 extra bytes (shared inode)'}
               </Badge>
             </div>
             <div className="divide-y divide-slate-800/70">
