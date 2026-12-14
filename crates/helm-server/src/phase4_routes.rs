@@ -8,7 +8,7 @@ use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Json;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Days, Local, NaiveDate, NaiveTime, TimeZone, Utc};
 use helm_core::*;
 use helm_flow::{
     curated_plugin_registry, dispatch_integration, find_registry_plugin, redact_integration_url,
@@ -554,10 +554,94 @@ fn resolve_backup_path(data_dir: &Path, name: &str) -> Result<PathBuf, ApiError>
     Ok(canon_target)
 }
 
-pub async fn list_backups(State(state): State<AppState>) -> ApiResult<Vec<BackupRecord>> {
-    let backups_dir = state.data_dir.join("backups");
+pub fn classify_backup_kind(name: &str) -> BackupKind {
+    if name.starts_with("auto-") {
+        BackupKind::Scheduled
+    } else if name.starts_with("pre-restore-") {
+        BackupKind::PreRestore
+    } else {
+        BackupKind::Manual
+    }
+}
+
+fn parse_rfc3339_utc(raw: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+fn local_date_at_hour_utc(date: NaiveDate, hour: u8) -> DateTime<Utc> {
+    let h = u32::from(hour.min(23));
+    let target_naive = date.and_time(NaiveTime::from_hms_opt(h, 0, 0).unwrap());
+    if let Some(dt) = Local.from_local_datetime(&target_naive).earliest() {
+        return dt.with_timezone(&Utc);
+    }
+    // Handle spring-forward DST gap (e.g. non-existent 02:00) by stepping forward one hour.
+    let shifted = target_naive + chrono::Duration::hours(1);
+    Local
+        .from_local_datetime(&shifted)
+        .earliest()
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(|| Utc.from_utc_datetime(&shifted))
+}
+
+/// Compute the next UTC instant a scheduled backup should run, or `None` if disabled.
+pub fn compute_next_scheduled_backup(
+    config: &BackupScheduleConfig,
+    st: &BackupScheduleState,
+    now_utc: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    if !config.enabled {
+        return None;
+    }
+    let interval_hours = config.interval_hours.clamp(1, 720);
+    if interval_hours % 24 == 0 {
+        let interval_days = u64::from(interval_hours / 24);
+        if let Some(last) = st.last_run_at.as_deref().and_then(parse_rfc3339_utc) {
+            let last_local_date = last.with_timezone(&Local).date_naive();
+            let mut target_date = last_local_date
+                .checked_add_days(Days::new(interval_days))
+                .unwrap_or(last_local_date);
+            let mut candidate = local_date_at_hour_utc(target_date, config.preferred_hour);
+            // Guard against back-to-back runs if preferred_hour was moved earlier right after a run
+            if candidate < last + chrono::Duration::hours(1) {
+                target_date = target_date
+                    .checked_add_days(Days::new(interval_days))
+                    .unwrap_or(target_date);
+                candidate = local_date_at_hour_utc(target_date, config.preferred_hour);
+            }
+            Some(candidate)
+        } else {
+            let base = st
+                .enabled_at
+                .as_deref()
+                .and_then(parse_rfc3339_utc)
+                .unwrap_or(now_utc);
+            let base_local_date = base.with_timezone(&Local).date_naive();
+            let mut candidate = local_date_at_hour_utc(base_local_date, config.preferred_hour);
+            if candidate <= base {
+                let next_date = base_local_date
+                    .checked_add_days(Days::new(1))
+                    .unwrap_or(base_local_date);
+                candidate = local_date_at_hour_utc(next_date, config.preferred_hour);
+            }
+            Some(candidate)
+        }
+    } else {
+        let base = st
+            .last_run_at
+            .as_deref()
+            .and_then(parse_rfc3339_utc)
+            .or_else(|| st.enabled_at.as_deref().and_then(parse_rfc3339_utc))
+            .unwrap_or(now_utc);
+        Some(base + chrono::Duration::hours(i64::from(interval_hours)))
+    }
+}
+
+async fn list_backup_records(data_dir: &Path) -> Result<Vec<BackupRecord>, std::io::Error> {
+    let backups_dir = data_dir.join("backups");
     if !backups_dir.exists() {
-        return Ok(Json(Vec::new()));
+        return Ok(Vec::new());
     }
     let mut rd = fs::read_dir(&backups_dir).await?;
     let mut items = Vec::new();
@@ -577,14 +661,249 @@ pub async fn list_backups(State(state): State<AppState>) -> ApiResult<Vec<Backup
             .ok()
             .map(|t| DateTime::<Utc>::from(t).to_rfc3339())
             .unwrap_or_else(|| Utc::now().to_rfc3339());
+        let kind = classify_backup_kind(&name);
         items.push(BackupRecord {
             name,
             size_bytes: meta.len(),
             created_at,
+            kind,
         });
     }
     items.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.name.cmp(&a.name)));
-    Ok(Json(items))
+    Ok(items)
+}
+
+/// Prune oldest scheduled (`auto-*.db`) backups beyond `retention_count`, leaving manual
+/// (`helm-*.db`), pre-restore safety (`pre-restore-*.db`), and any explicitly pinned
+/// `preserve_name` snapshot untouched.
+pub async fn prune_scheduled_backups(
+    data_dir: &Path,
+    retention_count: usize,
+    preserve_name: Option<&str>,
+) -> Result<Vec<String>, std::io::Error> {
+    let keep = retention_count.max(1);
+    let mut scheduled: Vec<BackupRecord> = list_backup_records(data_dir)
+        .await?
+        .into_iter()
+        .filter(|b| b.kind == BackupKind::Scheduled)
+        .collect();
+    // Order newest-first by actual modification timestamp first, then millisecond-stamped name,
+    // and always pin `preserve_name` at the head so the just-created snapshot is never pruned
+    // even across same-second bursts or clock adjustments.
+    scheduled.sort_by(|a, b| {
+        let a_pinned = preserve_name.is_some_and(|p| p == a.name);
+        let b_pinned = preserve_name.is_some_and(|p| p == b.name);
+        b_pinned
+            .cmp(&a_pinned)
+            .then_with(|| b.created_at.cmp(&a.created_at))
+            .then_with(|| b.name.cmp(&a.name))
+    });
+
+    let mut pruned = Vec::new();
+    if scheduled.len() <= keep {
+        return Ok(pruned);
+    }
+    let backups_dir = data_dir.join("backups");
+    for old in scheduled.into_iter().skip(keep) {
+        if preserve_name.is_some_and(|p| p == old.name) {
+            continue;
+        }
+        let p = backups_dir.join(&old.name);
+        match fs::remove_file(&p).await {
+            Ok(()) => pruned.push(old.name),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                warn!(backup = %old.name, error = %e, "Failed to prune rotated scheduled backup");
+            }
+        }
+    }
+    Ok(pruned)
+}
+
+async fn build_backup_schedule_status(state: &AppState) -> Result<BackupScheduleStatus, ApiError> {
+    let config = state.db.get_backup_schedule_config().await?;
+    let st = state.db.get_backup_schedule_state().await?;
+    let now = Utc::now();
+    let next_run_at = compute_next_scheduled_backup(&config, &st, now).map(|dt| dt.to_rfc3339());
+    let scheduled_backup_count = list_backup_records(&state.data_dir)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|b| b.kind == BackupKind::Scheduled)
+        .count();
+    let (_, server_timezone) = helm_worker::current_schedule_slot_and_tz();
+    Ok(BackupScheduleStatus {
+        config,
+        enabled_at: st.enabled_at,
+        last_run_at: st.last_run_at,
+        last_backup_name: st.last_backup_name,
+        last_error: st.last_error,
+        last_pruned_count: st.last_pruned_count,
+        next_run_at,
+        scheduled_backup_count,
+        server_timezone,
+    })
+}
+
+/// Persist `BackupScheduleConfig` under the backup lock, maintaining `enabled_at` transitions
+/// identically whether updated via `/system/backups/schedule` or `/system/settings`.
+pub async fn save_backup_schedule_config(
+    state: &AppState,
+    cfg: &BackupScheduleConfig,
+) -> Result<(), ApiError> {
+    if let Err(msg) = cfg.validate() {
+        return Err(ApiError::bad_request(msg));
+    }
+    {
+        let _backup_guard = state.backups.lock.lock().await;
+        let prev_cfg = state.db.get_backup_schedule_config().await?;
+        let mut st = state.db.get_backup_schedule_state().await?;
+        if cfg.enabled && !prev_cfg.enabled {
+            st.enabled_at = Some(Utc::now().to_rfc3339());
+            st.last_error = None;
+            state.db.set_backup_schedule_state(&st).await?;
+        } else if !cfg.enabled && prev_cfg.enabled {
+            st.enabled_at = None;
+            state.db.set_backup_schedule_state(&st).await?;
+        }
+        state.db.set_backup_schedule_config(cfg).await?;
+    }
+    state.backups.wake.notify_one();
+    Ok(())
+}
+
+pub async fn execute_scheduled_backup(
+    state: &AppState,
+    only_if_due: bool,
+) -> Result<Option<(BackupRecord, Vec<String>)>, anyhow::Error> {
+    let _backup_guard = state.backups.lock.lock().await;
+    let config = state.db.get_backup_schedule_config().await?;
+    let mut st = state.db.get_backup_schedule_state().await?;
+
+    let now = Utc::now();
+    if only_if_due {
+        if !config.enabled {
+            return Ok(None);
+        }
+        let Some(next) = compute_next_scheduled_backup(&config, &st, now) else {
+            return Ok(None);
+        };
+        if now < next {
+            return Ok(None);
+        }
+    }
+
+    let backups_dir = state.data_dir.join("backups");
+    let stamp = now.format("%Y%m%d-%H%M%S-%3f");
+    let suffix = &Uuid::new_v4().simple().to_string()[..6];
+    let name = format!("auto-{stamp}-{suffix}.db");
+    let dest = backups_dir.join(&name);
+
+    match state.db.backup_to(&dest).await {
+        Ok(size_bytes) => {
+            let pruned = prune_scheduled_backups(
+                &state.data_dir,
+                config.retention_count as usize,
+                Some(&name),
+            )
+            .await
+            .unwrap_or_default();
+            let now_iso = Utc::now().to_rfc3339();
+            st.last_run_at = Some(now_iso.clone());
+            st.last_backup_name = Some(name.clone());
+            st.last_error = None;
+            st.last_pruned_count = pruned.len();
+            let _ = state.db.set_backup_schedule_state(&st).await;
+            info!(
+                backup = %name,
+                size_bytes,
+                pruned = pruned.len(),
+                "Scheduled SQLite backup completed"
+            );
+            Ok(Some((
+                BackupRecord {
+                    name,
+                    size_bytes,
+                    created_at: now_iso,
+                    kind: BackupKind::Scheduled,
+                },
+                pruned,
+            )))
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            st.last_error = Some(msg.clone());
+            let _ = state.db.set_backup_schedule_state(&st).await;
+            warn!(error = %msg, "Scheduled SQLite backup failed");
+            Err(err)
+        }
+    }
+}
+
+pub fn spawn_backup_scheduler_loop(state: AppState) {
+    tokio::spawn(async move {
+        loop {
+            let wait_secs = match (
+                state.db.get_backup_schedule_config().await,
+                state.db.get_backup_schedule_state().await,
+            ) {
+                (Ok(cfg), Ok(st)) if cfg.enabled => {
+                    let now = Utc::now();
+                    if let Some(next) = compute_next_scheduled_backup(&cfg, &st, now) {
+                        if now >= next {
+                            match execute_scheduled_backup(&state, true).await {
+                                Ok(_) => 60,
+                                Err(err) => {
+                                    warn!(error = %err, "Scheduled backup run failed; retrying in 5 minutes");
+                                    300
+                                }
+                            }
+                        } else {
+                            (next - now).num_seconds().clamp(5, 60) as u64
+                        }
+                    } else {
+                        60
+                    }
+                }
+                _ => 60,
+            };
+
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {}
+                _ = state.backups.wake.notified() => {}
+            }
+        }
+    });
+}
+
+pub async fn get_backup_schedule(State(state): State<AppState>) -> ApiResult<BackupScheduleStatus> {
+    Ok(Json(build_backup_schedule_status(&state).await?))
+}
+
+pub async fn put_backup_schedule(
+    State(state): State<AppState>,
+    Json(req): Json<BackupScheduleConfig>,
+) -> ApiResult<BackupScheduleStatus> {
+    save_backup_schedule_config(&state, &req).await?;
+    Ok(Json(build_backup_schedule_status(&state).await?))
+}
+
+pub async fn run_scheduled_backup_now(
+    State(state): State<AppState>,
+) -> ApiResult<RunScheduledBackupResponse> {
+    let (backup, pruned_names) = execute_scheduled_backup(&state, false)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("Scheduled backup did not produce a snapshot"))?;
+    let status = build_backup_schedule_status(&state).await?;
+    Ok(Json(RunScheduledBackupResponse {
+        backup,
+        pruned_names,
+        status,
+    }))
+}
+
+pub async fn list_backups(State(state): State<AppState>) -> ApiResult<Vec<BackupRecord>> {
+    Ok(Json(list_backup_records(&state.data_dir).await?))
 }
 
 pub async fn download_backup(
@@ -642,6 +961,7 @@ pub async fn restore_backup(
     // pre-restore safety snapshot, transactional SQLite restore, and recovery so neither workers
     // nor scans/watchers can mutate the DB during or right after restore.
     // Scans acquire file leases while holding the shared scan barrier.
+    let _backup_guard = state.backups.lock.lock().await;
     let _scan_guard = state.watchers.drain_and_lock_scans().await;
     let _state_guard = state.workers.lock_state().await;
 
@@ -697,6 +1017,8 @@ pub async fn restore_backup(
 
     drop(_scan_guard);
     drop(_state_guard);
+    drop(_backup_guard);
+    state.backups.wake.notify_one();
     state.workers.notify_work();
 
     Ok(Json(json!({

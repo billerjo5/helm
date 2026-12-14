@@ -20,6 +20,7 @@ import {
   Download,
   FlaskConical,
   GitBranch,
+  History,
   Layers,
   LayoutGrid,
   Pencil,
@@ -41,6 +42,7 @@ import type {
   Library,
 } from '../types/helm';
 import { HelmFlowNode, type HelmCanvasNodeData } from '../components/HelmFlowNode';
+import { RevisionHistoryModal } from '../components/RevisionHistoryModal';
 import {
   Badge,
   Button,
@@ -320,17 +322,70 @@ function FlowStudioInner() {
   });
   const blocks = blocksData ?? EMPTY_BLOCKS;
 
-  const {
-    data: flowsData,
-    isLoading: flowsLoading,
-    isError: flowsIsError,
-    error: flowsError,
-    refetch: refetchFlows,
-  } = useQuery({
+  const { data: flowsData, isLoading: flowsLoading, isError: flowsIsError, error: flowsError, refetch: refetchFlows } = useQuery({
     queryKey: ['flows'],
     queryFn: helmApi.listFlows,
   });
   const flows = flowsData ?? EMPTY_FLOWS;
+
+  const { data: flowTemplates = [] } = useQuery({
+    queryKey: ['flow-templates'],
+    queryFn: helmApi.listFlowTemplates,
+  });
+  const missingTemplates = useMemo(
+    () => flowTemplates.filter((t) => !t.installed),
+    [flowTemplates],
+  );
+  const [templatesModalOpen, setTemplatesModalOpen] = useState(false);
+  const [installingTemplates, setInstallingTemplates] = useState<string | null>(null);
+  const [historyFlow, setHistoryFlow] = useState<{ id: string; name: string } | null>(null);
+
+  const { data: flowRevisions = [], isLoading: flowRevisionsLoading } = useQuery({
+    queryKey: ['flow-revisions', historyFlow?.id],
+    queryFn: () => helmApi.listFlowRevisions(historyFlow!.id),
+    enabled: Boolean(historyFlow?.id),
+  });
+
+  const handleInstallTemplates = async (keys?: string[]) => {
+    const label = keys && keys.length === 1 ? keys[0] : 'all';
+    setInstallingTemplates(label);
+    try {
+      const res = await helmApi.installMissingFlowTemplates(keys);
+      qc.invalidateQueries({ queryKey: ['flows'] });
+      qc.invalidateQueries({ queryKey: ['flow-templates'] });
+      if (res.installed.length > 0) {
+        notify(
+          'success',
+          `Installed ${res.installed.length} starter template${res.installed.length > 1 ? 's' : ''}`,
+          res.installed.map((f) => f.name).join(', '),
+        );
+      } else {
+        notify('info', 'All requested starter templates are already installed');
+      }
+    } catch (e) {
+      notify('error', 'Template install failed', e instanceof Error ? e.message : undefined);
+    } finally {
+      setInstallingTemplates(null);
+    }
+  };
+
+  const handleRestoreFlowRevision = async (revision: number) => {
+    if (!historyFlow) return;
+    try {
+      const restored = await helmApi.restoreFlowRevision(historyFlow.id, revision);
+      if (selectedFlowId === restored.id) {
+        hydratedFlowKey.current = '';
+        setDirty(false);
+      }
+      setHistoryFlow(null);
+      notify('success', 'Flow restored', `${restored.name} reverted to revision #${revision}`);
+      qc.invalidateQueries({ queryKey: ['flows'] });
+      qc.invalidateQueries({ queryKey: ['flow-templates'] });
+      qc.invalidateQueries({ queryKey: ['flow-revisions', restored.id] });
+    } catch (e) {
+      notify('error', 'Restore failed', e instanceof Error ? e.message : undefined);
+    }
+  };
 
   const { data: librariesData } = useQuery({
     queryKey: ['libraries'],
@@ -615,6 +670,8 @@ function FlowStudioInner() {
       setDirty(false);
       notify('success', 'Flow saved', `${updated.name} (v${updated.version})`);
       qc.invalidateQueries({ queryKey: ['flows'] });
+      qc.invalidateQueries({ queryKey: ['flow-templates'] });
+      qc.invalidateQueries({ queryKey: ['flow-revisions', updated.id] });
     } catch (e) {
       notify('error', 'Flow validation failed', e instanceof Error ? e.message : undefined);
     } finally {
@@ -643,6 +700,7 @@ function FlowStudioInner() {
       });
       qc.setQueryData<FlowRecord[]>(['flows'], (old) => [...(old ?? []), created]);
       qc.invalidateQueries({ queryKey: ['flows'] });
+      qc.invalidateQueries({ queryKey: ['flow-templates'] });
       hydratedFlowKey.current = '';
       setSelectedFlowId(created.id);
       notify('success', 'Created new flow', created.name);
@@ -686,6 +744,7 @@ function FlowStudioInner() {
       });
       qc.setQueryData<FlowRecord[]>(['flows'], (old) => [...(old ?? []), created]);
       qc.invalidateQueries({ queryKey: ['flows'] });
+      qc.invalidateQueries({ queryKey: ['flow-templates'] });
       hydratedFlowKey.current = '';
       setSelectedFlowId(created.id);
       notify('success', 'Duplicated flow', created.name);
@@ -715,6 +774,7 @@ function FlowStudioInner() {
         setDirty(false);
       }
       qc.invalidateQueries({ queryKey: ['flows'] });
+      qc.invalidateQueries({ queryKey: ['flow-templates'] });
       qc.invalidateQueries({ queryKey: ['libraries'] });
     } catch (e) {
       notify('error', 'Delete failed', e instanceof Error ? e.message : undefined);
@@ -898,6 +958,7 @@ function FlowStudioInner() {
       const importedAll = [...res.importedSubFlows, res.primaryFlow];
       qc.setQueryData<FlowRecord[]>(['flows'], (old) => [...(old ?? []), ...importedAll]);
       qc.invalidateQueries({ queryKey: ['flows'] });
+      qc.invalidateQueries({ queryKey: ['flow-templates'] });
       hydratedFlowKey.current = '';
       setSelectedFlowId(res.primaryFlow.id);
       setImportModalOpen(false);
@@ -1166,6 +1227,98 @@ function FlowStudioInner() {
           </div>
         </div>
       </Modal>
+
+      {/* Starter Templates Catalog Modal */}
+      <Modal
+        open={templatesModalOpen}
+        onClose={() => setTemplatesModalOpen(false)}
+        title={`Starter Flow Templates (${flowTemplates.length - missingTemplates.length}/${flowTemplates.length} installed)`}
+        maxWidth="max-w-3xl"
+      >
+        <div className="space-y-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-inset px-3 py-2">
+            <span className="text-slate-400">
+              Installing missing starter templates preserves all existing flows, edits, and
+              intentional deletions.
+            </span>
+            {canWrite && missingTemplates.length > 0 && (
+              <Button
+                variant="primary"
+                size="xs"
+                disabled={installingTemplates !== null}
+                onClick={() => void handleInstallTemplates()}
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                {installingTemplates === 'all'
+                  ? 'Installing…'
+                  : `Install All Missing (${missingTemplates.length})`}
+              </Button>
+            )}
+          </div>
+
+          <div className="space-y-2 max-h-[60vh] overflow-y-auto pr-1">
+            {flowTemplates.map((tpl) => (
+              <div
+                key={tpl.key}
+                className="rounded-xl border border-slate-800 bg-inset p-3 flex flex-wrap items-start justify-between gap-3"
+              >
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="font-semibold text-slate-100">{tpl.name}</span>
+                    {tpl.installed ? (
+                      <>
+                        <Badge variant="emerald">Installed</Badge>
+                        {tpl.modified && <Badge variant="amber">Edited</Badge>}
+                      </>
+                    ) : (
+                      <Badge variant="cyan">Missing</Badge>
+                    )}
+                    <Badge variant="neutral">{tpl.nodeCount} blocks</Badge>
+                  </div>
+                  <p className="text-slate-400">{tpl.description}</p>
+                </div>
+                <div className="shrink-0">
+                  {tpl.installed && tpl.installedFlowId ? (
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      onClick={() => {
+                        setTemplatesModalOpen(false);
+                        openFlowInEditor(tpl.installedFlowId!);
+                      }}
+                    >
+                      Open
+                    </Button>
+                  ) : (
+                    canWrite && (
+                      <Button
+                        variant="primary"
+                        size="xs"
+                        disabled={installingTemplates !== null}
+                        onClick={() => void handleInstallTemplates([tpl.key])}
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        {installingTemplates === tpl.key ? 'Installing…' : 'Install'}
+                      </Button>
+                    )
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </Modal>
+
+      <RevisionHistoryModal
+        open={Boolean(historyFlow)}
+        onClose={() => setHistoryFlow(null)}
+        entityType="flow"
+        entityName={historyFlow?.name ?? ''}
+        revisions={flowRevisions}
+        loading={flowRevisionsLoading}
+        canRestore={canWrite}
+        onRestore={handleRestoreFlowRevision}
+      />
     </>
   );
 
@@ -1180,6 +1333,15 @@ function FlowStudioInner() {
             action={
               canWrite ? (
                 <div className="flex items-center gap-2">
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    onClick={() => setTemplatesModalOpen(true)}
+                  >
+                    <Sparkles className="h-3.5 w-3.5 text-cyan-400" />
+                    Starter Templates
+                    {missingTemplates.length > 0 ? ` (+${missingTemplates.length})` : ''}
+                  </Button>
                   <Button variant="secondary" size="xs" onClick={openImportModal}>
                     <Upload className="h-3.5 w-3.5" /> Import Flow
                   </Button>
@@ -1227,6 +1389,43 @@ function FlowStudioInner() {
             </div>
           </div>
         </Panel>
+
+        {canWrite && missingTemplates.length > 0 && (
+          <div className="rounded-xl border border-cyan-500/35 bg-cyan-500/8 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <Sparkles className="h-4 w-4 text-cyan-400 shrink-0" />
+              <div className="text-slate-200">
+                <span className="font-semibold">
+                  {missingTemplates.length} built-in starter Flow template
+                  {missingTemplates.length > 1 ? 's are' : ' is'} not installed.
+                </span>{' '}
+                <span className="text-slate-400">
+                  Add missing templates without overwriting your existing flows or edits.
+                </span>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <Button
+                variant="secondary"
+                size="xs"
+                onClick={() => setTemplatesModalOpen(true)}
+              >
+                Review
+              </Button>
+              <Button
+                variant="primary"
+                size="xs"
+                disabled={installingTemplates !== null}
+                onClick={() => void handleInstallTemplates()}
+              >
+                <Plus className="h-3.5 w-3.5" />
+                {installingTemplates === 'all'
+                  ? 'Installing…'
+                  : `Install Missing (${missingTemplates.length})`}
+              </Button>
+            </div>
+          </div>
+        )}
 
         <Panel>
           <PanelHeader
@@ -1349,6 +1548,14 @@ function FlowStudioInner() {
                         <Button
                           variant="secondary"
                           size="xs"
+                          onClick={() => setHistoryFlow({ id: flow.id, name: flow.name })}
+                          title="View revision history and restore earlier versions"
+                        >
+                          <History className="h-3.5 w-3.5" />
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          size="xs"
                           disabled={exportLoading}
                           onClick={() => openExportFlowModal(flow.id, false)}
                           title="Export portable flow bundle (includes sub-flows)"
@@ -1433,6 +1640,19 @@ function FlowStudioInner() {
               </Button>
             </>
           )}
+          <Button
+            variant="secondary"
+            size="xs"
+            disabled={!activeFlow}
+            onClick={() => {
+              if (!activeFlow) return;
+              if (dirty && !confirmDiscardIfDirty('view revision history')) return;
+              setHistoryFlow({ id: activeFlow.id, name: activeFlow.name });
+            }}
+            title="View revision history and restore previous versions of this flow"
+          >
+            <History className="h-3.5 w-3.5" /> History
+          </Button>
           <Button
             variant="secondary"
             size="xs"

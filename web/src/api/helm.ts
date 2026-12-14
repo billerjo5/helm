@@ -5,10 +5,13 @@ import type {
   AuthStatusResponse,
   AutomationRecord,
   BackupRecord,
+  BackupScheduleConfig,
+  BackupScheduleStatus,
   CacheCapacity,
   StagingDecision,
   StagingResult,
   BlockDefinition,
+  ConfigRevisionRecord,
   CreateApiKeyResponse,
   CreateEnrollmentTokenResponse,
   CreateLibraryRequest,
@@ -20,7 +23,9 @@ import type {
   FlowGraph,
   FlowRecord,
   FlowSimulationResult,
+  FlowTemplateStatus,
   ImportFlowBundleResponse,
+  InstallFlowTemplatesResponse,
   InstallRegistryPluginResponse,
   IntegrationKind,
   IntegrationRecord,
@@ -36,6 +41,7 @@ import type {
   PluginRuntime,
   PluginTestResult,
   RegistryPluginStatus,
+  RunScheduledBackupResponse,
   ScanResult,
   StorageMode,
   TestPathMappingsResponse,
@@ -110,6 +116,15 @@ export const helmApi = {
       method: 'POST',
       body: JSON.stringify({ fresh }),
     }),
+  listLibraryRevisions: (id: string) =>
+    apiFetch<ConfigRevisionRecord[]>(
+      `/api/v1/libraries/${encodeURIComponent(id)}/revisions`,
+    ),
+  restoreLibraryRevision: (id: string, revision: number) =>
+    apiFetch<Library>(
+      `/api/v1/libraries/${encodeURIComponent(id)}/revisions/${revision}/restore`,
+      { method: 'POST' },
+    ),
 
   // Files
   listFiles: (params: {
@@ -276,6 +291,16 @@ export const helmApi = {
       },
     ),
   listBackups: () => apiFetch<BackupRecord[]>('/api/v1/system/backups'),
+  getBackupSchedule: () => apiFetch<BackupScheduleStatus>('/api/v1/system/backups/schedule'),
+  updateBackupSchedule: (body: BackupScheduleConfig) =>
+    apiFetch<BackupScheduleStatus>('/api/v1/system/backups/schedule', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  runScheduledBackupNow: () =>
+    apiFetch<RunScheduledBackupResponse>('/api/v1/system/backups/run-scheduled', {
+      method: 'POST',
+    }),
   deleteBackup: (name: string) =>
     apiFetch<{ deleted: boolean }>(`/api/v1/system/backups/${encodeURIComponent(name)}`, {
       method: 'DELETE',
@@ -443,6 +468,19 @@ export const helmApi = {
   // Flows & Blocks
   listBlocks: () => apiFetch<BlockDefinition[]>('/api/v1/blocks'),
   listFlows: () => apiFetch<FlowRecord[]>('/api/v1/flows'),
+  listFlowTemplates: () => apiFetch<FlowTemplateStatus[]>('/api/v1/flows/templates'),
+  installMissingFlowTemplates: (keys?: string[]) =>
+    apiFetch<InstallFlowTemplatesResponse>('/api/v1/flows/templates/install', {
+      method: 'POST',
+      body: JSON.stringify(keys && keys.length > 0 ? { keys } : {}),
+    }),
+  listFlowRevisions: (id: string) =>
+    apiFetch<ConfigRevisionRecord[]>(`/api/v1/flows/${encodeURIComponent(id)}/revisions`),
+  restoreFlowRevision: (id: string, revision: number) =>
+    apiFetch<FlowRecord>(
+      `/api/v1/flows/${encodeURIComponent(id)}/revisions/${revision}/restore`,
+      { method: 'POST' },
+    ),
   getFlow: (id: string) => apiFetch<FlowRecord>(`/api/v1/flows/${encodeURIComponent(id)}`),
   createFlow: (body: { name: string; description?: string; graph: FlowGraph; isTemplate?: boolean }) =>
     apiFetch<FlowRecord>('/api/v1/flows', { method: 'POST', body: JSON.stringify(body) }),

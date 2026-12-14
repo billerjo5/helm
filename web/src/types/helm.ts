@@ -368,8 +368,38 @@ export interface FlowRecord {
   version: number;
   graph: FlowGraph;
   isTemplate: boolean;
+  templateKey?: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface FlowTemplateStatus {
+  key: string;
+  name: string;
+  description: string;
+  nodeCount: number;
+  installed: boolean;
+  installedFlowId?: string | null;
+  installedFlowName?: string | null;
+  modified: boolean;
+}
+
+export interface InstallFlowTemplatesResponse {
+  installed: FlowRecord[];
+  skippedKeys: string[];
+}
+
+export type ConfigEntityType = 'flow' | 'library';
+
+export interface ConfigRevisionRecord {
+  id: string;
+  entityType: ConfigEntityType;
+  entityId: string;
+  revision: number;
+  entityName: string;
+  summary: string;
+  snapshot: Record<string, unknown>;
+  createdAt: string;
 }
 
 export interface BlockSelectOption {
@@ -582,10 +612,38 @@ export interface AuthStatusResponse {
   user: UserRecord | null;
 }
 
+export type BackupKind = 'manual' | 'scheduled' | 'pre_restore';
+
 export interface BackupRecord {
   name: string;
   sizeBytes: number;
   createdAt: string;
+  kind?: BackupKind;
+}
+
+export interface BackupScheduleConfig {
+  enabled: boolean;
+  intervalHours: number;
+  preferredHour: number;
+  retentionCount: number;
+}
+
+export interface BackupScheduleStatus {
+  config: BackupScheduleConfig;
+  enabledAt?: string | null;
+  lastRunAt?: string | null;
+  lastBackupName?: string | null;
+  lastError?: string | null;
+  lastPrunedCount: number;
+  nextRunAt?: string | null;
+  scheduledBackupCount: number;
+  serverTimezone: string;
+}
+
+export interface RunScheduledBackupResponse {
+  backup: BackupRecord;
+  prunedNames: string[];
+  status: BackupScheduleStatus;
 }
 
 export interface RegistryPluginStatus {

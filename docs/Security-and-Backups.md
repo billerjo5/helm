@@ -29,13 +29,27 @@ Generate scoped API keys under **System → API Keys** (`POST /api/v1/auth/api-k
 
 ---
 
-## Hot SQLite Backups & Live Restore
+## Hot SQLite Backups, Scheduled Rotation & Live Restore
 
-Under **System → Database Backups**:
-- **Create Hot Backup (`POST /api/v1/system/backup`):** Uses SQLite `VACUUM INTO` to generate a consistent, compacted point-in-time snapshot without stopping active workers or locking out readers.
+Under **System → Database Backups & Live Restore** (admin only):
+- **Create Hot Backup (`POST /api/v1/system/backup`):** Uses SQLite `VACUUM INTO` (via atomic temp-file swap) to generate a consistent, compacted point-in-time manual snapshot (`helm-*.db`) without stopping active workers or locking out readers.
+- **Scheduled Rotating Backups (`GET/PUT /api/v1/system/backups/schedule`, `POST /api/v1/system/backups/run-scheduled`):**
+  - Opt-in (`enabled: false` by default).
+  - Configure interval (`1–720` hours, e.g. hourly, 6h, 12h, daily 24h, weekly 168h), preferred server-local hour (`0–23` for daily/multi-day schedules), and retention count (`1–365`, default `7`).
+  - Scheduled snapshots use the `auto-*.db` prefix. Automatic rotation deletes only the oldest `auto-*.db` files once the retention limit is exceeded; **manual (`helm-*.db`) and pre-restore safety (`pre-restore-*.db`) snapshots are never pruned automatically.**
+  - Schedules persist across restarts and catch up automatically if the server was offline during a scheduled window.
 - **Download / Delete:** Download any `.db` snapshot directly or remove old snapshots.
 - **Live Transactional Restore (`POST /api/v1/system/backups/{name}/restore`):**
-  1. Verifies no jobs are currently active.
-  2. Automatically creates a **pre-restore safety backup** first.
+  1. Verifies no jobs or file operations are currently active.
+  2. Automatically creates a **pre-restore safety backup** (`pre-restore-*.db`) first.
   3. Validates the target SQLite snapshot schema integrity.
   4. Atomically replaces the live tables inside a transaction and reloads in-memory state — no server restart required.
+
+---
+
+## Per-Item Configuration Revision History & Selective Rollback
+
+Every **Library** and **Flow** automatically retains up to **50 revisions** in SQLite (`config_revisions`):
+- On an upgraded database, the first edit to a pre-existing Flow or Library automatically snapshots its pre-edit state as Revision #1 (`Baseline before edit`) so even your first edit is reversible.
+- Open **History** from any Flow card, the Flow Studio toolbar, or the Library editor to inspect prior revisions with summaries and timestamps.
+- Clicking **Restore** (`POST /api/v1/flows/{id}/revisions/{revision}/restore` or `POST /api/v1/libraries/{id}/revisions/{revision}/restore`) validates the snapshot against live constraints (sub-flow references, path safety, active jobs, staged/quarantined files) and reverts **only that single Flow or Library** without touching unrelated settings, recording a new revision entry so rollbacks themselves can be undone.

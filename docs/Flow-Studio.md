@@ -100,18 +100,24 @@ Click **Simulate** in Flow Studio and pick any scanned file from any library. He
 
 ---
 
-## Built-in Starter Templates
+## Built-in Starter Templates & Recovery
 
-Fresh Helm installations seed 9 starter templates:
-1. **HEVC GPU / Auto Transcode (Staged)**
-2. **AV1 High-Efficiency Pipeline (Auto Replace)**
-3. **MKV Remux & Cleanup (MKVToolNix)**
-4. **Thorough Health Check**
-5. **HEVC Quality-Gated (VMAF NEG + SSIMULACRA2)**
-6. **Plex / Jellyfin Track Cleanup & Stereo Compat (Lossless Remux)**
-7. **Adaptive HEVC Quality Step-Down (VMAF NEG >= 93)**
-8. **Dolby Vision / HDR10+ Safe 10-Bit Pipeline**
-9. **Zero-Remux MKV Header & Stats Cleanup (MKVPropEdit)**
+Fresh Helm installations seed 9 starter templates with stable identifiers (`templateKey`):
+1. **HEVC GPU / Auto Transcode (Staged)** (`hevc-gpu-auto-staged`)
+2. **AV1 High-Efficiency Pipeline (Auto Replace)** (`av1-high-efficiency-replace`)
+3. **MKV Remux & Cleanup (MKVToolNix)** (`mkv-remux-cleanup`)
+4. **Thorough Health Check** (`thorough-health-check`)
+5. **HEVC Quality-Gated (VMAF NEG + SSIMULACRA2)** (`hevc-quality-gated-vmaf`)
+6. **Plex / Jellyfin Track Cleanup & Stereo Compat (Lossless Remux)** (`plex-jellyfin-track-cleanup`)
+7. **Adaptive HEVC Quality Step-Down (VMAF NEG >= 93)** (`adaptive-hevc-quality-stepdown`)
+8. **Dolby Vision / HDR10+ Safe 10-Bit Pipeline** (`dolby-vision-hdr10-safe-10bit`)
+9. **Zero-Remux MKV Header & Stats Cleanup (MKVPropEdit)** (`zero-remux-mkv-header-cleanup`)
+
+Upgraded installations keep existing flows and intentional deletions untouched on startup. Open **Flows → Starter Templates** (or call `GET /api/v1/flows/templates` and `POST /api/v1/flows/templates/install`) to inspect which starter templates are installed, edited, or missing, and install missing ones individually or in one click without overwriting existing flows.
+
+## Flow Revision History & Selective Rollback
+
+Every edit to a Flow is saved as a monotonic revision (`Rev #1`, `Rev #2`, … up to 50 revisions per Flow). Click **History** on any Flow card or inside the Flow Studio toolbar to review timestamps, block/edge counts, and change summaries, and restore an earlier revision of that single Flow without reverting unrelated Flows or Libraries.
 
 ---
 
