@@ -698,17 +698,50 @@ fn has_decode_corruption(summary: &str) -> bool {
             .iter().any(|s| msg.contains(s))
 }
 
+/// Select a verified FFmpeg `-hwaccel` decode backend for GPU-backed thorough health checks.
+pub fn select_hwaccel_for_health_decode(caps: &NodeCapabilities) -> Option<&'static str> {
+    if caps.hw_encoders.iter().any(|e| e.ends_with("_nvenc")) {
+        Some("cuda")
+    } else if caps.hw_encoders.iter().any(|e| e.ends_with("_qsv")) {
+        Some("qsv")
+    } else if caps.hw_encoders.iter().any(|e| e.ends_with("_vaapi")) {
+        Some("vaapi")
+    } else if caps.hw_encoders.iter().any(|e| e.ends_with("_videotoolbox")) {
+        Some("videotoolbox")
+    } else if caps.hw_encoders.iter().any(|e| e.ends_with("_amf")) {
+        Some("d3d11va")
+    } else {
+        None
+    }
+}
+
 pub async fn run_health_check(
     input: &Path,
     mode: HealthCheckMode,
     duration_secs: Option<f64>,
     progress_tx: mpsc::UnboundedSender<RunProgress>,
     log_tx: mpsc::UnboundedSender<String>,
-    mut cancel_rx: watch::Receiver<bool>,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<()> {
+    run_health_check_with_hwaccel(input, mode, None, duration_secs, progress_tx, log_tx, cancel_rx)
+        .await
+}
+
+pub async fn run_health_check_with_hwaccel(
+    input: &Path,
+    mode: HealthCheckMode,
+    hwaccel: Option<&str>,
+    duration_secs: Option<f64>,
+    progress_tx: mpsc::UnboundedSender<RunProgress>,
+    log_tx: mpsc::UnboundedSender<String>,
+    cancel_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let _ = log_tx.send(format!(
-        "[helm] Running {:?} health check on {}",
+        "[helm] Running {:?} health check{} on {}",
         mode,
+        hwaccel
+            .map(|h| format!(" (GPU decode: {h})"))
+            .unwrap_or_default(),
         input.display()
     ));
 
@@ -755,7 +788,43 @@ pub async fn run_health_check(
         return Ok(());
     }
 
-    let args = vec![
+    if let Some(hw) = hwaccel.filter(|s| !s.trim().is_empty()) {
+        match run_thorough_decode_pass(
+            input,
+            Some(hw),
+            duration_secs,
+            progress_tx.clone(),
+            log_tx.clone(),
+            cancel_rx.clone(),
+        )
+        .await
+        {
+            Ok(()) => return Ok(()),
+            Err(err) if is_health_check_cancelled(&err) || is_confirmed_health_corruption(&err) => {
+                return Err(err);
+            }
+            Err(err) => {
+                // Hardware decoder unsupported for codec/pixel format or GPU busy: fall back to
+                // CPU thorough decode so healthy files are never falsely flagged as corrupted.
+                let _ = log_tx.send(format!(
+                    "[helm] GPU health decode ({hw}) failed operationally ({err}); falling back to CPU thorough decode"
+                ));
+            }
+        }
+    }
+
+    run_thorough_decode_pass(input, None, duration_secs, progress_tx, log_tx, cancel_rx).await
+}
+
+async fn run_thorough_decode_pass(
+    input: &Path,
+    hwaccel: Option<&str>,
+    duration_secs: Option<f64>,
+    progress_tx: mpsc::UnboundedSender<RunProgress>,
+    log_tx: mpsc::UnboundedSender<String>,
+    mut cancel_rx: watch::Receiver<bool>,
+) -> Result<()> {
+    let mut args = vec![
         "-v".to_string(),
         "error".to_string(),
         "-nostdin".to_string(),
@@ -763,12 +832,18 @@ pub async fn run_health_check(
         "pipe:1".to_string(),
         "-stats_period".to_string(),
         "0.5".to_string(),
+    ];
+    if let Some(hw) = hwaccel {
+        args.push("-hwaccel".to_string());
+        args.push(hw.to_string());
+    }
+    args.extend([
         "-i".to_string(),
         input.to_string_lossy().to_string(),
         "-f".to_string(),
         "null".to_string(),
         "-".to_string(),
-    ];
+    ]);
     let _ = log_tx.send(format!("$ ffmpeg {}", shell_join(&args)));
 
     let mut child = Command::new("ffmpeg")
@@ -802,11 +877,15 @@ pub async fn run_health_check(
         errors
     });
 
+    let step_label = match hwaccel {
+        Some(hw) => format!("Health check (GPU {hw} decode)"),
+        None => "Health check (full decode)".to_string(),
+    };
     let stdout_task = tokio::spawn(async move {
         let mut reader = BufReader::new(stdout).lines();
         let mut state = FfmpegProgressState::default();
         while let Ok(Some(line)) = reader.next_line().await {
-            if let Some(p) = state.feed_line(&line, duration_secs, "Health check (full decode)") {
+            if let Some(p) = state.feed_line(&line, duration_secs, &step_label) {
                 let _ = progress_tx.send(p);
             }
         }
@@ -847,7 +926,12 @@ pub async fn run_health_check(
         .into());
     }
 
-    let _ = log_tx.send("[helm] Thorough health check passed with zero decode errors".to_string());
+    let _ = log_tx.send(format!(
+        "[helm] Thorough health check{} passed with zero decode errors",
+        hwaccel
+            .map(|h| format!(" (GPU {h})"))
+            .unwrap_or_default()
+    ));
     Ok(())
 }
 

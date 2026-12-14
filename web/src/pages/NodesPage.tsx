@@ -216,17 +216,41 @@ export function NodesPage() {
 
   const adjustSlot = async (
     node: NodeRecord,
-    field: 'transcodeGpu' | 'transcodeCpu' | 'healthCheck',
+    field: 'transcodeGpu' | 'transcodeCpu' | 'healthCheck' | 'healthCheckGpu',
     delta: number,
   ) => {
     const next = {
-      [field]: Math.max(0, Math.min(32, node.workerLimits[field] + delta)),
+      [field]: Math.max(0, Math.min(32, (node.workerLimits[field] ?? 0) + delta)),
     };
     try {
       await helmApi.updateNode(node.id, { workerLimits: next });
       qc.invalidateQueries({ queryKey: ['nodes'] });
+      qc.invalidateQueries({ queryKey: ['dashboard'] });
     } catch (e) {
       notify('error', 'Failed to update limits', e instanceof Error ? e.message : undefined);
+    }
+  };
+
+  const [tagDrafts, setTagDrafts] = useState<Record<string, string>>({});
+
+  const handleSaveTags = async (node: NodeRecord) => {
+    const raw = tagDrafts[node.id] ?? (node.tags ?? []).join(', ');
+    const tags = raw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    try {
+      await helmApi.updateNode(node.id, { tags });
+      setTagDrafts((prev) => {
+        const copy = { ...prev };
+        delete copy[node.id];
+        return copy;
+      });
+      qc.invalidateQueries({ queryKey: ['nodes'] });
+      qc.invalidateQueries({ queryKey: ['dashboard'] });
+      notify('success', 'Node tags saved', tags.length ? tags.join(', ') : 'All tags cleared');
+    } catch (e) {
+      notify('error', 'Failed to save tags', e instanceof Error ? e.message : undefined);
     }
   };
 
@@ -667,12 +691,13 @@ export function NodesPage() {
               </div>
 
               {/* Worker Slot Controls + Priority */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
                 {(
                   [
                     ['transcodeGpu', 'GPU Transcode Slots'],
                     ['transcodeCpu', 'CPU Transcode Slots'],
-                    ['healthCheck', 'Health Check Slots'],
+                    ['healthCheck', 'CPU Health Slots'],
+                    ['healthCheckGpu', 'GPU Health Slots'],
                   ] as const
                 ).map(([field, label]) => (
                   <div
@@ -689,7 +714,7 @@ export function NodesPage() {
                         −
                       </Button>
                       <span className="w-6 text-center font-mono text-sm font-semibold text-slate-100 tabular-nums">
-                        {node.workerLimits[field]}
+                        {node.workerLimits[field] ?? 0}
                       </span>
                       <Button
                         variant="secondary"
@@ -727,6 +752,38 @@ export function NodesPage() {
               </div>
 
               <ResourceLimits node={node} freeVram={freeVram} />
+
+              {/* Node Tags for Specialization & Mid-Flow Handoff */}
+              <div className="rounded-xl border border-slate-800 bg-inset p-3.5 space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-slate-200">Worker Tags</span>
+                  <span className="text-[11px] text-slate-400">
+                    Used by Library Required Node Tags and mid-flow Require Node Tag handoffs
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Input
+                    placeholder="e.g. gpu-4k, nvenc, cpu-vmaf"
+                    value={tagDrafts[node.id] ?? (node.tags ?? []).join(', ')}
+                    onChange={(e) =>
+                      setTagDrafts((prev) => ({ ...prev, [node.id]: e.target.value }))
+                    }
+                    className="flex-1 min-w-[200px] font-mono text-xs"
+                  />
+                  <Button variant="secondary" size="xs" onClick={() => handleSaveTags(node)}>
+                    Save Tags
+                  </Button>
+                </div>
+                {(node.tags ?? []).length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {node.tags.map((t) => (
+                      <Badge key={t} variant="cyan" className="font-mono">
+                        #{t}
+                      </Badge>
+                    ))}
+                  </div>
+                )}
+              </div>
 
               {/* Library Routing */}
               <div className="rounded-xl border border-slate-800 bg-inset p-3.5 space-y-2">

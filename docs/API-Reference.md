@@ -116,7 +116,9 @@ Read `affected` and `results` even on HTTP 200. Each distinct ID returns `fileId
 |---|---|---|
 | `GET` | `/api/v1/nodes` | List embedded and remote worker nodes with capabilities & telemetry. |
 | `GET` | `/api/v1/nodes/ws` | WebSocket control plane for `helm node` agents. |
-| `PATCH` | `/api/v1/nodes/{id}` | Update node name, worker limits, priority, allowed libraries, path mappings, storage mode, manual `paused`, or 168-hour `schedule`. |
+| `PATCH` | `/api/v1/nodes/{id}` | Update node name, worker limits (including `healthCheckGpu`), `tags`, priority, allowed libraries, path mappings, storage mode, manual `paused`, or 168-hour `schedule`. |
+| `GET` | `/api/v1/system/waiting-reasons` | List active routing waiting reasons (unmatched library tags, missing GPU health workers, or waiting mid-flow handoffs). |
+| `GET` | `/api/v1/handoffs` | List active waiting/running mid-flow worker handoff checkpoints. |
 | `DELETE` | `/api/v1/nodes/{id}` | Remove a remote worker node. |
 | `POST` | `/api/v1/nodes/{id}/redetect` | Re-detect binaries & GPU encoders on a node. |
 | `POST` | `/api/v1/nodes/{id}/test-mappings` | Run path mapping existence/read/write checks on a remote worker. |

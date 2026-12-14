@@ -426,6 +426,34 @@ pub struct QuarantineFileRequest {
     pub reason: Option<String>,
 }
 
+pub fn normalize_node_tags(raw: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in raw {
+        for piece in item.split(',') {
+            let cleaned: String = piece
+                .trim()
+                .to_ascii_lowercase()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                .take(48)
+                .collect();
+            if !cleaned.is_empty() && !out.iter().any(|x| x == &cleaned) {
+                out.push(cleaned);
+            }
+        }
+    }
+    out
+}
+
+pub fn node_matches_required_tags(node_tags: &[String], required_tags: &[String]) -> bool {
+    if required_tags.is_empty() {
+        return true;
+    }
+    required_tags
+        .iter()
+        .all(|req| node_tags.iter().any(|t| t.eq_ignore_ascii_case(req)))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Library {
@@ -462,12 +490,16 @@ pub struct Library {
     pub auto_quarantine_corrupted: bool,
     pub schedule: Vec<bool>,
     pub health_check_mode: HealthCheckMode,
+    #[serde(default)]
+    pub health_check_gpu: bool,
     pub transcode_profile: TranscodeProfile,
     pub flow_id: Option<String>,
     #[serde(default)]
     pub priority: i32,
     #[serde(default)]
     pub queue_order: Option<QueueOrder>,
+    #[serde(default)]
+    pub required_node_tags: Vec<String>,
     #[serde(default)]
     pub variables: BTreeMap<String, String>,
     pub created_at: String,
@@ -518,12 +550,16 @@ pub struct CreateLibraryRequest {
     #[serde(default = "default_health_mode")]
     pub health_check_mode: HealthCheckMode,
     #[serde(default)]
+    pub health_check_gpu: bool,
+    #[serde(default)]
     pub transcode_profile: TranscodeProfile,
     pub flow_id: Option<String>,
     #[serde(default)]
     pub priority: i32,
     #[serde(default)]
     pub queue_order: Option<QueueOrder>,
+    #[serde(default)]
+    pub required_node_tags: Vec<String>,
     #[serde(default)]
     pub variables: BTreeMap<String, String>,
 }
@@ -579,12 +615,14 @@ pub struct UpdateLibraryRequest {
     pub auto_quarantine_corrupted: Option<bool>,
     pub schedule: Option<Vec<bool>>,
     pub health_check_mode: Option<HealthCheckMode>,
+    pub health_check_gpu: Option<bool>,
     pub transcode_profile: Option<TranscodeProfile>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub flow_id: Option<Option<String>>,
     pub priority: Option<i32>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub queue_order: Option<Option<QueueOrder>>,
+    pub required_node_tags: Option<Vec<String>>,
     #[serde(default)]
     pub variables: Option<BTreeMap<String, String>>,
 }
@@ -790,6 +828,8 @@ pub struct WorkerLimits {
     pub transcode_gpu: u32,
     pub health_check: u32,
     #[serde(default)]
+    pub health_check_gpu: u32,
+    #[serde(default)]
     pub relay_download_mbps: u32,
     #[serde(default)]
     pub relay_upload_mbps: u32,
@@ -803,6 +843,7 @@ impl Default for WorkerLimits {
             transcode_cpu: 1,
             transcode_gpu: 1,
             health_check: 2,
+            health_check_gpu: 0,
             relay_download_mbps: 0,
             relay_upload_mbps: 0,
             min_free_vram_mb: 0,
@@ -826,6 +867,7 @@ pub struct WorkerLimitsPatch {
     pub transcode_cpu: Option<u32>,
     pub transcode_gpu: Option<u32>,
     pub health_check: Option<u32>,
+    pub health_check_gpu: Option<u32>,
     pub relay_download_mbps: Option<u32>,
     pub relay_upload_mbps: Option<u32>,
     pub min_free_vram_mb: Option<u32>,
@@ -836,6 +878,7 @@ impl WorkerLimitsPatch {
         limits.transcode_cpu = self.transcode_cpu.unwrap_or(limits.transcode_cpu);
         limits.transcode_gpu = self.transcode_gpu.unwrap_or(limits.transcode_gpu);
         limits.health_check = self.health_check.unwrap_or(limits.health_check);
+        limits.health_check_gpu = self.health_check_gpu.unwrap_or(limits.health_check_gpu);
         limits.relay_download_mbps = self.relay_download_mbps.unwrap_or(limits.relay_download_mbps);
         limits.relay_upload_mbps = self.relay_upload_mbps.unwrap_or(limits.relay_upload_mbps);
         limits.min_free_vram_mb = self.min_free_vram_mb.unwrap_or(limits.min_free_vram_mb);
@@ -877,6 +920,8 @@ pub struct NodeRecord {
     pub path_mappings: Vec<PathMapping>,
     #[serde(default)]
     pub allowed_library_ids: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
     pub paused: bool,
     #[serde(default = "default_schedule")]
     pub schedule: Vec<bool>,
@@ -892,10 +937,47 @@ pub struct UpdateNodeRequest {
     pub worker_limits: Option<WorkerLimitsPatch>,
     pub path_mappings: Option<Vec<PathMapping>>,
     pub allowed_library_ids: Option<Vec<String>>,
+    pub tags: Option<Vec<String>>,
     pub storage_mode: Option<StorageMode>,
     pub paused: Option<bool>,
     pub schedule: Option<Vec<bool>>,
     pub priority: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowHandoffRecord {
+    pub id: String,
+    pub file_id: String,
+    pub library_id: String,
+    pub flow_id: String,
+    pub resume_node_id: String,
+    #[serde(default)]
+    pub required_tags: Vec<String>,
+    #[serde(default)]
+    pub require_embedded: bool,
+    pub working_cache_path: Option<String>,
+    pub working_target_container: Option<String>,
+    #[serde(default)]
+    pub working_is_modified: bool,
+    #[serde(default)]
+    pub flow_variables: serde_json::Map<String, serde_json::Value>,
+    pub automation_item_id: Option<String>,
+    pub status: String, // "waiting" | "running" | "completed" | "failed"
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutingWaitingReason {
+    pub kind: String, // "library_tags" | "handoff" | "gpu_health"
+    pub scope_id: String,
+    pub scope_name: String,
+    #[serde(default)]
+    pub required_tags: Vec<String>,
+    pub queued_count: i64,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1185,6 +1267,8 @@ pub struct DashboardSummary {
     pub libraries_count: i64,
     pub paused_libraries: i64,
     pub online_nodes: i64,
+    #[serde(default)]
+    pub waiting_reasons: Vec<RoutingWaitingReason>,
     pub server_version: String,
     pub uptime_secs: u64,
 }

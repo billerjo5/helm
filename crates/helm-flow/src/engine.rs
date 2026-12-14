@@ -826,6 +826,16 @@ pub struct FlowRuntimeContext {
     pub sub_flows: HashMap<String, FlowRecord>,
     /// Global variables defined in System Settings (overridden by library & flow variables).
     pub global_variables: BTreeMap<String, String>,
+    /// Tags configured on the currently executing worker node.
+    pub node_tags: Vec<String>,
+    /// True when executing on the embedded server node (can access credentials/plugins).
+    pub is_embedded: bool,
+    /// When resuming a mid-flow handoff, start execution at this `require_node_tag` node ID.
+    pub resume_from_node_id: Option<String>,
+    /// Optional handed-off working cache file `(path, container_ext, is_modified)`.
+    pub initial_working_file: Option<(PathBuf, String, bool)>,
+    /// Flow variables captured before a mid-flow worker handoff.
+    pub initial_flow_variables: serde_json::Map<String, serde_json::Value>,
     /// Permitted only on the embedded server when Staging Mode is off and `output_dir` is unset.
     pub allow_in_place_source_edits: bool,
     /// Verified `(size_bytes, mtime_ms)` of the original source file captured at job start so
@@ -867,6 +877,17 @@ pub enum FlowExecutionOutcome {
         reason: String,
         quality_metrics: Option<QualityMetricsSummary>,
         in_place_mutation: Option<InPlaceSourceMutation>,
+        post_webhooks: Vec<PendingWebhook>,
+        post_integrations: Vec<PendingIntegration>,
+    },
+    Handoff {
+        resume_node_id: String,
+        required_tags: Vec<String>,
+        require_embedded: bool,
+        cache_file: Option<PathBuf>,
+        target_container: String,
+        working_is_modified: bool,
+        flow_variables: serde_json::Map<String, serde_json::Value>,
         post_webhooks: Vec<PendingWebhook>,
         post_integrations: Vec<PendingIntegration>,
     },
@@ -1932,6 +1953,18 @@ fn simulate_graph_inner(
                 );
                 branch_taken = Some(branch.into());
                 current_id = next_node_id(&edges_by_src, nid, branch);
+            }
+            "require_node_tag" => {
+                let raw_tags = cfg_str(node, "tags", "");
+                let req_tags = helm_core::normalize_node_tags(vec![raw_tags.to_string()]);
+                let req_emb = cfg_bool(node, "requireEmbedded", false);
+                summary = format!(
+                    "Require node tags [{}]{} (would hand off mid-flow if current worker lacks tags)",
+                    req_tags.join(", "),
+                    if req_emb { " + embedded server" } else { "" }
+                );
+                branch_taken = Some("out".into());
+                current_id = next_node_id(&edges_by_src, nid, "out");
             }
             "comment" => {
                 summary = format!("Note: {}", render(cfg_str(node, "note", "(empty)"), ctx));
@@ -3148,6 +3181,11 @@ enum SubFlowStatus {
     Completed { pending_commit: Option<&'static str> },
     Skipped { reason: String },
     Failed { message: String },
+    Handoff {
+        resume_node_id: String,
+        required_tags: Vec<String>,
+        require_embedded: bool,
+    },
 }
 
 struct ExecEnv<'a> {
@@ -3228,20 +3266,45 @@ pub async fn execute_flow_with_context(
         cancel_rx,
     };
 
+    let mut initial_st = WorkingState::from_media_file(file, source_size_bytes);
+    if let Some((ref cache_path, ref ext, is_mod)) = runtime_ctx.initial_working_file {
+        if is_mod && cache_path.exists() {
+            let size = fs::metadata(cache_path)
+                .await
+                .map(|m| m.len() as i64)
+                .unwrap_or(source_size_bytes);
+            initial_st.path = cache_path.clone();
+            initial_st.extension = ext.clone();
+            initial_st.size_bytes = size;
+            initial_st.is_modified = true;
+            if let Ok(p) = probe_file(cache_path).await {
+                initial_st.apply_in_place_probed(size, p);
+            }
+        }
+    }
+
     let mut state = ExecState {
-        st: WorkingState::from_media_file(file, source_size_bytes),
+        st: initial_st,
         in_place_mutation: None,
         diagnostic_quality_metrics: None,
         created_cache_files: Vec::new(),
         post_webhooks: Vec::new(),
         post_integrations: Vec::new(),
-        flow_variables: serde_json::Map::new(),
+        flow_variables: runtime_ctx.initial_flow_variables.clone(),
         error_message: None,
         steps: 0,
         call_stack: Vec::new(),
     };
 
-    let mut status_res = execute_graph_inner(graph, &env, &mut state, None, None, 0).await;
+    let mut status_res = execute_graph_inner(
+        graph,
+        &env,
+        &mut state,
+        runtime_ctx.resume_from_node_id.as_deref(),
+        None,
+        0,
+    )
+    .await;
 
     // Flow-wide On Flow Error handler (single-shot; never runs on explicit user cancellation).
     let caught_error_msg: Option<String> = if *env.cancel_rx.borrow() {
@@ -3308,6 +3371,25 @@ pub async fn execute_flow_with_context(
             reason,
             quality_metrics: report_metrics_for_skip_or_fail(),
             in_place_mutation: state.in_place_mutation.take(),
+            post_webhooks: std::mem::take(&mut state.post_webhooks),
+            post_integrations: std::mem::take(&mut state.post_integrations),
+        }),
+        Ok(SubFlowStatus::Handoff {
+            resume_node_id,
+            required_tags,
+            require_embedded,
+        }) => Ok(FlowExecutionOutcome::Handoff {
+            resume_node_id,
+            required_tags,
+            require_embedded,
+            cache_file: if state.st.is_modified {
+                Some(state.st.path.clone())
+            } else {
+                None
+            },
+            target_container: state.st.extension.clone(),
+            working_is_modified: state.st.is_modified,
+            flow_variables: std::mem::take(&mut state.flow_variables),
             post_webhooks: std::mem::take(&mut state.post_webhooks),
             post_integrations: std::mem::take(&mut state.post_integrations),
         }),
@@ -3435,6 +3517,7 @@ pub async fn execute_flow_with_context(
     let keep_path: Option<&Path> = match &result {
         Ok(FlowExecutionOutcome::Replace { cache_file, .. })
         | Ok(FlowExecutionOutcome::Stage { cache_file, .. }) => Some(cache_file.as_path()),
+        Ok(FlowExecutionOutcome::Handoff { cache_file, .. }) => cache_file.as_deref(),
         _ => None,
     };
     cleanup_unkept_cache_files(state.created_cache_files, keep_path, None).await;
@@ -3551,6 +3634,41 @@ fn execute_graph_inner<'a>(
                         actual.as_deref().unwrap_or("<unset>")
                     ));
                     current_id = next_node_id(&edges_by_src, nid, branch);
+                }
+                "require_node_tag" => {
+                    let raw_tags = cfg_str(node, "tags", "");
+                    let req_tags = helm_core::normalize_node_tags(vec![raw_tags.to_string()]);
+                    let req_emb = cfg_bool(node, "requireEmbedded", false);
+                    let already_resumed_here = entry_node_id == Some(nid);
+                    let node_matches = (!req_emb || runtime_ctx.is_embedded)
+                        && helm_core::node_matches_required_tags(&runtime_ctx.node_tags, &req_tags);
+                    if already_resumed_here || node_matches {
+                        let _ = ltx.send(format!(
+                            "[helm:flow] {depth_prefix}Node satisfies tag requirement [{}]{}",
+                            req_tags.join(", "),
+                            if req_emb { " + embedded" } else { "" }
+                        ));
+                        current_id = next_node_id(&edges_by_src, nid, "out");
+                    } else if depth > 0 {
+                        return Err(anyhow!(
+                            "Require Node Tag handoff is only supported at top-level flow scope"
+                        ));
+                    } else if state.in_place_mutation.is_some() {
+                        return Err(anyhow!(
+                            "Cannot hand off to another worker after a direct in-place MKVPropEdit"
+                        ));
+                    } else {
+                        let _ = ltx.send(format!(
+                            "[helm:flow] Handing off mid-flow to worker with tags [{}]{}",
+                            req_tags.join(", "),
+                            if req_emb { " + embedded server" } else { "" }
+                        ));
+                        return Ok(SubFlowStatus::Handoff {
+                            resume_node_id: nid.to_string(),
+                            required_tags: req_tags,
+                            require_embedded: req_emb,
+                        });
+                    }
                 }
                 "comment" => {
                     current_id = next_node_id(&edges_by_src, nid, "out");
@@ -3738,6 +3856,9 @@ fn execute_graph_inner<'a>(
                                 sub_rec.name
                             ));
                             current_id = next_node_id(&edges_by_src, nid, "skipped");
+                        }
+                        Ok(SubFlowStatus::Handoff { .. }) => {
+                            return Err(anyhow!("Sub-flow handoff is not supported inside nested sub-flows"));
                         }
                         Ok(SubFlowStatus::Failed { message }) => {
                             cleanup_unkept_cache_files(
@@ -3954,6 +4075,9 @@ fn execute_graph_inner<'a>(
                                     "[helm:retry] Attempt {attempt}/{max_attempts} skipped ({reason}); retrying..."
                                 ));
                                 last_error_msg = Some(reason);
+                            }
+                            Ok(SubFlowStatus::Handoff { .. }) => {
+                                return Err(anyhow!("Sub-flow handoff is not supported inside retry sub-flows"));
                             }
                             Ok(SubFlowStatus::Failed { message }) => {
                                 cleanup_unkept_cache_files(
@@ -6142,10 +6266,12 @@ mod tests {
             auto_quarantine_corrupted: false,
             schedule: default_schedule(),
             health_check_mode: HealthCheckMode::Off,
+            health_check_gpu: false,
             transcode_profile: TranscodeProfile::default(),
             flow_id: Some("flow1".into()),
             priority: 0,
             queue_order: None,
+            required_node_tags: vec![],
             variables: BTreeMap::new(),
             created_at: String::new(),
             updated_at: String::new(),
@@ -6424,10 +6550,12 @@ mod tests {
             auto_quarantine_corrupted: false,
             schedule: vec![true; 168],
             health_check_mode: HealthCheckMode::Quick,
+            health_check_gpu: false,
             transcode_profile: TranscodeProfile::default(),
             flow_id: None,
             priority: 0,
             queue_order: None,
+            required_node_tags: vec![],
             variables: BTreeMap::new(),
             created_at: String::new(),
             updated_at: String::new(),
@@ -6648,10 +6776,12 @@ mod tests {
             auto_quarantine_corrupted: false,
             schedule: vec![true; 168],
             health_check_mode: HealthCheckMode::Quick,
+            health_check_gpu: false,
             transcode_profile: TranscodeProfile::default(),
             flow_id: None,
             priority: 0,
             queue_order: None,
+            required_node_tags: vec![],
             variables: BTreeMap::new(),
             created_at: String::new(),
             updated_at: String::new(),
@@ -7044,10 +7174,12 @@ mod tests {
             auto_quarantine_corrupted: false,
             schedule: default_schedule(),
             health_check_mode: HealthCheckMode::Quick,
+            health_check_gpu: false,
             transcode_profile: TranscodeProfile::default(),
             flow_id: None,
             priority: 0,
             queue_order: None,
+            required_node_tags: vec![],
             variables: BTreeMap::new(),
             created_at: String::new(),
             updated_at: String::new(),
@@ -7100,8 +7232,7 @@ mod tests {
             plugins: HashMap::new(),
             sub_flows: sub_flows.clone(),
             global_variables: BTreeMap::new(),
-            allow_in_place_source_edits: false,
-            expected_source_identity: None,
+            ..Default::default()
         };
         let (ptx, _prx) = mpsc::unbounded_channel();
         let (ltx, _lrx) = mpsc::unbounded_channel();
@@ -7297,8 +7428,7 @@ mod tests {
             plugins: HashMap::new(),
             sub_flows: retry_subs,
             global_variables: BTreeMap::new(),
-            allow_in_place_source_edits: false,
-            expected_source_identity: None,
+            ..Default::default()
         };
         let (ptx, _prx) = mpsc::unbounded_channel();
         let (ltx, mut lrx2) = mpsc::unbounded_channel();
@@ -7598,10 +7728,12 @@ mod tests {
             auto_quarantine_corrupted: false,
             schedule: default_schedule(),
             health_check_mode: HealthCheckMode::Quick,
+            health_check_gpu: false,
             transcode_profile: TranscodeProfile::default(),
             flow_id: None,
             priority: 0,
             queue_order: None,
+            required_node_tags: vec![],
             variables: BTreeMap::new(),
             created_at: String::new(),
             updated_at: String::new(),
@@ -8056,10 +8188,12 @@ mod tests {
             auto_quarantine_corrupted: false,
             schedule: default_schedule(),
             health_check_mode: HealthCheckMode::Quick,
+            health_check_gpu: false,
             transcode_profile: TranscodeProfile::default(),
             flow_id: None,
             priority: 0,
             queue_order: None,
+            required_node_tags: vec![],
             variables: BTreeMap::new(),
             created_at: String::new(),
             updated_at: String::new(),
@@ -8329,10 +8463,12 @@ mod tests {
             auto_quarantine_corrupted: false,
             schedule: default_schedule(),
             health_check_mode: HealthCheckMode::Quick,
+            health_check_gpu: false,
             transcode_profile: TranscodeProfile::default(),
             flow_id: None,
             priority: 0,
             queue_order: None,
+            required_node_tags: vec![],
             variables: BTreeMap::new(),
             created_at: String::new(),
             updated_at: String::new(),
@@ -8590,10 +8726,12 @@ mod tests {
             auto_quarantine_corrupted: false,
             schedule: helm_core::default_schedule(),
             health_check_mode: HealthCheckMode::Off,
+            health_check_gpu: false,
             transcode_profile: TranscodeProfile::default(),
             flow_id: None,
             priority: 0,
             queue_order: None,
+            required_node_tags: vec![],
             variables: lib_vars.clone(),
             created_at: String::new(),
             updated_at: String::new(),

@@ -60,10 +60,12 @@ export interface Library {
   autoQuarantineCorrupted: boolean;
   schedule: boolean[];
   healthCheckMode: HealthCheckMode;
+  healthCheckGpu?: boolean;
   transcodeProfile: TranscodeProfile;
   flowId: string | null;
   priority: number;
   queueOrder: QueueOrder | null;
+  requiredNodeTags?: string[];
   variables?: Record<string, string>;
   createdAt: string;
   updatedAt: string;
@@ -92,10 +94,12 @@ export interface CreateLibraryRequest {
   autoQuarantineCorrupted?: boolean;
   schedule?: boolean[];
   healthCheckMode?: HealthCheckMode;
+  healthCheckGpu?: boolean;
   transcodeProfile?: TranscodeProfile;
   flowId?: string | null;
   priority?: number;
   queueOrder?: QueueOrder | null;
+  requiredNodeTags?: string[];
   variables?: Record<string, string>;
 }
 
@@ -220,6 +224,7 @@ export interface WorkerLimits {
   transcodeCpu: number;
   transcodeGpu: number;
   healthCheck: number;
+  healthCheckGpu: number;
   relayDownloadMbps: number;
   relayUploadMbps: number;
   minFreeVramMb: number;
@@ -253,6 +258,7 @@ export interface NodeRecord {
   workerLimits: WorkerLimits;
   pathMappings: PathMapping[];
   allowedLibraryIds: string[];
+  tags: string[];
   paused: boolean;
   schedule: boolean[];
   priority: number;
@@ -290,6 +296,31 @@ export interface TestPathMappingsResponse {
   checks: PathMappingCheckItem[];
 }
 
+export interface RoutingWaitingReason {
+  kind: 'library_tags' | 'handoff' | 'gpu_health' | string;
+  scopeId: string;
+  scopeName: string;
+  requiredTags: string[];
+  queuedCount: number;
+  reason: string;
+}
+
+export interface FlowHandoffRecord {
+  id: string;
+  fileId: string;
+  libraryId: string;
+  flowId: string;
+  resumeNodeId: string;
+  requiredTags: string[];
+  requireEmbedded: boolean;
+  workingCachePath: string | null;
+  workingTargetContainer: string | null;
+  workingIsModified: boolean;
+  status: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface DashboardSummary {
   totalFiles: number;
   queuedTranscode: number;
@@ -310,6 +341,7 @@ export interface DashboardSummary {
   librariesCount: number;
   pausedLibraries: number;
   onlineNodes: number;
+  waitingReasons?: RoutingWaitingReason[];
   serverVersion: string;
   uptimeSecs: number;
 }

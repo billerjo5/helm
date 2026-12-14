@@ -22,6 +22,7 @@ import type {
   EnrollmentTokenRecord,
   FlowBundle,
   FlowGraph,
+  FlowHandoffRecord,
   FlowRecord,
   FlowSimulationResult,
   FlowTemplateStatus,
@@ -44,6 +45,7 @@ import type {
   PluginRuntime,
   PluginTestResult,
   RegistryPluginStatus,
+  RoutingWaitingReason,
   RunScheduledBackupResponse,
   ScanResult,
   StorageMode,
@@ -272,6 +274,7 @@ export const helmApi = {
       workerLimits?: Partial<WorkerLimits>;
       pathMappings?: PathMapping[];
       allowedLibraryIds?: string[];
+      tags?: string[];
       storageMode?: StorageMode;
       paused?: boolean;
       schedule?: boolean[];
@@ -558,7 +561,9 @@ export const helmApi = {
       body: JSON.stringify(payload),
     }),
 
-  // Global Flow Variables
+  // Global Flow Variables & Routing Diagnostics
+  listWaitingReasons: () => apiFetch<RoutingWaitingReason[]>('/api/v1/system/waiting-reasons'),
+  listActiveHandoffs: () => apiFetch<FlowHandoffRecord[]>('/api/v1/handoffs'),
   getGlobalVariables: () => apiFetch<GlobalVariablesPayload>('/api/v1/system/variables'),
   setGlobalVariables: (variables: Record<string, string>) =>
     apiFetch<GlobalVariablesPayload>('/api/v1/system/variables', {

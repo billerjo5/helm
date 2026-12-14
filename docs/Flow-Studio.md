@@ -1,6 +1,6 @@
 # Flow Studio & Automations
 
-Helm includes a native visual **DAG Flow Studio** (powered by React Flow) with **44 built-in blocks**, reusable **Sub-Flows**, **Bounded Quality Step-Down / Retry Loops**, **Reusable Global & Library Variables**, **Flow-Wide Error Recovery (`on_flow_error`)**, strict graph validation, starter templates, and a **Dry-Run Flow Simulator**.
+Helm includes a native visual **DAG Flow Studio** (powered by React Flow) with **45 built-in blocks**, reusable **Sub-Flows**, **Bounded Quality Step-Down / Retry Loops**, **Reusable Global & Library Variables**, **Flow-Wide Error Recovery (`on_flow_error`)**, **Mid-Flow Tag Handoff (`require_node_tag`)**, strict graph validation, starter templates, and a **Dry-Run Flow Simulator**.
 
 ## Flows Overview & Editor
 
@@ -35,7 +35,7 @@ Click **Simulate** in Flow Studio and pick any scanned file from any library. He
 
 ---
 
-## Complete Built-in Block Reference (44 Blocks)
+## Complete Built-in Block Reference (45 Blocks)
 
 ### Entry & Control
 | Block Type | Name | Ports | Purpose |
@@ -44,6 +44,7 @@ Click **Simulate** in Flow Studio and pick any scanned file from any library. He
 | `on_flow_error` | On Flow Error | `out` | Optional flow-wide error handler triggered on unhandled failures (exposes `{{error.message}}`, optionally resets the working file to source, and runs recovery/notification blocks). |
 | `set_variable` | Set Variable | `out` | Sets a flow-scoped variable usable downstream via `{{var.key}}` (supports `{{file.*}}`, `{{lib.*}}`, `{{global.*}}`, `{{error.message}}`). |
 | `check_variable` | Check Variable | `true`, `false` | Branches on a resolved flow/library/global variable (`equals`, `not_equals`, `contains`, `exists`, `gt`, `lt`). |
+| `require_node_tag` | Require Node Tag / Handoff | `out` | Hands off execution mid-flow to a worker node carrying the requested tags (or back to the embedded server via `requireEmbedded: true` to preserve server-only credential handling). |
 | `stop_skip` | Stop / Skip File | *(none)* | Cleanly ends the flow without replacing the file (marks `skipped`). |
 | `fail_flow` | Fail Flow | *(none)* | Aborts the flow with a custom error message (preserves measured quality metrics on the job report). |
 | `comment` | Comment / Passthrough | `out` | Adds inline documentation and passes execution straight through. |

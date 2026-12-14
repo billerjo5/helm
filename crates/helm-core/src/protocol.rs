@@ -72,6 +72,17 @@ pub struct RemoteWebhook {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RemoteFlowHandoffResume {
+    pub resume_node_id: String,
+    #[serde(default)]
+    pub working_is_modified: bool,
+    pub working_target_container: Option<String>,
+    #[serde(default)]
+    pub flow_variables: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RemoteJobAssignment {
     pub job_id: String,
     pub job_type: JobType,
@@ -82,6 +93,10 @@ pub struct RemoteJobAssignment {
     pub sub_flows: HashMap<String, FlowRecord>,
     #[serde(default)]
     pub global_variables: BTreeMap<String, String>,
+    #[serde(default)]
+    pub node_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_handoff: Option<RemoteFlowHandoffResume>,
     pub uses_gpu: bool,
     pub storage_mode: StorageMode,
     pub path_mappings: Vec<PathMapping>,
@@ -120,6 +135,21 @@ pub enum RemoteJobResult {
         post_webhooks: Vec<RemoteWebhook>,
         #[serde(default)]
         quality_metrics: Option<QualityMetricsSummary>,
+    },
+    Handoff {
+        resume_node_id: String,
+        #[serde(default)]
+        required_tags: Vec<String>,
+        #[serde(default)]
+        require_embedded: bool,
+        target_container: String,
+        working_is_modified: bool,
+        cache_file_name: Option<String>,
+        uploaded_to_relay: bool,
+        #[serde(default)]
+        flow_variables: serde_json::Map<String, serde_json::Value>,
+        #[serde(default)]
+        post_webhooks: Vec<RemoteWebhook>,
     },
     Failed {
         error: String,

@@ -314,6 +314,8 @@ pub fn build_router(state: AppState) -> Router {
             "/system/variables",
             get(get_global_variables).put(put_global_variables),
         )
+        .route("/system/waiting-reasons", get(get_waiting_reasons))
+        .route("/handoffs", get(list_active_handoffs))
         .route("/system/backup", post(create_backup))
         .route("/system/backups", get(phase4_routes::list_backups))
         .route(
@@ -486,11 +488,24 @@ async fn sse_events(
 }
 
 async fn get_dashboard(State(state): State<AppState>) -> ApiResult<DashboardSummary> {
-    let summary = state
+    let mut summary = state
         .db
         .dashboard_summary(&state.version, state.started_at.elapsed().as_secs())
         .await?;
+    summary.waiting_reasons = state.workers.compute_waiting_reasons().await.unwrap_or_default();
     Ok(Json(summary))
+}
+
+async fn get_waiting_reasons(
+    State(state): State<AppState>,
+) -> ApiResult<Vec<RoutingWaitingReason>> {
+    Ok(Json(state.workers.compute_waiting_reasons().await?))
+}
+
+async fn list_active_handoffs(
+    State(state): State<AppState>,
+) -> ApiResult<Vec<FlowHandoffRecord>> {
+    Ok(Json(state.db.list_active_flow_handoffs(100).await?))
 }
 
 async fn get_analytics(State(state): State<AppState>) -> ApiResult<AnalyticsSummary> {
@@ -825,10 +840,12 @@ async fn restore_library_revision(
         auto_quarantine_corrupted: Some(snapshot.auto_quarantine_corrupted),
         schedule: Some(snapshot.schedule),
         health_check_mode: Some(snapshot.health_check_mode),
+        health_check_gpu: Some(snapshot.health_check_gpu),
         transcode_profile: Some(snapshot.transcode_profile),
         flow_id: Some(snapshot.flow_id),
         priority: Some(snapshot.priority),
         queue_order: Some(snapshot.queue_order),
+        required_node_tags: Some(snapshot.required_node_tags),
         variables: Some(snapshot.variables),
     };
     let summary = format!("Restored from revision #{revision}");
@@ -2992,10 +3009,12 @@ mod tests {
                 auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Off,
+                health_check_gpu: false,
                 transcode_profile: profile,
                 flow_id: None,
                 priority: 0,
                 queue_order: None,
+                required_node_tags: vec![],
                 variables: std::collections::BTreeMap::new(),
             })
             .await
@@ -3197,10 +3216,12 @@ mod tests {
                 auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Off,
+                health_check_gpu: false,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 0,
                 queue_order: None,
+                required_node_tags: vec![],
                 variables: std::collections::BTreeMap::new(),
             })
             .await
@@ -3345,10 +3366,12 @@ mod tests {
                 auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Off,
+                health_check_gpu: false,
                 transcode_profile: hb_profile,
                 flow_id: None,
                 priority: 0,
                 queue_order: None,
+                required_node_tags: vec![],
                 variables: std::collections::BTreeMap::new(),
             })
             .await
@@ -3616,10 +3639,12 @@ mod tests {
                 auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Off,
+                health_check_gpu: false,
                 transcode_profile: quick_mkv,
                 flow_id: Some(mp4_flow.id.clone()),
                 priority: 0,
                 queue_order: None,
+                required_node_tags: vec![],
                 variables: std::collections::BTreeMap::new(),
             })
             .await
@@ -3848,10 +3873,12 @@ mod tests {
                 auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Off,
+                health_check_gpu: false,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: Some(stage_only_flow.id.clone()),
                 priority: 0,
                 queue_order: None,
+                required_node_tags: vec![],
                 variables: std::collections::BTreeMap::new(),
             })
             .await
@@ -6678,6 +6705,209 @@ mod tests {
             }
         }
         assert!(finished_ok, "run_flow automation item should execute on embedded node and finalize automation_runs");
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn gpu_health_node_tags_waiting_reasons_and_midflow_handoff_end_to_end() {
+        let tmp = TempDir::new().unwrap();
+        let media_dir = tmp.path().join("media");
+        let cache_dir = tmp.path().join("cache");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let clip_path = media_dir.join("tagged.mkv");
+        std::fs::write(&clip_path, b"tagged-media-stub").unwrap();
+
+        let db = Database::connect(&tmp.path().join("helm.db")).await.unwrap();
+        let (events_tx, _) = broadcast::channel::<LiveEvent>(256);
+        let workers = WorkerManager::new(
+            db.clone(),
+            events_tx.clone(),
+            tmp.path().to_path_buf(),
+            "test".into(),
+        )
+        .await
+        .unwrap();
+        let watchers = FolderWatchManager::new(
+            db.clone(),
+            events_tx.clone(),
+            Arc::new(|| {}),
+            workers.clone(),
+        );
+        let state = AppState {
+            db: db.clone(),
+            workers: workers.clone(),
+            watchers,
+            events: events_tx,
+            web_dir: None,
+            data_dir: tmp.path().to_path_buf(),
+            version: "test".into(),
+            started_at: Instant::now(),
+            login_limiter: auth::LoginRateLimiter::default(),
+            backups: BackupCoordinator::default(),
+        };
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 1. Verify flow_requires_embedded_node_from allows remote leg before requireEmbedded handoff
+        //    while enforcing embedded execution on the resumed leg!
+        let handoff_flow: FlowRecord = client
+            .post(format!("{base}/api/v1/flows"))
+            .json(&json!({
+                "name": "Tag Handoff Flow",
+                "description": "Hands off mid-flow to node with tag 'finalizer'",
+                "graph": {
+                    "nodes": [
+                        {"id": "in", "blockType": "input_file", "label": "Input", "position": {"x": 0, "y": 0}, "config": {}},
+                        {"id": "sv", "blockType": "set_variable", "label": "Mark Leg 1", "position": {"x": 150, "y": 0}, "config": {"key": "leg1", "value": "done"}},
+                        {"id": "ho", "blockType": "require_node_tag", "label": "Need Finalizer", "position": {"x": 300, "y": 0}, "config": {"tags": "finalizer", "requireEmbedded": true}},
+                        {"id": "cv", "blockType": "check_variable", "label": "Verify Leg 1 Var", "position": {"x": 450, "y": 0}, "config": {"key": "leg1", "operator": "equals", "value": "done"}},
+                        {"id": "sk", "blockType": "stop_skip", "label": "Finished", "position": {"x": 600, "y": 0}, "config": {"reason": "handoff-ok"}}
+                    ],
+                    "edges": [
+                        {"id": "e1", "source": "in", "sourceHandle": "out", "target": "sv", "targetHandle": "in"},
+                        {"id": "e2", "source": "sv", "sourceHandle": "out", "target": "ho", "targetHandle": "in"},
+                        {"id": "e3", "source": "ho", "sourceHandle": "out", "target": "cv", "targetHandle": "in"},
+                        {"id": "e4", "source": "cv", "sourceHandle": "true", "target": "sk", "targetHandle": "in"}
+                    ]
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // 2. Create library requiring node tag "intake" AND GPU thorough health checks
+        let lib: Library = client
+            .post(format!("{base}/api/v1/libraries"))
+            .json(&json!({
+                "name": "Tagged Lib",
+                "sourcePaths": [media_dir.to_string_lossy()],
+                "cacheDir": cache_dir.to_string_lossy(),
+                "healthCheckMode": "thorough",
+                "healthCheckGpu": true,
+                "requiredNodeTags": ["intake"],
+                "flowId": handoff_flow.id
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(lib.required_node_tags, vec!["intake".to_string()]);
+        assert!(lib.health_check_gpu);
+
+        let (inserted_file, _) = db
+            .upsert_scanned_file(helm_db::UpsertScannedFile {
+                library_id: lib.id.clone(),
+                abs_path: clip_path.to_string_lossy().into_owned(),
+                relative_path: "tagged.mkv".into(),
+                file_name: "tagged.mkv".into(),
+                extension: "mkv".into(),
+                size_bytes: 17,
+                mtime_ms: 1000,
+                initial_status: FileStatus::Queued,
+                initial_health_status: HealthStatus::Queued,
+                container: Some("matroska".into()),
+                video_codec: Some("h264".into()),
+                video_width: Some(1920),
+                video_height: Some(1080),
+                video_bit_depth: Some(8),
+                hdr_format: None,
+                audio_codecs: vec!["aac".into()],
+                subtitle_codecs: vec![],
+                duration_secs: Some(10.0),
+                bitrate_bps: Some(1000),
+                probe_json: None,
+            })
+            .await
+            .unwrap();
+
+        // 3. Before tagging the embedded node, waiting_reasons must explain the missing 'intake' tag!
+        let reasons: Vec<RoutingWaitingReason> = client
+            .get(format!("{base}/api/v1/system/waiting-reasons"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            reasons.iter().any(|r| r.kind == "library_tags" && r.required_tags == vec!["intake"]),
+            "expected library_tags waiting reason, got {reasons:?}"
+        );
+
+        // 4. Tag embedded node with 'intake' (NOT 'finalizer' yet) & start workers -> leg 1 runs,
+        //    hits require_node_tag('finalizer'), and creates a waiting flow_handoff!
+        let updated_node: NodeRecord = client
+            .patch(format!("{base}/api/v1/nodes/{}", helm_worker::EMBEDDED_NODE_ID))
+            .json(&json!({
+                "tags": ["intake"],
+                "workerLimits": { "healthCheckGpu": 0 }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(updated_node.tags, vec!["intake".to_string()]);
+
+        workers.start_background_loops();
+        workers.notify_work();
+
+        let mut saw_handoff_reason = false;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let r: Vec<RoutingWaitingReason> = client
+                .get(format!("{base}/api/v1/system/waiting-reasons"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if r.iter().any(|x| x.kind == "handoff" && x.required_tags == vec!["finalizer"])
+                && r.iter().any(|x| x.kind == "gpu_health")
+            {
+                saw_handoff_reason = true;
+                break;
+            }
+        }
+        assert!(
+            saw_handoff_reason,
+            "expected both mid-flow handoff waiting reason and gpu_health waiting reason"
+        );
+
+        // 5. Add 'finalizer' tag to embedded node -> waiting handoff resumes, preserves leg1='done',
+        //    and finishes cleanly (FileStatus::Skipped)!
+        client
+            .patch(format!("{base}/api/v1/nodes/{}", helm_worker::EMBEDDED_NODE_ID))
+            .json(&json!({ "tags": ["intake", "finalizer"] }))
+            .send()
+            .await
+            .unwrap();
+
+        let mut resumed_ok = false;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let f = db.get_file(&inserted_file.id).await.unwrap().unwrap();
+            if f.status == FileStatus::Skipped {
+                resumed_ok = true;
+                break;
+            }
+        }
+        assert!(resumed_ok, "mid-flow handoff should resume and complete once matching node tag is available");
 
         server_task.abort();
     }

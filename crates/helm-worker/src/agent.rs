@@ -11,7 +11,8 @@ use helm_db::hash_secret_token;
 use helm_flow::{execute_flow_with_context, FlowExecutionOutcome, FlowRuntimeContext};
 use helm_media::{
     build_transcode_command, detect_capabilities, is_confirmed_health_corruption,
-    is_health_check_cancelled, run_health_check, run_transcode, verify_output_file,
+    is_health_check_cancelled, run_health_check_with_hwaccel, run_transcode,
+    select_hwaccel_for_health_decode, verify_output_file,
 };
 use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, RANGE};
 use serde::{Deserialize, Serialize};
@@ -907,9 +908,15 @@ async fn execute_local_media_work(
     let lib = &assignment.library;
 
     if assignment.job_type == JobType::HealthCheck {
-        return match run_health_check(
+        let hwaccel = if assignment.uses_gpu {
+            select_hwaccel_for_health_decode(caps)
+        } else {
+            None
+        };
+        return match run_health_check_with_hwaccel(
             local_src,
             lib.health_check_mode,
+            hwaccel,
             file.duration_secs,
             ptx,
             ltx,
@@ -951,11 +958,38 @@ async fn execute_local_media_work(
             flow.name, flow.version, file.file_name
         ));
 
+        let (resume_from_node_id, initial_working_file, initial_flow_variables) =
+            if let Some(ref h) = assignment.resume_handoff {
+                let init_file = if h.working_is_modified {
+                    Some((
+                        local_src.to_path_buf(),
+                        h.working_target_container
+                            .clone()
+                            .unwrap_or_else(|| file.extension.clone()),
+                        true,
+                    ))
+                } else {
+                    None
+                };
+                (
+                    Some(h.resume_node_id.clone()),
+                    init_file,
+                    h.flow_variables.clone(),
+                )
+            } else {
+                (None, None, serde_json::Map::new())
+            };
+
         let runtime_ctx = FlowRuntimeContext {
             plugins_dir: None,
             plugins: HashMap::new(),
             sub_flows: assignment.sub_flows.clone(),
             global_variables: assignment.global_variables.clone(),
+            node_tags: assignment.node_tags.clone(),
+            is_embedded: false,
+            resume_from_node_id,
+            initial_working_file,
+            initial_flow_variables,
             allow_in_place_source_edits: false,
             expected_source_identity: None,
         };
@@ -991,6 +1025,71 @@ async fn execute_local_media_work(
                     .collect(),
                 quality_metrics,
             }),
+            FlowExecutionOutcome::Handoff {
+                resume_node_id,
+                required_tags,
+                require_embedded,
+                cache_file,
+                target_container,
+                working_is_modified,
+                flow_variables,
+                post_webhooks,
+                ..
+            } => {
+                let (cache_file_name, uploaded_to_relay) = if let Some(ref cf) = cache_file {
+                    match assignment.storage_mode {
+                        StorageMode::Direct => {
+                            let fname = cf
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .ok_or_else(|| anyhow!("Invalid local handoff cache filename"))?
+                                .to_string();
+                            (Some(fname), false)
+                        }
+                        StorageMode::Relay => {
+                            let relay_tok = assignment
+                                .relay_token
+                                .as_deref()
+                                .ok_or_else(|| anyhow!("Missing relay token for handoff upload"))?;
+                            let _ = ltx.send(
+                                "[helm:relay] Uploading mid-flow handoff artifact back to server..."
+                                    .to_string(),
+                            );
+                            push_relay_output(
+                                http_client,
+                                http_base,
+                                job_id,
+                                relay_tok,
+                                &target_container,
+                                cf,
+                                &cancel_rx,
+                            )
+                            .await?;
+                            let _ = fs::remove_file(cf).await;
+                            (None, true)
+                        }
+                    }
+                } else {
+                    (None, false)
+                };
+                Ok(RemoteJobResult::Handoff {
+                    resume_node_id,
+                    required_tags,
+                    require_embedded,
+                    target_container,
+                    working_is_modified,
+                    cache_file_name,
+                    uploaded_to_relay,
+                    flow_variables,
+                    post_webhooks: post_webhooks
+                        .into_iter()
+                        .map(|w| RemoteWebhook {
+                            url: w.url,
+                            event_name: w.event_name,
+                        })
+                        .collect(),
+                })
+            }
             FlowExecutionOutcome::Fail {
                 message,
                 quality_metrics,

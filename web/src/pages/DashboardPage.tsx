@@ -152,6 +152,34 @@ export function DashboardPage({
         />
       </div>
 
+      {/* Visible waiting reasons when queued work cannot match any specialized/tagged worker */}
+      {(summary?.waitingReasons?.length ?? 0) > 0 && (
+        <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-semibold text-amber-200">
+              <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0" />
+              <span>Queued work waiting for specialized worker nodes</span>
+            </div>
+            <Button variant="secondary" size="xs" onClick={() => onNavigate('nodes')}>
+              Configure Nodes
+            </Button>
+          </div>
+          <div className="space-y-1">
+            {summary?.waitingReasons?.map((r, idx) => (
+              <div
+                key={`${r.kind}-${r.scopeId}-${idx}`}
+                className="flex flex-wrap items-center gap-2 text-[11.5px] text-amber-100/90"
+              >
+                <Badge variant="amber">{r.kind.replace(/_/g, ' ')}</Badge>
+                <span className="font-semibold">{r.scopeName}</span>
+                <span className="text-slate-300">({r.queuedCount} waiting):</span>
+                <span>{r.reason}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Warning banner when no libraries exist yet */}
       {libraries.length === 0 && (
         <div className="rounded-xl border border-cyan-500/30 bg-cyan-500/8 px-4 py-3 flex items-center justify-between gap-4">

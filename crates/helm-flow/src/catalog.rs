@@ -1455,6 +1455,18 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
                 port("false", "No Match", "amber"),
             ],
         },
+        BlockDefinition {
+            block_type: "require_node_tag".into(),
+            name: "Require Node Tag / Handoff".into(),
+            category: "control".into(),
+            description: "Require the executing worker node to have specific tag(s) (or be the embedded server). If the current worker does not match, pauses and hands off the working file mid-flow to a matching worker.".into(),
+            has_input: true,
+            inputs: vec![
+                text_field("tags", "Required Node Tags", "", "gpu-4k, nvenc", Some("Comma-separated worker tags required to continue (e.g. 'cpu-vmaf' or 'gpu-nvenc').")),
+                switch_field("requireEmbedded", "Require Embedded Server Node", false, Some("Hand back to the embedded server (preserves server-only handling of integration credentials and external plugins).")),
+            ],
+            outputs: vec![port("out", "Continue on Matching Node", "cyan")],
+        },
         // ── External Plugins ────────────────────────────────────────────────
         BlockDefinition {
             block_type: "external_plugin".into(),
@@ -1527,6 +1539,25 @@ pub fn validate_flow_graph(graph: &FlowGraph) -> Result<(), String> {
                 .trim();
             if key.is_empty() {
                 return Err(format!("Node '{}' requires a non-empty variable key", node.label));
+            }
+        }
+        if node.block_type == "require_node_tag" {
+            let raw_tags = node
+                .config
+                .get("tags")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let tags = helm_core::normalize_node_tags(vec![raw_tags.to_string()]);
+            let req_emb = node
+                .config
+                .get("requireEmbedded")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if tags.is_empty() && !req_emb {
+                return Err(format!(
+                    "Node '{}' (Require Node Tag) requires at least one tag or requireEmbedded=true",
+                    node.label
+                ));
             }
         }
 
@@ -3234,16 +3265,34 @@ pub fn flow_requires_embedded_node_with_subflows(
     graph: &FlowGraph,
     sub_flows: &HashMap<String, FlowRecord>,
 ) -> bool {
+    flow_requires_embedded_node_from(graph, sub_flows, None)
+}
+
+/// Returns `true` if executing `graph` starting from `start_node_id` (or `input_file` if `None`)
+/// can reach a server-only block (`external_plugin`, `notify_integration`, `in_place_source`)
+/// before crossing a `require_node_tag` handoff boundary with `requireEmbedded=true`.
+pub fn flow_requires_embedded_node_from(
+    graph: &FlowGraph,
+    sub_flows: &HashMap<String, FlowRecord>,
+    start_node_id: Option<&str>,
+) -> bool {
     let mut active_stack = HashSet::new();
     let mut memo: HashMap<(String, usize), bool> = HashMap::new();
-    let (req, _) =
-        flow_requires_embedded_node_inner(graph, sub_flows, &mut active_stack, &mut memo, 0);
+    let (req, _) = flow_requires_embedded_node_inner(
+        graph,
+        sub_flows,
+        start_node_id,
+        &mut active_stack,
+        &mut memo,
+        0,
+    );
     req
 }
 
 fn flow_requires_embedded_node_inner(
     graph: &FlowGraph,
     sub_flows: &HashMap<String, FlowRecord>,
+    start_node_id: Option<&str>,
     active_stack: &mut HashSet<String>,
     memo: &mut HashMap<(String, usize), bool>,
     depth: usize,
@@ -3253,8 +3302,16 @@ fn flow_requires_embedded_node_inner(
     }
     let node_map: HashMap<&str, &FlowNode> =
         graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-    let Some(entry) = graph.nodes.iter().find(|n| n.block_type == "input_file") else {
-        return (false, false);
+    let entry_id = if let Some(sid) = start_node_id {
+        if !node_map.contains_key(sid) {
+            return (false, false);
+        }
+        sid
+    } else {
+        let Some(entry) = graph.nodes.iter().find(|n| n.block_type == "input_file") else {
+            return (false, false);
+        };
+        entry.id.as_str()
     };
     let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
     for edge in &graph.edges {
@@ -3267,9 +3324,11 @@ fn flow_requires_embedded_node_inner(
         }
     }
     let mut visited: HashSet<&str> = HashSet::new();
-    let mut stack: Vec<&str> = vec![entry.id.as_str()];
-    if let Some(err_entry) = graph.nodes.iter().find(|n| n.block_type == "on_flow_error") {
-        stack.push(err_entry.id.as_str());
+    let mut stack: Vec<&str> = vec![entry_id];
+    if depth == 0 {
+        if let Some(err_entry) = graph.nodes.iter().find(|n| n.block_type == "on_flow_error") {
+            stack.push(err_entry.id.as_str());
+        }
     }
     let mut hit_cycle = false;
     while let Some(nid) = stack.pop() {
@@ -3279,6 +3338,19 @@ fn flow_requires_embedded_node_inner(
         if let Some(node) = node_map.get(nid) {
             match node.block_type.as_str() {
                 "external_plugin" | "notify_integration" => return (true, hit_cycle),
+                "require_node_tag"
+                    if depth == 0
+                        && start_node_id != Some(nid)
+                        && node
+                            .config
+                            .get("requireEmbedded")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false) =>
+                {
+                    // Execution will hand off to the embedded server at this block before any
+                    // downstream integration/plugin blocks run; stop traversing past this handoff.
+                    continue;
+                }
                 "mkvpropedit_edit"
                     if node
                         .config
@@ -3305,6 +3377,7 @@ fn flow_requires_embedded_node_inner(
                                 let (child_req, child_cycle) = flow_requires_embedded_node_inner(
                                     &sub.graph,
                                     sub_flows,
+                                    None,
                                     active_stack,
                                     memo,
                                     depth + 1,

@@ -109,10 +109,12 @@ interface LibraryDraft {
   autoQuarantineCorrupted: boolean;
   schedule: boolean[];
   healthCheckMode: HealthCheckMode;
+  healthCheckGpu: boolean;
   transcodeProfile: TranscodeProfile;
   flowId: string;
   priorityText: string;
   queueOrder: '' | QueueOrder;
+  requiredNodeTagsText: string;
   variableRows: Array<{ key: string; value: string }>;
 }
 
@@ -145,10 +147,12 @@ function toDraft(lib?: Library): LibraryDraft {
       autoQuarantineCorrupted: false,
       schedule: Array(168).fill(true),
       healthCheckMode: 'quick',
+      healthCheckGpu: false,
       transcodeProfile: { ...DEFAULT_PROFILE },
       flowId: '',
       priorityText: '0',
       queueOrder: '',
+      requiredNodeTagsText: '',
       variableRows: [],
     };
   }
@@ -176,10 +180,12 @@ function toDraft(lib?: Library): LibraryDraft {
     autoQuarantineCorrupted: Boolean(lib.autoQuarantineCorrupted),
     schedule: lib.schedule.length === 168 ? [...lib.schedule] : Array(168).fill(true),
     healthCheckMode: lib.healthCheckMode,
+    healthCheckGpu: Boolean(lib.healthCheckGpu),
     transcodeProfile: { ...DEFAULT_PROFILE, ...lib.transcodeProfile },
     flowId: lib.flowId ?? '',
     priorityText: String(lib.priority ?? 0),
     queueOrder: lib.queueOrder ?? '',
+    requiredNodeTagsText: (lib.requiredNodeTags ?? []).join(', '),
     variableRows: Object.entries(lib.variables ?? {}).map(([key, value]) => ({ key, value })),
   };
 }
@@ -309,10 +315,15 @@ export function LibrariesPage() {
         autoQuarantineCorrupted: draft.autoQuarantineCorrupted,
         schedule: draft.schedule,
         healthCheckMode: draft.healthCheckMode,
+        healthCheckGpu: draft.healthCheckGpu,
         transcodeProfile: draft.transcodeProfile,
         flowId: draft.flowId.trim() || null,
         priority: parsedPriority,
         queueOrder: draft.queueOrder ? draft.queueOrder : null,
+        requiredNodeTags: draft.requiredNodeTagsText
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
         variables: Object.fromEntries(
           draft.variableRows
             .map((r) => [r.key.trim(), r.value] as const)
@@ -555,6 +566,36 @@ export function LibrariesPage() {
                     <option value="thorough">Thorough (Full FFmpeg frame decode)</option>
                     <option value="off">Off</option>
                   </Select>
+                  {draft.healthCheckMode === 'thorough' && (
+                    <label className="mt-2 flex items-center gap-2 text-[11px] text-slate-300">
+                      <Switch
+                        checked={draft.healthCheckGpu}
+                        onChange={(v) => setDraft({ ...draft, healthCheckGpu: v })}
+                      />
+                      <span>
+                        Use GPU Health Workers{' '}
+                        <span className="text-slate-500">
+                          (hardware decode via GPU Health slots with safe CPU fallback)
+                        </span>
+                      </span>
+                    </label>
+                  )}
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-400 mb-1">
+                    Required Node Tags (comma-separated, optional)
+                  </label>
+                  <Input
+                    placeholder="e.g. gpu-4k, nvenc"
+                    value={draft.requiredNodeTagsText}
+                    className="font-mono text-xs"
+                    onChange={(e) =>
+                      setDraft({ ...draft, requiredNodeTagsText: e.target.value })
+                    }
+                  />
+                  <div className="mt-1 text-[10.5px] text-slate-500">
+                    Only worker nodes carrying all listed tags will claim jobs from this library.
+                  </div>
                 </div>
                 <div>
                   <label className="block text-[11px] font-medium text-slate-400 mb-1">

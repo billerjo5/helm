@@ -392,6 +392,14 @@ impl Database {
         .execute(&self.pool)
         .await?;
 
+        // Re-queue interrupted mid-flow worker handoffs back to waiting.
+        let r4 = sqlx::query(
+            "UPDATE flow_handoffs SET status = 'waiting', updated_at = ? WHERE status = 'running'",
+        )
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+
         // Finalize any automation runs marked 'running' that have zero queued/running items remaining
         // (e.g. a synchronous action interrupted mid-flight on crash/restart).
         sqlx::query(
@@ -411,7 +419,7 @@ impl Database {
         .execute(&self.pool)
         .await?;
 
-        Ok(r1.rows_affected() + r2.rows_affected() + r3.rows_affected())
+        Ok(r1.rows_affected() + r2.rows_affected() + r3.rows_affected() + r4.rows_affected())
     }
 
     // ─── Libraries ───────────────────────────────────────────────────────────
@@ -466,10 +474,12 @@ impl Database {
             auto_quarantine_corrupted: req.auto_quarantine_corrupted,
             schedule,
             health_check_mode: req.health_check_mode,
+            health_check_gpu: req.health_check_gpu,
             transcode_profile: req.transcode_profile,
             flow_id: req.flow_id,
             priority: req.priority.clamp(-1000, 1000),
             queue_order: req.queue_order,
+            required_node_tags: normalize_node_tags(req.required_node_tags),
             variables: sanitize_variables(req.variables),
             created_at: now.clone(),
             updated_at: now,
@@ -485,9 +495,9 @@ impl Database {
                 scan_on_start, scanner_threads, paused, staging_mode,
                 max_staged_files, min_cache_free_mib, staging_auto_expire_hours, staging_expire_action,
                 quarantine_dir, auto_quarantine_corrupted,
-                schedule_json, health_check_mode, transcode_profile_json, flow_id,
-                priority, queue_order, variables_json, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                schedule_json, health_check_mode, health_check_gpu, transcode_profile_json, flow_id,
+                priority, queue_order, required_node_tags_json, variables_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&lib.id)
@@ -513,10 +523,12 @@ impl Database {
         .bind(if lib.auto_quarantine_corrupted { 1i64 } else { 0i64 })
         .bind(serde_json::to_string(&lib.schedule)?)
         .bind(lib.health_check_mode.as_str())
+        .bind(if lib.health_check_gpu { 1i64 } else { 0i64 })
         .bind(serde_json::to_string(&lib.transcode_profile)?)
         .bind(&lib.flow_id)
         .bind(lib.priority)
         .bind(lib.queue_order.map(|q| q.as_str()))
+        .bind(serde_json::to_string(&lib.required_node_tags)?)
         .bind(serde_json::to_string(&lib.variables)?)
         .bind(&lib.created_at)
         .bind(&lib.updated_at)
@@ -590,10 +602,12 @@ impl Database {
             }
         }
         if let Some(v) = req.health_check_mode { lib.health_check_mode = v; }
+        if let Some(v) = req.health_check_gpu { lib.health_check_gpu = v; }
         if let Some(v) = req.transcode_profile { lib.transcode_profile = v; }
         if let Some(v) = req.flow_id { lib.flow_id = v; }
         if let Some(v) = req.priority { lib.priority = v.clamp(-1000, 1000); }
         if let Some(v) = req.queue_order { lib.queue_order = v; }
+        if let Some(v) = req.required_node_tags { lib.required_node_tags = normalize_node_tags(v); }
         if let Some(v) = req.variables { lib.variables = sanitize_variables(v); }
         lib.updated_at = Utc::now().to_rfc3339();
 
@@ -608,8 +622,8 @@ impl Database {
                 max_staged_files = ?, min_cache_free_mib = ?,
                 staging_auto_expire_hours = ?, staging_expire_action = ?,
                 quarantine_dir = ?, auto_quarantine_corrupted = ?,
-                schedule_json = ?, health_check_mode = ?, transcode_profile_json = ?,
-                flow_id = ?, priority = ?, queue_order = ?, variables_json = ?, updated_at = ?
+                schedule_json = ?, health_check_mode = ?, health_check_gpu = ?, transcode_profile_json = ?,
+                flow_id = ?, priority = ?, queue_order = ?, required_node_tags_json = ?, variables_json = ?, updated_at = ?
             WHERE id = ?
             "#,
         )
@@ -635,10 +649,12 @@ impl Database {
         .bind(if lib.auto_quarantine_corrupted { 1i64 } else { 0i64 })
         .bind(serde_json::to_string(&lib.schedule)?)
         .bind(lib.health_check_mode.as_str())
+        .bind(if lib.health_check_gpu { 1i64 } else { 0i64 })
         .bind(serde_json::to_string(&lib.transcode_profile)?)
         .bind(&lib.flow_id)
         .bind(lib.priority)
         .bind(lib.queue_order.map(|q| q.as_str()))
+        .bind(serde_json::to_string(&lib.required_node_tags)?)
         .bind(serde_json::to_string(&lib.variables)?)
         .bind(&lib.updated_at)
         .bind(&lib.id)
@@ -707,10 +723,12 @@ impl Database {
             auto_quarantine_corrupted: Some(snapshot.auto_quarantine_corrupted),
             schedule: Some(snapshot.schedule.clone()),
             health_check_mode: Some(snapshot.health_check_mode),
+            health_check_gpu: Some(snapshot.health_check_gpu),
             transcode_profile: Some(snapshot.transcode_profile.clone()),
             flow_id: Some(snapshot.flow_id.clone()),
             priority: Some(snapshot.priority),
             queue_order: Some(snapshot.queue_order),
+            required_node_tags: Some(snapshot.required_node_tags.clone()),
             variables: Some(snapshot.variables.clone()),
         };
         let label = format!("Restored from revision #{restored_from_rev}");
@@ -2067,7 +2085,7 @@ impl Database {
         let status_filter = if is_health {
             "health_status = 'queued' AND status NOT IN ('processing', 'hold') AND quarantined_path IS NULL AND intake_since_ms IS NULL"
         } else {
-            "status = 'queued' AND quarantined_path IS NULL AND intake_since_ms IS NULL"
+            "status = 'queued' AND quarantined_path IS NULL AND intake_since_ms IS NULL AND id NOT IN (SELECT file_id FROM flow_handoffs WHERE status IN ('waiting', 'running'))"
         };
 
         for (_prio, order_groups) in tiers {
@@ -2345,8 +2363,8 @@ impl Database {
             INSERT INTO nodes (
                 id, name, is_embedded, status, os, arch, version, storage_mode,
                 capabilities_json, worker_limits_json, path_mappings_json,
-                allowed_library_ids_json, paused, schedule_json, priority, last_seen_at, metrics_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                allowed_library_ids_json, tags_json, paused, schedule_json, priority, last_seen_at, metrics_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 status = excluded.status,
                 os = excluded.os,
@@ -2369,6 +2387,7 @@ impl Database {
         .bind(serde_json::to_string(&node.worker_limits)?)
         .bind(serde_json::to_string(&node.path_mappings)?)
         .bind(serde_json::to_string(&node.allowed_library_ids)?)
+        .bind(serde_json::to_string(&normalize_node_tags(node.tags.clone()))?)
         .bind(if node.paused { 1i64 } else { 0i64 })
         .bind(serde_json::to_string(sched)?)
         .bind(node.priority)
@@ -2402,6 +2421,7 @@ impl Database {
         if let Some(v) = req.worker_limits { v.apply_to(&mut node.worker_limits); }
         if let Some(v) = req.path_mappings { node.path_mappings = v; }
         if let Some(v) = req.allowed_library_ids { node.allowed_library_ids = v; }
+        if let Some(v) = req.tags { node.tags = normalize_node_tags(v); }
         if let Some(v) = req.storage_mode { node.storage_mode = v; }
         if let Some(v) = req.paused { node.paused = v; }
         if let Some(v) = req.schedule {
@@ -2415,7 +2435,7 @@ impl Database {
             r#"
             UPDATE nodes SET
                 name = ?, worker_limits_json = ?, path_mappings_json = ?,
-                allowed_library_ids_json = ?, storage_mode = ?, paused = ?,
+                allowed_library_ids_json = ?, tags_json = ?, storage_mode = ?, paused = ?,
                 schedule_json = ?, priority = ?
             WHERE id = ?
             "#,
@@ -2424,6 +2444,7 @@ impl Database {
         .bind(serde_json::to_string(&node.worker_limits)?)
         .bind(serde_json::to_string(&node.path_mappings)?)
         .bind(serde_json::to_string(&node.allowed_library_ids)?)
+        .bind(serde_json::to_string(&node.tags)?)
         .bind(node.storage_mode.as_str())
         .bind(if node.paused { 1i64 } else { 0i64 })
         .bind(serde_json::to_string(&node.schedule)?)
@@ -2433,6 +2454,150 @@ impl Database {
         .await?;
 
         Ok(Some(node))
+    }
+
+    // ─── Mid-Flow Worker Handoffs ────────────────────────────────────────────
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_flow_handoff(
+        &self,
+        file_id: &str,
+        library_id: &str,
+        flow_id: &str,
+        resume_node_id: &str,
+        required_tags: Vec<String>,
+        require_embedded: bool,
+        working_cache_path: Option<&str>,
+        working_target_container: Option<&str>,
+        working_is_modified: bool,
+        flow_variables: &serde_json::Map<String, serde_json::Value>,
+        automation_item_id: Option<&str>,
+    ) -> Result<FlowHandoffRecord> {
+        let now = Utc::now().to_rfc3339();
+        let id = Uuid::new_v4().to_string();
+        let norm_tags = normalize_node_tags(required_tags);
+        sqlx::query(
+            r#"
+            INSERT INTO flow_handoffs (
+                id, file_id, library_id, flow_id, resume_node_id,
+                required_tags_json, require_embedded,
+                working_cache_path, working_target_container, working_is_modified,
+                flow_variables_json, automation_item_id, status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'waiting', ?, ?)
+            "#,
+        )
+        .bind(&id)
+        .bind(file_id)
+        .bind(library_id)
+        .bind(flow_id)
+        .bind(resume_node_id)
+        .bind(serde_json::to_string(&norm_tags)?)
+        .bind(if require_embedded { 1i64 } else { 0i64 })
+        .bind(working_cache_path)
+        .bind(working_target_container)
+        .bind(if working_is_modified { 1i64 } else { 0i64 })
+        .bind(serde_json::to_string(flow_variables)?)
+        .bind(automation_item_id)
+        .bind(&now)
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(FlowHandoffRecord {
+            id,
+            file_id: file_id.to_string(),
+            library_id: library_id.to_string(),
+            flow_id: flow_id.to_string(),
+            resume_node_id: resume_node_id.to_string(),
+            required_tags: norm_tags,
+            require_embedded,
+            working_cache_path: working_cache_path.map(str::to_string),
+            working_target_container: working_target_container.map(str::to_string),
+            working_is_modified,
+            flow_variables: flow_variables.clone(),
+            automation_item_id: automation_item_id.map(str::to_string),
+            status: "waiting".to_string(),
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
+    pub async fn list_waiting_flow_handoffs(&self, limit: i64) -> Result<Vec<FlowHandoffRecord>> {
+        let rows = sqlx::query(
+            "SELECT * FROM flow_handoffs WHERE status = 'waiting' ORDER BY created_at ASC, id ASC LIMIT ?",
+        )
+        .bind(limit.clamp(1, 500))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(row_to_flow_handoff).collect()
+    }
+
+    pub async fn list_active_flow_handoffs(&self, limit: i64) -> Result<Vec<FlowHandoffRecord>> {
+        let rows = sqlx::query(
+            "SELECT * FROM flow_handoffs WHERE status IN ('waiting', 'running') ORDER BY created_at DESC LIMIT ?",
+        )
+        .bind(limit.clamp(1, 200))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(row_to_flow_handoff).collect()
+    }
+
+    pub async fn claim_flow_handoff(&self, id: &str) -> Result<bool> {
+        let now = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            "UPDATE flow_handoffs SET status = 'running', updated_at = ? WHERE id = ? AND status = 'waiting'",
+        )
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn requeue_flow_handoff(&self, id: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE flow_handoffs SET status = 'waiting', updated_at = ? WHERE id = ? AND status = 'running'",
+        )
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn finish_flow_handoff(&self, id: &str, status: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query("UPDATE flow_handoffs SET status = ?, updated_at = ? WHERE id = ?")
+            .bind(status)
+            .bind(&now)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn queued_counts_by_library(&self) -> Result<HashMap<String, (i64, i64)>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                library_id,
+                SUM(CASE WHEN status = 'queued' AND quarantined_path IS NULL AND intake_since_ms IS NULL THEN 1 ELSE 0 END) AS q_transcode,
+                SUM(CASE WHEN health_status = 'queued' AND status NOT IN ('processing', 'hold') AND quarantined_path IS NULL AND intake_since_ms IS NULL THEN 1 ELSE 0 END) AS q_health
+            FROM media_files
+            GROUP BY library_id
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = HashMap::new();
+        for r in rows {
+            let lid: String = r.get("library_id");
+            let qt: i64 = r.get("q_transcode");
+            let qh: i64 = r.get("q_health");
+            out.insert(lid, (qt, qh));
+        }
+        Ok(out)
     }
 
     pub async fn update_node_metrics(&self, id: &str, metrics: &NodeMetrics) -> Result<()> {
@@ -3622,6 +3787,7 @@ impl Database {
             libraries_count: lib_row.get("total"),
             paused_libraries: lib_row.get("paused"),
             online_nodes,
+            waiting_reasons: Vec::new(),
             server_version: server_version.to_string(),
             uptime_secs,
         })
@@ -3743,6 +3909,7 @@ fn row_to_library(r: &sqlx::sqlite::SqliteRow) -> Result<Library> {
             != 0,
         schedule,
         health_check_mode: HealthCheckMode::from_str_lossy(r.get("health_check_mode")),
+        health_check_gpu: r.try_get::<i64, _>("health_check_gpu").unwrap_or(0) != 0,
         transcode_profile,
         flow_id: r.get("flow_id"),
         priority: r.try_get::<i32, _>("priority").unwrap_or(0),
@@ -3751,6 +3918,12 @@ fn row_to_library(r: &sqlx::sqlite::SqliteRow) -> Result<Library> {
             .ok()
             .flatten()
             .and_then(|s| QueueOrder::from_str_strict(&s).ok()),
+        required_node_tags: r
+            .try_get::<String, _>("required_node_tags_json")
+            .ok()
+            .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+            .map(normalize_node_tags)
+            .unwrap_or_default(),
         variables: r
             .try_get::<String, _>("variables_json")
             .ok()
@@ -3893,6 +4066,12 @@ fn row_to_node(r: &sqlx::sqlite::SqliteRow) -> Result<NodeRecord> {
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
+    let tags: Vec<String> = r
+        .try_get::<String, _>("tags_json")
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .map(normalize_node_tags)
+        .unwrap_or_default();
     let metrics: NodeMetrics = serde_json::from_str(r.get("metrics_json")).unwrap_or_default();
 
     let schedule: Vec<bool> = r
@@ -3916,11 +4095,37 @@ fn row_to_node(r: &sqlx::sqlite::SqliteRow) -> Result<NodeRecord> {
         worker_limits,
         path_mappings,
         allowed_library_ids,
+        tags,
         paused: r.get::<i64, _>("paused") != 0,
         schedule,
         priority: r.get("priority"),
         last_seen_at: r.get("last_seen_at"),
         metrics,
+    })
+}
+
+fn row_to_flow_handoff(r: &sqlx::sqlite::SqliteRow) -> Result<FlowHandoffRecord> {
+    let required_tags: Vec<String> = serde_json::from_str(r.get("required_tags_json"))
+        .map(normalize_node_tags)
+        .unwrap_or_default();
+    let flow_variables: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(r.get("flow_variables_json")).unwrap_or_default();
+    Ok(FlowHandoffRecord {
+        id: r.get("id"),
+        file_id: r.get("file_id"),
+        library_id: r.get("library_id"),
+        flow_id: r.get("flow_id"),
+        resume_node_id: r.get("resume_node_id"),
+        required_tags,
+        require_embedded: r.get::<i64, _>("require_embedded") != 0,
+        working_cache_path: r.get("working_cache_path"),
+        working_target_container: r.get("working_target_container"),
+        working_is_modified: r.get::<i64, _>("working_is_modified") != 0,
+        flow_variables,
+        automation_item_id: r.get("automation_item_id"),
+        status: r.get("status"),
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
     })
 }
 
@@ -4097,8 +4302,13 @@ fn summarize_library_diff(before: &Library, after: &Library) -> String {
     if before.schedule != after.schedule {
         parts.push("schedule");
     }
-    if before.health_check_mode != after.health_check_mode {
+    if before.health_check_mode != after.health_check_mode
+        || before.health_check_gpu != after.health_check_gpu
+    {
         parts.push("health check");
+    }
+    if before.required_node_tags != after.required_node_tags {
+        parts.push("node tag routing");
     }
     if before.flow_id != after.flow_id {
         parts.push("flow assignment");
@@ -4305,10 +4515,12 @@ mod tests {
                 auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
+                health_check_gpu: false,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 0,
                 queue_order: None,
+                required_node_tags: vec![],
                 variables: BTreeMap::new(),
             })
             .await
@@ -4418,10 +4630,12 @@ mod tests {
                 auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Thorough,
+                health_check_gpu: false,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 0,
                 queue_order: None,
+                required_node_tags: vec![],
                 variables: BTreeMap::new(),
             })
             .await
@@ -4571,6 +4785,7 @@ mod tests {
             worker_limits: WorkerLimits::default(),
             path_mappings: vec![],
             allowed_library_ids: vec!["lib-1".into()],
+            tags: vec![],
             paused: false,
             schedule: default_schedule(),
             priority: 20,
@@ -4615,10 +4830,12 @@ mod tests {
                 auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
+                health_check_gpu: false,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 10,
                 queue_order: Some(QueueOrder::LargestFirst),
+                required_node_tags: vec![],
                 variables: BTreeMap::new(),
             })
             .await
@@ -4648,10 +4865,12 @@ mod tests {
                 auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
+                health_check_gpu: false,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: -5,
                 queue_order: None, // inherits global setting
+                required_node_tags: vec![],
                 variables: BTreeMap::new(),
             })
             .await
@@ -4808,10 +5027,12 @@ mod tests {
                 auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
+                health_check_gpu: false,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 10,
                 queue_order: Some(QueueOrder::LargestFirst),
+                required_node_tags: vec![],
                 variables: BTreeMap::new(),
             })
             .await
@@ -4841,10 +5062,12 @@ mod tests {
                 auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
+                health_check_gpu: false,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 10,
                 queue_order: Some(QueueOrder::OldestFirst),
+                required_node_tags: vec![],
                 variables: BTreeMap::new(),
             })
             .await
@@ -4875,10 +5098,12 @@ mod tests {
                 auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
+                health_check_gpu: false,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 0,
                 queue_order: Some(QueueOrder::BitrateDesc),
+                required_node_tags: vec![],
                 variables: BTreeMap::new(),
             })
             .await
