@@ -1,6 +1,6 @@
 # Flow Studio & Automations
 
-Helm includes a native visual **DAG Flow Studio** (powered by React Flow) with **45 built-in blocks**, reusable **Sub-Flows**, **Bounded Quality Step-Down / Retry Loops**, **Reusable Global & Library Variables**, **Flow-Wide Error Recovery (`on_flow_error`)**, **Mid-Flow Tag Handoff (`require_node_tag`)**, strict graph validation, starter templates, and a **Dry-Run Flow Simulator**.
+Helm includes a native visual **DAG Flow Studio** (powered by React Flow) with **48 built-in blocks**, reusable **Sub-Flows**, **Bounded Quality Step-Down / Retry Loops**, **Reusable Global & Library Variables**, **Flow-Wide Error Recovery (`on_flow_error`)**, **Mid-Flow Tag Handoff (`require_node_tag`)**, strict graph validation, starter templates, and a **Dry-Run Flow Simulator**.
 
 ## Flows Overview & Editor
 
@@ -80,6 +80,9 @@ Click **Simulate** in Flow Studio and pick any scanned file from any library. He
 | `ffmpeg_subtitle_tracks` | FFmpeg Filter / Clean Subtitles | `out` | Track-level language/bitmap/SDH/commentary filtering, forced preservation, default normalization, and text conversion. |
 | `ffmpeg_metadata` | FFmpeg Clean Metadata / Titles | `out` | Strips noisy container/stream titles, metadata, or chapters, and optionally normalizes audio titles. |
 | `ffmpeg_hdr_options` | FFmpeg HDR, Color & Deinterlace | `out` | Preserves HDR10/HLG color tags & 10-bit output, strips Dolby Vision RPU on HEVC copy (`filter_units=remove_types=62\|63`, with Profile 5 safety guard), tone-maps HDR→SDR (`zscale` + `tonemap`), auto/force deinterlaces (`bwdif`/`yadif`), and sets encoder-safe `-tune`. |
+| `ffmpeg_loudnorm` | FFmpeg Audio Loudness Normalization | `out` | EBU R128 loudness normalization (`targetI`, `targetTp`, `targetLra`) with true two-pass linear measurement (automatic single-pass fallback) and automatic audio codec selection (`aac_51`/`aac_stereo`/`opus`) when audio mode is `copy`. |
+| `ffmpeg_auto_crop` | FFmpeg Auto Black-Bar Crop | `out` | Samples multiple timestamps with `cropdetect` to compute a conservative even-aligned union crop rectangle (`crop=W:H:X:Y`) removing letterbox/pillarbox black bars above `minCropPx`. |
+| `ffmpeg_live_size_guard` | FFmpeg Live Output Size Guard | `out` | Monitors growing output file size during FFmpeg encoding and aborts early (cleaning up partial cache files and routing to `error`) if actual or projected size exceeds `maxRatioPct` of source size. |
 | `ffmpeg_custom_args` | FFmpeg Extra Output Args | `out` | Appends raw whitespace-split output args (no shell expansion). |
 | `ffmpeg_execute` | FFmpeg Execute | `success`, `error` | Executes the built FFmpeg command into cache and verifies output with `ffprobe` + duration tolerance. |
 | `ffmpeg_quality_stepdown` | FFmpeg Adaptive Quality Step-Down | `pass`, `exhausted`, `error` | Runs the active FFmpeg builder in a bounded encode → verify → measure-quality → step-CRF loop (always from the pre-loop input, zero generational loss) until the perceptual metric and optional `maxSizePct` pass. |

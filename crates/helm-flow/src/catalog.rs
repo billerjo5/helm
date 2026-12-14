@@ -924,6 +924,101 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
             outputs: vec![port("out", "Next", "cyan")],
         },
         BlockDefinition {
+            block_type: "ffmpeg_loudnorm".into(),
+            name: "FFmpeg Audio Loudness Normalization".into(),
+            category: "ffmpeg".into(),
+            description: "Normalize audio loudness to EBU R128 targets (supports true two-pass linear loudnorm with automatic audio re-encoding when audio mode is copy).".into(),
+            has_input: true,
+            inputs: vec![
+                number_field(
+                    "targetI",
+                    "Target Integrated Loudness (LUFS)",
+                    -16.0,
+                    Some("Recommended: -16 LUFS (streaming/mobile) or -23 LUFS (EBU R128 broadcast). Range: -70 to -5."),
+                ),
+                number_field(
+                    "targetTp",
+                    "Target True Peak (dBTP)",
+                    -1.5,
+                    Some("Maximum true peak ceiling (e.g. -1.5 dBTP). Range: -9 to 0."),
+                ),
+                number_field(
+                    "targetLra",
+                    "Target Loudness Range (LU)",
+                    11.0,
+                    Some("Desired dynamic loudness range (typically 7–11 LU). Range: 1 to 20."),
+                ),
+                switch_field(
+                    "dualPass",
+                    "Two-Pass Linear Loudnorm",
+                    true,
+                    Some("Measures source loudness first for linear gain adjustment; falls back gracefully to single-pass if measurement cannot complete."),
+                ),
+                select_field(
+                    "fallbackAudioMode",
+                    "Audio Codec When Mode Is Copy",
+                    "aac_51",
+                    vec![
+                        opt("aac_51", "AAC Multi-Channel (up to 5.1, 384 kbps)"),
+                        opt("aac_stereo", "AAC Stereo (2.0, 192 kbps)"),
+                        opt("opus", "Opus (160 kbps)"),
+                    ],
+                    Some("FFmpeg cannot apply loudnorm with stream copy; used automatically if FFmpeg Audio is still set to copy."),
+                ),
+            ],
+            outputs: vec![port("out", "Next", "cyan")],
+        },
+        BlockDefinition {
+            block_type: "ffmpeg_auto_crop".into(),
+            name: "FFmpeg Auto Black-Bar Crop".into(),
+            category: "ffmpeg".into(),
+            description: "Sample multiple timestamps with FFmpeg cropdetect to compute a conservative even-aligned crop rectangle and remove letterbox/pillarbox black bars.".into(),
+            has_input: true,
+            inputs: vec![
+                number_field(
+                    "limit",
+                    "Black-Level Threshold (0–255)",
+                    24.0,
+                    Some("Pixel intensity below which bars are treated as black (FFmpeg cropdetect default: 24)."),
+                ),
+                number_field(
+                    "minCropPx",
+                    "Minimum Total Pixels Removed",
+                    16.0,
+                    Some("Skip cropping when total horizontal and vertical bar removal is smaller than this threshold."),
+                ),
+                number_field(
+                    "sampleCount",
+                    "Timestamps to Sample (1–10)",
+                    5.0,
+                    Some("Number of spread timestamps sampled across the file to prevent dark scenes from over-cropping."),
+                ),
+            ],
+            outputs: vec![port("out", "Next", "cyan")],
+        },
+        BlockDefinition {
+            block_type: "ffmpeg_live_size_guard".into(),
+            name: "FFmpeg Live Output Size Guard".into(),
+            category: "ffmpeg".into(),
+            description: "Monitor growing output file size during FFmpeg encoding and abort early if actual or projected size exceeds the configured percentage of source size.".into(),
+            has_input: true,
+            inputs: vec![
+                number_field(
+                    "maxRatioPct",
+                    "Max Output Size (% of Source)",
+                    100.0,
+                    Some("Abort encode immediately when output exceeds this % of source size, or once projected size exceeds it past Min Progress %."),
+                ),
+                number_field(
+                    "minProgressPct",
+                    "Min Progress Before Projection (%)",
+                    25.0,
+                    Some("Wait until this % of the file is encoded before projecting final size (hard ceiling still aborts immediately). Range: 5–95."),
+                ),
+            ],
+            outputs: vec![port("out", "Next", "cyan")],
+        },
+        BlockDefinition {
             block_type: "ffmpeg_custom_args".into(),
             name: "FFmpeg Extra Output Args".into(),
             category: "ffmpeg".into(),
@@ -1825,6 +1920,87 @@ pub fn validate_flow_graph(graph: &FlowGraph) -> Result<(), String> {
             if !matches!(tune, "none" | "film" | "animation" | "grain" | "fastdecode") {
                 return Err(format!(
                     "Node '{}' has invalid tune '{tune}'",
+                    node.label
+                ));
+            }
+        }
+        if node.block_type == "ffmpeg_loudnorm" {
+            let ti = node.config.get("targetI").and_then(|v| v.as_f64()).unwrap_or(-16.0);
+            if !ti.is_finite() || !(-70.0..=-5.0).contains(&ti) {
+                return Err(format!(
+                    "Node '{}' targetI must be between -70 and -5 LUFS",
+                    node.label
+                ));
+            }
+            let tp = node.config.get("targetTp").and_then(|v| v.as_f64()).unwrap_or(-1.5);
+            if !tp.is_finite() || !(-9.0..=0.0).contains(&tp) {
+                return Err(format!(
+                    "Node '{}' targetTp must be between -9 and 0 dBTP",
+                    node.label
+                ));
+            }
+            let lra = node.config.get("targetLra").and_then(|v| v.as_f64()).unwrap_or(11.0);
+            if !lra.is_finite() || !(1.0..=20.0).contains(&lra) {
+                return Err(format!(
+                    "Node '{}' targetLra must be between 1 and 20 LU",
+                    node.label
+                ));
+            }
+            let fb = node
+                .config
+                .get("fallbackAudioMode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("aac_51");
+            if !matches!(fb, "aac_51" | "aac_stereo" | "opus") {
+                return Err(format!(
+                    "Node '{}' has invalid fallbackAudioMode '{fb}'",
+                    node.label
+                ));
+            }
+        }
+        if node.block_type == "ffmpeg_auto_crop" {
+            let lim = node.config.get("limit").and_then(|v| v.as_f64()).unwrap_or(24.0);
+            if !lim.is_finite() || !(0.0..=255.0).contains(&lim) {
+                return Err(format!(
+                    "Node '{}' limit must be between 0 and 255",
+                    node.label
+                ));
+            }
+            let min_px = node.config.get("minCropPx").and_then(|v| v.as_f64()).unwrap_or(16.0);
+            if !min_px.is_finite() || !(2.0..=1080.0).contains(&min_px) {
+                return Err(format!(
+                    "Node '{}' minCropPx must be between 2 and 1080",
+                    node.label
+                ));
+            }
+            let samples = node.config.get("sampleCount").and_then(|v| v.as_f64()).unwrap_or(5.0);
+            if !samples.is_finite() || !(1.0..=10.0).contains(&samples) {
+                return Err(format!(
+                    "Node '{}' sampleCount must be between 1 and 10",
+                    node.label
+                ));
+            }
+        }
+        if node.block_type == "ffmpeg_live_size_guard" {
+            let ratio = node
+                .config
+                .get("maxRatioPct")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(100.0);
+            if !ratio.is_finite() || !(10.0..=500.0).contains(&ratio) {
+                return Err(format!(
+                    "Node '{}' maxRatioPct must be between 10 and 500",
+                    node.label
+                ));
+            }
+            let min_p = node
+                .config
+                .get("minProgressPct")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(25.0);
+            if !min_p.is_finite() || !(5.0..=95.0).contains(&min_p) {
+                return Err(format!(
+                    "Node '{}' minProgressPct must be between 5 and 95",
                     node.label
                 ));
             }
@@ -2963,6 +3139,11 @@ fn flow_node_has_required_tools_inner(
         match node.block_type.as_str() {
             "ffmpeg_execute" | "health_check" => {
                 if caps.ffmpeg_version.is_none() || caps.ffprobe_version.is_none() {
+                    return (false, hit_cycle);
+                }
+            }
+            "ffmpeg_loudnorm" | "ffmpeg_auto_crop" => {
+                if caps.ffmpeg_version.is_none() {
                     return (false, hit_cycle);
                 }
             }

@@ -11,11 +11,13 @@ use helm_core::{
     SimulatedStep, TranscodeProfile,
 };
 use helm_media::{
-    build_ffmpeg_command_with_tracks, build_mkvpropedit_command, build_transcode_command,
-    inspect_video_metadata, is_missing_compat_track, measure_video_quality,
-    normalize_subtitle_codec, parse_language_list, parse_track_inventory, probe_file,
-    resolve_ffmpeg_video_encoder, run_health_check, run_mkvpropedit, run_transcode,
-    verify_output_file, AudioTrackFilterConfig, CompatPlacement, CompatTrackMode,
+    build_ffmpeg_command_with_tracks, build_loudnorm_filter, build_mkvpropedit_command,
+    build_transcode_command, detect_black_bars_crop, inspect_video_metadata,
+    is_live_size_limit_exceeded, is_missing_compat_track, measure_loudnorm_pass1,
+    measure_video_quality, normalize_subtitle_codec, parse_language_list, parse_track_inventory,
+    probe_file, resolve_ffmpeg_video_encoder, run_health_check, run_mkvpropedit, run_transcode,
+    run_transcode_with_guard, verify_output_file, AudioTrackFilterConfig, CompatPlacement,
+    CompatTrackMode, CropRect, LiveSizeGuard, LoudnormMeasurement, LoudnormParams,
     MediaProbeSummary, MetadataCleanupConfig, MkvPropEditOptions, QualityMeasureOptions,
     RunProgress, SamplingMode, SubtitleDefaultMode, SubtitleTrackFilterConfig, TrackInventory,
     TrackProcessingPlan, VideoMetadataDetails,
@@ -178,6 +180,28 @@ struct FfmpegHdrOptions {
 }
 
 #[derive(Debug, Clone)]
+struct FfmpegLoudnormState {
+    params: LoudnormParams,
+    fallback_audio_mode: String,
+    measured: Option<LoudnormMeasurement>,
+    has_audio: bool,
+}
+
+#[derive(Debug, Clone)]
+struct FfmpegAutoCropState {
+    limit: u32,
+    min_crop_px: u32,
+    sample_count: u32,
+    resolved_crop: Option<CropRect>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FfmpegLiveSizeGuardState {
+    max_ratio_pct: f64,
+    min_progress_pct: f64,
+}
+
+#[derive(Debug, Clone)]
 struct FfmpegBuilderState {
     container: String,
     hw_accel: HwAccelPreference,
@@ -191,6 +215,9 @@ struct FfmpegBuilderState {
     extra_args: Vec<String>,
     track_plan: TrackProcessingPlan,
     hdr_options: Option<FfmpegHdrOptions>,
+    loudnorm: Option<FfmpegLoudnormState>,
+    auto_crop: Option<FfmpegAutoCropState>,
+    live_size_guard: Option<FfmpegLiveSizeGuardState>,
 }
 
 impl Default for FfmpegBuilderState {
@@ -208,6 +235,9 @@ impl Default for FfmpegBuilderState {
             extra_args: Vec::new(),
             track_plan: TrackProcessingPlan::default(),
             hdr_options: None,
+            loudnorm: None,
+            auto_crop: None,
+            live_size_guard: None,
         }
     }
 }
@@ -478,6 +508,15 @@ impl FfmpegBuilderState {
                     _ => {}
                 }
 
+                // 1b. Auto black-bar crop (after deinterlace, before tonemap/scale)
+                if let Some(crop) = self
+                    .auto_crop
+                    .as_ref()
+                    .and_then(|c| c.resolved_crop.as_ref())
+                {
+                    vf_parts.push(crop.as_vf_filter());
+                }
+
                 // 2. HDR -> SDR tone mapping filter
                 let tonemapping = hdr_mode == "tonemap_sdr" && source_meta.is_any_hdr();
                 if tonemapping {
@@ -584,6 +623,27 @@ impl FfmpegBuilderState {
             }
         }
 
+        // Auto black-bar crop when HDR options block was not used
+        if !is_copy && self.hdr_options.is_none() {
+            if let Some(crop) = self
+                .auto_crop
+                .as_ref()
+                .and_then(|c| c.resolved_crop.as_ref())
+            {
+                vf_parts.push(crop.as_vf_filter());
+            }
+        }
+
+        let effective_height = if !is_copy {
+            self.auto_crop
+                .as_ref()
+                .and_then(|c| c.resolved_crop.as_ref())
+                .map(|c| c.height as i64)
+                .or(source_height)
+        } else {
+            source_height
+        };
+
         if !is_copy && self.max_height > 0 {
             if self.filter_complex_kind() == FilterComplexKind::VideoOrUnknown {
                 return Err(anyhow!(
@@ -591,7 +651,7 @@ impl FfmpegBuilderState {
                     self.max_height
                 ));
             }
-            if source_height.is_some_and(|h| h > self.max_height) && !self.has_custom_video_scale() {
+            if effective_height.is_some_and(|h| h > self.max_height) && !self.has_custom_video_scale() {
                 vf_parts.push(format!("scale=-2:{}", self.max_height));
             }
         }
@@ -599,7 +659,7 @@ impl FfmpegBuilderState {
         if !vf_parts.is_empty() {
             if self.filter_complex_kind() == FilterComplexKind::VideoOrUnknown {
                 return Err(anyhow!(
-                    "Cannot combine FFmpeg HDR/Deinterlace/Scale video filters with a video -filter_complex graph"
+                    "Cannot combine FFmpeg HDR/Deinterlace/Crop/Scale video filters with a video -filter_complex graph"
                 ));
             }
             // Merge cleanly with any existing -vf / -filter:v in extra_args into a single -vf flag.
@@ -624,6 +684,42 @@ impl FfmpegBuilderState {
             extra = merged_extra;
         }
 
+        let mut effective_audio_mode = self.audio_mode.clone();
+        if let Some(ln) = &self.loudnorm {
+            if ln.has_audio {
+                if self.filter_complex_kind() != FilterComplexKind::None {
+                    return Err(anyhow!(
+                        "Cannot combine FFmpeg Audio Loudness Normalization with a custom -filter_complex graph"
+                    ));
+                }
+                let ln_filter = build_loudnorm_filter(&ln.params, ln.measured.as_ref());
+                let mut merged_extra: Vec<String> = Vec::with_capacity(extra.len() + 2);
+                let mut af_parts: Vec<String> = Vec::new();
+                let mut i = 0;
+                while i < extra.len() {
+                    if (extra[i] == "-af" || extra[i] == "-filter:a") && i + 1 < extra.len() {
+                        let v = extra[i + 1].trim();
+                        if !v.is_empty() {
+                            af_parts.push(v.to_string());
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    merged_extra.push(extra[i].clone());
+                    i += 1;
+                }
+                af_parts.push(ln_filter);
+                merged_extra.push("-af".to_string());
+                merged_extra.push(af_parts.join(","));
+                extra = merged_extra;
+
+                if effective_audio_mode.eq_ignore_ascii_case("copy") && !self.has_custom_audio_args()
+                {
+                    effective_audio_mode = ln.fallback_audio_mode.clone();
+                }
+            }
+        }
+
         Ok(TranscodeProfile {
             enabled: true,
             engine: MediaEngine::Ffmpeg,
@@ -632,7 +728,7 @@ impl FfmpegBuilderState {
             hw_accel: self.hw_accel,
             quality: self.quality,
             preset: self.preset.clone(),
-            audio_mode: self.audio_mode.clone(),
+            audio_mode: effective_audio_mode,
             strip_subtitles: self.strip_subtitles,
             skip_if_already_target_codec: false,
             reject_if_larger: false, // Handled explicitly by compare_output_size block in flows
@@ -1050,6 +1146,45 @@ fn parse_ffmpeg_hdr_options_node(node: &FlowNode) -> FfmpegHdrOptions {
         deinterlace: cfg_str(node, "deinterlace", "off").trim().to_ascii_lowercase(),
         ten_bit_policy: cfg_str(node, "tenBitPolicy", "auto").trim().to_ascii_lowercase(),
         tune: cfg_str(node, "tune", "none").trim().to_ascii_lowercase(),
+    }
+}
+
+fn parse_ffmpeg_loudnorm_node(node: &FlowNode, has_audio: bool) -> FfmpegLoudnormState {
+    let fallback = match cfg_str(node, "fallbackAudioMode", "aac_51")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "aac_stereo" => "aac_stereo".to_string(),
+        "opus" => "opus".to_string(),
+        _ => "aac_51".to_string(),
+    };
+    FfmpegLoudnormState {
+        params: LoudnormParams {
+            target_i: cfg_f64(node, "targetI", -16.0).clamp(-70.0, -5.0),
+            target_tp: cfg_f64(node, "targetTp", -1.5).clamp(-9.0, 0.0),
+            target_lra: cfg_f64(node, "targetLra", 11.0).clamp(1.0, 20.0),
+            dual_pass: cfg_bool(node, "dualPass", true),
+        },
+        fallback_audio_mode: fallback,
+        measured: None,
+        has_audio,
+    }
+}
+
+fn parse_ffmpeg_auto_crop_node(node: &FlowNode) -> FfmpegAutoCropState {
+    FfmpegAutoCropState {
+        limit: cfg_f64(node, "limit", 24.0).clamp(0.0, 255.0).round() as u32,
+        min_crop_px: cfg_f64(node, "minCropPx", 16.0).clamp(2.0, 1080.0).round() as u32,
+        sample_count: cfg_f64(node, "sampleCount", 5.0).clamp(1.0, 10.0).round() as u32,
+        resolved_crop: None,
+    }
+}
+
+fn parse_ffmpeg_live_size_guard_node(node: &FlowNode) -> FfmpegLiveSizeGuardState {
+    FfmpegLiveSizeGuardState {
+        max_ratio_pct: cfg_f64(node, "maxRatioPct", 100.0).clamp(10.0, 500.0),
+        min_progress_pct: cfg_f64(node, "minProgressPct", 25.0).clamp(5.0, 95.0),
     }
 }
 
@@ -2491,6 +2626,48 @@ fn simulate_graph_inner(
                     hcfg.hdr_mode, hcfg.deinterlace, hcfg.ten_bit_policy, hcfg.tune
                 );
                 ff.hdr_options = Some(hcfg);
+                branch_taken = Some("out".into());
+                current_id = next_node_id(&edges_by_src, nid, "out");
+            }
+            "ffmpeg_loudnorm" => {
+                let lcfg = parse_ffmpeg_loudnorm_node(node, !st.audio_codecs.is_empty());
+                summary = if lcfg.has_audio {
+                    format!(
+                        "Loudnorm ({}-pass): I={:.1} LUFS, TP={:.1} dBTP, LRA={:.1} LU{}",
+                        if lcfg.params.dual_pass { 2 } else { 1 },
+                        lcfg.params.target_i,
+                        lcfg.params.target_tp,
+                        lcfg.params.target_lra,
+                        if ff.audio_mode.eq_ignore_ascii_case("copy") {
+                            format!(" (re-encoding audio as {})", lcfg.fallback_audio_mode)
+                        } else {
+                            String::new()
+                        }
+                    )
+                } else {
+                    "Loudnorm skipped (source has no audio streams)".to_string()
+                };
+                ff.loudnorm = Some(lcfg);
+                branch_taken = Some("out".into());
+                current_id = next_node_id(&edges_by_src, nid, "out");
+            }
+            "ffmpeg_auto_crop" => {
+                let acfg = parse_ffmpeg_auto_crop_node(node);
+                summary = format!(
+                    "Auto black-bar crop: limit={}, minCropPx={}, samples={} (crop rectangle measured at runtime)",
+                    acfg.limit, acfg.min_crop_px, acfg.sample_count
+                );
+                ff.auto_crop = Some(acfg);
+                branch_taken = Some("out".into());
+                current_id = next_node_id(&edges_by_src, nid, "out");
+            }
+            "ffmpeg_live_size_guard" => {
+                let gcfg = parse_ffmpeg_live_size_guard_node(node);
+                summary = format!(
+                    "Live output size guard: abort if > {:.1}% of source (projection active >= {:.0}% progress)",
+                    gcfg.max_ratio_pct, gcfg.min_progress_pct
+                );
+                ff.live_size_guard = Some(gcfg);
                 branch_taken = Some("out".into());
                 current_id = next_node_id(&edges_by_src, nid, "out");
             }
@@ -4248,6 +4425,102 @@ fn execute_graph_inner<'a>(
                     ff.hdr_options = Some(parse_ffmpeg_hdr_options_node(node));
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
+                "ffmpeg_loudnorm" => {
+                    if state.st.audio_codecs.is_empty() && state.st.latest_probe.is_none() {
+                        if let Ok(live_probe) = probe_file(&state.st.path).await {
+                            state.st.audio_codecs = live_probe.audio_codecs.clone();
+                            state.st.current_probe_json = Some(live_probe.raw_json.clone());
+                            state.st.latest_probe = Some(live_probe);
+                        }
+                    }
+                    let mut lcfg =
+                        parse_ffmpeg_loudnorm_node(node, !state.st.audio_codecs.is_empty());
+                    if lcfg.has_audio && lcfg.params.dual_pass {
+                        match measure_loudnorm_pass1(
+                            &state.st.path,
+                            &lcfg.params,
+                            &ltx,
+                            cancel_rx.clone(),
+                        )
+                        .await
+                        {
+                            Ok(m) => {
+                                if m.is_none() {
+                                    let _ = ltx.send(
+                                        "[helm:loudnorm] Pass 1 measurement unavailable; falling back to single-pass loudnorm"
+                                            .to_string(),
+                                    );
+                                }
+                                lcfg.measured = m;
+                            }
+                            Err(err) => {
+                                if err.to_string().contains("cancelled") || *cancel_rx.borrow() {
+                                    return Err(err);
+                                }
+                                let _ = ltx.send(format!(
+                                    "[helm:loudnorm] Pass 1 failed ({err}); falling back to single-pass loudnorm"
+                                ));
+                            }
+                        }
+                    } else if !lcfg.has_audio {
+                        let _ = ltx.send(
+                            "[helm:loudnorm] Working file has no audio streams; skipping loudnorm"
+                                .to_string(),
+                        );
+                    }
+                    ff.loudnorm = Some(lcfg);
+                    current_id = next_node_id(&edges_by_src, nid, "out");
+                }
+                "ffmpeg_auto_crop" => {
+                    if (state.st.video_width.is_none() || state.st.video_height.is_none())
+                        && state.st.latest_probe.is_none()
+                    {
+                        if let Ok(live_probe) = probe_file(&state.st.path).await {
+                            state.st.video_width = live_probe.video_width;
+                            state.st.video_height = live_probe.video_height;
+                            state.st.duration_secs = live_probe.duration_secs;
+                            state.st.current_probe_json = Some(live_probe.raw_json.clone());
+                            state.st.latest_probe = Some(live_probe);
+                        }
+                    }
+                    let mut acfg = parse_ffmpeg_auto_crop_node(node);
+                    match detect_black_bars_crop(
+                        &state.st.path,
+                        state.st.duration_secs,
+                        state.st.video_width.and_then(|v| u32::try_from(v).ok()),
+                        state.st.video_height.and_then(|v| u32::try_from(v).ok()),
+                        acfg.limit,
+                        acfg.min_crop_px,
+                        acfg.sample_count,
+                        &ltx,
+                        cancel_rx.clone(),
+                    )
+                    .await
+                    {
+                        Ok(rect) => {
+                            acfg.resolved_crop = rect;
+                        }
+                        Err(err) => {
+                            if err.to_string().contains("cancelled") || *cancel_rx.borrow() {
+                                return Err(err);
+                            }
+                            let _ = ltx.send(format!(
+                                "[helm:crop] Black-bar detection failed ({err}); proceeding without crop"
+                            ));
+                        }
+                    }
+                    ff.auto_crop = Some(acfg);
+                    current_id = next_node_id(&edges_by_src, nid, "out");
+                }
+                "ffmpeg_live_size_guard" => {
+                    let gcfg = parse_ffmpeg_live_size_guard_node(node);
+                    let _ = ltx.send(format!(
+                        "[helm:guard] Armed live output-size guard: max {:.1}% of source (projection >= {:.0}% progress)",
+                        gcfg.max_ratio_pct, gcfg.min_progress_pct
+                    ));
+                    ff.live_size_guard = Some(gcfg);
+                    current_id = next_node_id(&edges_by_src, nid, "out");
+                }
                 "ffmpeg_custom_args" => {
                     let raw = render(cfg_str(node, "args", ""), state);
                     ff.extra_args
@@ -4346,10 +4619,17 @@ fn execute_graph_inner<'a>(
                         build_transcode_command(&state.st.path, &out_path, &prof, caps)?
                     };
                     state.st.last_command = Some(built.preview.clone());
-                    let run_res = run_transcode(
+                    let size_guard = exec_ff.live_size_guard.map(|g| LiveSizeGuard {
+                        output_path: out_path.clone(),
+                        source_size_bytes: state.st.original_size_bytes,
+                        max_ratio_pct: g.max_ratio_pct,
+                        min_progress_pct: g.min_progress_pct,
+                    });
+                    let run_res = run_transcode_with_guard(
                         &built,
                         MediaEngine::Ffmpeg,
                         state.st.duration_secs,
+                        size_guard,
                         ptx.clone(),
                         ltx.clone(),
                         cancel_rx.clone(),
@@ -4371,6 +4651,7 @@ fn execute_graph_inner<'a>(
                                 current_id = next_node_id(&edges_by_src, nid, "success");
                             }
                             Err(err) => {
+                                let _ = fs::remove_file(&out_path).await;
                                 let _ = ltx.send(format!("[helm:flow] Verification failed: {err}"));
                                 if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
                                     current_id = Some(err_next);
@@ -4380,7 +4661,10 @@ fn execute_graph_inner<'a>(
                             }
                         },
                         Err(err) => {
-                            if err.to_string().contains("cancelled") {
+                            let _ = fs::remove_file(&out_path).await;
+                            if !is_live_size_limit_exceeded(&err)
+                                && err.to_string().contains("cancelled")
+                            {
                                 return Err(err);
                             }
                             let _ = ltx.send(format!("[helm:flow] FFmpeg failed: {err}"));
@@ -4583,10 +4867,17 @@ fn execute_graph_inner<'a>(
                         let cmd_preview = built.preview.clone();
                         state.st.last_command = Some(cmd_preview.clone());
 
-                        let run_res = run_transcode(
+                        let size_guard = attempt_ff.live_size_guard.map(|g| LiveSizeGuard {
+                            output_path: out_path.clone(),
+                            source_size_bytes: orig_size,
+                            max_ratio_pct: g.max_ratio_pct,
+                            min_progress_pct: g.min_progress_pct,
+                        });
+                        let run_res = run_transcode_with_guard(
                             &built,
                             MediaEngine::Ffmpeg,
                             base_input_duration,
+                            size_guard,
                             ptx.clone(),
                             ltx.clone(),
                             cancel_rx.clone(),
@@ -4611,6 +4902,20 @@ fn execute_graph_inner<'a>(
                             },
                             Err(err) => {
                                 let _ = fs::remove_file(&out_path).await;
+                                if is_live_size_limit_exceeded(&err) {
+                                    attempt_history.push(json!({
+                                        "attempt": attempt_num,
+                                        "quality": q,
+                                        "liveSizeLimitExceeded": true,
+                                        "reason": err.to_string(),
+                                    }));
+                                    if step > 0 {
+                                        // Stepping toward higher QP (smaller output) — try next rung.
+                                        continue;
+                                    }
+                                    fatal_error = Some(err);
+                                    break;
+                                }
                                 if err.to_string().contains("cancelled") || *cancel_rx.borrow() {
                                     if let Some(b) = best.take() {
                                         let _ = fs::remove_file(&b.path).await;
@@ -8816,6 +9121,262 @@ mod tests {
                 );
             }
             other => panic!("Expected Skip after On Flow Error recovery, got {other:?}"),
+        }
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn ffmpeg_loudnorm_auto_crop_and_live_size_guard_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("helm-gap15-{}", Uuid::new_v4()));
+        let cache = dir.join("cache");
+        tokio::fs::create_dir_all(&cache).await.unwrap();
+        let src = dir.join("letterboxed.mkv");
+
+        // Generate a 2-second 320x240 video with 40px top/bottom black bars (active 320x160 bright bar) + quiet sine audio.
+        let gen = tokio::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x160:rate=24:duration=2,pad=320:240:0:40:black",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=2,volume=-20dB",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "28",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "96k",
+                src.to_str().unwrap(),
+            ])
+            .status()
+            .await
+            .expect("ffmpeg must be available in test environment");
+        assert!(gen.success(), "synthetic letterboxed clip generation failed");
+
+        let probed = probe_file(&src).await.unwrap();
+        assert_eq!(probed.video_width, Some(320));
+        assert_eq!(probed.video_height, Some(240));
+        let src_meta = tokio::fs::metadata(&src).await.unwrap();
+
+        let file = MediaFile {
+            id: "f-gap15".into(),
+            library_id: "lib-gap15".into(),
+            abs_path: src.to_string_lossy().to_string(),
+            relative_path: "letterboxed.mkv".into(),
+            file_name: "letterboxed.mkv".into(),
+            extension: "mkv".into(),
+            size_bytes: src_meta.len() as i64,
+            original_size_bytes: src_meta.len() as i64,
+            mtime_ms: 0,
+            status: helm_core::FileStatus::Queued,
+            health_status: helm_core::HealthStatus::Unscanned,
+            container: Some("matroska".into()),
+            video_codec: probed.video_codec.clone(),
+            video_width: probed.video_width,
+            video_height: probed.video_height,
+            video_bit_depth: probed.video_bit_depth,
+            hdr_format: probed.hdr_format.clone(),
+            audio_codecs: probed.audio_codecs.clone(),
+            audio_languages: vec!["und".into()],
+            max_audio_channels: Some(1),
+            has_closed_captions: false,
+            subtitle_codecs: probed.subtitle_codecs.clone(),
+            duration_secs: probed.duration_secs,
+            bitrate_bps: probed.bitrate_bps,
+            probe_json: Some(probed.raw_json.clone()),
+            staged_cache_path: None,
+            staged_size_bytes: None,
+            staged_source_size_bytes: None,
+            staged_source_mtime_ms: None,
+            staged_at: None,
+            staged_quality_metrics: None,
+            output_path: None,
+            quarantined_path: None,
+            quarantined_at: None,
+            quarantine_reason: None,
+            intake: None,
+            queue_priority: 0,
+            last_error: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let lib = Library {
+            id: "lib-gap15".into(),
+            name: "Gap15".into(),
+            source_paths: vec![dir.to_string_lossy().to_string()],
+            cache_dir: cache.to_string_lossy().to_string(),
+            output_dir: None,
+            container_filter: helm_core::default_container_filter(),
+            exclude_patterns: vec![],
+            folder_watch: false,
+            scan_interval_secs: 3600,
+            intake_delay_secs: 0,
+            skip_hardlinks: false,
+            scan_on_start: false,
+            scanner_threads: 1,
+            paused: false,
+            staging_mode: true,
+            max_staged_files: 0,
+            min_cache_free_mib: 0,
+            staging_auto_expire_hours: 0,
+            staging_expire_action: helm_core::StagingExpireAction::Reject,
+            quarantine_dir: None,
+            auto_quarantine_corrupted: false,
+            schedule: helm_core::default_schedule(),
+            health_check_mode: HealthCheckMode::Off,
+            health_check_gpu: false,
+            transcode_profile: TranscodeProfile::default(),
+            flow_id: None,
+            priority: 0,
+            queue_order: None,
+            required_node_tags: vec![],
+            variables: BTreeMap::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let caps = NodeCapabilities {
+            ffmpeg_version: Some("6.0".into()),
+            ffprobe_version: Some("6.0".into()),
+            ..Default::default()
+        };
+
+        // 1. Flow with auto-crop + 2-pass loudnorm (while audio_mode remains default 'copy')
+        let graph = FlowGraph {
+            nodes: vec![
+                mk_node("n1", "input_file", json!({})),
+                mk_node("n2", "ffmpeg_begin", json!({"container": "mkv", "hwAccel": "cpu"})),
+                mk_node("n3", "ffmpeg_video", json!({"codec": "h264", "quality": 26, "preset": "ultrafast", "maxHeight": 0})),
+                mk_node("n4", "ffmpeg_auto_crop", json!({"limit": 24, "minCropPx": 16, "sampleCount": 3})),
+                mk_node("n5", "ffmpeg_loudnorm", json!({"targetI": -16.0, "targetTp": -1.5, "targetLra": 11.0, "dualPass": true, "fallbackAudioMode": "aac_stereo"})),
+                mk_node("n6", "ffmpeg_execute", json!({"durationTolerancePct": 15.0})),
+                mk_node("n7", "replace_original", json!({})),
+            ],
+            edges: vec![
+                mk_edge("e1", "n1", "out", "n2"),
+                mk_edge("e2", "n2", "out", "n3"),
+                mk_edge("e3", "n3", "out", "n4"),
+                mk_edge("e4", "n4", "out", "n5"),
+                mk_edge("e5", "n5", "out", "n6"),
+                mk_edge("e6", "n6", "success", "n7"),
+            ],
+        };
+
+        let sim = simulate_flow(&graph, &file, &lib.cache_dir, &caps).unwrap();
+        assert_eq!(sim.final_outcome, "replace");
+        let exec_cmd = sim
+            .visited_steps
+            .iter()
+            .find(|s| s.block_type == "ffmpeg_execute")
+            .and_then(|s| s.command_preview.clone())
+            .expect("ffmpeg_execute preview");
+        assert!(exec_cmd.contains("loudnorm=I=-16.0"), "expected loudnorm filter in preview: {exec_cmd}");
+        assert!(exec_cmd.contains("-c:a aac"), "expected copy->aac fallback in preview: {exec_cmd}");
+
+        let (ptx, _prx) = mpsc::unbounded_channel();
+        let (ltx, mut lrx) = mpsc::unbounded_channel();
+        let (_cancel_tx, crx) = watch::channel(false);
+        let outcome = execute_flow_with_context(
+            "job-gap15-crop-loudnorm",
+            &graph,
+            &file,
+            &lib,
+            5,
+            &caps,
+            &FlowRuntimeContext::default(),
+            ptx,
+            ltx,
+            crx,
+        )
+        .await
+        .unwrap();
+        let mut logs = Vec::new();
+        while let Ok(line) = lrx.try_recv() {
+            logs.push(line);
+        }
+        let log_blob = logs.join("\n");
+        assert!(log_blob.contains("[helm:crop] Detected black-bar crop"), "logs: {log_blob}");
+        assert!(log_blob.contains("[helm:loudnorm] Measured I="), "logs: {log_blob}");
+
+        match outcome {
+            FlowExecutionOutcome::Replace { cache_file, probe: verified_probe, .. } => {
+                assert_eq!(verified_probe.video_width, Some(320));
+                assert_eq!(
+                    verified_probe.video_height,
+                    Some(160),
+                    "40px top/bottom bars must be cropped from 240p down to 160p"
+                );
+                assert!(
+                    verified_probe.audio_codecs.iter().any(|c| c == "aac"),
+                    "loudnorm must re-encode audio to aac: {:?}",
+                    verified_probe.audio_codecs
+                );
+                let _ = tokio::fs::remove_file(&cache_file).await;
+            }
+            other => panic!("Expected Replace outcome, got {other:?}"),
+        }
+
+        // 2. Live output-size guard: force an intentionally larger CRF 10 encode with maxRatioPct=15%
+        let guard_graph = FlowGraph {
+            nodes: vec![
+                mk_node("n1", "input_file", json!({})),
+                mk_node("n2", "ffmpeg_begin", json!({"container": "mkv", "hwAccel": "cpu"})),
+                mk_node("n3", "ffmpeg_video", json!({"codec": "h264", "quality": 8, "preset": "ultrafast", "maxHeight": 0})),
+                mk_node("n4", "ffmpeg_live_size_guard", json!({"maxRatioPct": 15.0, "minProgressPct": 10.0})),
+                mk_node("n5", "ffmpeg_execute", json!({"durationTolerancePct": 15.0})),
+                mk_node("n6", "replace_original", json!({})),
+                mk_node("n7", "stop_skip", json!({"reason": "aborted_by_live_size_guard"})),
+            ],
+            edges: vec![
+                mk_edge("e1", "n1", "out", "n2"),
+                mk_edge("e2", "n2", "out", "n3"),
+                mk_edge("e3", "n3", "out", "n4"),
+                mk_edge("e4", "n4", "out", "n5"),
+                mk_edge("e5", "n5", "success", "n6"),
+                mk_edge("e6", "n5", "error", "n7"),
+            ],
+        };
+        let (ptx2, _prx2) = mpsc::unbounded_channel();
+        let (ltx2, mut lrx2) = mpsc::unbounded_channel();
+        let (_cancel_tx2, crx2) = watch::channel(false);
+        let guard_out = execute_flow_with_context(
+            "job-gap15-guard",
+            &guard_graph,
+            &file,
+            &lib,
+            5,
+            &caps,
+            &FlowRuntimeContext::default(),
+            ptx2,
+            ltx2,
+            crx2,
+        )
+        .await
+        .unwrap();
+        let mut guard_logs = Vec::new();
+        while let Ok(line) = lrx2.try_recv() {
+            guard_logs.push(line);
+        }
+        let guard_log_blob = guard_logs.join("\n");
+        assert!(
+            guard_log_blob.contains("Live output-size limit exceeded"),
+            "expected live size guard trigger in logs: {guard_log_blob}"
+        );
+        match guard_out {
+            FlowExecutionOutcome::Skip { reason, .. } => {
+                assert_eq!(reason, "aborted_by_live_size_guard");
+            }
+            other => panic!("Expected Skip via error port on live size guard trip, got {other:?}"),
         }
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
