@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -72,6 +72,21 @@ pub struct RemoteWebhook {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RemoteFlowHandoffResume {
+    pub resume_node_id: String,
+    #[serde(default)]
+    pub working_is_modified: bool,
+    pub working_target_container: Option<String>,
+    #[serde(default)]
+    pub flow_variables: serde_json::Map<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_metrics: Option<QualityMetricsSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RemoteJobAssignment {
     pub job_id: String,
     pub job_type: JobType,
@@ -80,11 +95,19 @@ pub struct RemoteJobAssignment {
     pub flow_snapshot: Option<FlowRecord>,
     #[serde(default)]
     pub sub_flows: HashMap<String, FlowRecord>,
+    #[serde(default)]
+    pub global_variables: BTreeMap<String, String>,
+    #[serde(default)]
+    pub node_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_handoff: Option<RemoteFlowHandoffResume>,
     pub uses_gpu: bool,
     pub storage_mode: StorageMode,
     pub path_mappings: Vec<PathMapping>,
     pub source_size_bytes: i64,
     pub source_mtime_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_size_bytes: Option<i64>,
     pub relay_token: Option<String>,
 }
 
@@ -119,12 +142,33 @@ pub enum RemoteJobResult {
         #[serde(default)]
         quality_metrics: Option<QualityMetricsSummary>,
     },
+    Handoff {
+        resume_node_id: String,
+        #[serde(default)]
+        required_tags: Vec<String>,
+        #[serde(default)]
+        require_embedded: bool,
+        target_container: String,
+        working_is_modified: bool,
+        cache_file_name: Option<String>,
+        uploaded_to_relay: bool,
+        #[serde(default)]
+        flow_variables: serde_json::Map<String, serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quality_metrics: Option<QualityMetricsSummary>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_message: Option<String>,
+        #[serde(default)]
+        post_webhooks: Vec<RemoteWebhook>,
+    },
     Failed {
         error: String,
         #[serde(default)]
         cancelled: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         quality_metrics: Option<QualityMetricsSummary>,
+        #[serde(default)]
+        post_webhooks: Vec<RemoteWebhook>,
     },
 }
 

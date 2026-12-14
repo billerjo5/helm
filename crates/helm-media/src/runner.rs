@@ -1,5 +1,6 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use helm_core::{HealthCheckMode, HwAccelPreference, MediaEngine, NodeCapabilities, TranscodeProfile};
@@ -541,10 +542,443 @@ pub fn build_mkvmerge_command(
     })
 }
 
+#[derive(Debug, Clone)]
+pub struct LiveSizeGuard {
+    pub output_path: PathBuf,
+    pub source_size_bytes: i64,
+    /// Abort encode when actual or projected output exceeds this percentage of source size (e.g. 95.0).
+    pub max_ratio_pct: f64,
+    /// Minimum encode progress % before projected-size cancellation activates (actual size > ceiling always aborts immediately).
+    pub min_progress_pct: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveSizeLimitExceeded {
+    pub actual_bytes: u64,
+    pub projected_bytes: u64,
+    pub source_size_bytes: i64,
+    pub max_ratio_pct: f64,
+    pub progress_pct: f64,
+}
+
+impl std::fmt::Display for LiveSizeLimitExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Live output-size limit exceeded at {:.1}% progress: actual {} bytes, projected {} bytes > {:.1}% of {} byte source",
+            self.progress_pct,
+            self.actual_bytes,
+            self.projected_bytes,
+            self.max_ratio_pct,
+            self.source_size_bytes
+        )
+    }
+}
+
+impl std::error::Error for LiveSizeLimitExceeded {}
+
+pub fn is_live_size_limit_exceeded(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<LiveSizeLimitExceeded>().is_some()
+}
+
+pub fn evaluate_live_size_guard(
+    guard: &LiveSizeGuard,
+    actual_bytes: u64,
+    progress_pct: f64,
+) -> Option<LiveSizeLimitExceeded> {
+    if guard.source_size_bytes <= 0
+        || !guard.max_ratio_pct.is_finite()
+        || guard.max_ratio_pct <= 0.0
+    {
+        return None;
+    }
+    let limit_bytes = (guard.source_size_bytes as f64) * (guard.max_ratio_pct / 100.0);
+    if (actual_bytes as f64) > limit_bytes {
+        return Some(LiveSizeLimitExceeded {
+            actual_bytes,
+            projected_bytes: actual_bytes,
+            source_size_bytes: guard.source_size_bytes,
+            max_ratio_pct: guard.max_ratio_pct,
+            progress_pct,
+        });
+    }
+    let min_pct = guard.min_progress_pct.clamp(1.0, 95.0);
+    if progress_pct >= min_pct && progress_pct < 100.0 {
+        let projected = (actual_bytes as f64) / (progress_pct / 100.0);
+        if projected > limit_bytes {
+            return Some(LiveSizeLimitExceeded {
+                actual_bytes,
+                projected_bytes: projected.round() as u64,
+                source_size_bytes: guard.source_size_bytes,
+                max_ratio_pct: guard.max_ratio_pct,
+                progress_pct,
+            });
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CropRect {
+    pub width: u32,
+    pub height: u32,
+    pub x: u32,
+    pub y: u32,
+}
+
+impl CropRect {
+    pub fn as_vf_filter(&self) -> String {
+        format!("crop={}:{}:{}:{}", self.width, self.height, self.x, self.y)
+    }
+}
+
+pub fn parse_cropdetect_line(line: &str) -> Option<CropRect> {
+    let idx = line.find("crop=")?;
+    let rest = &line[idx + 5..];
+    let token = rest.split_whitespace().next()?;
+    let parts: Vec<&str> = token.split(':').collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let w: u32 = parts[0].parse().ok()?;
+    let h: u32 = parts[1].parse().ok()?;
+    let x: u32 = parts[2].parse().ok()?;
+    let y: u32 = parts[3].parse().ok()?;
+    if w >= 16 && h >= 16 {
+        Some(CropRect {
+            width: w,
+            height: h,
+            x,
+            y,
+        })
+    } else {
+        None
+    }
+}
+
+/// Sample multiple timestamps across `input` with FFmpeg `cropdetect`, compute a conservative
+/// even-aligned union bounding box across sampled frames (preventing dark intro scenes from
+/// over-cropping bright scenes), and return `Some(CropRect)` only if at least `min_crop_px`
+/// total horizontal or vertical black bars are removed.
+#[allow(clippy::too_many_arguments)]
+pub async fn detect_black_bars_crop(
+    input: &Path,
+    duration_secs: Option<f64>,
+    source_width: Option<u32>,
+    source_height: Option<u32>,
+    limit: u32,
+    min_crop_px: u32,
+    sample_count: u32,
+    log_tx: &mpsc::UnboundedSender<String>,
+    mut cancel_rx: watch::Receiver<bool>,
+) -> Result<Option<CropRect>> {
+    let samples = sample_count.clamp(1, 10);
+    let dur = duration_secs.filter(|d| d.is_finite() && *d > 0.0).unwrap_or(0.0);
+    let timestamps: Vec<f64> = if dur <= 4.0 || samples == 1 {
+        vec![0.0]
+    } else {
+        (0..samples)
+            .map(|i| {
+                let frac = 0.12 + 0.76 * (i as f64) / ((samples - 1).max(1) as f64);
+                (dur * frac).max(0.0)
+            })
+            .collect()
+    };
+
+    let lim = limit.clamp(0, 255);
+    let mut all_rects: Vec<CropRect> = Vec::new();
+
+    for ts in timestamps {
+        if *cancel_rx.borrow() {
+            return Err(anyhow!("Job cancelled by user"));
+        }
+        let mut args = vec!["-v".to_string(), "info".to_string(), "-nostdin".to_string()];
+        if ts > 0.5 {
+            args.push("-ss".to_string());
+            args.push(format!("{ts:.2}"));
+        }
+        args.extend([
+            "-i".to_string(),
+            input.to_string_lossy().to_string(),
+            "-t".to_string(),
+            "2".to_string(),
+            "-vf".to_string(),
+            format!("cropdetect=limit={lim}:round=2:reset=0"),
+            "-an".to_string(),
+            "-sn".to_string(),
+            "-f".to_string(),
+            "null".to_string(),
+            "-".to_string(),
+        ]);
+        let mut child = Command::new("ffmpeg")
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("failed to spawn ffmpeg for cropdetect")?;
+        let stderr = child.stderr.take().expect("stderr piped");
+        let stderr_task = tokio::spawn(async move {
+            let mut found = Vec::new();
+            let mut reader = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                if let Some(rect) = parse_cropdetect_line(&line) {
+                    found.push(rect);
+                }
+            }
+            found
+        });
+
+        let wait_res = tokio::select! {
+            res = child.wait() => res?,
+            _ = wait_for_cancel(&mut cancel_rx) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                let _ = stderr_task.await;
+                return Err(anyhow!("Job cancelled by user"));
+            }
+        };
+        let found = stderr_task.await.unwrap_or_default();
+        if wait_res.success() {
+            all_rects.extend(found);
+        }
+    }
+
+    if all_rects.is_empty() {
+        let _ = log_tx.send("[helm:crop] cropdetect found no crop rectangles".to_string());
+        return Ok(None);
+    }
+
+    // Union bounding box across all sampled active frames so dark scenes never over-crop bright ones
+    let min_x = all_rects.iter().map(|r| r.x).min().unwrap_or(0) & !1;
+    let min_y = all_rects.iter().map(|r| r.y).min().unwrap_or(0) & !1;
+    let max_x2 = all_rects
+        .iter()
+        .map(|r| r.x.saturating_add(r.width))
+        .max()
+        .unwrap_or(0);
+    let max_y2 = all_rects
+        .iter()
+        .map(|r| r.y.saturating_add(r.height))
+        .max()
+        .unwrap_or(0);
+    let mut w = max_x2.saturating_sub(min_x) & !1;
+    let mut h = max_y2.saturating_sub(min_y) & !1;
+    if let Some(sw) = source_width {
+        w = w.min(sw.saturating_sub(min_x) & !1);
+    }
+    if let Some(sh) = source_height {
+        h = h.min(sh.saturating_sub(min_y) & !1);
+    }
+    if w < 64 || h < 64 {
+        let _ = log_tx.send(format!(
+            "[helm:crop] Ignoring implausibly small detected crop ({w}x{h})"
+        ));
+        return Ok(None);
+    }
+
+    let removed_w = source_width.map(|sw| sw.saturating_sub(w)).unwrap_or(0);
+    let removed_h = source_height.map(|sh| sh.saturating_sub(h)).unwrap_or(0);
+    if source_width.is_some()
+        && source_height.is_some()
+        && removed_w < min_crop_px
+        && removed_h < min_crop_px
+    {
+        let _ = log_tx.send(format!(
+            "[helm:crop] No meaningful black bars detected (removed {removed_w}px W, {removed_h}px H < {min_crop_px}px threshold)"
+        ));
+        return Ok(None);
+    }
+
+    let rect = CropRect {
+        width: w,
+        height: h,
+        x: min_x,
+        y: min_y,
+    };
+    let _ = log_tx.send(format!(
+        "[helm:crop] Detected black-bar crop: {} (from {} sample hit(s))",
+        rect.as_vf_filter(),
+        all_rects.len()
+    ));
+    Ok(Some(rect))
+}
+
+#[derive(Debug, Clone)]
+pub struct LoudnormParams {
+    pub target_i: f64,
+    pub target_tp: f64,
+    pub target_lra: f64,
+    pub dual_pass: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoudnormMeasurement {
+    pub input_i: String,
+    pub input_tp: String,
+    pub input_lra: String,
+    pub input_thresh: String,
+    pub target_offset: String,
+}
+
+pub fn build_loudnorm_filter(
+    params: &LoudnormParams,
+    measured: Option<&LoudnormMeasurement>,
+) -> String {
+    let i = params.target_i.clamp(-70.0, -5.0);
+    let tp = params.target_tp.clamp(-9.0, 0.0);
+    let lra = params.target_lra.clamp(1.0, 20.0);
+    if let Some(m) = measured {
+        let valid_nums = [
+            &m.input_i,
+            &m.input_tp,
+            &m.input_lra,
+            &m.input_thresh,
+            &m.target_offset,
+        ]
+        .iter()
+        .all(|s| s.parse::<f64>().is_ok_and(f64::is_finite));
+        if valid_nums {
+            return format!(
+                "loudnorm=I={i:.1}:TP={tp:.1}:LRA={lra:.1}:measured_I={}:measured_TP={}:measured_LRA={}:measured_thresh={}:offset={}:linear=true",
+                m.input_i, m.input_tp, m.input_lra, m.input_thresh, m.target_offset
+            );
+        }
+    }
+    format!("loudnorm=I={i:.1}:TP={tp:.1}:LRA={lra:.1}")
+}
+
+/// Run pass-1 EBU R128 loudness analysis on the primary audio stream (`0:a:0`) via FFmpeg `loudnorm`.
+pub async fn measure_loudnorm_pass1(
+    input: &Path,
+    params: &LoudnormParams,
+    log_tx: &mpsc::UnboundedSender<String>,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<Option<LoudnormMeasurement>> {
+    measure_loudnorm_pass1_stream(input, "0:a:0?", params, log_tx, cancel_rx).await
+}
+
+/// Run pass-1 EBU R128 loudness analysis on a specific FFmpeg input stream specifier (e.g. `0:a:0?` or `0:2`).
+pub async fn measure_loudnorm_pass1_stream(
+    input: &Path,
+    stream_spec: &str,
+    params: &LoudnormParams,
+    log_tx: &mpsc::UnboundedSender<String>,
+    mut cancel_rx: watch::Receiver<bool>,
+) -> Result<Option<LoudnormMeasurement>> {
+    let i = params.target_i.clamp(-70.0, -5.0);
+    let tp = params.target_tp.clamp(-9.0, 0.0);
+    let lra = params.target_lra.clamp(1.0, 20.0);
+    let args = vec![
+        "-v".to_string(),
+        "info".to_string(),
+        "-nostdin".to_string(),
+        "-i".to_string(),
+        input.to_string_lossy().to_string(),
+        "-map".to_string(),
+        stream_spec.to_string(),
+        "-vn".to_string(),
+        "-sn".to_string(),
+        "-af".to_string(),
+        format!("loudnorm=I={i:.1}:TP={tp:.1}:LRA={lra:.1}:print_format=json"),
+        "-f".to_string(),
+        "null".to_string(),
+        "-".to_string(),
+    ];
+    let _ = log_tx.send(format!(
+        "[helm:loudnorm] Pass 1 measurement ({stream_spec}): $ ffmpeg {}",
+        shell_join(&args)
+    ));
+
+    let mut child = Command::new("ffmpeg")
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to spawn ffmpeg for loudnorm pass-1")?;
+    let stderr = child.stderr.take().expect("stderr piped");
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = String::new();
+        let mut reader = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = reader.next_line().await {
+            buf.push_str(&line);
+            buf.push('\n');
+        }
+        buf
+    });
+
+    let status = tokio::select! {
+        res = child.wait() => res?,
+        _ = wait_for_cancel(&mut cancel_rx) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let _ = stderr_task.await;
+            return Err(anyhow!("Job cancelled by user"));
+        }
+    };
+    let stderr_text = stderr_task.await.unwrap_or_default();
+    if !status.success() {
+        return Ok(None);
+    }
+
+    // Extract the last `{ ... }` JSON block printed by loudnorm
+    let Some(end_idx) = stderr_text.rfind('}') else {
+        return Ok(None);
+    };
+    let Some(start_idx) = stderr_text[..end_idx].rfind('{') else {
+        return Ok(None);
+    };
+    let json_slice = &stderr_text[start_idx..=end_idx];
+    let parsed: serde_json::Value = match serde_json::from_str(json_slice) {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    let get_s = |k: &str| {
+        parsed
+            .get(k)
+            .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_f64().map(|f| f.to_string())))
+    };
+    let (Some(input_i), Some(input_tp), Some(input_lra), Some(input_thresh), Some(target_offset)) = (
+        get_s("input_i"),
+        get_s("input_tp"),
+        get_s("input_lra"),
+        get_s("input_thresh"),
+        get_s("target_offset"),
+    ) else {
+        return Ok(None);
+    };
+    let m = LoudnormMeasurement {
+        input_i,
+        input_tp,
+        input_lra,
+        input_thresh,
+        target_offset,
+    };
+    let _ = log_tx.send(format!(
+        "[helm:loudnorm] Measured I={} LUFS, TP={} dBTP, LRA={} LU, offset={}",
+        m.input_i, m.input_tp, m.input_lra, m.target_offset
+    ));
+    Ok(Some(m))
+}
+
 pub async fn run_transcode(
     built: &BuiltCommand,
     engine: MediaEngine,
     duration_secs: Option<f64>,
+    progress_tx: mpsc::UnboundedSender<RunProgress>,
+    log_tx: mpsc::UnboundedSender<String>,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<RunOutcome> {
+    run_transcode_with_guard(built, engine, duration_secs, None, progress_tx, log_tx, cancel_rx)
+        .await
+}
+
+pub async fn run_transcode_with_guard(
+    built: &BuiltCommand,
+    engine: MediaEngine,
+    duration_secs: Option<f64>,
+    size_guard: Option<LiveSizeGuard>,
     progress_tx: mpsc::UnboundedSender<RunProgress>,
     log_tx: mpsc::UnboundedSender<String>,
     mut cancel_rx: watch::Receiver<bool>,
@@ -562,6 +996,8 @@ pub async fn run_transcode(
     let stdout = child.stdout.take().expect("stdout piped");
     let stderr = child.stderr.take().expect("stderr piped");
 
+    let (guard_tx, mut guard_rx) = watch::channel::<Option<LiveSizeLimitExceeded>>(None);
+
     let log_tx_err = log_tx.clone();
     let stderr_task = tokio::spawn(async move {
         let mut reader = BufReader::new(stderr).lines();
@@ -575,16 +1011,33 @@ pub async fn run_transcode(
 
     let prog_tx = progress_tx.clone();
     let log_tx_out = log_tx.clone();
+    let guard_for_out = size_guard.clone();
+    let guard_tx_out = guard_tx.clone();
     let stdout_task = tokio::spawn(async move {
         let mut reader = BufReader::new(stdout).lines();
         let mut ff_state = FfmpegProgressState::default();
         let mut hb_buf = String::new();
         let mut hb_in_json = false;
+        let mut last_size_check = Instant::now() - Duration::from_secs(5);
+
+        let check_guard = |pct: f64, last_check: &mut Instant| {
+            if let Some(ref g) = guard_for_out {
+                if last_check.elapsed() >= Duration::from_millis(500) {
+                    *last_check = Instant::now();
+                    if let Ok(meta) = std::fs::metadata(&g.output_path) {
+                        if let Some(exceeded) = evaluate_live_size_guard(g, meta.len(), pct) {
+                            let _ = guard_tx_out.send(Some(exceeded));
+                        }
+                    }
+                }
+            }
+        };
 
         while let Ok(Some(line)) = reader.next_line().await {
             match engine {
                 MediaEngine::Ffmpeg => {
                     if let Some(p) = ff_state.feed_line(&line, duration_secs, "Transcoding (FFmpeg)") {
+                        check_guard(p.progress_pct, &mut last_size_check);
                         let _ = prog_tx.send(p);
                     }
                 }
@@ -598,6 +1051,7 @@ pub async fn run_transcode(
                         if line.trim() == "}" {
                             hb_in_json = false;
                             if let Some(p) = parse_handbrake_progress_json(&hb_buf) {
+                                check_guard(p.progress_pct, &mut last_size_check);
                                 let _ = prog_tx.send(p);
                             }
                         }
@@ -607,6 +1061,7 @@ pub async fn run_transcode(
                 }
                 MediaEngine::Mkvtoolnix => {
                     if let Some(pct) = parse_mkvmerge_progress_line(&line) {
+                        check_guard(pct, &mut last_size_check);
                         let _ = prog_tx.send(RunProgress {
                             progress_pct: pct,
                             fps: 0.0,
@@ -622,8 +1077,27 @@ pub async fn run_transcode(
         }
     });
 
+    let wait_for_guard = async {
+        loop {
+            if let Some(ex) = guard_rx.borrow().clone() {
+                return ex;
+            }
+            if guard_rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
     let status = tokio::select! {
         res = child.wait() => res?,
+        exceeded = wait_for_guard => {
+            let _ = log_tx.send(format!("[helm:guard] Aborting encode early: {exceeded}"));
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let _ = stdout_task.await;
+            let _ = stderr_task.await;
+            return Err(exceeded.into());
+        }
         _ = wait_for_cancel(&mut cancel_rx) => {
             let _ = log_tx.send("[helm] Cancellation requested — terminating worker process...".to_string());
             let _ = child.kill().await;
@@ -636,6 +1110,18 @@ pub async fn run_transcode(
 
     let _ = stdout_task.await;
     let _ = stderr_task.await;
+
+    // Also catch a final violation raised right before EOF or on ultra-fast encodes
+    if let Some(exceeded) = guard_rx.borrow().clone() {
+        return Err(exceeded.into());
+    }
+    if let Some(ref g) = size_guard {
+        if let Ok(meta) = std::fs::metadata(&g.output_path) {
+            if let Some(exceeded) = evaluate_live_size_guard(g, meta.len(), 100.0) {
+                return Err(exceeded.into());
+            }
+        }
+    }
 
     let code = status.code().unwrap_or(-1);
     if !status.success() {
@@ -698,17 +1184,50 @@ fn has_decode_corruption(summary: &str) -> bool {
             .iter().any(|s| msg.contains(s))
 }
 
+/// Select a verified FFmpeg `-hwaccel` decode backend for GPU-backed thorough health checks.
+pub fn select_hwaccel_for_health_decode(caps: &NodeCapabilities) -> Option<&'static str> {
+    if caps.hw_encoders.iter().any(|e| e.ends_with("_nvenc")) {
+        Some("cuda")
+    } else if caps.hw_encoders.iter().any(|e| e.ends_with("_qsv")) {
+        Some("qsv")
+    } else if caps.hw_encoders.iter().any(|e| e.ends_with("_vaapi")) {
+        Some("vaapi")
+    } else if caps.hw_encoders.iter().any(|e| e.ends_with("_videotoolbox")) {
+        Some("videotoolbox")
+    } else if caps.hw_encoders.iter().any(|e| e.ends_with("_amf")) {
+        Some("d3d11va")
+    } else {
+        None
+    }
+}
+
 pub async fn run_health_check(
     input: &Path,
     mode: HealthCheckMode,
     duration_secs: Option<f64>,
     progress_tx: mpsc::UnboundedSender<RunProgress>,
     log_tx: mpsc::UnboundedSender<String>,
-    mut cancel_rx: watch::Receiver<bool>,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<()> {
+    run_health_check_with_hwaccel(input, mode, None, duration_secs, progress_tx, log_tx, cancel_rx)
+        .await
+}
+
+pub async fn run_health_check_with_hwaccel(
+    input: &Path,
+    mode: HealthCheckMode,
+    hwaccel: Option<&str>,
+    duration_secs: Option<f64>,
+    progress_tx: mpsc::UnboundedSender<RunProgress>,
+    log_tx: mpsc::UnboundedSender<String>,
+    cancel_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let _ = log_tx.send(format!(
-        "[helm] Running {:?} health check on {}",
+        "[helm] Running {:?} health check{} on {}",
         mode,
+        hwaccel
+            .map(|h| format!(" (GPU decode: {h})"))
+            .unwrap_or_default(),
         input.display()
     ));
 
@@ -755,7 +1274,43 @@ pub async fn run_health_check(
         return Ok(());
     }
 
-    let args = vec![
+    if let Some(hw) = hwaccel.filter(|s| !s.trim().is_empty()) {
+        match run_thorough_decode_pass(
+            input,
+            Some(hw),
+            duration_secs,
+            progress_tx.clone(),
+            log_tx.clone(),
+            cancel_rx.clone(),
+        )
+        .await
+        {
+            Ok(()) => return Ok(()),
+            Err(err) if is_health_check_cancelled(&err) || is_confirmed_health_corruption(&err) => {
+                return Err(err);
+            }
+            Err(err) => {
+                // Hardware decoder unsupported for codec/pixel format or GPU busy: fall back to
+                // CPU thorough decode so healthy files are never falsely flagged as corrupted.
+                let _ = log_tx.send(format!(
+                    "[helm] GPU health decode ({hw}) failed operationally ({err}); falling back to CPU thorough decode"
+                ));
+            }
+        }
+    }
+
+    run_thorough_decode_pass(input, None, duration_secs, progress_tx, log_tx, cancel_rx).await
+}
+
+async fn run_thorough_decode_pass(
+    input: &Path,
+    hwaccel: Option<&str>,
+    duration_secs: Option<f64>,
+    progress_tx: mpsc::UnboundedSender<RunProgress>,
+    log_tx: mpsc::UnboundedSender<String>,
+    mut cancel_rx: watch::Receiver<bool>,
+) -> Result<()> {
+    let mut args = vec![
         "-v".to_string(),
         "error".to_string(),
         "-nostdin".to_string(),
@@ -763,12 +1318,18 @@ pub async fn run_health_check(
         "pipe:1".to_string(),
         "-stats_period".to_string(),
         "0.5".to_string(),
+    ];
+    if let Some(hw) = hwaccel {
+        args.push("-hwaccel".to_string());
+        args.push(hw.to_string());
+    }
+    args.extend([
         "-i".to_string(),
         input.to_string_lossy().to_string(),
         "-f".to_string(),
         "null".to_string(),
         "-".to_string(),
-    ];
+    ]);
     let _ = log_tx.send(format!("$ ffmpeg {}", shell_join(&args)));
 
     let mut child = Command::new("ffmpeg")
@@ -802,11 +1363,15 @@ pub async fn run_health_check(
         errors
     });
 
+    let step_label = match hwaccel {
+        Some(hw) => format!("Health check (GPU {hw} decode)"),
+        None => "Health check (full decode)".to_string(),
+    };
     let stdout_task = tokio::spawn(async move {
         let mut reader = BufReader::new(stdout).lines();
         let mut state = FfmpegProgressState::default();
         while let Ok(Some(line)) = reader.next_line().await {
-            if let Some(p) = state.feed_line(&line, duration_secs, "Health check (full decode)") {
+            if let Some(p) = state.feed_line(&line, duration_secs, &step_label) {
                 let _ = progress_tx.send(p);
             }
         }
@@ -847,7 +1412,12 @@ pub async fn run_health_check(
         .into());
     }
 
-    let _ = log_tx.send("[helm] Thorough health check passed with zero decode errors".to_string());
+    let _ = log_tx.send(format!(
+        "[helm] Thorough health check{} passed with zero decode errors",
+        hwaccel
+            .map(|h| format!(" (GPU {h})"))
+            .unwrap_or_default()
+    ));
     Ok(())
 }
 
@@ -1106,5 +1676,72 @@ mod tests {
         let built_8 = build_ffmpeg_command(Path::new("in.mkv"), Path::new("out.mkv"), &prof_8bit, &caps);
         let vf_pos = built_8.args.iter().position(|a| a == "-vf").unwrap();
         assert_eq!(built_8.args[vf_pos + 1], "format=nv12,hwupload");
+    }
+
+    #[test]
+    fn cropdetect_parser_and_loudnorm_and_size_guard_helpers() {
+        let parsed = parse_cropdetect_line(
+            "[Parsed_cropdetect_0 @ 0x55] x1:0 x2:1919 y1:140 y2:939 w:1920 h:800 x:0 y:140 pts:12000 crop=1920:800:0:140",
+        )
+        .expect("cropdetect line should parse");
+        assert_eq!(
+            parsed,
+            CropRect {
+                width: 1920,
+                height: 800,
+                x: 0,
+                y: 140
+            }
+        );
+        assert_eq!(parsed.as_vf_filter(), "crop=1920:800:0:140");
+        assert!(parse_cropdetect_line("unrelated stderr output").is_none());
+
+        let lp = LoudnormParams {
+            target_i: -16.0,
+            target_tp: -1.5,
+            target_lra: 11.0,
+            dual_pass: true,
+        };
+        assert_eq!(
+            build_loudnorm_filter(&lp, None),
+            "loudnorm=I=-16.0:TP=-1.5:LRA=11.0"
+        );
+        let m = LoudnormMeasurement {
+            input_i: "-23.4".into(),
+            input_tp: "-2.1".into(),
+            input_lra: "6.5".into(),
+            input_thresh: "-34.0".into(),
+            target_offset: "0.3".into(),
+        };
+        let dual = build_loudnorm_filter(&lp, Some(&m));
+        assert!(dual.contains("measured_I=-23.4"));
+        assert!(dual.contains("linear=true"));
+
+        // Non-finite silent measurement falls back cleanly to single-pass loudnorm
+        let silent = LoudnormMeasurement {
+            input_i: "-inf".into(),
+            ..m
+        };
+        assert_eq!(
+            build_loudnorm_filter(&lp, Some(&silent)),
+            "loudnorm=I=-16.0:TP=-1.5:LRA=11.0"
+        );
+
+        let guard = LiveSizeGuard {
+            output_path: PathBuf::from("/tmp/dummy.mkv"),
+            source_size_bytes: 1_000_000,
+            max_ratio_pct: 90.0,
+            min_progress_pct: 25.0,
+        };
+        // Below min_progress_pct and below actual ceiling -> allowed
+        assert!(evaluate_live_size_guard(&guard, 400_000, 10.0).is_none());
+        // Actual size exceeds ceiling even at 10% progress -> immediate abort
+        let immediate = evaluate_live_size_guard(&guard, 950_000, 10.0).expect("hard ceiling abort");
+        assert_eq!(immediate.actual_bytes, 950_000);
+        // Past min_progress_pct (50%) with 500KB -> projected 1MB > 900KB ceiling -> projected abort
+        let projected = evaluate_live_size_guard(&guard, 500_000, 50.0).expect("projected abort");
+        assert_eq!(projected.projected_bytes, 1_000_000);
+        // Past min_progress_pct (50%) with 300KB -> projected 600KB <= 900KB -> allowed
+        assert!(evaluate_live_size_guard(&guard, 300_000, 50.0).is_none());
     }
 }

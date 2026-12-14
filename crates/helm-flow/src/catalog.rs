@@ -924,6 +924,101 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
             outputs: vec![port("out", "Next", "cyan")],
         },
         BlockDefinition {
+            block_type: "ffmpeg_loudnorm".into(),
+            name: "FFmpeg Audio Loudness Normalization".into(),
+            category: "ffmpeg".into(),
+            description: "Normalize audio loudness to EBU R128 targets (supports true two-pass linear loudnorm with automatic audio re-encoding when audio mode is copy).".into(),
+            has_input: true,
+            inputs: vec![
+                number_field(
+                    "targetI",
+                    "Target Integrated Loudness (LUFS)",
+                    -16.0,
+                    Some("Recommended: -16 LUFS (streaming/mobile) or -23 LUFS (EBU R128 broadcast). Range: -70 to -5."),
+                ),
+                number_field(
+                    "targetTp",
+                    "Target True Peak (dBTP)",
+                    -1.5,
+                    Some("Maximum true peak ceiling (e.g. -1.5 dBTP). Range: -9 to 0."),
+                ),
+                number_field(
+                    "targetLra",
+                    "Target Loudness Range (LU)",
+                    11.0,
+                    Some("Desired dynamic loudness range (typically 7–11 LU). Range: 1 to 20."),
+                ),
+                switch_field(
+                    "dualPass",
+                    "Two-Pass Linear Loudnorm",
+                    true,
+                    Some("Measures source loudness first for linear gain adjustment; falls back gracefully to single-pass if measurement cannot complete."),
+                ),
+                select_field(
+                    "fallbackAudioMode",
+                    "Audio Codec When Mode Is Copy",
+                    "aac_51",
+                    vec![
+                        opt("aac_51", "AAC Multi-Channel (up to 5.1, 384 kbps)"),
+                        opt("aac_stereo", "AAC Stereo (2.0, 192 kbps)"),
+                        opt("opus", "Opus (160 kbps)"),
+                    ],
+                    Some("FFmpeg cannot apply loudnorm with stream copy; used automatically if FFmpeg Audio is still set to copy."),
+                ),
+            ],
+            outputs: vec![port("out", "Next", "cyan")],
+        },
+        BlockDefinition {
+            block_type: "ffmpeg_auto_crop".into(),
+            name: "FFmpeg Auto Black-Bar Crop".into(),
+            category: "ffmpeg".into(),
+            description: "Sample multiple timestamps with FFmpeg cropdetect to compute a conservative even-aligned crop rectangle and remove letterbox/pillarbox black bars.".into(),
+            has_input: true,
+            inputs: vec![
+                number_field(
+                    "limit",
+                    "Black-Level Threshold (0–255)",
+                    24.0,
+                    Some("Pixel intensity below which bars are treated as black (FFmpeg cropdetect default: 24)."),
+                ),
+                number_field(
+                    "minCropPx",
+                    "Minimum Total Pixels Removed",
+                    16.0,
+                    Some("Skip cropping when total horizontal and vertical bar removal is smaller than this threshold."),
+                ),
+                number_field(
+                    "sampleCount",
+                    "Timestamps to Sample (1–10)",
+                    5.0,
+                    Some("Number of spread timestamps sampled across the file to prevent dark scenes from over-cropping."),
+                ),
+            ],
+            outputs: vec![port("out", "Next", "cyan")],
+        },
+        BlockDefinition {
+            block_type: "ffmpeg_live_size_guard".into(),
+            name: "FFmpeg Live Output Size Guard".into(),
+            category: "ffmpeg".into(),
+            description: "Monitor growing output file size during FFmpeg encoding and abort early if actual or projected size exceeds the configured percentage of source size.".into(),
+            has_input: true,
+            inputs: vec![
+                number_field(
+                    "maxRatioPct",
+                    "Max Output Size (% of Source)",
+                    100.0,
+                    Some("Abort encode immediately when output exceeds this % of source size, or once projected size exceeds it past Min Progress %."),
+                ),
+                number_field(
+                    "minProgressPct",
+                    "Min Progress Before Projection (%)",
+                    25.0,
+                    Some("Wait until this % of the file is encoded before projecting final size (hard ceiling still aborts immediately). Range: 5–95."),
+                ),
+            ],
+            outputs: vec![port("out", "Next", "cyan")],
+        },
+        BlockDefinition {
             block_type: "ffmpeg_custom_args".into(),
             name: "FFmpeg Extra Output Args".into(),
             category: "ffmpeg".into(),
@@ -1397,6 +1492,76 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
             ],
             outputs: vec![port("out", "Next", "cyan")],
         },
+        // ── Variables & Error Recovery ──────────────────────────────────────
+        BlockDefinition {
+            block_type: "on_flow_error".into(),
+            name: "On Flow Error".into(),
+            category: "entry".into(),
+            description: "Flow-wide error handler triggered when an unhandled failure occurs. Exposes {{error.message}} and can notify integrations, run a fallback path, or skip/fail.".into(),
+            has_input: false,
+            inputs: vec![
+                switch_field(
+                    "resetWorkingFile",
+                    "Reset Working File to Source",
+                    true,
+                    Some("Restore the working file reference back to the original source before running recovery blocks."),
+                ),
+            ],
+            outputs: vec![port("out", "On Error", "rose")],
+        },
+        BlockDefinition {
+            block_type: "set_variable".into(),
+            name: "Set Variable".into(),
+            category: "control".into(),
+            description: "Set a flow-scoped variable usable in downstream blocks via {{var.key}}. Supports templating like {{file.stem}} or {{lib.profile}}.".into(),
+            has_input: true,
+            inputs: vec![
+                text_field("key", "Variable Key", "", "target_tag", Some("Name of the variable (referenced downstream as {{var.target_tag}}).")),
+                text_field("value", "Value (supports {{...}})", "", "{{file.codec}}-{{lib.tier}}", Some("Supports {{var.*}}, {{lib.*}}, {{global.*}}, {{file.*}}, {{library.*}}, {{error.message}}.")),
+            ],
+            outputs: vec![port("out", "Next", "cyan")],
+        },
+        BlockDefinition {
+            block_type: "check_variable".into(),
+            name: "Check Variable".into(),
+            category: "condition".into(),
+            description: "Compare a flow, library, or global variable against an expected value and branch on match.".into(),
+            has_input: true,
+            inputs: vec![
+                text_field("key", "Variable Key", "", "encode_profile", Some("Resolves flow variable, then library variable, then global variable.")),
+                select_field(
+                    "operator",
+                    "Operator",
+                    "equals",
+                    vec![
+                        opt("equals", "Equals"),
+                        opt("not_equals", "Not Equals"),
+                        opt("contains", "Contains"),
+                        opt("exists", "Exists (non-empty)"),
+                        opt("gt", "Greater Than (numeric)"),
+                        opt("lt", "Less Than (numeric)"),
+                    ],
+                    None,
+                ),
+                text_field("value", "Expected Value", "", "archive", Some("Ignored when operator is 'exists'. Supports {{...}} templates.")),
+            ],
+            outputs: vec![
+                port("true", "Matches", "emerald"),
+                port("false", "No Match", "amber"),
+            ],
+        },
+        BlockDefinition {
+            block_type: "require_node_tag".into(),
+            name: "Require Node Tag / Handoff".into(),
+            category: "control".into(),
+            description: "Require the executing worker node to have specific tag(s) (or be the embedded server). If the current worker does not match, pauses and hands off the working file mid-flow to a matching worker.".into(),
+            has_input: true,
+            inputs: vec![
+                text_field("tags", "Required Node Tags", "", "gpu-4k, nvenc", Some("Comma-separated worker tags required to continue (e.g. 'cpu-vmaf' or 'gpu-nvenc').")),
+                switch_field("requireEmbedded", "Require Embedded Server Node", false, Some("Hand back to the embedded server (preserves server-only handling of integration credentials and external plugins).")),
+            ],
+            outputs: vec![port("out", "Continue on Matching Node", "cyan")],
+        },
         // ── External Plugins ────────────────────────────────────────────────
         BlockDefinition {
             block_type: "external_plugin".into(),
@@ -1442,6 +1607,7 @@ pub fn validate_flow_graph(graph: &FlowGraph) -> Result<(), String> {
 
     let mut node_map: HashMap<&str, &helm_core::FlowNode> = HashMap::new();
     let mut input_nodes = 0usize;
+    let mut error_handler_nodes = 0usize;
 
     for node in &graph.nodes {
         if node.id.trim().is_empty() {
@@ -1455,6 +1621,39 @@ pub fn validate_flow_graph(graph: &FlowGraph) -> Result<(), String> {
         }
         if node.block_type == "input_file" {
             input_nodes += 1;
+        }
+        if node.block_type == "on_flow_error" {
+            error_handler_nodes += 1;
+        }
+        if node.block_type == "set_variable" || node.block_type == "check_variable" {
+            let key = node
+                .config
+                .get("key")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if key.is_empty() {
+                return Err(format!("Node '{}' requires a non-empty variable key", node.label));
+            }
+        }
+        if node.block_type == "require_node_tag" {
+            let raw_tags = node
+                .config
+                .get("tags")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let tags = helm_core::normalize_node_tags(vec![raw_tags.to_string()]);
+            let req_emb = node
+                .config
+                .get("requireEmbedded")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if tags.is_empty() && !req_emb {
+                return Err(format!(
+                    "Node '{}' (Require Node Tag) requires at least one tag or requireEmbedded=true",
+                    node.label
+                ));
+            }
         }
 
         // Validate block-specific inputs
@@ -1479,9 +1678,13 @@ pub fn validate_flow_graph(graph: &FlowGraph) -> Result<(), String> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim();
-            if !url.is_empty() && !url.starts_with("http://") && !url.starts_with("https://") {
+            if !url.is_empty()
+                && !url.starts_with("http://")
+                && !url.starts_with("https://")
+                && !url.contains("{{")
+            {
                 return Err(format!(
-                    "Webhook URL in node '{}' must start with http:// or https://",
+                    "Webhook URL in node '{}' must start with http:// or https:// (or use a {{var.*}} template)",
                     node.label
                 ));
             }
@@ -1717,6 +1920,87 @@ pub fn validate_flow_graph(graph: &FlowGraph) -> Result<(), String> {
             if !matches!(tune, "none" | "film" | "animation" | "grain" | "fastdecode") {
                 return Err(format!(
                     "Node '{}' has invalid tune '{tune}'",
+                    node.label
+                ));
+            }
+        }
+        if node.block_type == "ffmpeg_loudnorm" {
+            let ti = node.config.get("targetI").and_then(|v| v.as_f64()).unwrap_or(-16.0);
+            if !ti.is_finite() || !(-70.0..=-5.0).contains(&ti) {
+                return Err(format!(
+                    "Node '{}' targetI must be between -70 and -5 LUFS",
+                    node.label
+                ));
+            }
+            let tp = node.config.get("targetTp").and_then(|v| v.as_f64()).unwrap_or(-1.5);
+            if !tp.is_finite() || !(-9.0..=0.0).contains(&tp) {
+                return Err(format!(
+                    "Node '{}' targetTp must be between -9 and 0 dBTP",
+                    node.label
+                ));
+            }
+            let lra = node.config.get("targetLra").and_then(|v| v.as_f64()).unwrap_or(11.0);
+            if !lra.is_finite() || !(1.0..=20.0).contains(&lra) {
+                return Err(format!(
+                    "Node '{}' targetLra must be between 1 and 20 LU",
+                    node.label
+                ));
+            }
+            let fb = node
+                .config
+                .get("fallbackAudioMode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("aac_51");
+            if !matches!(fb, "aac_51" | "aac_stereo" | "opus") {
+                return Err(format!(
+                    "Node '{}' has invalid fallbackAudioMode '{fb}'",
+                    node.label
+                ));
+            }
+        }
+        if node.block_type == "ffmpeg_auto_crop" {
+            let lim = node.config.get("limit").and_then(|v| v.as_f64()).unwrap_or(24.0);
+            if !lim.is_finite() || !(0.0..=255.0).contains(&lim) {
+                return Err(format!(
+                    "Node '{}' limit must be between 0 and 255",
+                    node.label
+                ));
+            }
+            let min_px = node.config.get("minCropPx").and_then(|v| v.as_f64()).unwrap_or(16.0);
+            if !min_px.is_finite() || !(2.0..=1080.0).contains(&min_px) {
+                return Err(format!(
+                    "Node '{}' minCropPx must be between 2 and 1080",
+                    node.label
+                ));
+            }
+            let samples = node.config.get("sampleCount").and_then(|v| v.as_f64()).unwrap_or(5.0);
+            if !samples.is_finite() || !(1.0..=10.0).contains(&samples) {
+                return Err(format!(
+                    "Node '{}' sampleCount must be between 1 and 10",
+                    node.label
+                ));
+            }
+        }
+        if node.block_type == "ffmpeg_live_size_guard" {
+            let ratio = node
+                .config
+                .get("maxRatioPct")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(100.0);
+            if !ratio.is_finite() || !(10.0..=500.0).contains(&ratio) {
+                return Err(format!(
+                    "Node '{}' maxRatioPct must be between 10 and 500",
+                    node.label
+                ));
+            }
+            let min_p = node
+                .config
+                .get("minProgressPct")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(25.0);
+            if !min_p.is_finite() || !(5.0..=95.0).contains(&min_p) {
+                return Err(format!(
+                    "Node '{}' minProgressPct must be between 5 and 95",
                     node.label
                 ));
             }
@@ -2110,6 +2394,11 @@ pub fn validate_flow_graph(graph: &FlowGraph) -> Result<(), String> {
             "Flow must contain exactly 1 Input File node (found {input_nodes})"
         ));
     }
+    if error_handler_nodes > 1 {
+        return Err(format!(
+            "Flow may contain at most 1 On Flow Error node (found {error_handler_nodes})"
+        ));
+    }
 
     let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut seen_source_ports: HashSet<(&str, &str)> = HashSet::new();
@@ -2154,6 +2443,67 @@ pub fn validate_flow_graph(graph: &FlowGraph) -> Result<(), String> {
     for id in node_map.keys() {
         if color.get(id).copied().unwrap_or(0) == 0 && has_cycle(id, &adj, &mut color) {
             return Err("Flow contains a cycle; flows must be directed acyclic graphs (DAGs)".to_string());
+        }
+    }
+
+    // Validate that `require_node_tag` handoff boundaries are never placed inside an unfinished
+    // FFmpeg builder sequence or after a terminal commit/stage block (since handoff checkpoints
+    // transfer the working file + variables, not partial in-flight builder/commit state).
+    let mut visited_states: HashSet<(&str, bool, bool)> = HashSet::new();
+    let mut state_stack: Vec<(&str, bool, bool)> = Vec::new();
+    for n in &graph.nodes {
+        if n.block_type == "input_file" || n.block_type == "on_flow_error" {
+            state_stack.push((n.id.as_str(), false, false));
+        }
+    }
+    while let Some((nid, mut builder_active, mut committed)) = state_stack.pop() {
+        if !visited_states.insert((nid, builder_active, committed)) {
+            continue;
+        }
+        let Some(node) = node_map.get(nid) else {
+            continue;
+        };
+        match node.block_type.as_str() {
+            "ffmpeg_begin"
+            | "ffmpeg_video"
+            | "ffmpeg_audio"
+            | "ffmpeg_subtitles"
+            | "ffmpeg_audio_tracks"
+            | "ffmpeg_subtitle_tracks"
+            | "ffmpeg_metadata"
+            | "ffmpeg_hdr_options"
+            | "ffmpeg_loudnorm"
+            | "ffmpeg_auto_crop"
+            | "ffmpeg_live_size_guard"
+            | "ffmpeg_custom_args" => {
+                builder_active = true;
+            }
+            "ffmpeg_execute" | "ffmpeg_quality_stepdown" => {
+                builder_active = false;
+            }
+            "replace_original" | "stage_for_approval" => {
+                committed = true;
+            }
+            "require_node_tag" => {
+                if builder_active {
+                    return Err(format!(
+                        "Node '{}' (require_node_tag) cannot be placed inside an unfinished FFmpeg builder sequence; place it before ffmpeg_begin or after ffmpeg_execute",
+                        node.label
+                    ));
+                }
+                if committed {
+                    return Err(format!(
+                        "Node '{}' (require_node_tag) cannot be placed after replace_original or stage_for_approval",
+                        node.label
+                    ));
+                }
+            }
+            _ => {}
+        }
+        if let Some(nexts) = adj.get(nid) {
+            for &next_id in nexts {
+                state_stack.push((next_id, builder_active, committed));
+            }
         }
     }
 
@@ -2597,6 +2947,25 @@ pub fn flow_uses_gpu(graph: &FlowGraph, caps: &NodeCapabilities) -> bool {
     flow_uses_gpu_with_subflows(graph, &HashMap::new(), caps)
 }
 
+fn node_passes_require_node_tag(
+    node: &FlowNode,
+    node_tags: &[String],
+    is_embedded: bool,
+) -> bool {
+    let raw_tags = node
+        .config
+        .get("tags")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let req_tags = helm_core::normalize_node_tags(vec![raw_tags.to_string()]);
+    let req_emb = node
+        .config
+        .get("requireEmbedded")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    (!req_emb || is_embedded) && helm_core::node_matches_required_tags(node_tags, &req_tags)
+}
+
 pub fn flow_uses_gpu_with_subflows(
     graph: &FlowGraph,
     sub_flows: &HashMap<String, FlowRecord>,
@@ -2604,8 +2973,43 @@ pub fn flow_uses_gpu_with_subflows(
 ) -> bool {
     let mut active_stack = HashSet::new();
     let mut memo: HashMap<(String, usize), bool> = HashMap::new();
-    let (uses_gpu, _) =
-        flow_uses_gpu_inner(graph, sub_flows, caps, &mut active_stack, &mut memo, 0);
+    let (uses_gpu, _) = flow_uses_gpu_inner(
+        graph,
+        sub_flows,
+        caps,
+        None,
+        None,
+        &mut active_stack,
+        &mut memo,
+        0,
+    );
+    uses_gpu
+}
+
+/// Leg-aware variant of [`flow_uses_gpu_with_subflows`]: starts traversal at `start_node_id`
+/// (or `input_file` when `None`) and stops at any top-level `require_node_tag` boundary (other
+/// than `start_node_id`) that the target node does not satisfy, because execution will hand off
+/// there instead of running downstream blocks on this node.
+pub fn flow_uses_gpu_for_node(
+    graph: &FlowGraph,
+    sub_flows: &HashMap<String, FlowRecord>,
+    caps: &NodeCapabilities,
+    node_tags: &[String],
+    is_embedded: bool,
+    start_node_id: Option<&str>,
+) -> bool {
+    let mut active_stack = HashSet::new();
+    let mut memo: HashMap<(String, usize), bool> = HashMap::new();
+    let (uses_gpu, _) = flow_uses_gpu_inner(
+        graph,
+        sub_flows,
+        caps,
+        Some((node_tags, is_embedded)),
+        start_node_id,
+        &mut active_stack,
+        &mut memo,
+        0,
+    );
     uses_gpu
 }
 
@@ -2613,6 +3017,8 @@ fn flow_uses_gpu_inner(
     graph: &FlowGraph,
     sub_flows: &HashMap<String, FlowRecord>,
     caps: &NodeCapabilities,
+    node_ctx: Option<(&[String], bool)>,
+    start_node_id: Option<&str>,
     active_stack: &mut HashSet<String>,
     memo: &mut HashMap<(String, usize), bool>,
     depth: usize,
@@ -2620,12 +3026,19 @@ fn flow_uses_gpu_inner(
     if depth > MAX_SUBFLOW_DEPTH {
         return (false, false);
     }
-    let Some(entry) = graph.nodes.iter().find(|n| n.block_type == "input_file") else {
-        return (false, false);
-    };
-
     let node_map: HashMap<&str, &helm_core::FlowNode> =
         graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let entry_id = if let Some(sid) = start_node_id {
+        if !node_map.contains_key(sid) {
+            return (false, false);
+        }
+        sid
+    } else {
+        let Some(entry) = graph.nodes.iter().find(|n| n.block_type == "input_file") else {
+            return (false, false);
+        };
+        entry.id.as_str()
+    };
     let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
     for edge in &graph.edges {
         if node_map.contains_key(edge.source.as_str()) && node_map.contains_key(edge.target.as_str())
@@ -2639,7 +3052,16 @@ fn flow_uses_gpu_inner(
     // Track (node_id, active_ff_hw_accel, active_ff_codec) along each reachable branch
     let mut visited: HashSet<(&str, &'static str, String)> = HashSet::new();
     let mut stack: Vec<(&str, HwAccelPreference, String)> =
-        vec![(entry.id.as_str(), HwAccelPreference::Auto, "hevc".to_string())];
+        vec![(entry_id, HwAccelPreference::Auto, "hevc".to_string())];
+    if depth == 0 {
+        if let Some(err_entry) = graph.nodes.iter().find(|n| n.block_type == "on_flow_error") {
+            stack.push((
+                err_entry.id.as_str(),
+                HwAccelPreference::Auto,
+                "hevc".to_string(),
+            ));
+        }
+    }
     let mut hit_cycle = false;
 
     while let Some((nid, mut ff_hw, mut ff_codec)) = stack.pop() {
@@ -2721,6 +3143,8 @@ fn flow_uses_gpu_inner(
                                 &sub.graph,
                                 sub_flows,
                                 caps,
+                                node_ctx,
+                                None,
                                 active_stack,
                                 memo,
                                 depth + 1,
@@ -2739,6 +3163,13 @@ fn flow_uses_gpu_inner(
                         }
                     }
                 }
+            }
+            "require_node_tag"
+                if depth == 0
+                    && start_node_id != Some(nid)
+                    && node_ctx.is_some_and(|(tags, emb)| !node_passes_require_node_tag(node, tags, emb)) =>
+            {
+                continue;
             }
             "stop_skip" | "fail_flow" => continue,
             _ => {}
@@ -2794,6 +3225,34 @@ pub fn flow_node_has_required_tools_with_subflows(
         graph,
         sub_flows,
         caps,
+        None,
+        None,
+        &mut active_stack,
+        &mut memo,
+        0,
+    );
+    ok
+}
+
+/// Leg-aware variant of [`flow_node_has_required_tools_with_subflows`]: starts traversal at
+/// `start_node_id` (or `input_file` when `None`) and stops at any top-level `require_node_tag`
+/// boundary (other than `start_node_id`) that the target node does not satisfy.
+pub fn flow_node_has_required_tools_for_node(
+    graph: &FlowGraph,
+    sub_flows: &HashMap<String, FlowRecord>,
+    caps: &NodeCapabilities,
+    node_tags: &[String],
+    is_embedded: bool,
+    start_node_id: Option<&str>,
+) -> bool {
+    let mut active_stack = HashSet::new();
+    let mut memo: HashMap<(String, usize), bool> = HashMap::new();
+    let (ok, _) = flow_node_has_required_tools_inner(
+        graph,
+        sub_flows,
+        caps,
+        Some((node_tags, is_embedded)),
+        start_node_id,
         &mut active_stack,
         &mut memo,
         0,
@@ -2805,6 +3264,8 @@ fn flow_node_has_required_tools_inner(
     graph: &FlowGraph,
     sub_flows: &HashMap<String, FlowRecord>,
     caps: &NodeCapabilities,
+    node_ctx: Option<(&[String], bool)>,
+    start_node_id: Option<&str>,
     active_stack: &mut HashSet<String>,
     memo: &mut HashMap<(String, usize), bool>,
     depth: usize,
@@ -2814,8 +3275,16 @@ fn flow_node_has_required_tools_inner(
     }
     let node_map: HashMap<&str, &FlowNode> =
         graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-    let Some(entry) = graph.nodes.iter().find(|n| n.block_type == "input_file") else {
-        return (false, false);
+    let entry_id = if let Some(sid) = start_node_id {
+        if !node_map.contains_key(sid) {
+            return (false, false);
+        }
+        sid
+    } else {
+        let Some(entry) = graph.nodes.iter().find(|n| n.block_type == "input_file") else {
+            return (false, false);
+        };
+        entry.id.as_str()
     };
 
     let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -2830,7 +3299,12 @@ fn flow_node_has_required_tools_inner(
     }
 
     let mut visited: HashSet<&str> = HashSet::new();
-    let mut stack: Vec<&str> = vec![entry.id.as_str()];
+    let mut stack: Vec<&str> = vec![entry_id];
+    if depth == 0 {
+        if let Some(err_entry) = graph.nodes.iter().find(|n| n.block_type == "on_flow_error") {
+            stack.push(err_entry.id.as_str());
+        }
+    }
     let mut hit_cycle = false;
 
     while let Some(nid) = stack.pop() {
@@ -2844,6 +3318,11 @@ fn flow_node_has_required_tools_inner(
         match node.block_type.as_str() {
             "ffmpeg_execute" | "health_check" => {
                 if caps.ffmpeg_version.is_none() || caps.ffprobe_version.is_none() {
+                    return (false, hit_cycle);
+                }
+            }
+            "ffmpeg_loudnorm" | "ffmpeg_auto_crop" => {
+                if caps.ffmpeg_version.is_none() {
                     return (false, hit_cycle);
                 }
             }
@@ -2903,6 +3382,8 @@ fn flow_node_has_required_tools_inner(
                                 &sub.graph,
                                 sub_flows,
                                 caps,
+                                node_ctx,
+                                None,
                                 active_stack,
                                 memo,
                                 depth + 1,
@@ -2921,6 +3402,13 @@ fn flow_node_has_required_tools_inner(
                         }
                     }
                 }
+            }
+            "require_node_tag"
+                if depth == 0
+                    && start_node_id != Some(nid)
+                    && node_ctx.is_some_and(|(tags, emb)| !node_passes_require_node_tag(node, tags, emb)) =>
+            {
+                continue;
             }
             "stop_skip" | "fail_flow" => continue,
             _ => {}
@@ -3013,6 +3501,9 @@ fn flow_output_verification_spec_inner(
 
     let mut visited: HashSet<(&str, String)> = HashSet::new();
     let mut stack: Vec<(&str, String)> = vec![(entry.id.as_str(), "mkv".to_string())];
+    if let Some(err_entry) = graph.nodes.iter().find(|n| n.block_type == "on_flow_error") {
+        stack.push((err_entry.id.as_str(), "mkv".to_string()));
+    }
     let mut hit_cycle = false;
 
     while let Some((nid, mut ff_container)) = stack.pop() {
@@ -3143,16 +3634,34 @@ pub fn flow_requires_embedded_node_with_subflows(
     graph: &FlowGraph,
     sub_flows: &HashMap<String, FlowRecord>,
 ) -> bool {
+    flow_requires_embedded_node_from(graph, sub_flows, None)
+}
+
+/// Returns `true` if executing `graph` starting from `start_node_id` (or `input_file` if `None`)
+/// can reach a server-only block (`external_plugin`, `notify_integration`, `in_place_source`)
+/// before crossing a `require_node_tag` handoff boundary with `requireEmbedded=true`.
+pub fn flow_requires_embedded_node_from(
+    graph: &FlowGraph,
+    sub_flows: &HashMap<String, FlowRecord>,
+    start_node_id: Option<&str>,
+) -> bool {
     let mut active_stack = HashSet::new();
     let mut memo: HashMap<(String, usize), bool> = HashMap::new();
-    let (req, _) =
-        flow_requires_embedded_node_inner(graph, sub_flows, &mut active_stack, &mut memo, 0);
+    let (req, _) = flow_requires_embedded_node_inner(
+        graph,
+        sub_flows,
+        start_node_id,
+        &mut active_stack,
+        &mut memo,
+        0,
+    );
     req
 }
 
 fn flow_requires_embedded_node_inner(
     graph: &FlowGraph,
     sub_flows: &HashMap<String, FlowRecord>,
+    start_node_id: Option<&str>,
     active_stack: &mut HashSet<String>,
     memo: &mut HashMap<(String, usize), bool>,
     depth: usize,
@@ -3162,8 +3671,16 @@ fn flow_requires_embedded_node_inner(
     }
     let node_map: HashMap<&str, &FlowNode> =
         graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-    let Some(entry) = graph.nodes.iter().find(|n| n.block_type == "input_file") else {
-        return (false, false);
+    let entry_id = if let Some(sid) = start_node_id {
+        if !node_map.contains_key(sid) {
+            return (false, false);
+        }
+        sid
+    } else {
+        let Some(entry) = graph.nodes.iter().find(|n| n.block_type == "input_file") else {
+            return (false, false);
+        };
+        entry.id.as_str()
     };
     let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
     for edge in &graph.edges {
@@ -3176,7 +3693,12 @@ fn flow_requires_embedded_node_inner(
         }
     }
     let mut visited: HashSet<&str> = HashSet::new();
-    let mut stack: Vec<&str> = vec![entry.id.as_str()];
+    let mut stack: Vec<&str> = vec![entry_id];
+    if depth == 0 {
+        if let Some(err_entry) = graph.nodes.iter().find(|n| n.block_type == "on_flow_error") {
+            stack.push(err_entry.id.as_str());
+        }
+    }
     let mut hit_cycle = false;
     while let Some(nid) = stack.pop() {
         if !visited.insert(nid) {
@@ -3185,6 +3707,19 @@ fn flow_requires_embedded_node_inner(
         if let Some(node) = node_map.get(nid) {
             match node.block_type.as_str() {
                 "external_plugin" | "notify_integration" => return (true, hit_cycle),
+                "require_node_tag"
+                    if depth == 0
+                        && start_node_id != Some(nid)
+                        && node
+                            .config
+                            .get("requireEmbedded")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false) =>
+                {
+                    // Execution will hand off to the embedded server at this block before any
+                    // downstream integration/plugin blocks run; stop traversing past this handoff.
+                    continue;
+                }
                 "mkvpropedit_edit"
                     if node
                         .config
@@ -3211,6 +3746,7 @@ fn flow_requires_embedded_node_inner(
                                 let (child_req, child_cycle) = flow_requires_embedded_node_inner(
                                     &sub.graph,
                                     sub_flows,
+                                    None,
                                     active_stack,
                                     memo,
                                     depth + 1,

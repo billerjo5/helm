@@ -1,3 +1,5 @@
+mod ctl;
+
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -58,6 +60,8 @@ enum Commands {
         #[arg(long, env = "HELM_NODE_CACHE_DIR")]
         cache_dir: Option<PathBuf>,
     },
+    /// Scriptable management CLI for a running Helm server (status, scan, queue, jobs, backups)
+    Ctl(ctl::CtlArgs),
 }
 
 #[tokio::main]
@@ -162,6 +166,9 @@ async fn main() -> Result<()> {
                 version: env!("CARGO_PKG_VERSION").to_string(),
             })
             .await?;
+        }
+        Commands::Ctl(args) => {
+            ctl::run_ctl(args).await?;
         }
     }
 

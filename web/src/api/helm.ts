@@ -4,6 +4,7 @@ import type {
   ApiKeyScope,
   AuthStatusResponse,
   AutomationRecord,
+  AutomationRunRecord,
   BackupRecord,
   BackupScheduleConfig,
   BackupScheduleStatus,
@@ -18,12 +19,16 @@ import type {
   CuratedProfilePreset,
   DashboardSummary,
   DirectoryListing,
+  DuplicateReport,
+  DuplicateScanResult,
   EnrollmentTokenRecord,
   FlowBundle,
   FlowGraph,
+  FlowHandoffRecord,
   FlowRecord,
   FlowSimulationResult,
   FlowTemplateStatus,
+  GlobalVariablesPayload,
   ImportFlowBundleResponse,
   InstallFlowTemplatesResponse,
   InstallRegistryPluginResponse,
@@ -31,16 +36,20 @@ import type {
   IntegrationRecord,
   IntegrationTestResult,
   Job,
+  JobLogSearchResponse,
   Library,
   MediaFile,
   NodeCapabilities,
   NodeRecord,
+  OidcConfigView,
   PagedResult,
   PathMapping,
+  UpdateOidcConfigRequest,
   PluginRecord,
   PluginRuntime,
   PluginTestResult,
   RegistryPluginStatus,
+  RoutingWaitingReason,
   RunScheduledBackupResponse,
   ScanResult,
   StorageMode,
@@ -96,7 +105,27 @@ export const helmApi = {
       serverTimezone?: string;
     }>('/health'),
   dashboard: () => apiFetch<DashboardSummary>('/api/v1/dashboard'),
-  analytics: () => apiFetch<AnalyticsSummary>('/api/v1/analytics'),
+  analytics: (params?: { range?: string; libraryId?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.range) qs.set('range', params.range);
+    if (params?.libraryId) qs.set('libraryId', params.libraryId);
+    const q = qs.toString();
+    return apiFetch<AnalyticsSummary>(`/api/v1/analytics${q ? `?${q}` : ''}`);
+  },
+  analyticsCsvUrl: (range: string, libraryId?: string) => {
+    const qs = new URLSearchParams({ range });
+    if (libraryId) qs.set('libraryId', libraryId);
+    return `/api/v1/analytics/export.csv?${qs.toString()}`;
+  },
+  getDuplicates: (libraryId?: string) => {
+    const q = libraryId ? `?libraryId=${encodeURIComponent(libraryId)}` : '';
+    return apiFetch<DuplicateReport>(`/api/v1/duplicates${q}`);
+  },
+  scanDuplicates: (body?: { libraryId?: string; mode?: 'sampled' | 'full' }) =>
+    apiFetch<DuplicateScanResult>('/api/v1/duplicates/scan', {
+      method: 'POST',
+      body: JSON.stringify(body ?? {}),
+    }),
 
   // Libraries
   listLibraries: () => apiFetch<Library[]>('/api/v1/libraries'),
@@ -135,6 +164,10 @@ export const helmApi = {
     videoCodec?: string;
     container?: string;
     hdr?: string;
+    audioLanguage?: string;
+    minAudioChannels?: number;
+    maxAudioChannels?: number;
+    closedCaptions?: boolean;
     minHeight?: number;
     maxHeight?: number;
     minSizeMb?: number;
@@ -155,6 +188,14 @@ export const helmApi = {
     if (params.videoCodec && params.videoCodec !== 'all') qs.set('videoCodec', params.videoCodec);
     if (params.container && params.container !== 'all') qs.set('container', params.container);
     if (params.hdr && params.hdr !== 'all') qs.set('hdr', params.hdr);
+    if (params.audioLanguage && params.audioLanguage !== 'all')
+      qs.set('audioLanguage', params.audioLanguage);
+    if (params.minAudioChannels !== undefined && params.minAudioChannels >= 0)
+      qs.set('minAudioChannels', String(params.minAudioChannels));
+    if (params.maxAudioChannels !== undefined && params.maxAudioChannels >= 0)
+      qs.set('maxAudioChannels', String(params.maxAudioChannels));
+    if (params.closedCaptions !== undefined)
+      qs.set('closedCaptions', String(params.closedCaptions));
     if (params.minHeight !== undefined && params.minHeight >= 0)
       qs.set('minHeight', String(params.minHeight));
     if (params.maxHeight !== undefined && params.maxHeight >= 0)
@@ -178,6 +219,14 @@ export const helmApi = {
     }),
   requeueFile: (id: string) =>
     apiFetch<MediaFile>(`/api/v1/files/${encodeURIComponent(id)}/requeue`, { method: 'POST' }),
+  updateFilePriority: (
+    id: string,
+    body: { priority?: number; action?: 'bump' | 'defer' | 'reset' },
+  ) =>
+    apiFetch<MediaFile>(`/api/v1/files/${encodeURIComponent(id)}/priority`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
   queueHealthCheck: (id: string) =>
     apiFetch<MediaFile>(`/api/v1/files/${encodeURIComponent(id)}/health-check`, { method: 'POST' }),
   releaseIntake: (id: string) =>
@@ -220,6 +269,21 @@ export const helmApi = {
   getJob: (id: string) => apiFetch<Job>(`/api/v1/jobs/${encodeURIComponent(id)}`),
   getJobLog: (id: string) =>
     apiFetch<{ jobId: string; log: string }>(`/api/v1/jobs/${encodeURIComponent(id)}/log`),
+  searchJobLogs: (params: {
+    q: string;
+    status?: string;
+    libraryId?: string;
+    jobType?: string;
+    limit?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    qs.set('q', params.q);
+    if (params.status && params.status !== 'all') qs.set('status', params.status);
+    if (params.libraryId && params.libraryId !== 'all') qs.set('libraryId', params.libraryId);
+    if (params.jobType && params.jobType !== 'all') qs.set('jobType', params.jobType);
+    if (params.limit) qs.set('limit', String(params.limit));
+    return apiFetch<JobLogSearchResponse>(`/api/v1/jobs/search-logs?${qs.toString()}`);
+  },
   cancelJob: (id: string) =>
     apiFetch<{ cancelled: boolean }>(`/api/v1/jobs/${encodeURIComponent(id)}/cancel`, {
       method: 'POST',
@@ -234,6 +298,7 @@ export const helmApi = {
       workerLimits?: Partial<WorkerLimits>;
       pathMappings?: PathMapping[];
       allowedLibraryIds?: string[];
+      tags?: string[];
       storageMode?: StorageMode;
       paused?: boolean;
       schedule?: boolean[];
@@ -428,6 +493,12 @@ export const helmApi = {
       body: JSON.stringify({ username, password }),
     }),
   authLogout: () => apiFetch<{ ok: boolean }>('/api/v1/auth/logout', { method: 'POST' }),
+  getOidcConfig: () => apiFetch<OidcConfigView>('/api/v1/auth/oidc/config'),
+  updateOidcConfig: (req: UpdateOidcConfigRequest) =>
+    apiFetch<OidcConfigView>('/api/v1/auth/oidc/config', {
+      method: 'PUT',
+      body: JSON.stringify(req),
+    }),
   authChangePassword: (currentPassword: string, newPassword: string) =>
     apiFetch<{ ok: boolean }>('/api/v1/auth/change-password', {
       method: 'POST',
@@ -520,8 +591,24 @@ export const helmApi = {
       body: JSON.stringify(payload),
     }),
 
+  // Global Flow Variables & Routing Diagnostics
+  listWaitingReasons: () => apiFetch<RoutingWaitingReason[]>('/api/v1/system/waiting-reasons'),
+  listActiveHandoffs: () => apiFetch<FlowHandoffRecord[]>('/api/v1/handoffs'),
+  getGlobalVariables: () => apiFetch<GlobalVariablesPayload>('/api/v1/system/variables'),
+  setGlobalVariables: (variables: Record<string, string>) =>
+    apiFetch<GlobalVariablesPayload>('/api/v1/system/variables', {
+      method: 'PUT',
+      body: JSON.stringify({ variables }),
+    }),
+
   // Automations
   listAutomations: () => apiFetch<AutomationRecord[]>('/api/v1/automations'),
+  listAutomationRuns: (automationId?: string, limit = 50) =>
+    apiFetch<AutomationRunRecord[]>(
+      automationId
+        ? `/api/v1/automations/${encodeURIComponent(automationId)}/runs?limit=${limit}`
+        : `/api/v1/automation-runs?limit=${limit}`,
+    ),
   createAutomation: (body: {
     name: string;
     enabled?: boolean;
@@ -529,8 +616,11 @@ export const helmApi = {
     triggerConfig?: Record<string, unknown>;
     actionType: string;
     targetLibraryId?: string | null;
+    targetLibraryIds?: string[];
+    targetNodeIds?: string[];
     flowId?: string | null;
     actionConfig?: Record<string, unknown>;
+    allowOverlap?: boolean;
   }) =>
     apiFetch<AutomationRecord>('/api/v1/automations', {
       method: 'POST',
@@ -545,8 +635,11 @@ export const helmApi = {
       triggerConfig: Record<string, unknown>;
       actionType: string;
       targetLibraryId: string | null;
+      targetLibraryIds: string[];
+      targetNodeIds: string[];
       flowId: string | null;
       actionConfig: Record<string, unknown>;
+      allowOverlap: boolean;
     }>,
   ) =>
     apiFetch<AutomationRecord>(`/api/v1/automations/${encodeURIComponent(id)}`, {
@@ -558,7 +651,7 @@ export const helmApi = {
       method: 'DELETE',
     }),
   runAutomation: (id: string) =>
-    apiFetch<{ ok: boolean; message: string }>(
+    apiFetch<{ ok: boolean; message: string; run?: AutomationRunRecord }>(
       `/api/v1/automations/${encodeURIComponent(id)}/run`,
       { method: 'POST' },
     ),

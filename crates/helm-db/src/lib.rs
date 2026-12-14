@@ -41,6 +41,10 @@ pub struct FileQuery {
     pub video_codec: Option<String>,
     pub container: Option<String>,
     pub hdr: Option<String>,
+    pub audio_language: Option<String>,
+    pub min_audio_channels: Option<i64>,
+    pub max_audio_channels: Option<i64>,
+    pub closed_captions: Option<bool>,
     pub min_height: Option<i64>,
     pub max_height: Option<i64>,
     pub min_size_bytes: Option<i64>,
@@ -74,20 +78,30 @@ fn escape_like_literal(s: &str) -> String {
 
 fn queue_order_sql(order: QueueOrder, prefix: &str) -> String {
     match order {
-        QueueOrder::OldestFirst => format!("{prefix}created_at ASC, {prefix}id ASC"),
-        QueueOrder::NewestFirst => format!("{prefix}created_at DESC, {prefix}id ASC"),
+        QueueOrder::OldestFirst => {
+            format!("{prefix}queue_priority DESC, {prefix}created_at ASC, {prefix}id ASC")
+        }
+        QueueOrder::NewestFirst => {
+            format!("{prefix}queue_priority DESC, {prefix}created_at DESC, {prefix}id ASC")
+        }
         QueueOrder::LargestFirst => {
-            format!("{prefix}size_bytes DESC, {prefix}created_at ASC, {prefix}id ASC")
+            format!("{prefix}queue_priority DESC, {prefix}size_bytes DESC, {prefix}created_at ASC, {prefix}id ASC")
         }
         QueueOrder::SmallestFirst => {
-            format!("{prefix}size_bytes ASC, {prefix}created_at ASC, {prefix}id ASC")
+            format!("{prefix}queue_priority DESC, {prefix}size_bytes ASC, {prefix}created_at ASC, {prefix}id ASC")
         }
-        QueueOrder::PathAsc => format!("LOWER({prefix}relative_path) ASC, {prefix}id ASC"),
-        QueueOrder::PathDesc => format!("LOWER({prefix}relative_path) DESC, {prefix}id ASC"),
+        QueueOrder::PathAsc => {
+            format!("{prefix}queue_priority DESC, LOWER({prefix}relative_path) ASC, {prefix}id ASC")
+        }
+        QueueOrder::PathDesc => {
+            format!("{prefix}queue_priority DESC, LOWER({prefix}relative_path) DESC, {prefix}id ASC")
+        }
         QueueOrder::BitrateDesc => {
-            format!("COALESCE({prefix}bitrate_bps, 0) DESC, {prefix}size_bytes DESC, {prefix}id ASC")
+            format!("{prefix}queue_priority DESC, COALESCE({prefix}bitrate_bps, 0) DESC, {prefix}size_bytes DESC, {prefix}id ASC")
         }
-        QueueOrder::ModifiedNewest => format!("{prefix}mtime_ms DESC, {prefix}id ASC"),
+        QueueOrder::ModifiedNewest => {
+            format!("{prefix}queue_priority DESC, {prefix}mtime_ms DESC, {prefix}id ASC")
+        }
     }
 }
 
@@ -110,15 +124,126 @@ fn partition_libraries_by_priority_and_order(
 }
 
 /// Canonical tie-breaker when multiple libraries in the same priority tier use different
-/// `QueueOrder` policies: compare each policy group's head candidate by earliest `created_at`,
-/// then `id`. Shared by both worker claim scheduling and `list_files(sortBy=queue_order)`.
+/// `QueueOrder` policies: compare per-file `queue_priority` (highest first), then earliest
+/// `created_at`, then `id`. Shared by both worker claim scheduling and `list_files(sortBy=queue_order)`.
 fn compare_tier_candidates(
+    a_queue_priority: i32,
     a_created_at: &str,
     a_id: &str,
+    b_queue_priority: i32,
     b_created_at: &str,
     b_id: &str,
 ) -> std::cmp::Ordering {
-    a_created_at.cmp(b_created_at).then_with(|| a_id.cmp(b_id))
+    b_queue_priority
+        .cmp(&a_queue_priority)
+        .then_with(|| a_created_at.cmp(b_created_at))
+        .then_with(|| a_id.cmp(b_id))
+}
+
+pub fn normalize_language_filter_code(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let base = trimmed.split(['-', '_']).next().unwrap_or("").trim();
+    match base {
+        "en" => "eng".into(),
+        "es" => "spa".into(),
+        "fr" => "fra".into(),
+        "de" => "deu".into(),
+        "it" => "ita".into(),
+        "pt" => "por".into(),
+        "ja" => "jpn".into(),
+        "ko" => "kor".into(),
+        "zh" => "zho".into(),
+        "ru" => "rus".into(),
+        "nl" => "nld".into(),
+        "pl" => "pol".into(),
+        "sv" => "swe".into(),
+        "no" => "nor".into(),
+        "da" => "dan".into(),
+        "fi" => "fin".into(),
+        "tr" => "tur".into(),
+        "ar" => "ara".into(),
+        "hi" => "hin".into(),
+        "cs" => "ces".into(),
+        "hu" => "hun".into(),
+        "ro" => "ron".into(),
+        "el" => "ell".into(),
+        "he" => "heb".into(),
+        "th" => "tha".into(),
+        "vi" => "vie".into(),
+        "uk" => "ukr".into(),
+        "ger" => "deu".into(),
+        "fre" => "fra".into(),
+        "chi" => "zho".into(),
+        "dut" => "nld".into(),
+        "cze" => "ces".into(),
+        "rum" => "ron".into(),
+        "gre" => "ell".into(),
+        other => other.to_string(),
+    }
+}
+
+fn extract_track_metadata_from_probe(
+    probe_json: Option<&serde_json::Value>,
+) -> (Vec<String>, Option<i64>, bool) {
+    let Some(streams) = probe_json
+        .and_then(|v| v.get("streams"))
+        .and_then(|s| s.as_array())
+    else {
+        return (Vec::new(), None, false);
+    };
+
+    let mut langs: Vec<String> = Vec::new();
+    let mut max_channels: Option<i64> = None;
+    let mut has_cc = false;
+
+    for s in streams {
+        let ctype = s.get("codec_type").and_then(|v| v.as_str()).unwrap_or("");
+        match ctype {
+            "audio" => {
+                if let Some(ch) = s.get("channels").and_then(|v| v.as_i64()) {
+                    if ch > 0 {
+                        max_channels = Some(max_channels.map_or(ch, |m| m.max(ch)));
+                    }
+                }
+                if let Some(raw_lang) = s
+                    .get("tags")
+                    .and_then(|t| t.get("language").or_else(|| t.get("LANGUAGE")))
+                    .and_then(|v| v.as_str())
+                {
+                    let norm = normalize_language_filter_code(raw_lang);
+                    if !norm.is_empty() && !langs.contains(&norm) {
+                        langs.push(norm);
+                    }
+                }
+            }
+            "video" => {
+                let cc_num = s
+                    .get("closed_captions")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                let cc_bool = s
+                    .get("closed_captions")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if cc_num > 0 || cc_bool {
+                    has_cc = true;
+                }
+            }
+            "subtitle" => {
+                let cname = s
+                    .get("codec_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if matches!(cname.as_str(), "eia_608" | "cea_608" | "cea_708" | "cc_dec") {
+                    has_cc = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    langs.sort();
+    (langs, max_channels, has_cc)
 }
 
 #[derive(Debug, Clone)]
@@ -168,7 +293,74 @@ impl Database {
 
         sqlx::migrate!("./migrations").run(&pool).await?;
 
-        Ok(Self { pool })
+        let db = Self { pool };
+        if let Err(err) = db.backfill_track_filter_metadata().await {
+            tracing::warn!(%err, "Track filter metadata backfill failed");
+        }
+        Ok(db)
+    }
+
+    pub async fn backfill_track_filter_metadata(&self) -> Result<()> {
+        let already_done = self
+            .get_setting("track_metadata_backfill_v1")
+            .await?
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if already_done {
+            return Ok(());
+        }
+
+        const BATCH_SIZE: i64 = 200;
+        let mut cursor = String::new();
+        loop {
+            let rows: Vec<(String, String)> = sqlx::query_as(
+                r#"
+                SELECT id, probe_json FROM media_files
+                WHERE id > ?
+                  AND probe_json IS NOT NULL
+                  AND max_audio_channels IS NULL
+                  AND audio_languages_json = '[]'
+                  AND has_closed_captions = 0
+                ORDER BY id ASC
+                LIMIT ?
+                "#,
+            )
+            .bind(&cursor)
+            .bind(BATCH_SIZE)
+            .fetch_all(&self.pool)
+            .await?;
+
+            if rows.is_empty() {
+                break;
+            }
+            let last_id = rows.last().map(|(id, _)| id.clone()).unwrap_or_default();
+            let mut tx = self.pool.begin().await?;
+            for (id, raw) in &rows {
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw) {
+                    let (langs, max_ch, has_cc) = extract_track_metadata_from_probe(Some(&parsed));
+                    if !langs.is_empty() || max_ch.is_some() || has_cc {
+                        sqlx::query(
+                            "UPDATE media_files SET audio_languages_json = ?, max_audio_channels = ?, has_closed_captions = ? WHERE id = ?",
+                        )
+                        .bind(serde_json::to_string(&langs)?)
+                        .bind(max_ch)
+                        .bind(if has_cc { 1i64 } else { 0i64 })
+                        .bind(id)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                }
+            }
+            tx.commit().await?;
+            cursor = last_id;
+            if (rows.len() as i64) < BATCH_SIZE {
+                break;
+            }
+        }
+
+        self.set_setting("track_metadata_backfill_v1", &serde_json::json!(true))
+            .await?;
+        Ok(())
     }
 
     pub fn pool(&self) -> &SqlitePool {
@@ -198,6 +390,47 @@ impl Database {
 
     pub async fn recover_stale_processing(&self) -> Result<u64> {
         let now = Utc::now().to_rfc3339();
+        // First restore any files owned by interrupted automation items back to their pre-claim
+        // status (e.g. 'error' for an errors-scope automation) BEFORE the generic reset to 'queued',
+        // so retrying an errors-scope automation does not lose eligibility or get hijacked by normal queue.
+        let r0 = sqlx::query(
+            r#"
+            UPDATE media_files
+            SET status = (
+                SELECT CASE
+                    WHEN i.previous_file_status IN ('queued', 'completed', 'skipped', 'error')
+                    THEN i.previous_file_status
+                    ELSE 'queued'
+                END
+                FROM automation_run_items i
+                WHERE i.file_id = media_files.id
+                  AND i.status = 'running'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM flow_handoffs h
+                      WHERE h.automation_item_id = i.id
+                        AND h.status IN ('waiting', 'running')
+                  )
+                ORDER BY i.updated_at DESC
+                LIMIT 1
+            ),
+            updated_at = ?
+            WHERE status = 'processing'
+              AND EXISTS (
+                  SELECT 1 FROM automation_run_items i
+                  WHERE i.file_id = media_files.id
+                    AND i.status = 'running'
+                    AND NOT EXISTS (
+                        SELECT 1 FROM flow_handoffs h
+                        WHERE h.automation_item_id = i.id
+                          AND h.status IN ('waiting', 'running')
+                    )
+              )
+            "#,
+        )
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+
         let r1 = sqlx::query(
             "UPDATE media_files SET status = 'queued', updated_at = ? WHERE status = 'processing'",
         )
@@ -226,7 +459,76 @@ impl Database {
         .execute(&self.pool)
         .await?;
 
-        Ok(r1.rows_affected() + r2.rows_affected())
+        // Re-queue interrupted automation run items ONLY when not owned by an active mid-flow handoff,
+        // marking retried = 1 so interrupted retries remain claimable even on pre-0019 rows.
+        let r3 = sqlx::query(
+            r#"
+            UPDATE automation_run_items
+            SET status = 'queued', job_id = NULL, retried = 1, updated_at = ?
+            WHERE status = 'running'
+              AND NOT EXISTS (
+                  SELECT 1 FROM flow_handoffs h
+                  WHERE h.automation_item_id = automation_run_items.id
+                    AND h.status IN ('waiting', 'running')
+              )
+            "#,
+        )
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+
+        // Re-queue interrupted mid-flow worker handoffs back to waiting.
+        let r4 = sqlx::query(
+            "UPDATE flow_handoffs SET status = 'waiting', updated_at = ? WHERE status = 'running'",
+        )
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+
+        // At startup no synchronous automation is executing in-process, so finalize ALL 'running'
+        // automation runs that have zero queued/running/handed_off items (including crashed sync runs).
+        self.reconcile_orphaned_automation_runs(true).await?;
+
+        Ok(r0.rows_affected()
+            + r1.rows_affected()
+            + r2.rows_affected()
+            + r3.rows_affected()
+            + r4.rows_affected())
+    }
+
+    /// Reconcile `automation_runs` stuck in `'running'` after all of their items were resolved or
+    /// cascade-deleted. Pass `include_synchronous = false` during live operation so active
+    /// synchronous actions (`total_files = 0`, e.g. scan/health/requeue/backup) are never
+    /// prematurely finalized while still executing; pass `true` only during startup crash recovery.
+    pub async fn reconcile_orphaned_automation_runs(&self, include_synchronous: bool) -> Result<u64> {
+        let now = Utc::now().to_rfc3339();
+        let sync_guard = if include_synchronous {
+            ""
+        } else {
+            " AND total_files > 0"
+        };
+        let sql = format!(
+            r#"
+            UPDATE automation_runs
+            SET status = CASE WHEN failed_files > 0 THEN 'error' ELSE 'ok' END,
+                message = CASE
+                    WHEN message = '' THEN 'Completed (all pending items resolved or removed)'
+                    ELSE message
+                END,
+                finished_at = COALESCE(finished_at, ?)
+            WHERE status = 'running'{sync_guard}
+              AND NOT EXISTS (
+                  SELECT 1 FROM automation_run_items i
+                  WHERE i.run_id = automation_runs.id
+                    AND i.status IN ('queued', 'running', 'handed_off')
+              )
+            "#
+        );
+        let res = sqlx::query(&sql)
+            .bind(&now)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected())
     }
 
     // ─── Libraries ───────────────────────────────────────────────────────────
@@ -281,10 +583,13 @@ impl Database {
             auto_quarantine_corrupted: req.auto_quarantine_corrupted,
             schedule,
             health_check_mode: req.health_check_mode,
+            health_check_gpu: req.health_check_gpu,
             transcode_profile: req.transcode_profile,
             flow_id: req.flow_id,
             priority: req.priority.clamp(-1000, 1000),
             queue_order: req.queue_order,
+            required_node_tags: normalize_node_tags(req.required_node_tags),
+            variables: sanitize_variables(req.variables),
             created_at: now.clone(),
             updated_at: now,
         };
@@ -299,9 +604,9 @@ impl Database {
                 scan_on_start, scanner_threads, paused, staging_mode,
                 max_staged_files, min_cache_free_mib, staging_auto_expire_hours, staging_expire_action,
                 quarantine_dir, auto_quarantine_corrupted,
-                schedule_json, health_check_mode, transcode_profile_json, flow_id,
-                priority, queue_order, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                schedule_json, health_check_mode, health_check_gpu, transcode_profile_json, flow_id,
+                priority, queue_order, required_node_tags_json, variables_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&lib.id)
@@ -327,10 +632,13 @@ impl Database {
         .bind(if lib.auto_quarantine_corrupted { 1i64 } else { 0i64 })
         .bind(serde_json::to_string(&lib.schedule)?)
         .bind(lib.health_check_mode.as_str())
+        .bind(if lib.health_check_gpu { 1i64 } else { 0i64 })
         .bind(serde_json::to_string(&lib.transcode_profile)?)
         .bind(&lib.flow_id)
         .bind(lib.priority)
         .bind(lib.queue_order.map(|q| q.as_str()))
+        .bind(serde_json::to_string(&lib.required_node_tags)?)
+        .bind(serde_json::to_string(&lib.variables)?)
         .bind(&lib.created_at)
         .bind(&lib.updated_at)
         .execute(&mut *tx)
@@ -403,10 +711,13 @@ impl Database {
             }
         }
         if let Some(v) = req.health_check_mode { lib.health_check_mode = v; }
+        if let Some(v) = req.health_check_gpu { lib.health_check_gpu = v; }
         if let Some(v) = req.transcode_profile { lib.transcode_profile = v; }
         if let Some(v) = req.flow_id { lib.flow_id = v; }
         if let Some(v) = req.priority { lib.priority = v.clamp(-1000, 1000); }
         if let Some(v) = req.queue_order { lib.queue_order = v; }
+        if let Some(v) = req.required_node_tags { lib.required_node_tags = normalize_node_tags(v); }
+        if let Some(v) = req.variables { lib.variables = sanitize_variables(v); }
         lib.updated_at = Utc::now().to_rfc3339();
 
         let mut tx = self.pool.begin().await?;
@@ -420,8 +731,8 @@ impl Database {
                 max_staged_files = ?, min_cache_free_mib = ?,
                 staging_auto_expire_hours = ?, staging_expire_action = ?,
                 quarantine_dir = ?, auto_quarantine_corrupted = ?,
-                schedule_json = ?, health_check_mode = ?, transcode_profile_json = ?,
-                flow_id = ?, priority = ?, queue_order = ?, updated_at = ?
+                schedule_json = ?, health_check_mode = ?, health_check_gpu = ?, transcode_profile_json = ?,
+                flow_id = ?, priority = ?, queue_order = ?, required_node_tags_json = ?, variables_json = ?, updated_at = ?
             WHERE id = ?
             "#,
         )
@@ -447,10 +758,13 @@ impl Database {
         .bind(if lib.auto_quarantine_corrupted { 1i64 } else { 0i64 })
         .bind(serde_json::to_string(&lib.schedule)?)
         .bind(lib.health_check_mode.as_str())
+        .bind(if lib.health_check_gpu { 1i64 } else { 0i64 })
         .bind(serde_json::to_string(&lib.transcode_profile)?)
         .bind(&lib.flow_id)
         .bind(lib.priority)
         .bind(lib.queue_order.map(|q| q.as_str()))
+        .bind(serde_json::to_string(&lib.required_node_tags)?)
+        .bind(serde_json::to_string(&lib.variables)?)
         .bind(&lib.updated_at)
         .bind(&lib.id)
         .execute(&mut *tx)
@@ -518,10 +832,13 @@ impl Database {
             auto_quarantine_corrupted: Some(snapshot.auto_quarantine_corrupted),
             schedule: Some(snapshot.schedule.clone()),
             health_check_mode: Some(snapshot.health_check_mode),
+            health_check_gpu: Some(snapshot.health_check_gpu),
             transcode_profile: Some(snapshot.transcode_profile.clone()),
             flow_id: Some(snapshot.flow_id.clone()),
             priority: Some(snapshot.priority),
             queue_order: Some(snapshot.queue_order),
+            required_node_tags: Some(snapshot.required_node_tags.clone()),
+            variables: Some(snapshot.variables.clone()),
         };
         let label = format!("Restored from revision #{restored_from_rev}");
         self.update_library_with_summary(id, req, Some(&label)).await
@@ -549,6 +866,9 @@ impl Database {
                 .await?;
         }
         tx.commit().await?;
+        if res.rows_affected() > 0 {
+            let _ = self.reconcile_orphaned_automation_runs(false).await;
+        }
         Ok(res.rows_affected() > 0)
     }
 
@@ -580,6 +900,9 @@ impl Database {
         hold: Option<IntakeHold>,
     ) -> Result<(MediaFile, bool)> {
         let now = Utc::now().to_rfc3339();
+        let (audio_languages, max_audio_channels, has_closed_captions) =
+            extract_track_metadata_from_probe(input.probe_json.as_ref());
+        let audio_languages_json = serde_json::to_string(&audio_languages)?;
         if let Some(existing) = self.get_file_by_path(&input.abs_path).await? {
             anyhow::ensure!(
                 existing.library_id == input.library_id,
@@ -629,8 +952,12 @@ impl Database {
                     END,
                     container = ?, video_codec = ?, video_width = ?, video_height = ?,
                     video_bit_depth = ?, hdr_format = ?,
-                    audio_codecs_json = ?, subtitle_codecs_json = ?,
+                    audio_codecs_json = ?, audio_languages_json = ?, max_audio_channels = ?, has_closed_captions = ?,
+                    subtitle_codecs_json = ?,
                     duration_secs = ?, bitrate_bps = ?, probe_json = ?,
+                    inode_key = CASE WHEN size_bytes != ? OR mtime_ms != ? OR intake_changed = 1 THEN NULL ELSE inode_key END,
+                    content_hash = CASE WHEN size_bytes != ? OR mtime_ms != ? OR intake_changed = 1 THEN NULL ELSE content_hash END,
+                    content_hash_mode = CASE WHEN size_bytes != ? OR mtime_ms != ? OR intake_changed = 1 THEN NULL ELSE content_hash_mode END,
                     updated_at = ?
                 WHERE id = ? AND status != 'processing' AND quarantined_path IS NULL
                 "#,
@@ -661,10 +988,19 @@ impl Database {
             .bind(input.video_bit_depth)
             .bind(&input.hdr_format)
             .bind(serde_json::to_string(&input.audio_codecs)?)
+            .bind(&audio_languages_json)
+            .bind(max_audio_channels)
+            .bind(if has_closed_captions { 1i64 } else { 0i64 })
             .bind(serde_json::to_string(&input.subtitle_codecs)?)
             .bind(input.duration_secs)
             .bind(input.bitrate_bps)
             .bind(input.probe_json.as_ref().map(|v| v.to_string()))
+            .bind(input.size_bytes)
+            .bind(input.mtime_ms)
+            .bind(input.size_bytes)
+            .bind(input.mtime_ms)
+            .bind(input.size_bytes)
+            .bind(input.mtime_ms)
             .bind(&now)
             .bind(&existing.id)
             .execute(&self.pool)
@@ -685,9 +1021,10 @@ impl Database {
                 size_bytes, original_size_bytes, mtime_ms,
                 status, health_status,
                 container, video_codec, video_width, video_height, video_bit_depth, hdr_format,
-                audio_codecs_json, subtitle_codecs_json, duration_secs, bitrate_bps, probe_json,
+                audio_codecs_json, audio_languages_json, max_audio_channels, has_closed_captions,
+                subtitle_codecs_json, duration_secs, bitrate_bps, probe_json,
                 intake_since_ms, intake_check_ms, intake_links, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&id)
@@ -708,6 +1045,9 @@ impl Database {
         .bind(input.video_bit_depth)
         .bind(&input.hdr_format)
         .bind(serde_json::to_string(&input.audio_codecs)?)
+        .bind(&audio_languages_json)
+        .bind(max_audio_channels)
+        .bind(if has_closed_captions { 1i64 } else { 0i64 })
         .bind(serde_json::to_string(&input.subtitle_codecs)?)
         .bind(input.duration_secs)
         .bind(input.bitrate_bps)
@@ -816,6 +1156,9 @@ impl Database {
             .bind(id)
             .execute(&self.pool)
             .await?;
+        if res.rows_affected() > 0 {
+            let _ = self.reconcile_orphaned_automation_runs(false).await;
+        }
         Ok(res.rows_affected() > 0)
     }
 
@@ -827,6 +1170,9 @@ impl Database {
         .bind(path)
         .execute(&self.pool)
         .await?;
+        if res.rows_affected() > 0 {
+            let _ = self.reconcile_orphaned_automation_runs(false).await;
+        }
         Ok(res.rows_affected() > 0)
     }
 
@@ -982,6 +1328,39 @@ impl Database {
                 _ => {}
             }
         }
+        if let Some(lang_raw) = &query.audio_language {
+            let langs: Vec<String> = lang_raw
+                .split(',')
+                .map(normalize_language_filter_code)
+                .filter(|c| !c.is_empty() && c != "all")
+                .collect();
+            if !langs.is_empty() {
+                let placeholders = vec!["?"; langs.len()].join(", ");
+                where_clauses.push(format!(
+                    "EXISTS (SELECT 1 FROM json_each(f.audio_languages_json) WHERE LOWER(value) IN ({placeholders}))"
+                ));
+                for code in langs {
+                    binds.push(SqlBind::Text(code));
+                }
+            }
+        }
+        if let Some(min_ch) = query.min_audio_channels {
+            where_clauses
+                .push("f.max_audio_channels IS NOT NULL AND f.max_audio_channels >= ?".into());
+            binds.push(SqlBind::Int(min_ch));
+        }
+        if let Some(max_ch) = query.max_audio_channels {
+            where_clauses
+                .push("f.max_audio_channels IS NOT NULL AND f.max_audio_channels <= ?".into());
+            binds.push(SqlBind::Int(max_ch));
+        }
+        if let Some(cc) = query.closed_captions {
+            where_clauses.push(if cc {
+                "f.has_closed_captions = 1".into()
+            } else {
+                "f.has_closed_captions = 0".into()
+            });
+        }
         if let Some(q) = query.quarantined {
             if q {
                 where_clauses.push("f.quarantined_path IS NOT NULL".into());
@@ -1048,19 +1427,40 @@ impl Database {
         };
 
         if sort_key == "queue_order" {
+            let mut preview_where = where_sql.clone();
+            if query.status.as_deref() == Some("queued") {
+                preview_where.push_str(
+                    " AND f.id NOT IN (SELECT file_id FROM flow_handoffs WHERE status IN ('waiting', 'running')) AND f.id NOT IN (SELECT file_id FROM automation_run_items WHERE status IN ('queued', 'running', 'handed_off'))",
+                );
+            }
+            let preview_total: i64 = if preview_where != where_sql {
+                let csql = format!(
+                    "SELECT COUNT(*) FROM media_files f JOIN libraries l ON l.id = f.library_id WHERE {preview_where}"
+                );
+                let mut cq = sqlx::query_scalar::<_, i64>(&csql);
+                for b in &binds {
+                    cq = match b {
+                        SqlBind::Text(s) => cq.bind(s),
+                        SqlBind::Int(n) => cq.bind(*n),
+                    };
+                }
+                cq.fetch_one(&self.pool).await?
+            } else {
+                total
+            };
             let items = self
                 .list_files_in_queue_order(
-                    &where_sql,
+                    &preview_where,
                     &binds,
                     query.library_id.as_deref().filter(|s| !s.is_empty()),
-                    total,
+                    preview_total,
                     limit,
                     offset,
                 )
                 .await?;
             return Ok(PagedResult {
                 items,
-                total,
+                total: preview_total,
                 limit,
                 offset,
             });
@@ -1225,13 +1625,13 @@ impl Database {
                 // Multiple QueueOrder policies share this priority tier: perform the exact same
                 // k-way head merge used by `claim_next_file_ordered`.
                 let need = remaining_skip + take_from_tier;
-                let mut streams: Vec<VecDeque<(String, String)>> =
+                let mut streams: Vec<VecDeque<(String, i32, String)>> =
                     Vec::with_capacity(order_groups.len());
                 for (&order, lib_ids) in &order_groups {
                     let lib_ph = lib_ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
                     let order_sql = queue_order_sql(order, "f.");
                     let sql = format!(
-                        "SELECT f.id, f.created_at FROM media_files f JOIN libraries l ON l.id = f.library_id WHERE {where_sql} AND f.library_id IN ({lib_ph}) ORDER BY {order_sql} LIMIT ?"
+                        "SELECT f.id, f.queue_priority, f.created_at FROM media_files f JOIN libraries l ON l.id = f.library_id WHERE {where_sql} AND f.library_id IN ({lib_ph}) ORDER BY {order_sql} LIMIT ?"
                     );
                     let mut q = sqlx::query(&sql);
                     for b in binds {
@@ -1244,11 +1644,12 @@ impl Database {
                         q = q.bind(id);
                     }
                     let rows = q.bind(need).fetch_all(&self.pool).await?;
-                    let stream: VecDeque<(String, String)> = rows
+                    let stream: VecDeque<(String, i32, String)> = rows
                         .iter()
                         .map(|r| {
                             Ok((
                                 r.try_get::<String, _>("id")?,
+                                r.try_get::<i32, _>("queue_priority").unwrap_or(0),
                                 r.try_get::<String, _>("created_at")?,
                             ))
                         })
@@ -1264,12 +1665,12 @@ impl Database {
                         .iter()
                         .enumerate()
                         .filter_map(|(i, s)| s.front().map(|head| (i, head)))
-                        .min_by(|(_, (a_id, a_created)), (_, (b_id, b_created))| {
-                            compare_tier_candidates(a_created, a_id, b_created, b_id)
+                        .min_by(|(_, (a_id, a_prio, a_created)), (_, (b_id, b_prio, b_created))| {
+                            compare_tier_candidates(*a_prio, a_created, a_id, *b_prio, b_created, b_id)
                         })
                         .map(|(i, _)| i);
                     let Some(idx) = best_idx else { break };
-                    let (id, _created_at) = streams[idx].pop_front().unwrap();
+                    let (id, _prio, _created_at) = streams[idx].pop_front().unwrap();
                     if step >= remaining_skip {
                         page_ids.push(id);
                     }
@@ -1302,6 +1703,75 @@ impl Database {
         }
 
         Ok(items)
+    }
+
+    pub async fn update_file_queue_priority(&self, id: &str, priority: i32) -> Result<Option<MediaFile>> {
+        let clamped = priority.clamp(-1000, 1000);
+        let now = Utc::now().to_rfc3339();
+        let res = sqlx::query("UPDATE media_files SET queue_priority = ?, updated_at = ? WHERE id = ?")
+            .bind(clamped)
+            .bind(&now)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        if res.rows_affected() == 0 {
+            return Ok(None);
+        }
+        self.get_file(id).await
+    }
+
+    /// Atomically add `delta` to a file's `queue_priority` clamped to `[-1000, 1000]`.
+    pub async fn adjust_file_queue_priority(&self, id: &str, delta: i32) -> Result<Option<MediaFile>> {
+        let now = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            "UPDATE media_files SET queue_priority = MIN(1000, MAX(-1000, queue_priority + ?)), updated_at = ? WHERE id = ?",
+        )
+        .bind(delta)
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Ok(None);
+        }
+        self.get_file(id).await
+    }
+
+    pub async fn bulk_update_file_queue_priority(
+        &self,
+        ids: &[String],
+        delta_or_reset: Option<i32>,
+    ) -> Result<u64> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let now = Utc::now().to_rfc3339();
+        let mut affected = 0u64;
+        for id in ids {
+            let res = match delta_or_reset {
+                None => {
+                    sqlx::query(
+                        "UPDATE media_files SET queue_priority = 0, updated_at = ? WHERE id = ?",
+                    )
+                    .bind(&now)
+                    .bind(id)
+                    .execute(&self.pool)
+                    .await?
+                }
+                Some(delta) => {
+                    sqlx::query(
+                        "UPDATE media_files SET queue_priority = MAX(-1000, MIN(1000, queue_priority + ?)), updated_at = ? WHERE id = ?",
+                    )
+                    .bind(delta)
+                    .bind(&now)
+                    .bind(id)
+                    .execute(&self.pool)
+                    .await?
+                }
+            };
+            affected += res.rows_affected();
+        }
+        Ok(affected)
     }
 
     pub async fn update_file_status(
@@ -1444,6 +1914,8 @@ impl Database {
         probe_json: Option<&serde_json::Value>,
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
+        let (audio_languages, max_audio_channels, has_closed_captions) =
+            extract_track_metadata_from_probe(probe_json);
         sqlx::query(
             r#"
             UPDATE media_files SET
@@ -1456,9 +1928,13 @@ impl Database {
                 staged_quality_metrics_json = NULL,
                 output_path = NULL,
                 last_error = NULL,
+                inode_key = NULL,
+                content_hash = NULL,
+                content_hash_mode = NULL,
                 container = ?, video_codec = ?, video_width = ?, video_height = ?,
                 video_bit_depth = ?, hdr_format = ?,
-                audio_codecs_json = ?, subtitle_codecs_json = ?,
+                audio_codecs_json = ?, audio_languages_json = ?, max_audio_channels = ?, has_closed_captions = ?,
+                subtitle_codecs_json = ?,
                 duration_secs = ?, bitrate_bps = ?, probe_json = ?,
                 updated_at = ?
             WHERE id = ?
@@ -1477,6 +1953,9 @@ impl Database {
         .bind(video_bit_depth)
         .bind(hdr_format)
         .bind(serde_json::to_string(audio_codecs)?)
+        .bind(serde_json::to_string(&audio_languages)?)
+        .bind(max_audio_channels)
+        .bind(if has_closed_captions { 1i64 } else { 0i64 })
         .bind(serde_json::to_string(subtitle_codecs)?)
         .bind(duration_secs)
         .bind(bitrate_bps)
@@ -1509,14 +1988,18 @@ impl Database {
         probe_json: Option<&serde_json::Value>,
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
+        let (audio_languages, max_audio_channels, has_closed_captions) =
+            extract_track_metadata_from_probe(probe_json);
         sqlx::query(
             r#"
             UPDATE media_files SET
                 size_bytes = ?, mtime_ms = ?,
                 container = ?, video_codec = ?, video_width = ?, video_height = ?,
                 video_bit_depth = ?, hdr_format = ?,
-                audio_codecs_json = ?, subtitle_codecs_json = ?,
+                audio_codecs_json = ?, audio_languages_json = ?, max_audio_channels = ?, has_closed_captions = ?,
+                subtitle_codecs_json = ?,
                 duration_secs = ?, bitrate_bps = ?, probe_json = ?,
+                inode_key = NULL, content_hash = NULL, content_hash_mode = NULL,
                 updated_at = ?
             WHERE id = ?
             "#,
@@ -1530,6 +2013,9 @@ impl Database {
         .bind(video_bit_depth)
         .bind(hdr_format)
         .bind(serde_json::to_string(audio_codecs)?)
+        .bind(serde_json::to_string(&audio_languages)?)
+        .bind(max_audio_channels)
+        .bind(if has_closed_captions { 1i64 } else { 0i64 })
         .bind(serde_json::to_string(subtitle_codecs)?)
         .bind(duration_secs)
         .bind(bitrate_bps)
@@ -1774,7 +2260,7 @@ impl Database {
         let status_filter = if is_health {
             "health_status = 'queued' AND status NOT IN ('processing', 'hold') AND quarantined_path IS NULL AND intake_since_ms IS NULL"
         } else {
-            "status = 'queued' AND quarantined_path IS NULL AND intake_since_ms IS NULL"
+            "status = 'queued' AND quarantined_path IS NULL AND intake_since_ms IS NULL AND id NOT IN (SELECT file_id FROM flow_handoffs WHERE status IN ('waiting', 'running')) AND id NOT IN (SELECT file_id FROM automation_run_items WHERE status IN ('queued', 'running', 'handed_off'))"
         };
 
         for (_prio, order_groups) in tiers {
@@ -1802,7 +2288,14 @@ impl Database {
             // If libraries in the same priority tier used different QueueOrders, break ties fairly
             // and deterministically using the exact same comparator as `list_files(sortBy=queue_order)`.
             tier_candidates.sort_by(|a, b| {
-                compare_tier_candidates(&a.created_at, &a.id, &b.created_at, &b.id)
+                compare_tier_candidates(
+                    a.queue_priority,
+                    &a.created_at,
+                    &a.id,
+                    b.queue_priority,
+                    &b.created_at,
+                    &b.id,
+                )
             });
             let winner = &tier_candidates[0];
             let now = Utc::now().to_rfc3339();
@@ -1816,7 +2309,12 @@ impl Database {
                 .await?
             } else {
                 sqlx::query(
-                    "UPDATE media_files SET status = 'processing', updated_at = ? WHERE id = ? AND status = 'queued' AND intake_since_ms IS NULL AND quarantined_path IS NULL",
+                    r#"
+                    UPDATE media_files SET status = 'processing', updated_at = ?
+                    WHERE id = ? AND status = 'queued' AND intake_since_ms IS NULL AND quarantined_path IS NULL
+                      AND id NOT IN (SELECT file_id FROM flow_handoffs WHERE status IN ('waiting', 'running'))
+                      AND id NOT IN (SELECT file_id FROM automation_run_items WHERE status IN ('queued', 'running', 'handed_off'))
+                    "#,
                 )
                 .bind(&now)
                 .bind(&winner.id)
@@ -1984,6 +2482,46 @@ impl Database {
         Ok(rows.iter().map(row_to_job).collect())
     }
 
+    pub async fn list_jobs_for_log_search(
+        &self,
+        status: Option<&str>,
+        library_id: Option<&str>,
+        job_type: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<Job>> {
+        let limit = limit.clamp(1, 500);
+        let mut clauses = vec!["1=1".to_string()];
+        let mut binds: Vec<String> = Vec::new();
+        if let Some(st) = status {
+            if !st.is_empty() && st != "all" {
+                clauses.push("status = ?".to_string());
+                binds.push(st.to_string());
+            }
+        }
+        if let Some(lid) = library_id {
+            if !lid.is_empty() && lid != "all" {
+                clauses.push("library_id = ?".to_string());
+                binds.push(lid.to_string());
+            }
+        }
+        if let Some(jt) = job_type {
+            if !jt.is_empty() && jt != "all" {
+                clauses.push("job_type = ?".to_string());
+                binds.push(jt.to_string());
+            }
+        }
+        let sql = format!(
+            "SELECT * FROM jobs WHERE {} ORDER BY started_at DESC LIMIT ?",
+            clauses.join(" AND ")
+        );
+        let mut q = sqlx::query(&sql);
+        for b in &binds {
+            q = q.bind(b);
+        }
+        let rows = q.bind(limit).fetch_all(&self.pool).await?;
+        Ok(rows.iter().map(row_to_job).collect())
+    }
+
     pub async fn get_job(&self, id: &str) -> Result<Option<Job>> {
         let row = sqlx::query("SELECT * FROM jobs WHERE id = ?")
             .bind(id)
@@ -2005,8 +2543,8 @@ impl Database {
             INSERT INTO nodes (
                 id, name, is_embedded, status, os, arch, version, storage_mode,
                 capabilities_json, worker_limits_json, path_mappings_json,
-                allowed_library_ids_json, paused, schedule_json, priority, last_seen_at, metrics_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                allowed_library_ids_json, tags_json, paused, schedule_json, priority, last_seen_at, metrics_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 status = excluded.status,
                 os = excluded.os,
@@ -2029,6 +2567,7 @@ impl Database {
         .bind(serde_json::to_string(&node.worker_limits)?)
         .bind(serde_json::to_string(&node.path_mappings)?)
         .bind(serde_json::to_string(&node.allowed_library_ids)?)
+        .bind(serde_json::to_string(&normalize_node_tags(node.tags.clone()))?)
         .bind(if node.paused { 1i64 } else { 0i64 })
         .bind(serde_json::to_string(sched)?)
         .bind(node.priority)
@@ -2062,6 +2601,7 @@ impl Database {
         if let Some(v) = req.worker_limits { v.apply_to(&mut node.worker_limits); }
         if let Some(v) = req.path_mappings { node.path_mappings = v; }
         if let Some(v) = req.allowed_library_ids { node.allowed_library_ids = v; }
+        if let Some(v) = req.tags { node.tags = normalize_node_tags(v); }
         if let Some(v) = req.storage_mode { node.storage_mode = v; }
         if let Some(v) = req.paused { node.paused = v; }
         if let Some(v) = req.schedule {
@@ -2075,7 +2615,7 @@ impl Database {
             r#"
             UPDATE nodes SET
                 name = ?, worker_limits_json = ?, path_mappings_json = ?,
-                allowed_library_ids_json = ?, storage_mode = ?, paused = ?,
+                allowed_library_ids_json = ?, tags_json = ?, storage_mode = ?, paused = ?,
                 schedule_json = ?, priority = ?
             WHERE id = ?
             "#,
@@ -2084,6 +2624,7 @@ impl Database {
         .bind(serde_json::to_string(&node.worker_limits)?)
         .bind(serde_json::to_string(&node.path_mappings)?)
         .bind(serde_json::to_string(&node.allowed_library_ids)?)
+        .bind(serde_json::to_string(&node.tags)?)
         .bind(node.storage_mode.as_str())
         .bind(if node.paused { 1i64 } else { 0i64 })
         .bind(serde_json::to_string(&node.schedule)?)
@@ -2093,6 +2634,250 @@ impl Database {
         .await?;
 
         Ok(Some(node))
+    }
+
+    // ─── Mid-Flow Worker Handoffs ────────────────────────────────────────────
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_flow_handoff(
+        &self,
+        file_id: &str,
+        library_id: &str,
+        flow_id: &str,
+        resume_node_id: &str,
+        required_tags: Vec<String>,
+        require_embedded: bool,
+        working_cache_path: Option<&str>,
+        working_target_container: Option<&str>,
+        working_is_modified: bool,
+        flow_variables: &serde_json::Map<String, serde_json::Value>,
+        automation_item_id: Option<&str>,
+        source_size_bytes: Option<i64>,
+        source_mtime_ms: Option<i64>,
+        flow_snapshot_json: Option<&str>,
+        sub_flows_snapshot_json: Option<&str>,
+        allowed_node_ids: &[String],
+        quality_metrics: Option<&QualityMetricsSummary>,
+        error_message: Option<&str>,
+    ) -> Result<FlowHandoffRecord> {
+        let now = Utc::now().to_rfc3339();
+        let id = Uuid::new_v4().to_string();
+        let norm_tags = normalize_node_tags(required_tags);
+        let quality_metrics_json = quality_metrics
+            .map(serde_json::to_string)
+            .transpose()?;
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            r#"
+            INSERT INTO flow_handoffs (
+                id, file_id, library_id, flow_id, resume_node_id,
+                required_tags_json, require_embedded,
+                working_cache_path, working_target_container, working_is_modified,
+                flow_variables_json, automation_item_id,
+                source_size_bytes, source_mtime_ms,
+                flow_snapshot_json, sub_flows_snapshot_json, allowed_node_ids_json,
+                quality_metrics_json, error_message,
+                status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'waiting', ?, ?)
+            "#,
+        )
+        .bind(&id)
+        .bind(file_id)
+        .bind(library_id)
+        .bind(flow_id)
+        .bind(resume_node_id)
+        .bind(serde_json::to_string(&norm_tags)?)
+        .bind(if require_embedded { 1i64 } else { 0i64 })
+        .bind(working_cache_path)
+        .bind(working_target_container)
+        .bind(if working_is_modified { 1i64 } else { 0i64 })
+        .bind(serde_json::to_string(flow_variables)?)
+        .bind(automation_item_id)
+        .bind(source_size_bytes)
+        .bind(source_mtime_ms)
+        .bind(flow_snapshot_json)
+        .bind(sub_flows_snapshot_json)
+        .bind(serde_json::to_string(allowed_node_ids)?)
+        .bind(&quality_metrics_json)
+        .bind(error_message)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+
+        // Transition parent automation item to distinct 'handed_off' state so recovery never
+        // restarts the automation from scratch while this checkpoint is waiting or running.
+        if let Some(item_id) = automation_item_id {
+            sqlx::query(
+                "UPDATE automation_run_items SET status = 'handed_off', updated_at = ? WHERE id = ? AND status IN ('running', 'queued', 'handed_off')",
+            )
+            .bind(&now)
+            .bind(item_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        // Return the media file from 'processing' to 'queued' atomically so the next handoff
+        // leg can claim it cleanly while ordinary dispatch still excludes active handoffs.
+        sqlx::query(
+            "UPDATE media_files SET status = 'queued', updated_at = ? WHERE id = ? AND status = 'processing'",
+        )
+        .bind(&now)
+        .bind(file_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        Ok(FlowHandoffRecord {
+            id,
+            file_id: file_id.to_string(),
+            library_id: library_id.to_string(),
+            flow_id: flow_id.to_string(),
+            resume_node_id: resume_node_id.to_string(),
+            required_tags: norm_tags,
+            require_embedded,
+            working_cache_path: working_cache_path.map(str::to_string),
+            working_target_container: working_target_container.map(str::to_string),
+            working_is_modified,
+            flow_variables: flow_variables.clone(),
+            automation_item_id: automation_item_id.map(str::to_string),
+            source_size_bytes,
+            source_mtime_ms,
+            flow_snapshot_json: flow_snapshot_json.map(str::to_string),
+            sub_flows_snapshot_json: sub_flows_snapshot_json.map(str::to_string),
+            allowed_node_ids: allowed_node_ids.to_vec(),
+            quality_metrics: quality_metrics.cloned(),
+            error_message: error_message.map(str::to_string),
+            status: "waiting".to_string(),
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
+    pub async fn list_waiting_flow_handoffs(&self, limit: i64) -> Result<Vec<FlowHandoffRecord>> {
+        self.list_waiting_flow_handoffs_page(None, limit).await
+    }
+
+    pub async fn list_waiting_flow_handoffs_page(
+        &self,
+        after: Option<(&str, &str)>,
+        limit: i64,
+    ) -> Result<Vec<FlowHandoffRecord>> {
+        let clamped = limit.clamp(1, 5000);
+        let rows = if let Some((created_at, id)) = after {
+            sqlx::query(
+                "SELECT * FROM flow_handoffs WHERE status = 'waiting' AND (created_at > ? OR (created_at = ? AND id > ?)) ORDER BY created_at ASC, id ASC LIMIT ?",
+            )
+            .bind(created_at)
+            .bind(created_at)
+            .bind(id)
+            .bind(clamped)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                "SELECT * FROM flow_handoffs WHERE status = 'waiting' ORDER BY created_at ASC, id ASC LIMIT ?",
+            )
+            .bind(clamped)
+            .fetch_all(&self.pool)
+            .await?
+        };
+        rows.iter().map(row_to_flow_handoff).collect()
+    }
+
+    pub async fn list_active_flow_handoffs(&self, limit: i64) -> Result<Vec<FlowHandoffRecord>> {
+        let rows = sqlx::query(
+            "SELECT * FROM flow_handoffs WHERE status IN ('waiting', 'running') ORDER BY created_at DESC LIMIT ?",
+        )
+        .bind(limit.clamp(1, 500))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(row_to_flow_handoff).collect()
+    }
+
+    /// Atomically claim a waiting handoff and transition its media file to 'processing' so
+    /// staging capacity accounting tracks the resumed leg cleanly across ticks.
+    pub async fn claim_flow_handoff(&self, id: &str, file_id: &str) -> Result<bool> {
+        let now = Utc::now().to_rfc3339();
+        let mut tx = self.pool.begin().await?;
+        let file_res = sqlx::query(
+            "UPDATE media_files SET status = 'processing', updated_at = ? WHERE id = ? AND status != 'processing' AND quarantined_path IS NULL",
+        )
+        .bind(&now)
+        .bind(file_id)
+        .execute(&mut *tx)
+        .await?;
+        if file_res.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let res = sqlx::query(
+            "UPDATE flow_handoffs SET status = 'running', updated_at = ? WHERE id = ? AND status = 'waiting'",
+        )
+        .bind(&now)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        if res.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    pub async fn requeue_flow_handoff(&self, id: &str, file_id: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "UPDATE flow_handoffs SET status = 'waiting', updated_at = ? WHERE id = ? AND status = 'running'",
+        )
+        .bind(&now)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE media_files SET status = 'queued', updated_at = ? WHERE id = ? AND status = 'processing'",
+        )
+        .bind(&now)
+        .bind(file_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn finish_flow_handoff(&self, id: &str, status: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query("UPDATE flow_handoffs SET status = ?, updated_at = ? WHERE id = ?")
+            .bind(status)
+            .bind(&now)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn queued_counts_by_library(&self) -> Result<HashMap<String, (i64, i64)>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                library_id,
+                SUM(CASE WHEN status = 'queued' AND quarantined_path IS NULL AND intake_since_ms IS NULL THEN 1 ELSE 0 END) AS q_transcode,
+                SUM(CASE WHEN health_status = 'queued' AND status NOT IN ('processing', 'hold') AND quarantined_path IS NULL AND intake_since_ms IS NULL THEN 1 ELSE 0 END) AS q_health
+            FROM media_files
+            GROUP BY library_id
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = HashMap::new();
+        for r in rows {
+            let lid: String = r.get("library_id");
+            let qt: i64 = r.get("q_transcode");
+            let qh: i64 = r.get("q_health");
+            out.insert(lid, (qt, qh));
+        }
+        Ok(out)
     }
 
     pub async fn update_node_metrics(&self, id: &str, metrics: &NodeMetrics) -> Result<()> {
@@ -2639,7 +3424,31 @@ impl Database {
                 .await?;
         }
         tx.commit().await?;
+        if res.rows_affected() > 0 {
+            let _ = self.reconcile_orphaned_automation_runs(false).await;
+        }
         Ok(res.rows_affected() > 0)
+    }
+
+    // ─── Global Flow Variables ───────────────────────────────────────────────
+
+    pub async fn get_global_variables(&self) -> Result<BTreeMap<String, String>> {
+        let raw = self.get_setting("global_variables").await?;
+        let Some(raw) = raw else {
+            return Ok(BTreeMap::new());
+        };
+        let parsed: BTreeMap<String, String> = serde_json::from_value(raw).unwrap_or_default();
+        Ok(sanitize_variables(parsed))
+    }
+
+    pub async fn set_global_variables(
+        &self,
+        vars: BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, String>> {
+        let clean = sanitize_variables(vars);
+        let val = serde_json::to_value(&clean)?;
+        self.set_setting("global_variables", &val).await?;
+        Ok(clean)
     }
 
     // ─── Automations ─────────────────────────────────────────────────────────
@@ -2662,6 +3471,12 @@ impl Database {
     pub async fn create_automation(&self, req: CreateAutomationRequest) -> Result<AutomationRecord> {
         let now = Utc::now().to_rfc3339();
         let id = Uuid::new_v4().to_string();
+        let target_library_ids = normalize_string_id_list(req.target_library_ids, req.target_library_id.as_deref());
+        let target_library_id = req
+            .target_library_id
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| target_library_ids.first().cloned());
+        let target_node_ids = normalize_string_id_list(req.target_node_ids, None);
         let rec = AutomationRecord {
             id,
             name: req.name,
@@ -2673,13 +3488,16 @@ impl Database {
                 req.trigger_config
             },
             action_type: req.action_type,
-            target_library_id: req.target_library_id,
-            flow_id: req.flow_id,
+            target_library_id,
+            target_library_ids,
+            target_node_ids,
+            flow_id: req.flow_id.filter(|s| !s.trim().is_empty()),
             action_config: if req.action_config.is_null() {
                 serde_json::json!({})
             } else {
                 req.action_config
             },
+            allow_overlap: req.allow_overlap,
             last_run_at: None,
             last_status: None,
             last_message: None,
@@ -2690,9 +3508,10 @@ impl Database {
             r#"
             INSERT INTO automations (
                 id, name, enabled, trigger_type, trigger_config_json,
-                action_type, target_library_id, flow_id, action_config_json,
+                action_type, target_library_id, target_library_ids_json, target_node_ids_json,
+                flow_id, action_config_json, allow_overlap,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&rec.id)
@@ -2702,8 +3521,11 @@ impl Database {
         .bind(rec.trigger_config.to_string())
         .bind(&rec.action_type)
         .bind(&rec.target_library_id)
+        .bind(serde_json::to_string(&rec.target_library_ids)?)
+        .bind(serde_json::to_string(&rec.target_node_ids)?)
         .bind(&rec.flow_id)
         .bind(rec.action_config.to_string())
+        .bind(if rec.allow_overlap { 1i64 } else { 0i64 })
         .bind(&rec.created_at)
         .bind(&rec.updated_at)
         .execute(&self.pool)
@@ -2735,13 +3557,30 @@ impl Database {
             rec.action_type = v;
         }
         if let Some(v) = req.target_library_id {
-            rec.target_library_id = v;
+            rec.target_library_id = v.filter(|s| !s.trim().is_empty());
+            if req.target_library_ids.is_none() {
+                rec.target_library_ids = rec
+                    .target_library_id
+                    .iter()
+                    .cloned()
+                    .collect();
+            }
+        }
+        if let Some(v) = req.target_library_ids {
+            rec.target_library_ids = normalize_string_id_list(v, None);
+            rec.target_library_id = rec.target_library_ids.first().cloned();
+        }
+        if let Some(v) = req.target_node_ids {
+            rec.target_node_ids = normalize_string_id_list(v, None);
         }
         if let Some(v) = req.flow_id {
-            rec.flow_id = v;
+            rec.flow_id = v.filter(|s| !s.trim().is_empty());
         }
         if let Some(v) = req.action_config {
             rec.action_config = v;
+        }
+        if let Some(v) = req.allow_overlap {
+            rec.allow_overlap = v;
         }
         rec.updated_at = Utc::now().to_rfc3339();
 
@@ -2749,8 +3588,9 @@ impl Database {
             r#"
             UPDATE automations SET
                 name = ?, enabled = ?, trigger_type = ?, trigger_config_json = ?,
-                action_type = ?, target_library_id = ?, flow_id = ?, action_config_json = ?,
-                updated_at = ?
+                action_type = ?, target_library_id = ?, target_library_ids_json = ?,
+                target_node_ids_json = ?, flow_id = ?, action_config_json = ?,
+                allow_overlap = ?, updated_at = ?
             WHERE id = ?
             "#,
         )
@@ -2760,13 +3600,617 @@ impl Database {
         .bind(rec.trigger_config.to_string())
         .bind(&rec.action_type)
         .bind(&rec.target_library_id)
+        .bind(serde_json::to_string(&rec.target_library_ids)?)
+        .bind(serde_json::to_string(&rec.target_node_ids)?)
         .bind(&rec.flow_id)
         .bind(rec.action_config.to_string())
+        .bind(if rec.allow_overlap { 1i64 } else { 0i64 })
         .bind(&rec.updated_at)
         .bind(&rec.id)
         .execute(&self.pool)
         .await?;
         Ok(Some(rec))
+    }
+
+    pub async fn has_running_automation_run(&self, automation_id: &str) -> Result<bool> {
+        let _ = self.reconcile_orphaned_automation_runs(false).await;
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM automation_runs WHERE automation_id = ? AND status = 'running'",
+        )
+        .bind(automation_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count > 0)
+    }
+
+    /// Atomically create a `running` automation run and enqueue all of its items in one SQLite
+    /// transaction so an insertion error can never leave a permanently stuck `running` run.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_automation_run_with_items(
+        &self,
+        automation_id: &str,
+        trigger_source: &str,
+        message: &str,
+        flow_id: &str,
+        target_library_ids: &[String],
+        allowed_node_ids: &[String],
+        file_scope: &str,
+        files: &[MediaFile],
+    ) -> Result<AutomationRunRecord> {
+        let now = Utc::now().to_rfc3339();
+        let run_id = Uuid::new_v4().to_string();
+        let nodes_json = serde_json::to_string(allowed_node_ids)?;
+        let libs_json = serde_json::to_string(target_library_ids)?;
+        let total_files = files.len() as i64;
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            r#"
+            INSERT INTO automation_runs (
+                id, automation_id, trigger_source, status, message,
+                target_flow_id, target_library_ids_json, target_node_ids_json,
+                total_files, completed_files, failed_files, skipped_files,
+                started_at, finished_at
+            ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, 0, 0, 0, ?, NULL)
+            "#,
+        )
+        .bind(&run_id)
+        .bind(automation_id)
+        .bind(trigger_source)
+        .bind(message)
+        .bind(flow_id)
+        .bind(&libs_json)
+        .bind(&nodes_json)
+        .bind(total_files)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+
+        for (idx, f) in files.iter().enumerate() {
+            let item_id = Uuid::new_v4().to_string();
+            sqlx::query(
+                r#"
+                INSERT INTO automation_run_items (
+                    id, run_id, automation_id, file_id, library_id, flow_id,
+                    allowed_node_ids_json, seq, file_scope, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
+                "#,
+            )
+            .bind(&item_id)
+            .bind(&run_id)
+            .bind(automation_id)
+            .bind(&f.id)
+            .bind(&f.library_id)
+            .bind(flow_id)
+            .bind(&nodes_json)
+            .bind(idx as i64)
+            .bind(file_scope)
+            .bind(&now)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+
+        Ok(AutomationRunRecord {
+            id: run_id,
+            automation_id: automation_id.to_string(),
+            trigger_source: trigger_source.to_string(),
+            status: "running".to_string(),
+            message: message.to_string(),
+            target_flow_id: Some(flow_id.to_string()),
+            target_library_ids: target_library_ids.to_vec(),
+            target_node_ids: allowed_node_ids.to_vec(),
+            total_files,
+            completed_files: 0,
+            failed_files: 0,
+            skipped_files: 0,
+            started_at: now,
+            finished_at: None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_automation_run(
+        &self,
+        automation_id: &str,
+        trigger_source: &str,
+        status: &str,
+        message: &str,
+        target_flow_id: Option<&str>,
+        target_library_ids: &[String],
+        target_node_ids: &[String],
+        total_files: i64,
+        finished: bool,
+    ) -> Result<AutomationRunRecord> {
+        let now = Utc::now().to_rfc3339();
+        let id = Uuid::new_v4().to_string();
+        let finished_at = if finished { Some(now.clone()) } else { None };
+        sqlx::query(
+            r#"
+            INSERT INTO automation_runs (
+                id, automation_id, trigger_source, status, message,
+                target_flow_id, target_library_ids_json, target_node_ids_json,
+                total_files, completed_files, failed_files, skipped_files,
+                started_at, finished_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?)
+            "#,
+        )
+        .bind(&id)
+        .bind(automation_id)
+        .bind(trigger_source)
+        .bind(status)
+        .bind(message)
+        .bind(target_flow_id)
+        .bind(serde_json::to_string(target_library_ids)?)
+        .bind(serde_json::to_string(target_node_ids)?)
+        .bind(total_files)
+        .bind(&now)
+        .bind(&finished_at)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(AutomationRunRecord {
+            id,
+            automation_id: automation_id.to_string(),
+            trigger_source: trigger_source.to_string(),
+            status: status.to_string(),
+            message: message.to_string(),
+            target_flow_id: target_flow_id.map(str::to_string),
+            target_library_ids: target_library_ids.to_vec(),
+            target_node_ids: target_node_ids.to_vec(),
+            total_files,
+            completed_files: 0,
+            failed_files: 0,
+            skipped_files: 0,
+            started_at: now,
+            finished_at,
+        })
+    }
+
+    pub async fn finish_automation_run(
+        &self,
+        run_id: &str,
+        status: &str,
+        message: &str,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE automation_runs SET status = ?, message = ?, finished_at = ? WHERE id = ?",
+        )
+        .bind(status)
+        .bind(message)
+        .bind(&now)
+        .bind(run_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_automation_runs(
+        &self,
+        automation_id: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<AutomationRunRecord>> {
+        let lim = limit.clamp(1, 200);
+        let rows = if let Some(aid) = automation_id {
+            sqlx::query(
+                "SELECT * FROM automation_runs WHERE automation_id = ? ORDER BY started_at DESC LIMIT ?",
+            )
+            .bind(aid)
+            .bind(lim)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query("SELECT * FROM automation_runs ORDER BY started_at DESC LIMIT ?")
+                .bind(lim)
+                .fetch_all(&self.pool)
+                .await?
+        };
+        rows.iter().map(row_to_automation_run).collect()
+    }
+
+    pub async fn list_files_for_automation_scope(
+        &self,
+        library_ids: &[String],
+        scope: &str,
+    ) -> Result<Vec<MediaFile>> {
+        if library_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ph = library_ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+        let status_clause = match scope.trim().to_ascii_lowercase().as_str() {
+            "all" | "all_eligible" => "status IN ('queued', 'completed', 'skipped', 'error')",
+            "errors" | "error" => "status = 'error'",
+            "unprocessed" => "status IN ('queued', 'error')",
+            _ => "status = 'queued'",
+        };
+        let sql = format!(
+            "SELECT * FROM media_files WHERE library_id IN ({ph}) AND {status_clause} AND quarantined_path IS NULL AND intake_since_ms IS NULL ORDER BY queue_priority DESC, created_at ASC, id ASC"
+        );
+        let mut q = sqlx::query(&sql);
+        for id in library_ids {
+            q = q.bind(id);
+        }
+        let rows = q.fetch_all(&self.pool).await?;
+        rows.iter().map(row_to_file).collect()
+    }
+
+    pub async fn enqueue_automation_run_items(
+        &self,
+        run_id: &str,
+        automation_id: &str,
+        flow_id: &str,
+        allowed_node_ids: &[String],
+        files: &[MediaFile],
+    ) -> Result<usize> {
+        let now = Utc::now().to_rfc3339();
+        let nodes_json = serde_json::to_string(allowed_node_ids)?;
+        let mut tx = self.pool.begin().await?;
+        for f in files {
+            let item_id = Uuid::new_v4().to_string();
+            sqlx::query(
+                r#"
+                INSERT INTO automation_run_items (
+                    id, run_id, automation_id, file_id, library_id, flow_id,
+                    allowed_node_ids_json, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
+                "#,
+            )
+            .bind(&item_id)
+            .bind(run_id)
+            .bind(automation_id)
+            .bind(&f.id)
+            .bind(&f.library_id)
+            .bind(flow_id)
+            .bind(&nodes_json)
+            .bind(&now)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query("UPDATE automation_runs SET total_files = ? WHERE id = ?")
+            .bind(files.len() as i64)
+            .bind(run_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(files.len())
+    }
+
+    pub async fn list_queued_automation_run_items(&self, limit: i64) -> Result<Vec<AutomationRunItem>> {
+        self.list_queued_automation_run_items_page(None, limit).await
+    }
+
+    pub async fn list_queued_automation_run_items_page(
+        &self,
+        after: Option<(&str, i64, &str)>,
+        limit: i64,
+    ) -> Result<Vec<AutomationRunItem>> {
+        let clamped = limit.clamp(1, 5000);
+        let rows = if let Some((created_at, seq, id)) = after {
+            sqlx::query(
+                r#"
+                SELECT * FROM automation_run_items
+                WHERE status = 'queued'
+                  AND (
+                      created_at > ?
+                      OR (created_at = ? AND seq > ?)
+                      OR (created_at = ? AND seq = ? AND id > ?)
+                  )
+                ORDER BY created_at ASC, seq ASC, id ASC
+                LIMIT ?
+                "#,
+            )
+            .bind(created_at)
+            .bind(created_at)
+            .bind(seq)
+            .bind(created_at)
+            .bind(seq)
+            .bind(id)
+            .bind(clamped)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                "SELECT * FROM automation_run_items WHERE status = 'queued' ORDER BY created_at ASC, seq ASC, id ASC LIMIT ?",
+            )
+            .bind(clamped)
+            .fetch_all(&self.pool)
+            .await?
+        };
+        rows.iter().map(row_to_automation_run_item).collect()
+    }
+
+    pub async fn get_automation_item_allowed_nodes(&self, item_id: &str) -> Result<Vec<String>> {
+        let raw: Option<String> = sqlx::query_scalar(
+            "SELECT allowed_node_ids_json FROM automation_run_items WHERE id = ?",
+        )
+        .bind(item_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(raw
+            .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+            .unwrap_or_default())
+    }
+
+    /// Atomically revalidate a media file against the automation item's scope & live state
+    /// (rejecting newly held, staged, quarantined, processing, or handoff-owned files) and
+    /// transition BOTH `automation_run_items.status = 'running'` and `media_files.status = 'processing'`
+    /// so staging capacity accounting tracks every automation job cleanly.
+    pub async fn claim_automation_run_item_with_file(
+        &self,
+        item_id: &str,
+        file_id: &str,
+        file_scope: &str,
+    ) -> Result<std::result::Result<(), &'static str>> {
+        let now = Utc::now().to_rfc3339();
+        let mut tx = self.pool.begin().await?;
+        // Acquire write lock first by tentatively claiming the queued automation item
+        let claim_res = sqlx::query(
+            "UPDATE automation_run_items SET status = 'running', updated_at = ? WHERE id = ? AND status = 'queued'",
+        )
+        .bind(&now)
+        .bind(item_id)
+        .execute(&mut *tx)
+        .await?;
+        if claim_res.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(Err("already_claimed"));
+        }
+
+        let item_meta = sqlx::query(
+            "SELECT retried FROM automation_run_items WHERE id = ?",
+        )
+        .bind(item_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let retried: i64 = item_meta.try_get("retried").unwrap_or(0);
+
+        let file_row = sqlx::query(
+            "SELECT status, quarantined_path, intake_since_ms FROM media_files WHERE id = ?",
+        )
+        .bind(file_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(fr) = file_row else {
+            tx.rollback().await?;
+            return Ok(Err("missing"));
+        };
+        let status: String = fr.get("status");
+        let quarantined: Option<String> = fr.get("quarantined_path");
+        let intake: Option<i64> = fr.get("intake_since_ms");
+        if quarantined.is_some() {
+            tx.rollback().await?;
+            return Ok(Err("quarantined"));
+        }
+        if intake.is_some() {
+            tx.rollback().await?;
+            return Ok(Err("busy"));
+        }
+        if status == "processing" {
+            tx.rollback().await?;
+            return Ok(Err("busy"));
+        }
+        if status == "hold" || status == "staged" {
+            tx.rollback().await?;
+            return Ok(Err("ineligible_status"));
+        }
+        let scope_ok = (retried != 0 && status == "queued")
+            || match file_scope.trim().to_ascii_lowercase().as_str() {
+                "all" | "all_eligible" => {
+                    matches!(status.as_str(), "queued" | "completed" | "skipped" | "error")
+                }
+                "errors" | "error" => status == "error",
+                "unprocessed" => matches!(status.as_str(), "queued" | "error"),
+                _ => status == "queued",
+            };
+        if !scope_ok {
+            tx.rollback().await?;
+            return Ok(Err("ineligible_scope"));
+        }
+
+        let active_handoff: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM flow_handoffs WHERE file_id = ? AND status IN ('waiting', 'running')",
+        )
+        .bind(file_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if active_handoff > 0 {
+            tx.rollback().await?;
+            return Ok(Err("busy"));
+        }
+
+        // Persist the original pre-claim file status once so any retry/requeue can restore it
+        // faithfully (e.g. keeping 'error' files eligible for an errors-scope automation).
+        sqlx::query(
+            "UPDATE automation_run_items SET previous_file_status = COALESCE(previous_file_status, ?) WHERE id = ?",
+        )
+        .bind(&status)
+        .bind(item_id)
+        .execute(&mut *tx)
+        .await?;
+
+        let upd = sqlx::query(
+            "UPDATE media_files SET status = 'processing', updated_at = ? WHERE id = ? AND status = ?",
+        )
+        .bind(&now)
+        .bind(file_id)
+        .bind(&status)
+        .execute(&mut *tx)
+        .await?;
+        if upd.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(Err("busy"));
+        }
+
+        tx.commit().await?;
+        Ok(Ok(()))
+    }
+
+    pub async fn requeue_automation_run_item(&self, item_id: &str, file_id: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let mut tx = self.pool.begin().await?;
+        let res = sqlx::query(
+            r#"
+            UPDATE automation_run_items
+            SET status = 'queued', job_id = NULL, retried = 1, updated_at = ?
+            WHERE id = ? AND status = 'running'
+              AND NOT EXISTS (
+                  SELECT 1 FROM flow_handoffs h
+                  WHERE h.automation_item_id = automation_run_items.id
+                    AND h.status IN ('waiting', 'running')
+              )
+            "#,
+        )
+        .bind(&now)
+        .bind(item_id)
+        .execute(&mut *tx)
+        .await?;
+        if res.rows_affected() > 0 {
+            let prev: Option<String> = sqlx::query_scalar(
+                "SELECT previous_file_status FROM automation_run_items WHERE id = ?",
+            )
+            .bind(item_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten();
+            let restore_status = match prev.as_deref() {
+                Some("queued" | "completed" | "skipped" | "error") => prev.as_deref().unwrap(),
+                _ => "queued",
+            };
+            sqlx::query(
+                "UPDATE media_files SET status = ?, updated_at = ? WHERE id = ? AND status = 'processing'",
+            )
+            .bind(restore_status)
+            .bind(&now)
+            .bind(file_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn complete_automation_run_item(
+        &self,
+        item_id: &str,
+        outcome: &str, // "completed" | "skipped" | "failed" | "cancelled"
+        job_id: Option<&str>,
+        error_message: Option<&str>,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let mut tx = self.pool.begin().await?;
+        // Acquire SQLite RESERVED write lock FIRST before any SELECT to eliminate deferred
+        // read-to-write upgrade deadlocks under concurrent worker completions.
+        let upd = sqlx::query(
+            "UPDATE automation_run_items SET status = ?, job_id = COALESCE(?, job_id), error_message = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(outcome)
+        .bind(job_id)
+        .bind(error_message)
+        .bind(&now)
+        .bind(item_id)
+        .execute(&mut *tx)
+        .await?;
+        if upd.rows_affected() == 0 {
+            tx.commit().await?;
+            return Ok(());
+        }
+
+        let row = sqlx::query(
+            "SELECT run_id, automation_id FROM automation_run_items WHERE id = ?",
+        )
+        .bind(item_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            tx.commit().await?;
+            return Ok(());
+        };
+        let run_id: String = row.get("run_id");
+        let automation_id: String = row.get("automation_id");
+
+        let completed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM automation_run_items WHERE run_id = ? AND status = 'completed'",
+        )
+        .bind(&run_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let skipped: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM automation_run_items WHERE run_id = ? AND status = 'skipped'",
+        )
+        .bind(&run_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let failed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM automation_run_items WHERE run_id = ? AND status IN ('failed', 'cancelled')",
+        )
+        .bind(&run_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let remaining: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM automation_run_items WHERE run_id = ? AND status IN ('queued', 'running', 'handed_off')",
+        )
+        .bind(&run_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let summary = format!(
+            "Flow run: {completed} completed, {skipped} skipped, {failed} failed ({remaining} remaining)"
+        );
+
+        if remaining == 0 {
+            let final_status = if failed > 0 { "error" } else { "ok" };
+            let final_msg = format!(
+                "Flow run finished: {completed} completed, {skipped} skipped, {failed} failed"
+            );
+            sqlx::query(
+                r#"
+                UPDATE automation_runs
+                SET completed_files = ?, skipped_files = ?, failed_files = ?,
+                    status = ?, message = ?, finished_at = ?
+                WHERE id = ?
+                "#,
+            )
+            .bind(completed)
+            .bind(skipped)
+            .bind(failed)
+            .bind(final_status)
+            .bind(&final_msg)
+            .bind(&now)
+            .bind(&run_id)
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                "UPDATE automations SET last_run_at = ?, last_status = ?, last_message = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(&now)
+            .bind(final_status)
+            .bind(&final_msg)
+            .bind(&now)
+            .bind(&automation_id)
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            sqlx::query(
+                r#"
+                UPDATE automation_runs
+                SET completed_files = ?, skipped_files = ?, failed_files = ?, message = ?
+                WHERE id = ?
+                "#,
+            )
+            .bind(completed)
+            .bind(skipped)
+            .bind(failed)
+            .bind(&summary)
+            .bind(&run_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn record_automation_run(
@@ -2899,57 +4343,269 @@ impl Database {
             libraries_count: lib_row.get("total"),
             paused_libraries: lib_row.get("paused"),
             online_nodes,
+            waiting_reasons: Vec::new(),
             server_version: server_version.to_string(),
             uptime_secs,
         })
     }
 
     pub async fn analytics_summary(&self) -> Result<AnalyticsSummary> {
+        self.analytics_summary_filtered("30d", None).await
+    }
+
+    pub async fn analytics_summary_filtered(
+        &self,
+        range: &str,
+        library_id: Option<&str>,
+    ) -> Result<AnalyticsSummary> {
+        let normalized_range = match range.trim().to_ascii_lowercase().as_str() {
+            "7d" => "7d",
+            "30d" => "30d",
+            "90d" => "90d",
+            "all" => "all",
+            _ => "30d",
+        };
+        let cutoff_iso: Option<String> = match normalized_range {
+            "7d" => Some((Utc::now() - ChronoDuration::days(7)).to_rfc3339()),
+            "30d" => Some((Utc::now() - ChronoDuration::days(30)).to_rfc3339()),
+            "90d" => Some((Utc::now() - ChronoDuration::days(90)).to_rfc3339()),
+            _ => None,
+        };
+        let lib_filter = library_id.map(str::trim).filter(|s| !s.is_empty());
+        let file_where = if lib_filter.is_some() {
+            " WHERE library_id = ?"
+        } else {
+            ""
+        };
+
         let by_codec = self
-            .bucket_query(
-                "SELECT COALESCE(NULLIF(video_codec, ''), 'unknown') as name, COUNT(*) as count, COALESCE(SUM(size_bytes), 0) as size_bytes FROM media_files GROUP BY name ORDER BY count DESC",
+            .bucket_query_opt(
+                &format!("SELECT COALESCE(NULLIF(video_codec, ''), 'unknown') as name, COUNT(*) as count, COALESCE(SUM(size_bytes), 0) as size_bytes FROM media_files{file_where} GROUP BY name ORDER BY count DESC"),
+                lib_filter,
             )
             .await?;
         let by_container = self
-            .bucket_query(
-                "SELECT COALESCE(NULLIF(LOWER(extension), ''), 'unknown') as name, COUNT(*) as count, COALESCE(SUM(size_bytes), 0) as size_bytes FROM media_files GROUP BY name ORDER BY count DESC",
+            .bucket_query_opt(
+                &format!("SELECT COALESCE(NULLIF(LOWER(extension), ''), 'unknown') as name, COUNT(*) as count, COALESCE(SUM(size_bytes), 0) as size_bytes FROM media_files{file_where} GROUP BY name ORDER BY count DESC"),
+                lib_filter,
             )
             .await?;
         let by_resolution = self
-            .bucket_query(
-                r#"
-                SELECT
-                    CASE
-                        WHEN video_height IS NULL THEN 'unknown'
-                        WHEN video_height >= 2000 THEN '4K'
-                        WHEN video_height >= 1000 THEN '1080p'
-                        WHEN video_height >= 700 THEN '720p'
-                        WHEN video_height >= 480 THEN '480p'
-                        ELSE 'SD'
-                    END as name,
-                    COUNT(*) as count,
-                    COALESCE(SUM(size_bytes), 0) as size_bytes
-                FROM media_files
-                GROUP BY name
-                ORDER BY count DESC
-                "#,
+            .bucket_query_opt(
+                &format!(
+                    r#"
+                    SELECT
+                        CASE
+                            WHEN video_height IS NULL THEN 'unknown'
+                            WHEN video_height >= 2000 THEN '4K'
+                            WHEN video_height >= 1000 THEN '1080p'
+                            WHEN video_height >= 700 THEN '720p'
+                            WHEN video_height >= 480 THEN '480p'
+                            ELSE 'SD'
+                        END as name,
+                        COUNT(*) as count,
+                        COALESCE(SUM(size_bytes), 0) as size_bytes
+                    FROM media_files{file_where}
+                    GROUP BY name
+                    ORDER BY count DESC
+                    "#
+                ),
+                lib_filter,
             )
             .await?;
         let by_status = self
-            .bucket_query(
-                "SELECT CASE WHEN intake_since_ms IS NOT NULL AND status = 'queued' THEN 'intake' ELSE status END as name,
-                 COUNT(*) as count, COALESCE(SUM(size_bytes), 0) as size_bytes FROM media_files GROUP BY name ORDER BY count DESC",
+            .bucket_query_opt(
+                &format!(
+                    "SELECT CASE WHEN intake_since_ms IS NOT NULL AND status = 'queued' THEN 'intake' ELSE status END as name, COUNT(*) as count, COALESCE(SUM(size_bytes), 0) as size_bytes FROM media_files{file_where} GROUP BY name ORDER BY count DESC"
+                ),
+                lib_filter,
             )
             .await?;
 
-        let totals = sqlx::query(
-            "SELECT COUNT(*) as total_files, COALESCE(SUM(size_bytes), 0) as total_size_bytes, COALESCE(SUM(original_size_bytes), 0) as original_size_bytes FROM media_files",
-        )
-        .fetch_one(&self.pool)
-        .await?;
-
+        let totals_sql = format!(
+            "SELECT COUNT(*) as total_files, COALESCE(SUM(size_bytes), 0) as total_size_bytes, COALESCE(SUM(original_size_bytes), 0) as original_size_bytes FROM media_files{file_where}"
+        );
+        let mut tq = sqlx::query(&totals_sql);
+        if let Some(lid) = lib_filter {
+            tq = tq.bind(lid);
+        }
+        let totals = tq.fetch_one(&self.pool).await?;
         let total_size_bytes: i64 = totals.get("total_size_bytes");
         let original_size_bytes: i64 = totals.get("original_size_bytes");
+
+        // Per-library space savings
+        let lib_rows = if let Some(lid) = lib_filter {
+            sqlx::query(
+                r#"
+                SELECT l.id as library_id, l.name as library_name,
+                       COUNT(m.id) as file_count,
+                       COALESCE(SUM(m.size_bytes), 0) as current_size_bytes,
+                       COALESCE(SUM(m.original_size_bytes), 0) as original_size_bytes
+                FROM libraries l
+                LEFT JOIN media_files m ON m.library_id = l.id
+                WHERE l.id = ?
+                GROUP BY l.id, l.name
+                ORDER BY (COALESCE(SUM(m.original_size_bytes), 0) - COALESCE(SUM(m.size_bytes), 0)) DESC
+                "#,
+            )
+            .bind(lid)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                r#"
+                SELECT l.id as library_id, l.name as library_name,
+                       COUNT(m.id) as file_count,
+                       COALESCE(SUM(m.size_bytes), 0) as current_size_bytes,
+                       COALESCE(SUM(m.original_size_bytes), 0) as original_size_bytes
+                FROM libraries l
+                LEFT JOIN media_files m ON m.library_id = l.id
+                GROUP BY l.id, l.name
+                ORDER BY (COALESCE(SUM(m.original_size_bytes), 0) - COALESCE(SUM(m.size_bytes), 0)) DESC
+                "#,
+            )
+            .fetch_all(&self.pool)
+            .await?
+        };
+        let by_library: Vec<LibrarySavingsStat> = lib_rows
+            .into_iter()
+            .map(|r| {
+                let cur: i64 = r.get("current_size_bytes");
+                let orig: i64 = r.get("original_size_bytes");
+                LibrarySavingsStat {
+                    library_id: r.get("library_id"),
+                    library_name: r.get("library_name"),
+                    file_count: r.get("file_count"),
+                    current_size_bytes: cur,
+                    original_size_bytes: orig,
+                    space_saved_bytes: (orig - cur).max(0),
+                }
+            })
+            .collect();
+
+        // Build job WHERE clause for time range + optional library
+        let mut job_clauses: Vec<&'static str> = vec!["j.status IN ('completed', 'staged', 'failed', 'cancelled')"];
+        if cutoff_iso.is_some() {
+            job_clauses.push("COALESCE(j.finished_at, j.started_at) >= ?");
+        }
+        if lib_filter.is_some() {
+            job_clauses.push("j.library_id = ?");
+        }
+        let job_where = format!("WHERE {}", job_clauses.join(" AND "));
+
+        // Per-node throughput & success rate
+        let node_sql = format!(
+            r#"
+            SELECT
+                j.node_id as node_id,
+                COALESCE(n.name, j.node_id) as node_name,
+                COUNT(*) as total_jobs,
+                COALESCE(SUM(CASE WHEN j.status IN ('completed', 'staged') THEN 1 ELSE 0 END), 0) as completed_jobs,
+                COALESCE(SUM(CASE WHEN j.status = 'failed' THEN 1 ELSE 0 END), 0) as failed_jobs,
+                COALESCE(SUM(CASE WHEN j.status = 'cancelled' THEN 1 ELSE 0 END), 0) as cancelled_jobs,
+                COALESCE(SUM(CASE
+                    WHEN j.job_type = 'transcode' AND j.status IN ('completed', 'staged')
+                         AND j.output_size_bytes IS NOT NULL AND j.input_size_bytes > j.output_size_bytes
+                    THEN (j.input_size_bytes - j.output_size_bytes)
+                    ELSE 0
+                END), 0) as space_saved_bytes
+            FROM jobs j
+            LEFT JOIN nodes n ON n.id = j.node_id
+            {job_where}
+            GROUP BY j.node_id, node_name
+            ORDER BY total_jobs DESC
+            "#
+        );
+        let mut nq = sqlx::query(&node_sql);
+        if let Some(ref c) = cutoff_iso {
+            nq = nq.bind(c);
+        }
+        if let Some(lid) = lib_filter {
+            nq = nq.bind(lid);
+        }
+        let node_rows = nq.fetch_all(&self.pool).await?;
+        let mut jobs_in_range = 0i64;
+        let mut completed_in_range = 0i64;
+        let node_throughput: Vec<NodeThroughputStat> = node_rows
+            .into_iter()
+            .map(|r| {
+                let total: i64 = r.get("total_jobs");
+                let completed: i64 = r.get("completed_jobs");
+                let failed: i64 = r.get("failed_jobs");
+                let cancelled: i64 = r.get("cancelled_jobs");
+                jobs_in_range += total;
+                completed_in_range += completed;
+                let denom = (completed + failed).max(1) as f64;
+                let success_rate_pct = if completed + failed == 0 {
+                    100.0
+                } else {
+                    ((completed as f64) * 100.0 / denom * 10.0).round() / 10.0
+                };
+                NodeThroughputStat {
+                    node_id: r.get("node_id"),
+                    node_name: r.get("node_name"),
+                    total_jobs: total,
+                    completed_jobs: completed,
+                    failed_jobs: failed,
+                    cancelled_jobs: cancelled,
+                    success_rate_pct,
+                    space_saved_bytes: r.get("space_saved_bytes"),
+                }
+            })
+            .collect();
+
+        // Daily historical time-series
+        let hist_sql = format!(
+            r#"
+            SELECT
+                substr(COALESCE(j.finished_at, j.started_at), 1, 10) as day,
+                COALESCE(SUM(CASE WHEN j.status IN ('completed', 'staged') THEN 1 ELSE 0 END), 0) as completed_jobs,
+                COALESCE(SUM(CASE WHEN j.status = 'failed' THEN 1 ELSE 0 END), 0) as failed_jobs,
+                COALESCE(SUM(CASE
+                    WHEN j.job_type = 'transcode' AND j.status IN ('completed', 'staged')
+                         AND j.output_size_bytes IS NOT NULL AND j.input_size_bytes > j.output_size_bytes
+                    THEN (j.input_size_bytes - j.output_size_bytes)
+                    ELSE 0
+                END), 0) as space_saved_bytes
+            FROM jobs j
+            {job_where}
+            GROUP BY day
+            ORDER BY day ASC
+            "#
+        );
+        let mut hq = sqlx::query(&hist_sql);
+        if let Some(ref c) = cutoff_iso {
+            hq = hq.bind(c);
+        }
+        if let Some(lid) = lib_filter {
+            hq = hq.bind(lid);
+        }
+        let hist_rows = hq.fetch_all(&self.pool).await?;
+        let mut running_saved = 0i64;
+        let history_series: Vec<AnalyticsHistoryPoint> = hist_rows
+            .into_iter()
+            .map(|r| {
+                let saved: i64 = r.get("space_saved_bytes");
+                running_saved += saved;
+                AnalyticsHistoryPoint {
+                    date: r.get("day"),
+                    completed_jobs: r.get("completed_jobs"),
+                    failed_jobs: r.get("failed_jobs"),
+                    space_saved_bytes: saved,
+                    cumulative_saved_bytes: running_saved,
+                }
+            })
+            .collect();
+
+        let total_decided: i64 = node_throughput
+            .iter()
+            .map(|n| n.completed_jobs + n.failed_jobs)
+            .sum();
+        let overall_success_rate_pct = if total_decided == 0 {
+            100.0
+        } else {
+            ((completed_in_range as f64) * 100.0 / (total_decided as f64) * 10.0).round() / 10.0
+        };
 
         Ok(AnalyticsSummary {
             by_codec,
@@ -2959,11 +4615,25 @@ impl Database {
             total_files: totals.get("total_files"),
             total_size_bytes,
             space_saved_bytes: (original_size_bytes - total_size_bytes).max(0),
+            range: normalized_range.to_string(),
+            by_library,
+            node_throughput,
+            history_series,
+            jobs_in_range,
+            overall_success_rate_pct,
         })
     }
 
-    async fn bucket_query(&self, sql: &str) -> Result<Vec<BucketCount>> {
-        let rows = sqlx::query(sql).fetch_all(&self.pool).await?;
+    async fn bucket_query_opt(
+        &self,
+        sql: &str,
+        library_id: Option<&str>,
+    ) -> Result<Vec<BucketCount>> {
+        let mut q = sqlx::query(sql);
+        if let Some(lid) = library_id {
+            q = q.bind(lid);
+        }
+        let rows = q.fetch_all(&self.pool).await?;
         Ok(rows
             .into_iter()
             .map(|r| BucketCount {
@@ -2973,6 +4643,397 @@ impl Database {
             })
             .collect())
     }
+
+    // ─── Read-Only Duplicate Media Detection ─────────────────────────────────
+
+    pub async fn list_files_for_duplicate_scan(
+        &self,
+        library_id: Option<&str>,
+    ) -> Result<Vec<(String, String, i64, i64, Option<String>, Option<String>)>> {
+        let rows = if let Some(lid) = library_id.map(str::trim).filter(|s| !s.is_empty()) {
+            sqlx::query(
+                "SELECT id, abs_path, size_bytes, mtime_ms, inode_key, content_hash_mode FROM media_files WHERE library_id = ? AND quarantined_path IS NULL ORDER BY id ASC",
+            )
+            .bind(lid)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                "SELECT id, abs_path, size_bytes, mtime_ms, inode_key, content_hash_mode FROM media_files WHERE quarantined_path IS NULL ORDER BY id ASC",
+            )
+            .fetch_all(&self.pool)
+            .await?
+        };
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                (
+                    r.get("id"),
+                    r.get("abs_path"),
+                    r.get("size_bytes"),
+                    r.get("mtime_ms"),
+                    r.try_get::<Option<String>, _>("inode_key").ok().flatten(),
+                    r.try_get::<Option<String>, _>("content_hash_mode")
+                        .ok()
+                        .flatten(),
+                )
+            })
+            .collect())
+    }
+
+    pub async fn update_file_fingerprint_if_unchanged(
+        &self,
+        file_id: &str,
+        expected_size_bytes: i64,
+        expected_mtime_ms: i64,
+        inode_key: Option<&str>,
+        content_hash: Option<&str>,
+        mode: Option<&str>,
+    ) -> Result<bool> {
+        // Never downgrade a verified 'full' SHA-256 hash back to 'sampled' on the exact same
+        // physical file (size + mtime + non-null matching inode_key). If the inode changed (e.g.
+        // a same-size replacement preserving mtime), overwrite with the freshly computed fingerprint.
+        let res = sqlx::query(
+            r#"
+            UPDATE media_files
+            SET inode_key = ?,
+                content_hash = CASE
+                    WHEN ? = 'sampled'
+                         AND content_hash_mode = 'full'
+                         AND content_hash IS NOT NULL
+                         AND inode_key IS NOT NULL
+                         AND ? IS NOT NULL
+                         AND inode_key = ?
+                    THEN content_hash
+                    ELSE ?
+                END,
+                content_hash_mode = CASE
+                    WHEN ? = 'sampled'
+                         AND content_hash_mode = 'full'
+                         AND content_hash IS NOT NULL
+                         AND inode_key IS NOT NULL
+                         AND ? IS NOT NULL
+                         AND inode_key = ?
+                    THEN content_hash_mode
+                    ELSE ?
+                END
+            WHERE id = ? AND size_bytes = ? AND mtime_ms = ? AND quarantined_path IS NULL
+            "#,
+        )
+        .bind(inode_key)
+        .bind(mode)
+        .bind(inode_key)
+        .bind(inode_key)
+        .bind(content_hash)
+        .bind(mode)
+        .bind(inode_key)
+        .bind(inode_key)
+        .bind(mode)
+        .bind(file_id)
+        .bind(expected_size_bytes)
+        .bind(expected_mtime_ms)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn duplicate_report(&self, library_id: Option<&str>) -> Result<DuplicateReport> {
+        let lib_filter = library_id.map(str::trim).filter(|s| !s.is_empty());
+        let rows = if let Some(lid) = lib_filter {
+            sqlx::query(
+                r#"
+                SELECT m.id, m.library_id, l.name as library_name, m.file_name, m.relative_path,
+                       m.abs_path, m.size_bytes, m.video_codec, m.video_height, m.duration_secs,
+                       m.inode_key, m.content_hash, m.content_hash_mode
+                FROM media_files m
+                JOIN libraries l ON l.id = m.library_id
+                WHERE m.library_id = ? AND m.quarantined_path IS NULL
+                ORDER BY m.file_name ASC
+                "#,
+            )
+            .bind(lid)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                r#"
+                SELECT m.id, m.library_id, l.name as library_name, m.file_name, m.relative_path,
+                       m.abs_path, m.size_bytes, m.video_codec, m.video_height, m.duration_secs,
+                       m.inode_key, m.content_hash, m.content_hash_mode
+                FROM media_files m
+                JOIN libraries l ON l.id = m.library_id
+                WHERE m.quarantined_path IS NULL
+                ORDER BY m.file_name ASC
+                "#,
+            )
+            .fetch_all(&self.pool)
+            .await?
+        };
+
+        let entries: Vec<DuplicateFileEntry> = rows
+            .into_iter()
+            .map(|r| DuplicateFileEntry {
+                file_id: r.get("id"),
+                library_id: r.get("library_id"),
+                library_name: r.get("library_name"),
+                file_name: r.get("file_name"),
+                relative_path: r.get("relative_path"),
+                abs_path: r.get("abs_path"),
+                size_bytes: r.get("size_bytes"),
+                video_codec: r.get("video_codec"),
+                video_height: r.get("video_height"),
+                duration_secs: r.get("duration_secs"),
+                inode_key: r.try_get::<Option<String>, _>("inode_key").ok().flatten(),
+                content_hash: r.try_get::<Option<String>, _>("content_hash").ok().flatten(),
+                content_hash_mode: r
+                    .try_get::<Option<String>, _>("content_hash_mode")
+                    .ok()
+                    .flatten(),
+            })
+            .collect();
+
+        let total_indexed_files = entries.len() as i64;
+        let hashed_files = entries
+            .iter()
+            .filter(|e| e.content_hash.as_deref().is_some_and(|s| !s.is_empty()))
+            .count() as i64;
+
+        // 1. Hardlink groups (same inode_key -> 0 extra disk space!)
+        let mut by_inode: BTreeMap<String, Vec<DuplicateFileEntry>> = BTreeMap::new();
+        for e in &entries {
+            if let Some(ref ik) = e.inode_key {
+                if !ik.is_empty() {
+                    by_inode.entry(ik.clone()).or_default().push(e.clone());
+                }
+            }
+        }
+        let mut hardlink_groups: Vec<DuplicateGroup> = Vec::new();
+        for (ik, files) in by_inode {
+            if files.len() >= 2 {
+                let label = format!("Hardlink inode {ik} ({} paths, shared storage)", files.len());
+                hardlink_groups.push(DuplicateGroup {
+                    key: format!("inode:{ik}"),
+                    kind: "hardlink".to_string(),
+                    label,
+                    files,
+                    reclaimable_bytes: 0,
+                });
+            }
+        }
+
+        // 2. Exact content hash duplicates across DISTINCT inodes (ONLY full SHA-256 hashes qualify
+        //    as confirmed exact duplicates; sampled hashes are classified separately as candidates
+        //    with 0 confirmed reclaimable bytes until verified with Full SHA-256).
+        let mut by_full_hash: BTreeMap<String, Vec<DuplicateFileEntry>> = BTreeMap::new();
+        let mut by_sampled_hash: BTreeMap<String, Vec<DuplicateFileEntry>> = BTreeMap::new();
+        for e in &entries {
+            if let Some(ref h) = e.content_hash {
+                if !h.is_empty() {
+                    if e.content_hash_mode.as_deref() == Some("full") {
+                        by_full_hash.entry(h.clone()).or_default().push(e.clone());
+                    } else {
+                        by_sampled_hash.entry(h.clone()).or_default().push(e.clone());
+                    }
+                }
+            }
+        }
+        let mut exact_hash_groups: Vec<DuplicateGroup> = Vec::new();
+        let mut exact_grouped_file_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for (h, files) in by_full_hash {
+            // Deduplicate by inode so hardlink aliases of a single physical file don't count as duplicates
+            let mut distinct_inodes: HashMap<String, i64> = HashMap::new();
+            for f in &files {
+                let storage_key = f
+                    .inode_key
+                    .clone()
+                    .unwrap_or_else(|| format!("path:{}", f.file_id));
+                distinct_inodes
+                    .entry(storage_key)
+                    .or_insert(f.size_bytes.max(0));
+            }
+            if distinct_inodes.len() >= 2 {
+                let total_distinct: i64 = distinct_inodes.values().sum();
+                let max_one = distinct_inodes.values().copied().max().unwrap_or(0);
+                let reclaimable = (total_distinct - max_one).max(0);
+                let short = &h[..h.len().min(12)];
+                for f in &files {
+                    exact_grouped_file_ids.insert(f.file_id.clone());
+                }
+                exact_hash_groups.push(DuplicateGroup {
+                    key: format!("hash:{h}"),
+                    kind: "exact_hash".to_string(),
+                    label: format!(
+                        "Identical content (full SHA-256 {short}…) · {} copies across {} physical file(s)",
+                        files.len(),
+                        distinct_inodes.len()
+                    ),
+                    files,
+                    reclaimable_bytes: reclaimable,
+                });
+            }
+        }
+        exact_hash_groups.sort_by(|a, b| b.reclaimable_bytes.cmp(&a.reclaimable_bytes));
+
+        // 2b. Sampled hash candidates (unverified partial-region matches -> 0 confirmed reclaimable)
+        let mut property_groups: Vec<DuplicateGroup> = Vec::new();
+        for (h, files) in by_sampled_hash {
+            let mut distinct_inodes: HashMap<String, i64> = HashMap::new();
+            for f in &files {
+                let storage_key = f
+                    .inode_key
+                    .clone()
+                    .unwrap_or_else(|| format!("path:{}", f.file_id));
+                distinct_inodes
+                    .entry(storage_key)
+                    .or_insert(f.size_bytes.max(0));
+            }
+            if distinct_inodes.len() >= 2 {
+                let short = &h[..h.len().min(12)];
+                for f in &files {
+                    exact_grouped_file_ids.insert(f.file_id.clone());
+                }
+                property_groups.push(DuplicateGroup {
+                    key: format!("sampled:{h}"),
+                    kind: "sampled_hash".to_string(),
+                    label: format!(
+                        "Sampled hash candidate ({short}… — run Full SHA-256 to verify identical bytes) · {} copies across {} physical file(s)",
+                        files.len(),
+                        distinct_inodes.len()
+                    ),
+                    files,
+                    reclaimable_bytes: 0,
+                });
+            }
+        }
+
+        // 3. Media-property duplicates (normalized title stem + duration within ±2.0s via
+        //    sorted proximity clustering instead of fixed bucket boundaries, distinct inodes,
+        //    excluding groups already grouped by exact or sampled hash).
+        let mut by_stem: BTreeMap<String, Vec<DuplicateFileEntry>> = BTreeMap::new();
+        for e in &entries {
+            if exact_grouped_file_ids.contains(&e.file_id) {
+                continue;
+            }
+            let stem = normalize_media_stem(&e.file_name);
+            if stem.len() < 3 {
+                continue;
+            }
+            by_stem.entry(stem).or_default().push(e.clone());
+        }
+        let mut prop_clusters: Vec<(String, String, Vec<DuplicateFileEntry>)> = Vec::new();
+        for (stem, stem_files) in by_stem {
+            let mut with_dur: Vec<(f64, DuplicateFileEntry)> = Vec::new();
+            let mut no_dur: Vec<DuplicateFileEntry> = Vec::new();
+            for f in stem_files {
+                if let Some(d) = f.duration_secs.filter(|d| d.is_finite() && *d > 0.0) {
+                    with_dur.push((d, f));
+                } else {
+                    no_dur.push(f);
+                }
+            }
+            with_dur.sort_by(|a, b| {
+                a.0.total_cmp(&b.0)
+                    .then_with(|| a.1.file_id.cmp(&b.1.file_id))
+            });
+            let mut cluster_idx = 0usize;
+            let mut cur_cluster: Vec<DuplicateFileEntry> = Vec::new();
+            let mut cluster_min_dur: Option<f64> = None;
+            for (d, f) in with_dur {
+                if let Some(min_d) = cluster_min_dur {
+                    if (d - min_d) > 2.0 {
+                        if !cur_cluster.is_empty() {
+                            prop_clusters.push((
+                                format!("{stem}::dur{cluster_idx}"),
+                                stem.clone(),
+                                std::mem::take(&mut cur_cluster),
+                            ));
+                            cluster_idx += 1;
+                        }
+                        cluster_min_dur = Some(d);
+                    }
+                } else {
+                    cluster_min_dur = Some(d);
+                }
+                cur_cluster.push(f);
+            }
+            if !cur_cluster.is_empty() {
+                prop_clusters.push((
+                    format!("{stem}::dur{cluster_idx}"),
+                    stem.clone(),
+                    cur_cluster,
+                ));
+            }
+            if !no_dur.is_empty() {
+                prop_clusters.push((format!("{stem}::nodur"), stem, no_dur));
+            }
+        }
+        for (k, display_title, files) in prop_clusters {
+            let mut distinct_inodes: HashMap<String, i64> = HashMap::new();
+            for f in &files {
+                let storage_key = f
+                    .inode_key
+                    .clone()
+                    .unwrap_or_else(|| format!("path:{}", f.file_id));
+                distinct_inodes
+                    .entry(storage_key)
+                    .or_insert(f.size_bytes.max(0));
+            }
+            if distinct_inodes.len() >= 2 {
+                let total_distinct: i64 = distinct_inodes.values().sum();
+                let max_one = distinct_inodes.values().copied().max().unwrap_or(0);
+                let reclaimable = (total_distinct - max_one).max(0);
+                property_groups.push(DuplicateGroup {
+                    key: format!("prop:{k}"),
+                    kind: "media_properties".to_string(),
+                    label: format!(
+                        "Matching media properties: \"{display_title}\" ({} files)",
+                        files.len()
+                    ),
+                    files,
+                    reclaimable_bytes: reclaimable,
+                });
+            }
+        }
+        property_groups.sort_by(|a, b| b.reclaimable_bytes.cmp(&a.reclaimable_bytes));
+
+        let estimated_reclaimable_bytes: i64 = exact_hash_groups
+            .iter()
+            .chain(property_groups.iter())
+            .map(|g| g.reclaimable_bytes)
+            .sum();
+
+        Ok(DuplicateReport {
+            total_hardlink_groups: hardlink_groups.len(),
+            total_exact_duplicate_groups: exact_hash_groups.len(),
+            total_property_duplicate_groups: property_groups.len(),
+            hardlink_groups,
+            exact_hash_groups,
+            property_groups,
+            estimated_reclaimable_bytes,
+            hashed_files,
+            total_indexed_files,
+        })
+    }
+}
+
+fn normalize_media_stem(file_name: &str) -> String {
+    let stem = Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_name);
+    let mut out = String::with_capacity(stem.len());
+    let mut last_space = true;
+    for ch in stem.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_space = false;
+        } else if !last_space {
+            out.push(' ');
+            last_space = true;
+        }
+    }
+    out.trim().to_string()
 }
 
 fn row_to_library(r: &sqlx::sqlite::SqliteRow) -> Result<Library> {
@@ -3020,6 +5081,7 @@ fn row_to_library(r: &sqlx::sqlite::SqliteRow) -> Result<Library> {
             != 0,
         schedule,
         health_check_mode: HealthCheckMode::from_str_lossy(r.get("health_check_mode")),
+        health_check_gpu: r.try_get::<i64, _>("health_check_gpu").unwrap_or(0) != 0,
         transcode_profile,
         flow_id: r.get("flow_id"),
         priority: r.try_get::<i32, _>("priority").unwrap_or(0),
@@ -3028,6 +5090,18 @@ fn row_to_library(r: &sqlx::sqlite::SqliteRow) -> Result<Library> {
             .ok()
             .flatten()
             .and_then(|s| QueueOrder::from_str_strict(&s).ok()),
+        required_node_tags: r
+            .try_get::<String, _>("required_node_tags_json")
+            .ok()
+            .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+            .map(normalize_node_tags)
+            .unwrap_or_default(),
+        variables: r
+            .try_get::<String, _>("variables_json")
+            .ok()
+            .and_then(|s| serde_json::from_str::<BTreeMap<String, String>>(&s).ok())
+            .map(sanitize_variables)
+            .unwrap_or_default(),
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
     })
@@ -3035,6 +5109,20 @@ fn row_to_library(r: &sqlx::sqlite::SqliteRow) -> Result<Library> {
 
 fn row_to_file(r: &sqlx::sqlite::SqliteRow) -> Result<MediaFile> {
     let audio_codecs: Vec<String> = serde_json::from_str(r.get("audio_codecs_json")).unwrap_or_default();
+    let audio_languages: Vec<String> = r
+        .try_get::<String, _>("audio_languages_json")
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let max_audio_channels: Option<i64> = r
+        .try_get::<Option<i64>, _>("max_audio_channels")
+        .ok()
+        .flatten();
+    let has_closed_captions: bool = r
+        .try_get::<i64, _>("has_closed_captions")
+        .map(|v| v != 0)
+        .unwrap_or(false);
+    let queue_priority: i32 = r.try_get::<i32, _>("queue_priority").unwrap_or(0);
     let subtitle_codecs: Vec<String> =
         serde_json::from_str(r.get("subtitle_codecs_json")).unwrap_or_default();
     let probe_raw: Option<String> = r.get("probe_json");
@@ -3064,7 +5152,11 @@ fn row_to_file(r: &sqlx::sqlite::SqliteRow) -> Result<MediaFile> {
         video_bit_depth: r.get("video_bit_depth"),
         hdr_format: r.get("hdr_format"),
         audio_codecs,
+        audio_languages,
+        max_audio_channels,
+        has_closed_captions,
         subtitle_codecs,
+        queue_priority,
         duration_secs: r.get("duration_secs"),
         bitrate_bps: r.get("bitrate_bps"),
         probe_json,
@@ -3146,6 +5238,12 @@ fn row_to_node(r: &sqlx::sqlite::SqliteRow) -> Result<NodeRecord> {
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
+    let tags: Vec<String> = r
+        .try_get::<String, _>("tags_json")
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .map(normalize_node_tags)
+        .unwrap_or_default();
     let metrics: NodeMetrics = serde_json::from_str(r.get("metrics_json")).unwrap_or_default();
 
     let schedule: Vec<bool> = r
@@ -3169,11 +5267,59 @@ fn row_to_node(r: &sqlx::sqlite::SqliteRow) -> Result<NodeRecord> {
         worker_limits,
         path_mappings,
         allowed_library_ids,
+        tags,
         paused: r.get::<i64, _>("paused") != 0,
         schedule,
         priority: r.get("priority"),
         last_seen_at: r.get("last_seen_at"),
         metrics,
+    })
+}
+
+fn row_to_flow_handoff(r: &sqlx::sqlite::SqliteRow) -> Result<FlowHandoffRecord> {
+    let required_tags: Vec<String> = serde_json::from_str(r.get("required_tags_json"))
+        .map(normalize_node_tags)
+        .unwrap_or_default();
+    let flow_variables: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(r.get("flow_variables_json")).unwrap_or_default();
+    let allowed_node_ids: Vec<String> = r
+        .try_get::<String, _>("allowed_node_ids_json")
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    Ok(FlowHandoffRecord {
+        id: r.get("id"),
+        file_id: r.get("file_id"),
+        library_id: r.get("library_id"),
+        flow_id: r.get("flow_id"),
+        resume_node_id: r.get("resume_node_id"),
+        required_tags,
+        require_embedded: r.get::<i64, _>("require_embedded") != 0,
+        working_cache_path: r.get("working_cache_path"),
+        working_target_container: r.get("working_target_container"),
+        working_is_modified: r.get::<i64, _>("working_is_modified") != 0,
+        flow_variables,
+        automation_item_id: r.get("automation_item_id"),
+        source_size_bytes: r.try_get::<Option<i64>, _>("source_size_bytes").ok().flatten(),
+        source_mtime_ms: r.try_get::<Option<i64>, _>("source_mtime_ms").ok().flatten(),
+        flow_snapshot_json: r.try_get::<Option<String>, _>("flow_snapshot_json").ok().flatten(),
+        sub_flows_snapshot_json: r
+            .try_get::<Option<String>, _>("sub_flows_snapshot_json")
+            .ok()
+            .flatten(),
+        allowed_node_ids,
+        quality_metrics: r
+            .try_get::<Option<String>, _>("quality_metrics_json")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<QualityMetricsSummary>(&s).ok()),
+        error_message: r
+            .try_get::<Option<String>, _>("error_message")
+            .ok()
+            .flatten(),
+        status: r.get("status"),
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
     })
 }
 
@@ -3350,11 +5496,19 @@ fn summarize_library_diff(before: &Library, after: &Library) -> String {
     if before.schedule != after.schedule {
         parts.push("schedule");
     }
-    if before.health_check_mode != after.health_check_mode {
+    if before.health_check_mode != after.health_check_mode
+        || before.health_check_gpu != after.health_check_gpu
+    {
         parts.push("health check");
+    }
+    if before.required_node_tags != after.required_node_tags {
+        parts.push("node tag routing");
     }
     if before.flow_id != after.flow_id {
         parts.push("flow assignment");
+    }
+    if before.variables != after.variables {
+        parts.push("variables");
     }
     if serde_json::to_string(&before.transcode_profile).ok()
         != serde_json::to_string(&after.transcode_profile).ok()
@@ -3406,11 +5560,58 @@ fn row_to_flow(r: &sqlx::sqlite::SqliteRow) -> Result<FlowRecord> {
     })
 }
 
+fn sanitize_variables(vars: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    vars.into_iter()
+        .filter_map(|(k, v)| {
+            let key = k.trim().to_string();
+            if key.is_empty() || key.len() > 128 {
+                return None;
+            }
+            let val = if v.len() > 4096 {
+                v.chars().take(4096).collect()
+            } else {
+                v
+            };
+            Some((key, val))
+        })
+        .collect()
+}
+
+fn normalize_string_id_list(ids: Vec<String>, fallback_single: Option<&str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in ids {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    if let Some(single) = fallback_single.map(str::trim).filter(|s| !s.is_empty()) {
+        if !out.iter().any(|x| x == single) {
+            out.insert(0, single.to_string());
+        }
+    }
+    out
+}
+
 fn row_to_automation(r: &sqlx::sqlite::SqliteRow) -> Result<AutomationRecord> {
     let trigger_config = serde_json::from_str(r.get("trigger_config_json"))
         .unwrap_or_else(|_| serde_json::json!({}));
     let action_config = serde_json::from_str(r.get("action_config_json"))
         .unwrap_or_else(|_| serde_json::json!({}));
+    let target_library_id: Option<String> = r.get("target_library_id");
+    let raw_lib_ids: Vec<String> = r
+        .try_get::<String, _>("target_library_ids_json")
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let target_library_ids =
+        normalize_string_id_list(raw_lib_ids, target_library_id.as_deref());
+    let target_node_ids: Vec<String> = r
+        .try_get::<String, _>("target_node_ids_json")
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let allow_overlap = r.try_get::<i64, _>("allow_overlap").unwrap_or(0) != 0;
     Ok(AutomationRecord {
         id: r.get("id"),
         name: r.get("name"),
@@ -3418,12 +5619,61 @@ fn row_to_automation(r: &sqlx::sqlite::SqliteRow) -> Result<AutomationRecord> {
         trigger_type: r.get("trigger_type"),
         trigger_config,
         action_type: r.get("action_type"),
-        target_library_id: r.get("target_library_id"),
+        target_library_id,
+        target_library_ids,
+        target_node_ids,
         flow_id: r.get("flow_id"),
         action_config,
+        allow_overlap,
         last_run_at: r.get("last_run_at"),
         last_status: r.get("last_status"),
         last_message: r.get("last_message"),
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+    })
+}
+
+fn row_to_automation_run(r: &sqlx::sqlite::SqliteRow) -> Result<AutomationRunRecord> {
+    let target_library_ids: Vec<String> = serde_json::from_str(r.get("target_library_ids_json"))
+        .unwrap_or_default();
+    let target_node_ids: Vec<String> =
+        serde_json::from_str(r.get("target_node_ids_json")).unwrap_or_default();
+    Ok(AutomationRunRecord {
+        id: r.get("id"),
+        automation_id: r.get("automation_id"),
+        trigger_source: r.get("trigger_source"),
+        status: r.get("status"),
+        message: r.get("message"),
+        target_flow_id: r.get("target_flow_id"),
+        target_library_ids,
+        target_node_ids,
+        total_files: r.get("total_files"),
+        completed_files: r.get("completed_files"),
+        failed_files: r.get("failed_files"),
+        skipped_files: r.get("skipped_files"),
+        started_at: r.get("started_at"),
+        finished_at: r.get("finished_at"),
+    })
+}
+
+fn row_to_automation_run_item(r: &sqlx::sqlite::SqliteRow) -> Result<AutomationRunItem> {
+    let allowed_node_ids: Vec<String> =
+        serde_json::from_str(r.get("allowed_node_ids_json")).unwrap_or_default();
+    Ok(AutomationRunItem {
+        id: r.get("id"),
+        run_id: r.get("run_id"),
+        automation_id: r.get("automation_id"),
+        file_id: r.get("file_id"),
+        library_id: r.get("library_id"),
+        flow_id: r.get("flow_id"),
+        allowed_node_ids,
+        seq: r.try_get::<i64, _>("seq").unwrap_or(0),
+        file_scope: r
+            .try_get::<String, _>("file_scope")
+            .unwrap_or_else(|_| "queued".to_string()),
+        status: r.get("status"),
+        job_id: r.get("job_id"),
+        error_message: r.get("error_message"),
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
     })
@@ -3463,10 +5713,13 @@ mod tests {
                 auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
+                health_check_gpu: false,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 0,
                 queue_order: None,
+                required_node_tags: vec![],
+                variables: BTreeMap::new(),
             })
             .await
             .unwrap();
@@ -3575,10 +5828,13 @@ mod tests {
                 auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Thorough,
+                health_check_gpu: false,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 0,
                 queue_order: None,
+                required_node_tags: vec![],
+                variables: BTreeMap::new(),
             })
             .await
             .unwrap();
@@ -3727,6 +5983,7 @@ mod tests {
             worker_limits: WorkerLimits::default(),
             path_mappings: vec![],
             allowed_library_ids: vec!["lib-1".into()],
+            tags: vec![],
             paused: false,
             schedule: default_schedule(),
             priority: 20,
@@ -3771,10 +6028,13 @@ mod tests {
                 auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
+                health_check_gpu: false,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 10,
                 queue_order: Some(QueueOrder::LargestFirst),
+                required_node_tags: vec![],
+                variables: BTreeMap::new(),
             })
             .await
             .unwrap();
@@ -3803,10 +6063,13 @@ mod tests {
                 auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
+                health_check_gpu: false,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: -5,
                 queue_order: None, // inherits global setting
+                required_node_tags: vec![],
+                variables: BTreeMap::new(),
             })
             .await
             .unwrap();
@@ -3962,10 +6225,13 @@ mod tests {
                 auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
+                health_check_gpu: false,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 10,
                 queue_order: Some(QueueOrder::LargestFirst),
+                required_node_tags: vec![],
+                variables: BTreeMap::new(),
             })
             .await
             .unwrap();
@@ -3994,10 +6260,13 @@ mod tests {
                 auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
+                health_check_gpu: false,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 10,
                 queue_order: Some(QueueOrder::OldestFirst),
+                required_node_tags: vec![],
+                variables: BTreeMap::new(),
             })
             .await
             .unwrap();
@@ -4027,10 +6296,13 @@ mod tests {
                 auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
+                health_check_gpu: false,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 0,
                 queue_order: Some(QueueOrder::BitrateDesc),
+                required_node_tags: vec![],
+                variables: BTreeMap::new(),
             })
             .await
             .unwrap();
@@ -4271,5 +6543,570 @@ mod tests {
                 .unwrap();
         assert_eq!(older_key.as_deref(), Some("thorough-health-check"));
         assert!(newer_key.is_none());
+    }
+
+    #[tokio::test]
+    async fn astra_regressions_handoff_recovery_and_cascade_run_reconciliation() {
+        let tmp = TempDir::new().unwrap();
+        let db = Database::connect(&tmp.path().join("helm.db")).await.unwrap();
+        let lib_req: CreateLibraryRequest = serde_json::from_value(serde_json::json!({
+            "name": "Auto Recovery Lib",
+            "sourcePaths": ["/media"],
+            "cacheDir": "/cache",
+            "folderWatch": false,
+            "scanOnStart": false,
+            "stagingMode": true
+        }))
+        .unwrap();
+        let lib = db.create_library(lib_req).await.unwrap();
+        let (file, _) = db
+            .upsert_scanned_file(UpsertScannedFile {
+                library_id: lib.id.clone(),
+                abs_path: "/media/movie.mkv".into(),
+                relative_path: "movie.mkv".into(),
+                file_name: "movie.mkv".into(),
+                extension: "mkv".into(),
+                size_bytes: 5000,
+                mtime_ms: 1000,
+                initial_status: FileStatus::Queued,
+                initial_health_status: HealthStatus::Unscanned,
+                container: Some("matroska".into()),
+                video_codec: Some("h264".into()),
+                video_width: Some(1920),
+                video_height: Some(1080),
+                video_bit_depth: Some(8),
+                hdr_format: None,
+                audio_codecs: vec!["aac".into()],
+                subtitle_codecs: vec![],
+                duration_secs: Some(10.0),
+                bitrate_bps: Some(1000),
+                probe_json: None,
+            })
+            .await
+            .unwrap();
+
+        let flow = db
+            .create_flow(CreateFlowRequest {
+                name: "Test Flow".into(),
+                description: String::new(),
+                graph: FlowGraph {
+                    nodes: vec![],
+                    edges: vec![],
+                },
+                is_template: false,
+            })
+            .await
+            .unwrap();
+
+        let auto_req: CreateAutomationRequest = serde_json::from_value(serde_json::json!({
+            "name": "Flow Auto",
+            "enabled": true,
+            "triggerType": "cron",
+            "triggerConfig": { "expression": "0 * * * *" },
+            "actionType": "run_flow",
+            "targetLibraryId": lib.id,
+            "targetLibraryIds": [lib.id],
+            "targetNodeIds": [],
+            "flowId": flow.id,
+            "actionConfig": { "fileScope": "queued" },
+            "allowOverlap": false
+        }))
+        .unwrap();
+        let auto = db.create_automation(auto_req).await.unwrap();
+
+        let run = db
+            .create_automation_run_with_items(
+                &auto.id,
+                "manual",
+                "testing",
+                &flow.id,
+                &[lib.id.clone()],
+                &[],
+                "queued",
+                &[file.clone()],
+            )
+            .await
+            .unwrap();
+        let items = db.list_queued_automation_run_items(10).await.unwrap();
+        assert_eq!(items.len(), 1);
+
+        // Claim automation item and hand off -> item transitions to 'handed_off'
+        assert!(db
+            .claim_automation_run_item_with_file(&items[0].id, &file.id, "queued")
+            .await
+            .unwrap()
+            .is_ok());
+        let handoff = db
+            .create_flow_handoff(
+                &file.id,
+                &lib.id,
+                &flow.id,
+                "n_tag",
+                vec!["gpu".into()],
+                false,
+                None,
+                Some("mkv"),
+                false,
+                &serde_json::Map::new(),
+                Some(&items[0].id),
+                Some(5000),
+                Some(1000),
+                None,
+                None,
+                &[],
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Astra #9: recover_stale_processing must NOT re-queue the handed_off automation item!
+        assert!(db.claim_flow_handoff(&handoff.id, &file.id).await.unwrap());
+        db.recover_stale_processing().await.unwrap();
+        assert!(
+            db.list_queued_automation_run_items(10).await.unwrap().is_empty(),
+            "handed_off automation item must not be requeued alongside waiting handoff"
+        );
+        assert_eq!(db.list_waiting_flow_handoffs(10).await.unwrap().len(), 1);
+
+        // Astra #16: deleting the media file must cascade items AND finalize the parent run so
+        // overlap guard is never permanently wedged.
+        assert!(db.delete_file(&file.id).await.unwrap());
+        assert!(
+            !db.has_running_automation_run(&auto.id).await.unwrap(),
+            "Deleting last file of a running automation run must reconcile the parent run"
+        );
+        let runs = db.list_automation_runs(Some(&auto.id), 10).await.unwrap();
+        assert_eq!(runs[0].id, run.id);
+        assert_ne!(runs[0].status, "running");
+    }
+
+    #[tokio::test]
+    async fn greptile_r1_regressions_errors_retry_sync_reconcile_fingerprints_and_duration_clustering() {
+        let tmp = TempDir::new().unwrap();
+        let db = Database::connect(&tmp.path().join("helm.db")).await.unwrap();
+
+        let lib = db
+            .create_library(CreateLibraryRequest {
+                name: "R1 Regressions".into(),
+                source_paths: vec!["/media/r1".into()],
+                cache_dir: "/tmp/r1-cache".into(),
+                output_dir: None,
+                container_filter: vec!["mkv".into()],
+                exclude_patterns: vec![],
+                folder_watch: false,
+                scan_interval_secs: 0,
+                intake_delay_secs: 0,
+                skip_hardlinks: false,
+                scan_on_start: false,
+                scanner_threads: 1,
+                paused: false,
+                staging_mode: false,
+                max_staged_files: 0,
+                min_cache_free_mib: 0,
+                staging_auto_expire_hours: 0,
+                staging_expire_action: StagingExpireAction::Reject,
+                quarantine_dir: None,
+                auto_quarantine_corrupted: false,
+                schedule: default_schedule(),
+                health_check_mode: HealthCheckMode::Off,
+                health_check_gpu: false,
+                transcode_profile: TranscodeProfile::default(),
+                flow_id: None,
+                priority: 0,
+                queue_order: None,
+                required_node_tags: vec![],
+                variables: BTreeMap::new(),
+            })
+            .await
+            .unwrap();
+
+        let flow = db
+            .create_flow(CreateFlowRequest {
+                name: "Simple Flow".into(),
+                description: "".into(),
+                graph: FlowGraph {
+                    nodes: vec![FlowNode {
+                        id: "n1".into(),
+                        block_type: "input_file".into(),
+                        label: "Input".into(),
+                        position: FlowPosition { x: 0.0, y: 0.0 },
+                        config: serde_json::Map::new(),
+                    }],
+                    edges: vec![],
+                },
+                is_template: false,
+            })
+            .await
+            .unwrap();
+
+        // 1. Thread #6: errors-scope automation retry preserves 'error' status across BOTH
+        //    requeue_automation_run_item AND recover_stale_processing!
+        let err_file = db
+            .upsert_scanned_file(UpsertScannedFile {
+                library_id: lib.id.clone(),
+                abs_path: "/media/r1/broken.mkv".into(),
+                relative_path: "broken.mkv".into(),
+                file_name: "broken.mkv".into(),
+                extension: "mkv".into(),
+                size_bytes: 5000,
+                mtime_ms: 1000,
+                initial_status: FileStatus::Error,
+                initial_health_status: HealthStatus::Unscanned,
+                container: Some("matroska".into()),
+                video_codec: Some("h264".into()),
+                video_width: Some(1920),
+                video_height: Some(1080),
+                video_bit_depth: Some(8),
+                hdr_format: None,
+                audio_codecs: vec!["aac".into()],
+                subtitle_codecs: vec![],
+                duration_secs: Some(300.9),
+                bitrate_bps: Some(1000),
+                probe_json: None,
+            })
+            .await
+            .unwrap()
+            .0;
+
+        let auto = db
+            .create_automation(CreateAutomationRequest {
+                name: "Retry Errors".into(),
+                enabled: true,
+                trigger_type: "manual".into(),
+                trigger_config: serde_json::json!({}),
+                action_type: "run_flow".into(),
+                target_library_id: Some(lib.id.clone()),
+                target_library_ids: vec![lib.id.clone()],
+                target_node_ids: vec![],
+                flow_id: Some(flow.id.clone()),
+                action_config: serde_json::json!({"fileScope": "errors"}),
+                allow_overlap: false,
+            })
+            .await
+            .unwrap();
+
+        let _run = db
+            .create_automation_run_with_items(
+                &auto.id,
+                "manual",
+                "retry errors",
+                &flow.id,
+                &[lib.id.clone()],
+                &[],
+                "errors",
+                &[err_file.clone()],
+            )
+            .await
+            .unwrap();
+        let items = db.list_queued_automation_run_items(10).await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(db
+            .claim_automation_run_item_with_file(&items[0].id, &err_file.id, "errors")
+            .await
+            .unwrap()
+            .is_ok());
+        // Simulate worker disconnect / dispatch failure requeue
+        db.requeue_automation_run_item(&items[0].id, &err_file.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.get_file(&err_file.id).await.unwrap().unwrap().status,
+            FileStatus::Error,
+            "requeue_automation_run_item must restore original error status"
+        );
+        // Must still be claimable under 'errors' scope!
+        assert!(db
+            .claim_automation_run_item_with_file(&items[0].id, &err_file.id, "errors")
+            .await
+            .unwrap()
+            .is_ok());
+        // Simulate crash/restart recovery
+        db.recover_stale_processing().await.unwrap();
+        assert_eq!(
+            db.get_file(&err_file.id).await.unwrap().unwrap().status,
+            FileStatus::Error,
+            "recover_stale_processing must restore pre-claim error status for interrupted automation items"
+        );
+        assert!(db
+            .claim_automation_run_item_with_file(&items[0].id, &err_file.id, "errors")
+            .await
+            .unwrap()
+            .is_ok());
+
+        // 2. Thread #11: live reconcile_orphaned_automation_runs(false) must NOT finish a live
+        //    synchronous automation run (total_files == 0), while startup recovery(true) DOES.
+        let sync_auto = db
+            .create_automation(CreateAutomationRequest {
+                name: "Sync Scan".into(),
+                enabled: true,
+                trigger_type: "manual".into(),
+                trigger_config: serde_json::json!({}),
+                action_type: "scan_library".into(),
+                target_library_id: Some(lib.id.clone()),
+                target_library_ids: vec![lib.id.clone()],
+                target_node_ids: vec![],
+                flow_id: None,
+                action_config: serde_json::json!({}),
+                allow_overlap: false,
+            })
+            .await
+            .unwrap();
+        let sync_run = db
+            .create_automation_run(
+                &sync_auto.id,
+                "manual",
+                "running",
+                "scanning",
+                None,
+                &[lib.id.clone()],
+                &[],
+                0,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(
+            db.has_running_automation_run(&sync_auto.id).await.unwrap(),
+            "live synchronous automation run must remain running across live reconcile"
+        );
+        assert_eq!(db.reconcile_orphaned_automation_runs(false).await.unwrap(), 0);
+        assert_eq!(
+            db.list_automation_runs(Some(&sync_auto.id), 10)
+                .await
+                .unwrap()[0]
+                .status,
+            "running"
+        );
+        // Startup crash recovery (include_synchronous = true) finalizes the crashed sync run.
+        assert!(db.reconcile_orphaned_automation_runs(true).await.unwrap() >= 1);
+        assert_ne!(
+            db.list_automation_runs(Some(&sync_auto.id), 10)
+                .await
+                .unwrap()[0]
+                .status,
+            "running"
+        );
+        let _ = sync_run;
+
+        // 3. Threads #12 & #13: full hash preserved on sampled update, and cleared on refresh_file_metadata.
+        assert!(db
+            .update_file_fingerprint_if_unchanged(
+                &err_file.id,
+                5000,
+                1000,
+                Some("1:100"),
+                Some("fullhash-abc"),
+                Some("full"),
+            )
+            .await
+            .unwrap());
+        assert!(db
+            .update_file_fingerprint_if_unchanged(
+                &err_file.id,
+                5000,
+                1000,
+                Some("1:100"),
+                Some("sampled-xyz"),
+                Some("sampled"),
+            )
+            .await
+            .unwrap());
+        let rep = db.duplicate_report(Some(&lib.id)).await.unwrap();
+        assert_eq!(rep.hashed_files, 1);
+        let list_fp = db
+            .list_files_for_duplicate_scan(Some(&lib.id))
+            .await
+            .unwrap();
+        assert_eq!(
+            list_fp[0].5.as_deref(),
+            Some("full"),
+            "sampled scan must never downgrade a verified full SHA-256 hash on the same inode"
+        );
+        // If the file is replaced with a different inode (same size & mtime), sampled scan MUST
+        // overwrite the stale full hash instead of keeping old content hash on the new inode!
+        assert!(db
+            .update_file_fingerprint_if_unchanged(
+                &err_file.id,
+                5000,
+                1000,
+                Some("1:200"),
+                Some("sampled-new-inode"),
+                Some("sampled"),
+            )
+            .await
+            .unwrap());
+        let list_replaced = db
+            .list_files_for_duplicate_scan(Some(&lib.id))
+            .await
+            .unwrap();
+        assert_eq!(
+            list_replaced[0].5.as_deref(),
+            Some("sampled"),
+            "replaced file with new inode must overwrite stale full hash"
+        );
+        db.refresh_file_metadata(
+            &err_file.id,
+            5100,
+            2000,
+            Some("matroska"),
+            Some("h264"),
+            Some(1920),
+            Some(1080),
+            Some(8),
+            None,
+            &["aac".into()],
+            &[],
+            Some(300.9),
+            Some(1000),
+            None,
+        )
+        .await
+        .unwrap();
+        let list_after = db
+            .list_files_for_duplicate_scan(Some(&lib.id))
+            .await
+            .unwrap();
+        assert_eq!(
+            list_after[0].5, None,
+            "refresh_file_metadata must invalidate stale content_hash_mode"
+        );
+
+        // 4. Thread #14: duration proximity clustering matches 300.9s & 301.1s across fixed 2s boundary
+        let _near_copy = db
+            .upsert_scanned_file(UpsertScannedFile {
+                library_id: lib.id.clone(),
+                abs_path: "/media/r1/sub/broken.mp4".into(),
+                relative_path: "sub/broken.mp4".into(),
+                file_name: "broken.mp4".into(),
+                extension: "mp4".into(),
+                size_bytes: 4000,
+                mtime_ms: 1000,
+                initial_status: FileStatus::Completed,
+                initial_health_status: HealthStatus::Healthy,
+                container: Some("mp4".into()),
+                video_codec: Some("hevc".into()),
+                video_width: Some(1920),
+                video_height: Some(1080),
+                video_bit_depth: Some(8),
+                hdr_format: None,
+                audio_codecs: vec!["aac".into()],
+                subtitle_codecs: vec![],
+                duration_secs: Some(301.1),
+                bitrate_bps: Some(900),
+                probe_json: None,
+            })
+            .await
+            .unwrap()
+            .0;
+        let _far_copy = db
+            .upsert_scanned_file(UpsertScannedFile {
+                library_id: lib.id.clone(),
+                abs_path: "/media/r1/other/broken.mkv".into(),
+                relative_path: "other/broken.mkv".into(),
+                file_name: "broken.mkv".into(),
+                extension: "mkv".into(),
+                size_bytes: 3000,
+                mtime_ms: 1000,
+                initial_status: FileStatus::Completed,
+                initial_health_status: HealthStatus::Healthy,
+                container: Some("matroska".into()),
+                video_codec: Some("hevc".into()),
+                video_width: Some(1920),
+                video_height: Some(1080),
+                video_bit_depth: Some(8),
+                hdr_format: None,
+                audio_codecs: vec!["aac".into()],
+                subtitle_codecs: vec![],
+                duration_secs: Some(305.5),
+                bitrate_bps: Some(900),
+                probe_json: None,
+            })
+            .await
+            .unwrap()
+            .0;
+        let _chained_copy = db
+            .upsert_scanned_file(UpsertScannedFile {
+                library_id: lib.id.clone(),
+                abs_path: "/media/r1/chain/broken.mkv".into(),
+                relative_path: "chain/broken.mkv".into(),
+                file_name: "broken.mkv".into(),
+                extension: "mkv".into(),
+                size_bytes: 3500,
+                mtime_ms: 1000,
+                initial_status: FileStatus::Completed,
+                initial_health_status: HealthStatus::Healthy,
+                container: Some("matroska".into()),
+                video_codec: Some("hevc".into()),
+                video_width: Some(1920),
+                video_height: Some(1080),
+                video_bit_depth: Some(8),
+                hdr_format: None,
+                audio_codecs: vec!["aac".into()],
+                subtitle_codecs: vec![],
+                duration_secs: Some(303.0),
+                bitrate_bps: Some(900),
+                probe_json: None,
+            })
+            .await
+            .unwrap()
+            .0;
+        let dup_rep = db.duplicate_report(Some(&lib.id)).await.unwrap();
+        assert_eq!(
+            dup_rep.property_groups.len(),
+            1,
+            "300.9s and 301.1s cluster together (span <= 2.0s), while 303.0s (2.1s from 300.9s) and 305.5s must not chain into the cluster"
+        );
+        assert_eq!(dup_rep.property_groups[0].files.len(), 2);
+
+        // 5. Thread #3: handoff persists quality_metrics & error_message cleanly
+        let qm = QualityMetricsSummary {
+            vmaf_neg: Some(QualityMetricStats {
+                mean: 95.4,
+                min: 90.0,
+                p5: 91.5,
+                p95: 98.0,
+                max: 99.0,
+                frames: 120,
+            }),
+            ..Default::default()
+        };
+        let ho = db
+            .create_flow_handoff(
+                &err_file.id,
+                &lib.id,
+                &flow.id,
+                "n_tag",
+                vec!["gpu".into()],
+                false,
+                None,
+                Some("mkv"),
+                false,
+                &serde_json::Map::new(),
+                None,
+                Some(5100),
+                Some(2000),
+                None,
+                None,
+                &[],
+                Some(&qm),
+                Some("recoverable upstream error"),
+            )
+            .await
+            .unwrap();
+        let fetched = db.list_waiting_flow_handoffs_page(None, 10).await.unwrap();
+        let found = fetched.iter().find(|h| h.id == ho.id).unwrap();
+        assert_eq!(
+            found
+                .quality_metrics
+                .as_ref()
+                .and_then(|m| m.vmaf_neg.as_ref())
+                .map(|s| s.mean),
+            Some(95.4)
+        );
+        assert_eq!(
+            found.error_message.as_deref(),
+            Some("recoverable upstream error")
+        );
     }
 }

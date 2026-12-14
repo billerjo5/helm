@@ -109,10 +109,13 @@ interface LibraryDraft {
   autoQuarantineCorrupted: boolean;
   schedule: boolean[];
   healthCheckMode: HealthCheckMode;
+  healthCheckGpu: boolean;
   transcodeProfile: TranscodeProfile;
   flowId: string;
   priorityText: string;
   queueOrder: '' | QueueOrder;
+  requiredNodeTagsText: string;
+  variableRows: Array<{ key: string; value: string }>;
 }
 
 function clampPriority(n: number): number {
@@ -144,10 +147,13 @@ function toDraft(lib?: Library): LibraryDraft {
       autoQuarantineCorrupted: false,
       schedule: Array(168).fill(true),
       healthCheckMode: 'quick',
+      healthCheckGpu: false,
       transcodeProfile: { ...DEFAULT_PROFILE },
       flowId: '',
       priorityText: '0',
       queueOrder: '',
+      requiredNodeTagsText: '',
+      variableRows: [],
     };
   }
   return {
@@ -174,10 +180,13 @@ function toDraft(lib?: Library): LibraryDraft {
     autoQuarantineCorrupted: Boolean(lib.autoQuarantineCorrupted),
     schedule: lib.schedule.length === 168 ? [...lib.schedule] : Array(168).fill(true),
     healthCheckMode: lib.healthCheckMode,
+    healthCheckGpu: Boolean(lib.healthCheckGpu),
     transcodeProfile: { ...DEFAULT_PROFILE, ...lib.transcodeProfile },
     flowId: lib.flowId ?? '',
     priorityText: String(lib.priority ?? 0),
     queueOrder: lib.queueOrder ?? '',
+    requiredNodeTagsText: (lib.requiredNodeTags ?? []).join(', '),
+    variableRows: Object.entries(lib.variables ?? {}).map(([key, value]) => ({ key, value })),
   };
 }
 
@@ -306,10 +315,20 @@ export function LibrariesPage() {
         autoQuarantineCorrupted: draft.autoQuarantineCorrupted,
         schedule: draft.schedule,
         healthCheckMode: draft.healthCheckMode,
+        healthCheckGpu: draft.healthCheckGpu,
         transcodeProfile: draft.transcodeProfile,
         flowId: draft.flowId.trim() || null,
         priority: parsedPriority,
         queueOrder: draft.queueOrder ? draft.queueOrder : null,
+        requiredNodeTags: draft.requiredNodeTagsText
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+        variables: Object.fromEntries(
+          draft.variableRows
+            .map((r) => [r.key.trim(), r.value] as const)
+            .filter(([k]) => k.length > 0),
+        ),
       };
       const saved = draft.id
         ? await helmApi.updateLibrary(draft.id, payload)
@@ -547,6 +566,36 @@ export function LibrariesPage() {
                     <option value="thorough">Thorough (Full FFmpeg frame decode)</option>
                     <option value="off">Off</option>
                   </Select>
+                  {draft.healthCheckMode === 'thorough' && (
+                    <label className="mt-2 flex items-center gap-2 text-[11px] text-slate-300">
+                      <Switch
+                        checked={draft.healthCheckGpu}
+                        onChange={(v) => setDraft({ ...draft, healthCheckGpu: v })}
+                      />
+                      <span>
+                        Use GPU Health Workers{' '}
+                        <span className="text-slate-500">
+                          (hardware decode via GPU Health slots with safe CPU fallback)
+                        </span>
+                      </span>
+                    </label>
+                  )}
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-400 mb-1">
+                    Required Node Tags (comma-separated, optional)
+                  </label>
+                  <Input
+                    placeholder="e.g. gpu-4k, nvenc"
+                    value={draft.requiredNodeTagsText}
+                    className="font-mono text-xs"
+                    onChange={(e) =>
+                      setDraft({ ...draft, requiredNodeTagsText: e.target.value })
+                    }
+                  />
+                  <div className="mt-1 text-[10.5px] text-slate-500">
+                    Only worker nodes carrying all listed tags will claim jobs from this library.
+                  </div>
                 </div>
                 <div>
                   <label className="block text-[11px] font-medium text-slate-400 mb-1">
@@ -602,6 +651,69 @@ export function LibrariesPage() {
                     Controls the order in which queued files from this library are claimed by workers.
                   </div>
                 </div>
+              </div>
+
+              {/* Library Flow Variables */}
+              <div className="space-y-2 rounded-xl border border-slate-800/80 bg-inset p-3">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <div className="text-[11px] font-medium text-slate-300">
+                      Library Flow Variables
+                    </div>
+                    <div className="text-[10.5px] text-slate-500">
+                      Accessible in Flows via <span className="font-mono text-slate-300">{'{{var.key}}'}</span> or{' '}
+                      <span className="font-mono text-slate-300">{'{{lib.key}}'}</span> (overrides matching global variables).
+                    </div>
+                  </div>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    onClick={() =>
+                      setDraft({
+                        ...draft,
+                        variableRows: [...draft.variableRows, { key: '', value: '' }],
+                      })
+                    }
+                  >
+                    <Plus className="h-3 w-3" /> Add Variable
+                  </Button>
+                </div>
+                {draft.variableRows.map((row, idx) => (
+                  <div key={idx} className="grid grid-cols-1 md:grid-cols-[1fr_2fr_auto] gap-2 items-center">
+                    <Input
+                      placeholder="key"
+                      value={row.key}
+                      className="font-mono text-xs"
+                      onChange={(e) => {
+                        const next = [...draft.variableRows];
+                        next[idx] = { ...next[idx], key: e.target.value };
+                        setDraft({ ...draft, variableRows: next });
+                      }}
+                    />
+                    <Input
+                      placeholder="value"
+                      value={row.value}
+                      className="font-mono text-xs"
+                      onChange={(e) => {
+                        const next = [...draft.variableRows];
+                        next[idx] = { ...next[idx], value: e.target.value };
+                        setDraft({ ...draft, variableRows: next });
+                      }}
+                    />
+                    <Button
+                      variant="danger"
+                      size="xs"
+                      onClick={() =>
+                        setDraft({
+                          ...draft,
+                          variableRows: draft.variableRows.filter((_, i) => i !== idx),
+                        })
+                      }
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </Button>
+                  </div>
+                ))}
               </div>
 
               {/* Source Paths */}

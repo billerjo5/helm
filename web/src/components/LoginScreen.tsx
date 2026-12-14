@@ -1,14 +1,33 @@
-import React, { useState } from 'react';
-import { Compass, Lock } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Compass, KeyRound, Lock } from 'lucide-react';
 import { helmApi } from '../api/helm';
 import { ThemeToggle } from './ThemeToggle';
 import { Button, Input, Panel } from './ui';
 
-export function LoginScreen({ onAuthenticated }: { onAuthenticated: () => void }) {
+export function LoginScreen({
+  onAuthenticated,
+  oidcEnabled = false,
+  oidcProviderName = 'SSO',
+}: {
+  onAuthenticated: () => void;
+  oidcEnabled?: boolean;
+  oidcProviderName?: string;
+}) {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const oidcErr = params.get('oidc_error');
+    if (oidcErr) {
+      setError(oidcErr);
+      params.delete('oidc_error');
+      const next = params.toString();
+      window.history.replaceState(null, '', next ? `${window.location.pathname}?${next}` : window.location.pathname);
+    }
+  }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -43,6 +62,23 @@ export function LoginScreen({ onAuthenticated }: { onAuthenticated: () => void }
           </div>
           <div className="ml-auto"><ThemeToggle /></div>
         </div>
+
+        {oidcEnabled && (
+          <div className="space-y-3">
+            <a
+              href="/api/v1/auth/oidc/login"
+              className="flex w-full items-center justify-center gap-2 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-3 py-2 text-xs font-medium text-cyan-200 hover:bg-cyan-500/25 transition-colors"
+            >
+              <KeyRound className="h-3.5 w-3.5" />
+              Sign in with {oidcProviderName}
+            </a>
+            <div className="flex items-center gap-2 text-[10px] uppercase tracking-wider text-slate-500">
+              <div className="h-px flex-1 bg-slate-800" />
+              <span>or local account</span>
+              <div className="h-px flex-1 bg-slate-800" />
+            </div>
+          </div>
+        )}
 
         <form onSubmit={handleSubmit} className="space-y-3.5">
           <div>

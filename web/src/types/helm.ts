@@ -60,10 +60,13 @@ export interface Library {
   autoQuarantineCorrupted: boolean;
   schedule: boolean[];
   healthCheckMode: HealthCheckMode;
+  healthCheckGpu?: boolean;
   transcodeProfile: TranscodeProfile;
   flowId: string | null;
   priority: number;
   queueOrder: QueueOrder | null;
+  requiredNodeTags?: string[];
+  variables?: Record<string, string>;
   createdAt: string;
   updatedAt: string;
 }
@@ -91,10 +94,13 @@ export interface CreateLibraryRequest {
   autoQuarantineCorrupted?: boolean;
   schedule?: boolean[];
   healthCheckMode?: HealthCheckMode;
+  healthCheckGpu?: boolean;
   transcodeProfile?: TranscodeProfile;
   flowId?: string | null;
   priority?: number;
   queueOrder?: QueueOrder | null;
+  requiredNodeTags?: string[];
+  variables?: Record<string, string>;
 }
 
 export interface QualityMetricStats {
@@ -137,7 +143,11 @@ export interface MediaFile {
   videoBitDepth: number | null;
   hdrFormat: string | null;
   audioCodecs: string[];
+  audioLanguages?: string[];
+  maxAudioChannels?: number | null;
+  hasClosedCaptions?: boolean;
   subtitleCodecs: string[];
+  queuePriority?: number;
   durationSecs: number | null;
   bitrateBps: number | null;
   probeJson: Record<string, unknown> | null;
@@ -152,6 +162,23 @@ export interface MediaFile {
   lastError: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface JobLogMatchedLine {
+  lineNumber: number;
+  text: string;
+}
+
+export interface JobLogSearchMatch {
+  job: Job;
+  matchedLines: JobLogMatchedLine[];
+  totalMatchesInJob: number;
+}
+
+export interface JobLogSearchResponse {
+  query: string;
+  scannedJobs: number;
+  results: JobLogSearchMatch[];
 }
 
 export interface Job {
@@ -197,6 +224,7 @@ export interface WorkerLimits {
   transcodeCpu: number;
   transcodeGpu: number;
   healthCheck: number;
+  healthCheckGpu: number;
   relayDownloadMbps: number;
   relayUploadMbps: number;
   minFreeVramMb: number;
@@ -230,6 +258,7 @@ export interface NodeRecord {
   workerLimits: WorkerLimits;
   pathMappings: PathMapping[];
   allowedLibraryIds: string[];
+  tags: string[];
   paused: boolean;
   schedule: boolean[];
   priority: number;
@@ -267,6 +296,31 @@ export interface TestPathMappingsResponse {
   checks: PathMappingCheckItem[];
 }
 
+export interface RoutingWaitingReason {
+  kind: 'library_tags' | 'handoff' | 'gpu_health' | string;
+  scopeId: string;
+  scopeName: string;
+  requiredTags: string[];
+  queuedCount: number;
+  reason: string;
+}
+
+export interface FlowHandoffRecord {
+  id: string;
+  fileId: string;
+  libraryId: string;
+  flowId: string;
+  resumeNodeId: string;
+  requiredTags: string[];
+  requireEmbedded: boolean;
+  workingCachePath: string | null;
+  workingTargetContainer: string | null;
+  workingIsModified: boolean;
+  status: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface DashboardSummary {
   totalFiles: number;
   queuedTranscode: number;
@@ -287,6 +341,7 @@ export interface DashboardSummary {
   librariesCount: number;
   pausedLibraries: number;
   onlineNodes: number;
+  waitingReasons?: RoutingWaitingReason[];
   serverVersion: string;
   uptimeSecs: number;
 }
@@ -297,6 +352,34 @@ export interface BucketCount {
   sizeBytes: number;
 }
 
+export interface LibrarySavingsStat {
+  libraryId: string;
+  libraryName: string;
+  fileCount: number;
+  currentSizeBytes: number;
+  originalSizeBytes: number;
+  spaceSavedBytes: number;
+}
+
+export interface NodeThroughputStat {
+  nodeId: string;
+  nodeName: string;
+  totalJobs: number;
+  completedJobs: number;
+  failedJobs: number;
+  cancelledJobs: number;
+  successRatePct: number;
+  spaceSavedBytes: number;
+}
+
+export interface AnalyticsHistoryPoint {
+  date: string;
+  completedJobs: number;
+  failedJobs: number;
+  spaceSavedBytes: number;
+  cumulativeSavedBytes: number;
+}
+
 export interface AnalyticsSummary {
   byCodec: BucketCount[];
   byContainer: BucketCount[];
@@ -305,6 +388,56 @@ export interface AnalyticsSummary {
   totalFiles: number;
   totalSizeBytes: number;
   spaceSavedBytes: number;
+  range?: string;
+  byLibrary?: LibrarySavingsStat[];
+  nodeThroughput?: NodeThroughputStat[];
+  historySeries?: AnalyticsHistoryPoint[];
+  jobsInRange?: number;
+  overallSuccessRatePct?: number;
+}
+
+export interface DuplicateFileEntry {
+  fileId: string;
+  libraryId: string;
+  libraryName: string;
+  fileName: string;
+  relativePath: string;
+  absPath: string;
+  sizeBytes: number;
+  videoCodec: string | null;
+  videoHeight: number | null;
+  durationSecs: number | null;
+  inodeKey: string | null;
+  contentHash: string | null;
+  contentHashMode: string | null;
+}
+
+export interface DuplicateGroup {
+  key: string;
+  kind: 'hardlink' | 'exact_hash' | 'media_properties' | string;
+  label: string;
+  files: DuplicateFileEntry[];
+  reclaimableBytes: number;
+}
+
+export interface DuplicateReport {
+  hardlinkGroups: DuplicateGroup[];
+  exactHashGroups: DuplicateGroup[];
+  propertyGroups: DuplicateGroup[];
+  totalHardlinkGroups: number;
+  totalExactDuplicateGroups: number;
+  totalPropertyDuplicateGroups: number;
+  estimatedReclaimableBytes: number;
+  hashedFiles: number;
+  totalIndexedFiles: number;
+}
+
+export interface DuplicateScanResult {
+  mode: string;
+  scannedFiles: number;
+  hashedFiles: number;
+  skippedUnreadable: number;
+  report: DuplicateReport;
 }
 
 export interface PagedResult<T> {
@@ -457,22 +590,47 @@ export interface AutomationRecord {
   id: string;
   name: string;
   enabled: boolean;
-  triggerType: 'manual' | 'interval' | 'event';
+  triggerType: 'manual' | 'interval' | 'cron' | 'startup' | 'event';
   triggerConfig: Record<string, unknown>;
   actionType:
     | 'scan_library'
     | 'requeue_errors'
     | 'queue_health_checks'
     | 'http_webhook'
-    | 'notify_integration';
+    | 'notify_integration'
+    | 'run_flow';
   targetLibraryId: string | null;
+  targetLibraryIds?: string[];
+  targetNodeIds?: string[];
   flowId: string | null;
   actionConfig: Record<string, unknown>;
+  allowOverlap?: boolean;
   lastRunAt: string | null;
   lastStatus: string | null;
   lastMessage: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface AutomationRunRecord {
+  id: string;
+  automationId: string;
+  triggerSource: string;
+  status: 'running' | 'ok' | 'error' | 'skipped_overlap' | string;
+  message: string;
+  targetFlowId: string | null;
+  targetLibraryIds: string[];
+  targetNodeIds: string[];
+  totalFiles: number;
+  completedFiles: number;
+  failedFiles: number;
+  skippedFiles: number;
+  startedAt: string;
+  finishedAt: string | null;
+}
+
+export interface GlobalVariablesPayload {
+  variables: Record<string, string>;
 }
 
 export type LiveEvent =
@@ -610,6 +768,41 @@ export interface AuthStatusResponse {
   hasUsers: boolean;
   authenticated: boolean;
   user: UserRecord | null;
+  oidcEnabled?: boolean;
+  oidcProviderName?: string | null;
+}
+
+export interface OidcConfigView {
+  enabled: boolean;
+  providerName: string;
+  issuerUrl: string;
+  clientId: string;
+  hasClientSecret: boolean;
+  redirectUri: string;
+  scopes: string;
+  roleClaim: string;
+  adminGroups: string[];
+  operatorGroups: string[];
+  defaultRole: UserRole;
+  autoProvisionUsers: boolean;
+  syncRoleOnLogin: boolean;
+}
+
+export interface UpdateOidcConfigRequest {
+  enabled: boolean;
+  providerName: string;
+  issuerUrl: string;
+  clientId: string;
+  clientSecret?: string;
+  clearClientSecret?: boolean;
+  redirectUri: string;
+  scopes: string;
+  roleClaim: string;
+  adminGroups: string[];
+  operatorGroups: string[];
+  defaultRole: UserRole;
+  autoProvisionUsers: boolean;
+  syncRoleOnLogin: boolean;
 }
 
 export type BackupKind = 'manual' | 'scheduled' | 'pre_restore';

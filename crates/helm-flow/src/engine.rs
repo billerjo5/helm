@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -11,14 +11,16 @@ use helm_core::{
     SimulatedStep, TranscodeProfile,
 };
 use helm_media::{
-    build_ffmpeg_command_with_tracks, build_mkvpropedit_command, build_transcode_command,
-    inspect_video_metadata, is_missing_compat_track, measure_video_quality,
-    normalize_subtitle_codec, parse_language_list, parse_track_inventory, probe_file,
-    resolve_ffmpeg_video_encoder, run_health_check, run_mkvpropedit, run_transcode,
-    verify_output_file, AudioTrackFilterConfig, CompatPlacement, CompatTrackMode,
-    MediaProbeSummary, MetadataCleanupConfig, MkvPropEditOptions, QualityMeasureOptions,
-    RunProgress, SamplingMode, SubtitleDefaultMode, SubtitleTrackFilterConfig, TrackInventory,
-    TrackProcessingPlan, VideoMetadataDetails,
+    build_ffmpeg_command_with_tracks, build_loudnorm_filter, build_mkvpropedit_command,
+    build_transcode_command, detect_black_bars_crop, inspect_video_metadata,
+    is_live_size_limit_exceeded, is_missing_compat_track, measure_loudnorm_pass1_stream,
+    measure_video_quality, normalize_subtitle_codec, parse_language_list, parse_track_inventory,
+    probe_file, resolve_ffmpeg_video_encoder, resolve_track_mapping, run_health_check,
+    run_mkvpropedit, run_transcode, run_transcode_with_guard, verify_output_file,
+    AudioTrackFilterConfig, CompatPlacement, CompatTrackMode, CropRect, LiveSizeGuard,
+    LoudnormMeasurement, LoudnormParams, MediaProbeSummary, MetadataCleanupConfig,
+    MkvPropEditOptions, QualityMeasureOptions, RunProgress, SamplingMode, SubtitleDefaultMode,
+    SubtitleTrackFilterConfig, TrackInventory, TrackProcessingPlan, VideoMetadataDetails,
 };
 use regex::RegexBuilder;
 use serde_json::json;
@@ -178,7 +180,31 @@ struct FfmpegHdrOptions {
 }
 
 #[derive(Debug, Clone)]
+struct FfmpegLoudnormState {
+    params: LoudnormParams,
+    fallback_audio_mode: String,
+    /// Per output audio stream measurements (output index 0, 1, ...). Empty when unmeasured/single-pass.
+    per_stream_measured: Vec<Option<LoudnormMeasurement>>,
+    has_audio: bool,
+}
+
+#[derive(Debug, Clone)]
+struct FfmpegAutoCropState {
+    limit: u32,
+    min_crop_px: u32,
+    sample_count: u32,
+    resolved_crop: Option<CropRect>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FfmpegLiveSizeGuardState {
+    max_ratio_pct: f64,
+    min_progress_pct: f64,
+}
+
+#[derive(Debug, Clone)]
 struct FfmpegBuilderState {
+    builder_active: bool,
     container: String,
     hw_accel: HwAccelPreference,
     codec: String,
@@ -191,11 +217,15 @@ struct FfmpegBuilderState {
     extra_args: Vec<String>,
     track_plan: TrackProcessingPlan,
     hdr_options: Option<FfmpegHdrOptions>,
+    loudnorm: Option<FfmpegLoudnormState>,
+    auto_crop: Option<FfmpegAutoCropState>,
+    live_size_guard: Option<FfmpegLiveSizeGuardState>,
 }
 
 impl Default for FfmpegBuilderState {
     fn default() -> Self {
         Self {
+            builder_active: false,
             container: "mkv".to_string(),
             hw_accel: HwAccelPreference::Auto,
             codec: "hevc".to_string(),
@@ -208,6 +238,9 @@ impl Default for FfmpegBuilderState {
             extra_args: Vec::new(),
             track_plan: TrackProcessingPlan::default(),
             hdr_options: None,
+            loudnorm: None,
+            auto_crop: None,
+            live_size_guard: None,
         }
     }
 }
@@ -400,6 +433,33 @@ impl FfmpegBuilderState {
         })
     }
 
+    fn has_custom_audio_codec(&self) -> bool {
+        self.extra_args.iter().any(|a| {
+            matches!(a.as_str(), "-c:a" | "-acodec" | "-codec:a" | "-an")
+                || a.starts_with("-c:a:")
+                || a.starts_with("-codec:a:")
+        })
+    }
+
+    fn has_custom_audio_copy(&self) -> bool {
+        let mut i = 0;
+        while i < self.extra_args.len() {
+            let a = self.extra_args[i].as_str();
+            if (matches!(a, "-c:a" | "-acodec" | "-codec:a")
+                || a.starts_with("-c:a:")
+                || a.starts_with("-codec:a:"))
+                && self
+                    .extra_args
+                    .get(i + 1)
+                    .is_some_and(|v| v.eq_ignore_ascii_case("copy"))
+            {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
     #[cfg(test)]
     fn to_profile(
         &self,
@@ -476,6 +536,15 @@ impl FfmpegBuilderState {
                         vf_parts.push("yadif=mode=send_frame".into());
                     }
                     _ => {}
+                }
+
+                // 1b. Auto black-bar crop (after deinterlace, before tonemap/scale)
+                if let Some(crop) = self
+                    .auto_crop
+                    .as_ref()
+                    .and_then(|c| c.resolved_crop.as_ref())
+                {
+                    vf_parts.push(crop.as_vf_filter());
                 }
 
                 // 2. HDR -> SDR tone mapping filter
@@ -584,6 +653,27 @@ impl FfmpegBuilderState {
             }
         }
 
+        // Auto black-bar crop when HDR options block was not used
+        if !is_copy && self.hdr_options.is_none() {
+            if let Some(crop) = self
+                .auto_crop
+                .as_ref()
+                .and_then(|c| c.resolved_crop.as_ref())
+            {
+                vf_parts.push(crop.as_vf_filter());
+            }
+        }
+
+        let effective_height = if !is_copy {
+            self.auto_crop
+                .as_ref()
+                .and_then(|c| c.resolved_crop.as_ref())
+                .map(|c| c.height as i64)
+                .or(source_height)
+        } else {
+            source_height
+        };
+
         if !is_copy && self.max_height > 0 {
             if self.filter_complex_kind() == FilterComplexKind::VideoOrUnknown {
                 return Err(anyhow!(
@@ -591,7 +681,7 @@ impl FfmpegBuilderState {
                     self.max_height
                 ));
             }
-            if source_height.is_some_and(|h| h > self.max_height) && !self.has_custom_video_scale() {
+            if effective_height.is_some_and(|h| h > self.max_height) && !self.has_custom_video_scale() {
                 vf_parts.push(format!("scale=-2:{}", self.max_height));
             }
         }
@@ -599,7 +689,7 @@ impl FfmpegBuilderState {
         if !vf_parts.is_empty() {
             if self.filter_complex_kind() == FilterComplexKind::VideoOrUnknown {
                 return Err(anyhow!(
-                    "Cannot combine FFmpeg HDR/Deinterlace/Scale video filters with a video -filter_complex graph"
+                    "Cannot combine FFmpeg HDR/Deinterlace/Crop/Scale video filters with a video -filter_complex graph"
                 ));
             }
             // Merge cleanly with any existing -vf / -filter:v in extra_args into a single -vf flag.
@@ -624,6 +714,60 @@ impl FfmpegBuilderState {
             extra = merged_extra;
         }
 
+        let mut effective_audio_mode = self.audio_mode.clone();
+        if let Some(ln) = &self.loudnorm {
+            if ln.has_audio {
+                if self.filter_complex_kind() != FilterComplexKind::None {
+                    return Err(anyhow!(
+                        "Cannot combine FFmpeg Audio Loudness Normalization with a custom -filter_complex graph"
+                    ));
+                }
+                if self.has_custom_audio_copy() {
+                    return Err(anyhow!(
+                        "Cannot combine FFmpeg Audio Loudness Normalization with custom audio stream copy (-c:a copy)"
+                    ));
+                }
+                let mut merged_extra: Vec<String> = Vec::with_capacity(extra.len() + 4);
+                let mut existing_af: Vec<String> = Vec::new();
+                let mut i = 0;
+                while i < extra.len() {
+                    if (extra[i] == "-af" || extra[i] == "-filter:a") && i + 1 < extra.len() {
+                        let v = extra[i + 1].trim();
+                        if !v.is_empty() {
+                            existing_af.push(v.to_string());
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    merged_extra.push(extra[i].clone());
+                    i += 1;
+                }
+                if ln.per_stream_measured.len() > 1 {
+                    // Emit independent per-stream loudnorm filters so multi-track movies never
+                    // apply track 0's gain measurements to commentary or secondary languages.
+                    for (out_idx, meas) in ln.per_stream_measured.iter().enumerate() {
+                        let mut parts = existing_af.clone();
+                        parts.push(build_loudnorm_filter(&ln.params, meas.as_ref()));
+                        merged_extra.push(format!("-filter:a:{out_idx}"));
+                        merged_extra.push(parts.join(","));
+                    }
+                } else {
+                    let single_meas = ln.per_stream_measured.first().and_then(|m| m.as_ref());
+                    let mut parts = existing_af;
+                    parts.push(build_loudnorm_filter(&ln.params, single_meas));
+                    merged_extra.push("-af".to_string());
+                    merged_extra.push(parts.join(","));
+                }
+                extra = merged_extra;
+
+                if effective_audio_mode.eq_ignore_ascii_case("copy")
+                    && !self.has_custom_audio_codec()
+                {
+                    effective_audio_mode = ln.fallback_audio_mode.clone();
+                }
+            }
+        }
+
         Ok(TranscodeProfile {
             enabled: true,
             engine: MediaEngine::Ffmpeg,
@@ -632,7 +776,7 @@ impl FfmpegBuilderState {
             hw_accel: self.hw_accel,
             quality: self.quality,
             preset: self.preset.clone(),
-            audio_mode: self.audio_mode.clone(),
+            audio_mode: effective_audio_mode,
             strip_subtitles: self.strip_subtitles,
             skip_if_already_target_codec: false,
             reject_if_larger: false, // Handled explicitly by compare_output_size block in flows
@@ -824,6 +968,22 @@ pub struct FlowRuntimeContext {
     pub plugins_dir: Option<PathBuf>,
     pub plugins: HashMap<String, PluginRecord>,
     pub sub_flows: HashMap<String, FlowRecord>,
+    /// Global variables defined in System Settings (overridden by library & flow variables).
+    pub global_variables: BTreeMap<String, String>,
+    /// Tags configured on the currently executing worker node.
+    pub node_tags: Vec<String>,
+    /// True when executing on the embedded server node (can access credentials/plugins).
+    pub is_embedded: bool,
+    /// When resuming a mid-flow handoff, start execution at this `require_node_tag` node ID.
+    pub resume_from_node_id: Option<String>,
+    /// Optional handed-off working cache file `(path, container_ext, is_modified)`.
+    pub initial_working_file: Option<(PathBuf, String, bool)>,
+    /// Flow variables captured before a mid-flow worker handoff.
+    pub initial_flow_variables: serde_json::Map<String, serde_json::Value>,
+    /// Quality measurements captured before a mid-flow worker handoff.
+    pub initial_quality_metrics: Option<QualityMetricsSummary>,
+    /// Flow error message captured before a mid-flow worker handoff (e.g. inside `on_flow_error`).
+    pub initial_error_message: Option<String>,
     /// Permitted only on the embedded server when Staging Mode is off and `output_dir` is unset.
     pub allow_in_place_source_edits: bool,
     /// Verified `(size_bytes, mtime_ms)` of the original source file captured at job start so
@@ -868,11 +1028,148 @@ pub enum FlowExecutionOutcome {
         post_webhooks: Vec<PendingWebhook>,
         post_integrations: Vec<PendingIntegration>,
     },
+    Handoff {
+        resume_node_id: String,
+        required_tags: Vec<String>,
+        require_embedded: bool,
+        cache_file: Option<PathBuf>,
+        target_container: String,
+        working_is_modified: bool,
+        flow_variables: serde_json::Map<String, serde_json::Value>,
+        quality_metrics: Option<QualityMetricsSummary>,
+        error_message: Option<String>,
+        post_webhooks: Vec<PendingWebhook>,
+        post_integrations: Vec<PendingIntegration>,
+    },
     Fail {
         message: String,
         quality_metrics: Option<QualityMetricsSummary>,
         in_place_mutation: Option<InPlaceSourceMutation>,
+        post_webhooks: Vec<PendingWebhook>,
+        post_integrations: Vec<PendingIntegration>,
     },
+}
+
+fn json_value_to_template_string(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::Null => String::new(),
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        serde_json::Value::Number(n) => n.to_string(),
+        other => other.to_string(),
+    }
+}
+
+pub fn resolve_flow_variable(
+    key: &str,
+    flow_vars: &serde_json::Map<String, serde_json::Value>,
+    lib_vars: &BTreeMap<String, String>,
+    global_vars: &BTreeMap<String, String>,
+) -> Option<String> {
+    if let Some(v) = flow_vars.get(key) {
+        return Some(json_value_to_template_string(v));
+    }
+    if let Some(v) = lib_vars.get(key) {
+        return Some(v.clone());
+    }
+    if let Some(v) = global_vars.get(key) {
+        return Some(v.clone());
+    }
+    None
+}
+
+/// Interpolate `{{...}}` template tokens using flow variables, library variables, global variables,
+/// media file metadata, library metadata, and error context. Unrecognized tokens are left untouched.
+pub fn interpolate_template(
+    input: &str,
+    file: &MediaFile,
+    library_id: &str,
+    library_name: &str,
+    flow_vars: &serde_json::Map<String, serde_json::Value>,
+    lib_vars: &BTreeMap<String, String>,
+    global_vars: &BTreeMap<String, String>,
+    error_message: Option<&str>,
+) -> String {
+    if !input.contains("{{") {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + 2..];
+        let Some(end) = after_open.find("}}") else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let raw_token = &after_open[..end];
+        let token = raw_token.trim();
+        let resolved: Option<String> = if let Some(k) = token.strip_prefix("var.") {
+            Some(
+                resolve_flow_variable(k.trim(), flow_vars, lib_vars, global_vars)
+                    .unwrap_or_default(),
+            )
+        } else if let Some(k) = token.strip_prefix("lib.") {
+            Some(lib_vars.get(k.trim()).cloned().unwrap_or_default())
+        } else if let Some(k) = token.strip_prefix("global.") {
+            Some(global_vars.get(k.trim()).cloned().unwrap_or_default())
+        } else {
+            match token {
+                "file.name" => Some(file.file_name.clone()),
+                "file.stem" => Some(
+                    Path::new(&file.file_name)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&file.file_name)
+                        .to_string(),
+                ),
+                "file.ext" => Some(file.extension.clone()),
+                "file.path" => Some(file.abs_path.clone()),
+                "file.dir" => Some(
+                    Path::new(&file.abs_path)
+                        .parent()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                ),
+                "file.codec" => Some(file.video_codec.clone().unwrap_or_default()),
+                "file.container" => Some(file.container.clone().unwrap_or_default()),
+                "file.width" => Some(file.video_width.map(|v| v.to_string()).unwrap_or_default()),
+                "file.height" => Some(file.video_height.map(|v| v.to_string()).unwrap_or_default()),
+                "library.id" => Some(library_id.to_string()),
+                "library.name" => Some(library_name.to_string()),
+                "error.message" => Some(error_message.unwrap_or_default().to_string()),
+                _ => None,
+            }
+        };
+        if let Some(val) = resolved {
+            out.push_str(&val);
+        } else {
+            out.push_str("{{");
+            out.push_str(raw_token);
+            out.push_str("}}");
+        }
+        rest = &after_open[end + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn evaluate_variable_condition(actual: Option<&str>, op: &str, expected: &str) -> bool {
+    let val = actual.unwrap_or("");
+    match op {
+        "exists" => !val.is_empty(),
+        "not_equals" => val != expected,
+        "contains" => val.contains(expected),
+        "gt" => match (val.trim().parse::<f64>(), expected.trim().parse::<f64>()) {
+            (Ok(a), Ok(b)) => a > b,
+            _ => false,
+        },
+        "lt" => match (val.trim().parse::<f64>(), expected.trim().parse::<f64>()) {
+            (Ok(a), Ok(b)) => a < b,
+            _ => false,
+        },
+        _ => val == expected,
+    }
 }
 
 fn cfg_str<'a>(node: &'a FlowNode, key: &str, default: &'a str) -> &'a str {
@@ -903,6 +1200,160 @@ fn parse_ffmpeg_hdr_options_node(node: &FlowNode) -> FfmpegHdrOptions {
         deinterlace: cfg_str(node, "deinterlace", "off").trim().to_ascii_lowercase(),
         ten_bit_policy: cfg_str(node, "tenBitPolicy", "auto").trim().to_ascii_lowercase(),
         tune: cfg_str(node, "tune", "none").trim().to_ascii_lowercase(),
+    }
+}
+
+fn parse_ffmpeg_loudnorm_node(node: &FlowNode, has_audio: bool) -> FfmpegLoudnormState {
+    let fallback = match cfg_str(node, "fallbackAudioMode", "aac_51")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "aac_stereo" => "aac_stereo".to_string(),
+        "opus" => "opus".to_string(),
+        _ => "aac_51".to_string(),
+    };
+    FfmpegLoudnormState {
+        params: LoudnormParams {
+            target_i: cfg_f64(node, "targetI", -16.0).clamp(-70.0, -5.0),
+            target_tp: cfg_f64(node, "targetTp", -1.5).clamp(-9.0, 0.0),
+            target_lra: cfg_f64(node, "targetLra", 11.0).clamp(1.0, 20.0),
+            dual_pass: cfg_bool(node, "dualPass", true),
+        },
+        fallback_audio_mode: fallback,
+        per_stream_measured: Vec::new(),
+        has_audio,
+    }
+}
+
+/// Split a trusted FFmpeg custom-args template on whitespace FIRST, then interpolate variables
+/// inside each argument token individually so whitespace or flags inside media filenames/variables
+/// can never inject extra FFmpeg options or output destinations.
+fn render_custom_ffmpeg_args<F>(template: &str, mut render_fn: F) -> Result<Vec<String>>
+where
+    F: FnMut(&str) -> String,
+{
+    let mut out = Vec::new();
+    for raw_tok in template.split_whitespace() {
+        if raw_tok == "-i" || raw_tok == "-y" || raw_tok == "-n" {
+            return Err(anyhow!(
+                "FFmpeg Extra Output Args does not permit '{raw_tok}'"
+            ));
+        }
+        let rendered = if raw_tok.contains("{{") {
+            let val = render_fn(raw_tok);
+            if val.contains('\0') {
+                return Err(anyhow!(
+                    "Interpolated FFmpeg argument contains an invalid NUL byte"
+                ));
+            }
+            if !raw_tok.starts_with('-') && val.trim_start().starts_with('-') {
+                return Err(anyhow!(
+                    "Interpolated variable value '{val}' cannot introduce a new FFmpeg flag"
+                ));
+            }
+            val
+        } else {
+            raw_tok.to_string()
+        };
+        if !rendered.is_empty() {
+            out.push(rendered);
+        }
+    }
+    Ok(out)
+}
+
+/// Measure per-stream EBU R128 pass-1 loudness for every mapped audio output stream (up to 4
+/// streams; remaining streams or failed measurements safely fall back to single-pass loudnorm).
+async fn populate_loudnorm_measurements(
+    exec_ff: &mut FfmpegBuilderState,
+    input_path: &Path,
+    audio_stream_count: usize,
+    track_inv: Option<&TrackInventory>,
+    ltx: &mpsc::UnboundedSender<String>,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<()> {
+    let Some(ln) = exec_ff.loudnorm.as_mut() else {
+        return Ok(());
+    };
+    if !ln.has_audio || !ln.params.dual_pass {
+        return Ok(());
+    }
+    let specs: Vec<String> = if exec_ff.track_plan.is_active() {
+        if let Some(inv) = track_inv {
+            let resolved = resolve_track_mapping(
+                inv,
+                &exec_ff.track_plan,
+                &exec_ff.container,
+                exec_ff.strip_subtitles,
+            );
+            resolved
+                .audio_outputs
+                .iter()
+                .map(|a| format!("0:{}", a.source_stream_index))
+                .collect()
+        } else {
+            (0..audio_stream_count)
+                .map(|i| format!("0:a:{i}?"))
+                .collect()
+        }
+    } else {
+        (0..audio_stream_count)
+            .map(|i| format!("0:a:{i}?"))
+            .collect()
+    };
+
+    if specs.is_empty() {
+        ln.has_audio = false;
+        return Ok(());
+    }
+
+    const MAX_DUAL_PASS_STREAMS: usize = 4;
+    let mut measurements: Vec<Option<LoudnormMeasurement>> = Vec::with_capacity(specs.len());
+    for (idx, spec) in specs.iter().enumerate() {
+        if idx >= MAX_DUAL_PASS_STREAMS {
+            measurements.push(None);
+            continue;
+        }
+        match measure_loudnorm_pass1_stream(input_path, spec, &ln.params, ltx, cancel_rx.clone())
+            .await
+        {
+            Ok(m) => {
+                if m.is_none() {
+                    let _ = ltx.send(format!(
+                        "[helm:loudnorm] Pass 1 measurement unavailable for stream {spec}; falling back to single-pass loudnorm"
+                    ));
+                }
+                measurements.push(m);
+            }
+            Err(err) => {
+                if err.to_string().contains("cancelled") || *cancel_rx.borrow() {
+                    return Err(err);
+                }
+                let _ = ltx.send(format!(
+                    "[helm:loudnorm] Pass 1 failed for stream {spec} ({err}); falling back to single-pass loudnorm"
+                ));
+                measurements.push(None);
+            }
+        }
+    }
+    ln.per_stream_measured = measurements;
+    Ok(())
+}
+
+fn parse_ffmpeg_auto_crop_node(node: &FlowNode) -> FfmpegAutoCropState {
+    FfmpegAutoCropState {
+        limit: cfg_f64(node, "limit", 24.0).clamp(0.0, 255.0).round() as u32,
+        min_crop_px: cfg_f64(node, "minCropPx", 16.0).clamp(2.0, 1080.0).round() as u32,
+        sample_count: cfg_f64(node, "sampleCount", 5.0).clamp(1.0, 10.0).round() as u32,
+        resolved_crop: None,
+    }
+}
+
+fn parse_ffmpeg_live_size_guard_node(node: &FlowNode) -> FfmpegLiveSizeGuardState {
+    FfmpegLiveSizeGuardState {
+        max_ratio_pct: cfg_f64(node, "maxRatioPct", 100.0).clamp(10.0, 500.0),
+        min_progress_pct: cfg_f64(node, "minProgressPct", 25.0).clamp(5.0, 95.0),
     }
 }
 
@@ -1522,18 +1973,24 @@ impl SimUncertainty {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum SimSubOutcome {
     Completed { commit: Option<&'static str> },
     Skipped,
-    Failed,
+    Failed(String),
 }
 
 struct SimRunCtx<'a> {
     file: &'a MediaFile,
+    library_id: &'a str,
+    library_name: &'a str,
     cache_dir: &'a str,
     caps: &'a NodeCapabilities,
     sub_flows: &'a HashMap<String, FlowRecord>,
+    lib_vars: &'a BTreeMap<String, String>,
+    global_vars: &'a BTreeMap<String, String>,
+    flow_vars: serde_json::Map<String, serde_json::Value>,
+    error_message: Option<String>,
     visited: Vec<SimulatedStep>,
     warnings: Vec<String>,
     uses_gpu: bool,
@@ -1561,6 +2018,33 @@ pub fn simulate_flow_with_subflows(
     caps: &NodeCapabilities,
     sub_flows: &HashMap<String, FlowRecord>,
 ) -> Result<FlowSimulationResult> {
+    let empty_vars = BTreeMap::new();
+    simulate_flow_with_variables(
+        graph,
+        file,
+        &file.library_id,
+        "",
+        cache_dir,
+        caps,
+        sub_flows,
+        &empty_vars,
+        &empty_vars,
+    )
+}
+
+/// Dry-run a Flow with sub-flows plus library and global variables for template interpolation.
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_flow_with_variables(
+    graph: &FlowGraph,
+    file: &MediaFile,
+    library_id: &str,
+    library_name: &str,
+    cache_dir: &str,
+    caps: &NodeCapabilities,
+    sub_flows: &HashMap<String, FlowRecord>,
+    lib_vars: &BTreeMap<String, String>,
+    global_vars: &BTreeMap<String, String>,
+) -> Result<FlowSimulationResult> {
     validate_flow_graph(graph).map_err(|e| anyhow!(e))?;
 
     let mut st = WorkingState::from_media_file(file, file.size_bytes);
@@ -1570,9 +2054,15 @@ pub fn simulate_flow_with_subflows(
 
     let mut ctx = SimRunCtx {
         file,
+        library_id,
+        library_name,
         cache_dir,
         caps,
         sub_flows,
+        lib_vars,
+        global_vars,
+        flow_vars: serde_json::Map::new(),
+        error_message: None,
         visited: Vec::new(),
         warnings: Vec::new(),
         uses_gpu: false,
@@ -1581,7 +2071,7 @@ pub fn simulate_flow_with_subflows(
         call_stack: Vec::new(),
     };
 
-    let outcome = simulate_graph_inner(
+    let mut outcome = simulate_graph_inner(
         graph,
         &mut st,
         &mut uncertainty,
@@ -1591,8 +2081,33 @@ pub fn simulate_flow_with_subflows(
         None,
         None,
         None,
+        None,
         0,
     )?;
+
+    if let SimSubOutcome::Failed(ref err_msg) = outcome {
+        if let Some(err_node) = graph.nodes.iter().find(|n| n.block_type == "on_flow_error") {
+            ctx.error_message = Some(err_msg.clone());
+            ctx.flow_vars
+                .insert("last_error".to_string(), json!(err_msg));
+            if cfg_bool(err_node, "resetWorkingFile", true) && !ctx.sim_in_place_edited {
+                st = WorkingState::from_media_file(file, file.size_bytes);
+            }
+            outcome = simulate_graph_inner(
+                graph,
+                &mut st,
+                &mut uncertainty,
+                &mut sim_measured_metrics,
+                &mut sim_metrics_plugin_uncertain,
+                &mut ctx,
+                Some(err_node.id.as_str()),
+                None,
+                None,
+                None,
+                0,
+            )?;
+        }
+    }
 
     let final_outcome = match outcome {
         SimSubOutcome::Completed { commit: Some("replace") } => {
@@ -1620,7 +2135,7 @@ pub fn simulate_flow_with_subflows(
             }
         }
         SimSubOutcome::Skipped => "skip".to_string(),
-        SimSubOutcome::Failed => "fail".to_string(),
+        SimSubOutcome::Failed(_) => "fail".to_string(),
     };
 
     Ok(FlowSimulationResult {
@@ -1641,6 +2156,7 @@ fn simulate_graph_inner(
     sim_measured_metrics: &mut HashSet<&'static str>,
     sim_metrics_plugin_uncertain: &mut bool,
     ctx: &mut SimRunCtx<'_>,
+    entry_node_id: Option<&str>,
     sub_flow_name: Option<&str>,
     attempt: Option<u32>,
     quality_adj: Option<QualityAdjustment>,
@@ -1655,15 +2171,21 @@ fn simulate_graph_inner(
         edges_by_src.insert((e.source.as_str(), e.source_handle.as_str()), e.target.as_str());
     }
 
-    let entry = graph
-        .nodes
-        .iter()
-        .find(|n| n.block_type == "input_file")
-        .ok_or_else(|| anyhow!("No input_file node"))?;
+    let entry_id = if let Some(eid) = entry_node_id {
+        eid
+    } else {
+        graph
+            .nodes
+            .iter()
+            .find(|n| n.block_type == "input_file")
+            .ok_or_else(|| anyhow!("No input_file node"))?
+            .id
+            .as_str()
+    };
 
     let mut ff = FfmpegBuilderState::default();
     let mut pending_commit: Option<&'static str> = None;
-    let mut current_id = Some(entry.id.as_str());
+    let mut current_id = Some(entry_id);
 
     while let Some(nid) = current_id {
         ctx.steps += 1;
@@ -1671,12 +2193,26 @@ fn simulate_graph_inner(
             ctx.warnings.push(format!(
                 "Simulation exceeded maximum step limit ({MAX_FLOW_STEPS})"
             ));
-            return Ok(SimSubOutcome::Failed);
+            return Ok(SimSubOutcome::Failed(format!(
+                "Simulation exceeded maximum step limit ({MAX_FLOW_STEPS})"
+            )));
         }
         let node = node_map[nid];
         let mut branch_taken: Option<String> = None;
         let mut cmd_preview: Option<String> = None;
         let summary: String;
+        let render = |raw: &str, ctx: &SimRunCtx<'_>| {
+            interpolate_template(
+                raw,
+                ctx.file,
+                ctx.library_id,
+                ctx.library_name,
+                &ctx.flow_vars,
+                ctx.lib_vars,
+                ctx.global_vars,
+                ctx.error_message.as_deref(),
+            )
+        };
 
         match node.block_type.as_str() {
             "input_file" => {
@@ -1690,13 +2226,58 @@ fn simulate_graph_inner(
                 branch_taken = Some("out".into());
                 current_id = next_node_id(&edges_by_src, nid, "out");
             }
+            "on_flow_error" => {
+                summary = format!(
+                    "Caught flow error: {}",
+                    ctx.error_message.as_deref().unwrap_or("Flow failed")
+                );
+                branch_taken = Some("out".into());
+                current_id = next_node_id(&edges_by_src, nid, "out");
+            }
+            "set_variable" => {
+                let key = cfg_str(node, "key", "").trim().to_string();
+                let val = render(cfg_str(node, "value", ""), ctx);
+                if !key.is_empty() {
+                    ctx.flow_vars.insert(key.clone(), json!(val));
+                }
+                summary = format!("Set var.{key} = \"{val}\"");
+                branch_taken = Some("out".into());
+                current_id = next_node_id(&edges_by_src, nid, "out");
+            }
+            "check_variable" => {
+                let key = cfg_str(node, "key", "").trim();
+                let op = cfg_str(node, "operator", "equals");
+                let expected = render(cfg_str(node, "value", ""), ctx);
+                let actual = resolve_flow_variable(key, &ctx.flow_vars, ctx.lib_vars, ctx.global_vars);
+                let matched = evaluate_variable_condition(actual.as_deref(), op, &expected);
+                let branch = if matched { "true" } else { "false" };
+                summary = format!(
+                    "var.{key} ({}) {op} \"{expected}\" -> {branch}",
+                    actual.as_deref().unwrap_or("<unset>")
+                );
+                branch_taken = Some(branch.into());
+                current_id = next_node_id(&edges_by_src, nid, branch);
+            }
+            "require_node_tag" => {
+                let raw_tags = cfg_str(node, "tags", "");
+                let req_tags = helm_core::normalize_node_tags(vec![raw_tags.to_string()]);
+                let req_emb = cfg_bool(node, "requireEmbedded", false);
+                summary = format!(
+                    "Require node tags [{}]{} (would hand off mid-flow if current worker lacks tags)",
+                    req_tags.join(", "),
+                    if req_emb { " + embedded server" } else { "" }
+                );
+                branch_taken = Some("out".into());
+                current_id = next_node_id(&edges_by_src, nid, "out");
+            }
             "comment" => {
-                summary = format!("Note: {}", cfg_str(node, "note", "(empty)"));
+                summary = format!("Note: {}", render(cfg_str(node, "note", "(empty)"), ctx));
                 branch_taken = Some("out".into());
                 current_id = next_node_id(&edges_by_src, nid, "out");
             }
             "stop_skip" => {
-                summary = format!("Skip: {}", cfg_str(node, "reason", "Skipped by flow"));
+                let reason = render(cfg_str(node, "reason", "Skipped by flow"), ctx);
+                summary = format!("Skip: {reason}");
                 ctx.visited.push(SimulatedStep {
                     node_id: node.id.clone(),
                     block_type: node.block_type.clone(),
@@ -1713,7 +2294,8 @@ fn simulate_graph_inner(
                 return Ok(SimSubOutcome::Skipped);
             }
             "fail_flow" => {
-                summary = format!("Fail: {}", cfg_str(node, "message", "Flow failed"));
+                let msg = render(cfg_str(node, "message", "Flow failed"), ctx);
+                summary = format!("Fail: {msg}");
                 ctx.visited.push(SimulatedStep {
                     node_id: node.id.clone(),
                     block_type: node.block_type.clone(),
@@ -1724,7 +2306,7 @@ fn simulate_graph_inner(
                     sub_flow_name: sub_flow_name.map(str::to_string),
                     attempt,
                 });
-                return Ok(SimSubOutcome::Failed);
+                return Ok(SimSubOutcome::Failed(msg));
             }
             "sub_flow" => {
                 let target_id = cfg_str(node, "flowId", "").trim();
@@ -1772,6 +2354,7 @@ fn simulate_graph_inner(
                         sim_measured_metrics,
                         sim_metrics_plugin_uncertain,
                         ctx,
+                        None,
                         Some(&sub_rec.name),
                         attempt,
                         quality_adj,
@@ -1817,7 +2400,7 @@ fn simulate_graph_inner(
                                 format!("Sub-flow '{}' skipped (working state preserved)", sub_rec.name),
                             )
                         }
-                        Ok(SimSubOutcome::Failed) => {
+                        Ok(SimSubOutcome::Failed(_)) => {
                             *st = pre_st;
                             *uncertainty = pre_unc;
                             *sim_measured_metrics = pre_metrics;
@@ -1843,13 +2426,13 @@ fn simulate_graph_inner(
                 };
 
                 ctx.visited[step_idx].branch_taken = Some(port.to_string());
-                ctx.visited[step_idx].summary = desc;
+                ctx.visited[step_idx].summary = desc.clone();
                 if ctx.steps > MAX_FLOW_STEPS {
-                    return Ok(SimSubOutcome::Failed);
+                    return Ok(SimSubOutcome::Failed("Simulation exceeded maximum step limit".into()));
                 }
                 let next = next_node_id(&edges_by_src, nid, port);
                 if port == "error" && next.is_none() {
-                    return Ok(SimSubOutcome::Failed);
+                    return Ok(SimSubOutcome::Failed(desc));
                 }
                 current_id = next;
                 continue;
@@ -1908,6 +2491,7 @@ fn simulate_graph_inner(
                         sim_measured_metrics,
                         sim_metrics_plugin_uncertain,
                         ctx,
+                        None,
                         Some(&sub_rec.name),
                         Some(1),
                         Some(attempt_adj),
@@ -1957,7 +2541,7 @@ fn simulate_graph_inner(
                                 ),
                             )
                         }
-                        Ok(SimSubOutcome::Failed) => {
+                        Ok(SimSubOutcome::Failed(_)) => {
                             *st = pre_st;
                             *uncertainty = pre_unc;
                             *sim_measured_metrics = pre_metrics;
@@ -1987,13 +2571,13 @@ fn simulate_graph_inner(
                 };
 
                 ctx.visited[step_idx].branch_taken = Some(port.to_string());
-                ctx.visited[step_idx].summary = desc;
+                ctx.visited[step_idx].summary = desc.clone();
                 if ctx.steps > MAX_FLOW_STEPS {
-                    return Ok(SimSubOutcome::Failed);
+                    return Ok(SimSubOutcome::Failed("Simulation exceeded maximum step limit".into()));
                 }
                 let next = next_node_id(&edges_by_src, nid, port);
                 if port == "exhausted" && next.is_none() {
-                    return Ok(SimSubOutcome::Failed);
+                    return Ok(SimSubOutcome::Failed(desc));
                 }
                 current_id = next;
                 continue;
@@ -2214,11 +2798,59 @@ fn simulate_graph_inner(
                 branch_taken = Some("out".into());
                 current_id = next_node_id(&edges_by_src, nid, "out");
             }
+            "ffmpeg_loudnorm" => {
+                let lcfg = parse_ffmpeg_loudnorm_node(node, !st.audio_codecs.is_empty());
+                summary = if lcfg.has_audio {
+                    format!(
+                        "Loudnorm ({}-pass): I={:.1} LUFS, TP={:.1} dBTP, LRA={:.1} LU{}",
+                        if lcfg.params.dual_pass { 2 } else { 1 },
+                        lcfg.params.target_i,
+                        lcfg.params.target_tp,
+                        lcfg.params.target_lra,
+                        if ff.audio_mode.eq_ignore_ascii_case("copy") {
+                            format!(" (re-encoding audio as {})", lcfg.fallback_audio_mode)
+                        } else {
+                            String::new()
+                        }
+                    )
+                } else {
+                    "Loudnorm skipped (source has no audio streams)".to_string()
+                };
+                ff.loudnorm = Some(lcfg);
+                branch_taken = Some("out".into());
+                current_id = next_node_id(&edges_by_src, nid, "out");
+            }
+            "ffmpeg_auto_crop" => {
+                let acfg = parse_ffmpeg_auto_crop_node(node);
+                summary = format!(
+                    "Auto black-bar crop: limit={}, minCropPx={}, samples={} (crop rectangle measured at runtime)",
+                    acfg.limit, acfg.min_crop_px, acfg.sample_count
+                );
+                ff.auto_crop = Some(acfg);
+                branch_taken = Some("out".into());
+                current_id = next_node_id(&edges_by_src, nid, "out");
+            }
+            "ffmpeg_live_size_guard" => {
+                let gcfg = parse_ffmpeg_live_size_guard_node(node);
+                summary = format!(
+                    "Live output size guard: abort if > {:.1}% of source (projection active >= {:.0}% progress)",
+                    gcfg.max_ratio_pct, gcfg.min_progress_pct
+                );
+                ff.live_size_guard = Some(gcfg);
+                branch_taken = Some("out".into());
+                current_id = next_node_id(&edges_by_src, nid, "out");
+            }
             "ffmpeg_custom_args" => {
-                let raw = cfg_str(node, "args", "");
-                let tokens: Vec<String> = raw.split_whitespace().map(str::to_string).collect();
-                ff.extra_args.extend(tokens.clone());
-                summary = format!("Appended {} extra arg(s)", tokens.len());
+                match render_custom_ffmpeg_args(cfg_str(node, "args", ""), |tok| render(tok, ctx)) {
+                    Ok(tokens) => {
+                        ff.extra_args.extend(tokens.clone());
+                        summary = format!("Appended {} extra arg(s)", tokens.len());
+                    }
+                    Err(err) => {
+                        summary = format!("Invalid FFmpeg custom args: {err}");
+                        ctx.warnings.push(summary.clone());
+                    }
+                }
                 branch_taken = Some("out".into());
                 current_id = next_node_id(&edges_by_src, nid, "out");
             }
@@ -2316,13 +2948,13 @@ fn simulate_graph_inner(
                         block_type: node.block_type.clone(),
                         label: node.label.clone(),
                         branch_taken: Some("error".into()),
-                        summary,
+                        summary: summary.clone(),
                         command_preview: None,
                         sub_flow_name: sub_flow_name.map(str::to_string),
                         attempt,
                     });
                     if next.is_none() {
-                        return Ok(SimSubOutcome::Failed);
+                        return Ok(SimSubOutcome::Failed(summary));
                     }
                     current_id = next;
                     continue;
@@ -2460,13 +3092,13 @@ fn simulate_graph_inner(
                                 block_type: node.block_type.clone(),
                                 label: node.label.clone(),
                                 branch_taken: Some("error".into()),
-                                summary,
+                                summary: summary.clone(),
                                 command_preview: None,
                                 sub_flow_name: sub_flow_name.map(str::to_string),
                                 attempt,
                             });
                             if next.is_none() {
-                                return Ok(SimSubOutcome::Failed);
+                                return Ok(SimSubOutcome::Failed(summary));
                             }
                             current_id = next;
                             continue;
@@ -2725,8 +3357,8 @@ fn simulate_graph_inner(
                 current_id = next_node_id(&edges_by_src, nid, "done");
             }
             "http_webhook" => {
-                let url = cfg_str(node, "url", "");
-                let ev = cfg_str(node, "eventName", "helm.flow.completed");
+                let url = render(cfg_str(node, "url", ""), ctx);
+                let ev = render(cfg_str(node, "eventName", "helm.flow.completed"), ctx);
                 summary = if url.trim().is_empty() {
                     "Webhook skipped (URL empty)".to_string()
                 } else {
@@ -2736,8 +3368,9 @@ fn simulate_graph_inner(
                 current_id = next_node_id(&edges_by_src, nid, "out");
             }
             "notify_integration" => {
-                let target = cfg_str(node, "integrationName", "").trim();
-                let ev = cfg_str(node, "eventName", "helm.flow.completed");
+                let target = render(cfg_str(node, "integrationName", ""), ctx);
+                let target = target.trim();
+                let ev = render(cfg_str(node, "eventName", "helm.flow.completed"), ctx);
                 summary = if target.is_empty() {
                     "Integration notify skipped (integrationName empty)".to_string()
                 } else {
@@ -2900,6 +3533,11 @@ enum SubFlowStatus {
     Completed { pending_commit: Option<&'static str> },
     Skipped { reason: String },
     Failed { message: String },
+    Handoff {
+        resume_node_id: String,
+        required_tags: Vec<String>,
+        require_embedded: bool,
+    },
 }
 
 struct ExecEnv<'a> {
@@ -2929,6 +3567,7 @@ struct ExecState {
     post_webhooks: Vec<PendingWebhook>,
     post_integrations: Vec<PendingIntegration>,
     flow_variables: serde_json::Map<String, serde_json::Value>,
+    error_message: Option<String>,
     steps: usize,
     call_stack: Vec<String>,
 }
@@ -2979,19 +3618,92 @@ pub async fn execute_flow_with_context(
         cancel_rx,
     };
 
+    let mut initial_st = WorkingState::from_media_file(file, source_size_bytes);
+    if let Some((ref cache_path, ref ext, is_mod)) = runtime_ctx.initial_working_file {
+        if is_mod {
+            // Require the handoff checkpoint artifact to exist and probe cleanly; never silently
+            // fall back to the original source file if a modified handoff artifact disappeared.
+            let meta = fs::metadata(cache_path).await.map_err(|e| {
+                anyhow!(
+                    "Handoff working cache file missing or unreadable ({}): {e}",
+                    cache_path.display()
+                )
+            })?;
+            let size = meta.len() as i64;
+            let probe = probe_file(cache_path).await.map_err(|e| {
+                anyhow!(
+                    "Handoff working cache file failed ffprobe verification ({}): {e}",
+                    cache_path.display()
+                )
+            })?;
+            initial_st.path = cache_path.clone();
+            initial_st.extension = ext.clone();
+            initial_st.size_bytes = size;
+            initial_st.is_modified = true;
+            initial_st.apply_in_place_probed(size, probe);
+        }
+    }
+    if let Some(ref qm) = runtime_ctx.initial_quality_metrics {
+        initial_st.quality_metrics = Some(qm.clone());
+    }
+
     let mut state = ExecState {
-        st: WorkingState::from_media_file(file, source_size_bytes),
+        st: initial_st,
         in_place_mutation: None,
         diagnostic_quality_metrics: None,
         created_cache_files: Vec::new(),
         post_webhooks: Vec::new(),
         post_integrations: Vec::new(),
-        flow_variables: serde_json::Map::new(),
+        flow_variables: runtime_ctx.initial_flow_variables.clone(),
+        error_message: runtime_ctx.initial_error_message.clone(),
         steps: 0,
         call_stack: Vec::new(),
     };
 
-    let status_res = execute_graph_inner(graph, &env, &mut state, None, 0).await;
+    let mut status_res = execute_graph_inner(
+        graph,
+        &env,
+        &mut state,
+        runtime_ctx.resume_from_node_id.as_deref(),
+        None,
+        0,
+    )
+    .await;
+
+    // Flow-wide On Flow Error handler (single-shot; never runs on explicit user cancellation).
+    let caught_error_msg: Option<String> = if *env.cancel_rx.borrow() {
+        None
+    } else {
+        match &status_res {
+            Ok(SubFlowStatus::Failed { message }) => Some(message.clone()),
+            Err(e) => Some(e.to_string()),
+            _ => None,
+        }
+    };
+    if let Some(err_msg) = caught_error_msg {
+        if let Some(err_node) = graph.nodes.iter().find(|n| n.block_type == "on_flow_error") {
+            let _ = env.ltx.send(format!(
+                "[helm:flow] Triggering On Flow Error handler '{}': {err_msg}",
+                err_node.label
+            ));
+            state.error_message = Some(err_msg.clone());
+            state
+                .flow_variables
+                .insert("last_error".to_string(), json!(err_msg));
+            if cfg_bool(err_node, "resetWorkingFile", true) && state.in_place_mutation.is_none() {
+                state.st = WorkingState::from_media_file(file, source_size_bytes);
+            }
+            status_res = execute_graph_inner(
+                graph,
+                &env,
+                &mut state,
+                Some(err_node.id.as_str()),
+                None,
+                0,
+            )
+            .await;
+        }
+    }
 
     let report_metrics_for_skip_or_fail = || {
         state
@@ -3003,12 +3715,17 @@ pub async fn execute_flow_with_context(
 
     let result: Result<FlowExecutionOutcome> = match status_res {
         Err(e) => {
-            if let Some(mutation) = state.in_place_mutation.take() {
-                // Never drop source-mutation accounting on downstream error or deferred cancel.
+            if state.in_place_mutation.is_some()
+                || !state.post_webhooks.is_empty()
+                || !state.post_integrations.is_empty()
+            {
+                // Preserve source-mutation accounting & any error-handler notifications.
                 Ok(FlowExecutionOutcome::Fail {
                     message: e.to_string(),
                     quality_metrics: report_metrics_for_skip_or_fail(),
-                    in_place_mutation: Some(mutation),
+                    in_place_mutation: state.in_place_mutation.take(),
+                    post_webhooks: std::mem::take(&mut state.post_webhooks),
+                    post_integrations: std::mem::take(&mut state.post_integrations),
                 })
             } else {
                 Err(e)
@@ -3021,10 +3738,33 @@ pub async fn execute_flow_with_context(
             post_webhooks: std::mem::take(&mut state.post_webhooks),
             post_integrations: std::mem::take(&mut state.post_integrations),
         }),
+        Ok(SubFlowStatus::Handoff {
+            resume_node_id,
+            required_tags,
+            require_embedded,
+        }) => Ok(FlowExecutionOutcome::Handoff {
+            resume_node_id,
+            required_tags,
+            require_embedded,
+            cache_file: if state.st.is_modified {
+                Some(state.st.path.clone())
+            } else {
+                None
+            },
+            target_container: state.st.extension.clone(),
+            working_is_modified: state.st.is_modified,
+            flow_variables: std::mem::take(&mut state.flow_variables),
+            quality_metrics: state.st.quality_metrics.take(),
+            error_message: state.error_message.take(),
+            post_webhooks: std::mem::take(&mut state.post_webhooks),
+            post_integrations: std::mem::take(&mut state.post_integrations),
+        }),
         Ok(SubFlowStatus::Failed { message }) => Ok(FlowExecutionOutcome::Fail {
             message,
             quality_metrics: report_metrics_for_skip_or_fail(),
             in_place_mutation: state.in_place_mutation.take(),
+            post_webhooks: std::mem::take(&mut state.post_webhooks),
+            post_integrations: std::mem::take(&mut state.post_integrations),
         }),
         Ok(SubFlowStatus::Completed { pending_commit }) => match pending_commit {
             Some("replace") => {
@@ -3043,6 +3783,8 @@ pub async fn execute_flow_with_context(
                             message: "Direct in-place MKVPropEdit modified the source file, but post-edit metadata verification was unavailable".into(),
                             quality_metrics: report_metrics_for_skip_or_fail(),
                             in_place_mutation: Some(mutation),
+                            post_webhooks: std::mem::take(&mut state.post_webhooks),
+                            post_integrations: std::mem::take(&mut state.post_integrations),
                         })
                     }
                 } else if !state.st.is_modified {
@@ -3076,6 +3818,8 @@ pub async fn execute_flow_with_context(
                         message: "Direct in-place MKVPropEdit already modified the source file and cannot be held in Staging; use Working Copy mode instead".into(),
                         quality_metrics: report_metrics_for_skip_or_fail(),
                         in_place_mutation: Some(mutation),
+                        post_webhooks: std::mem::take(&mut state.post_webhooks),
+                        post_integrations: std::mem::take(&mut state.post_integrations),
                     })
                 } else if !state.st.is_modified {
                     Ok(FlowExecutionOutcome::Skip {
@@ -3118,6 +3862,8 @@ pub async fn execute_flow_with_context(
                             message: "Direct in-place MKVPropEdit modified the source file, but post-edit metadata verification was unavailable".into(),
                             quality_metrics: report_metrics_for_skip_or_fail(),
                             in_place_mutation: Some(mutation),
+                            post_webhooks: std::mem::take(&mut state.post_webhooks),
+                            post_integrations: std::mem::take(&mut state.post_integrations),
                         })
                     }
                 } else {
@@ -3137,6 +3883,7 @@ pub async fn execute_flow_with_context(
     let keep_path: Option<&Path> = match &result {
         Ok(FlowExecutionOutcome::Replace { cache_file, .. })
         | Ok(FlowExecutionOutcome::Stage { cache_file, .. }) => Some(cache_file.as_path()),
+        Ok(FlowExecutionOutcome::Handoff { cache_file, .. }) => cache_file.as_deref(),
         _ => None,
     };
     cleanup_unkept_cache_files(state.created_cache_files, keep_path, None).await;
@@ -3148,6 +3895,7 @@ fn execute_graph_inner<'a>(
     graph: &'a FlowGraph,
     env: &'a ExecEnv<'a>,
     state: &'a mut ExecState,
+    entry_node_id: Option<&'a str>,
     quality_adj: Option<QualityAdjustment>,
     depth: usize,
 ) -> Pin<Box<dyn Future<Output = Result<SubFlowStatus>> + Send + 'a>> {
@@ -3161,15 +3909,32 @@ fn execute_graph_inner<'a>(
             edges_by_src.insert((e.source.as_str(), e.source_handle.as_str()), e.target.as_str());
         }
 
-        let entry = graph
-            .nodes
-            .iter()
-            .find(|n| n.block_type == "input_file")
-            .ok_or_else(|| anyhow!("Flow has no input_file node"))?;
+        let entry_id = if let Some(eid) = entry_node_id {
+            let Some(resume_node) = node_map.get(eid) else {
+                return Err(anyhow!(
+                    "Handoff resume node '{eid}' no longer exists in flow graph"
+                ));
+            };
+            if resume_node.block_type != "require_node_tag" && resume_node.block_type != "on_flow_error" {
+                return Err(anyhow!(
+                    "Handoff resume node '{eid}' has unexpected block type '{}' (expected require_node_tag)",
+                    resume_node.block_type
+                ));
+            }
+            eid
+        } else {
+            graph
+                .nodes
+                .iter()
+                .find(|n| n.block_type == "input_file")
+                .ok_or_else(|| anyhow!("Flow has no input_file node"))?
+                .id
+                .as_str()
+        };
 
         let mut ff = FfmpegBuilderState::default();
         let mut pending_commit: Option<&'static str> = None; // "replace" | "stage"
-        let mut current_id = Some(entry.id.as_str());
+        let mut current_id = Some(entry_id);
         let depth_prefix = if depth > 0 {
             format!("[sub:d{depth}] ")
         } else {
@@ -3196,21 +3961,109 @@ fn execute_graph_inner<'a>(
             }
 
             let steps = state.steps;
-            let node = node_map[nid];
+            let Some(&node) = node_map.get(nid) else {
+                return Err(anyhow!(
+                    "Flow node '{nid}' no longer exists in graph"
+                ));
+            };
             let _ = ltx.send(format!(
                 "[helm:flow] {depth_prefix}Step {steps}: {} ({})",
                 node.label, node.block_type
             ));
+            let render = |raw: &str, st_ref: &ExecState| {
+                interpolate_template(
+                    raw,
+                    file,
+                    &lib.id,
+                    &lib.name,
+                    &st_ref.flow_variables,
+                    &lib.variables,
+                    &runtime_ctx.global_variables,
+                    st_ref.error_message.as_deref(),
+                )
+            };
 
             match node.block_type.as_str() {
-                "input_file" => {
+                "input_file" | "on_flow_error" => {
                     current_id = next_node_id(&edges_by_src, nid, "out");
+                }
+                "set_variable" => {
+                    let key = cfg_str(node, "key", "").trim().to_string();
+                    let val = render(cfg_str(node, "value", ""), state);
+                    if !key.is_empty() {
+                        state.flow_variables.insert(key.clone(), json!(val));
+                        let _ = ltx.send(format!(
+                            "[helm:flow] {depth_prefix}Set var.{key} = \"{val}\""
+                        ));
+                    }
+                    current_id = next_node_id(&edges_by_src, nid, "out");
+                }
+                "check_variable" => {
+                    let key = cfg_str(node, "key", "").trim();
+                    let op = cfg_str(node, "operator", "equals");
+                    let expected = render(cfg_str(node, "value", ""), state);
+                    let actual = resolve_flow_variable(
+                        key,
+                        &state.flow_variables,
+                        &lib.variables,
+                        &runtime_ctx.global_variables,
+                    );
+                    let matched = evaluate_variable_condition(actual.as_deref(), op, &expected);
+                    let branch = if matched { "true" } else { "false" };
+                    let _ = ltx.send(format!(
+                        "[helm:flow] {depth_prefix}Check var.{key} ({}) {op} \"{expected}\" -> {branch}",
+                        actual.as_deref().unwrap_or("<unset>")
+                    ));
+                    current_id = next_node_id(&edges_by_src, nid, branch);
+                }
+                "require_node_tag" => {
+                    let raw_tags = cfg_str(node, "tags", "");
+                    let req_tags = helm_core::normalize_node_tags(vec![raw_tags.to_string()]);
+                    let req_emb = cfg_bool(node, "requireEmbedded", false);
+                    let already_resumed_here = entry_node_id == Some(nid);
+                    let node_matches = (!req_emb || runtime_ctx.is_embedded)
+                        && helm_core::node_matches_required_tags(&runtime_ctx.node_tags, &req_tags);
+                    if already_resumed_here || node_matches {
+                        let _ = ltx.send(format!(
+                            "[helm:flow] {depth_prefix}Node satisfies tag requirement [{}]{}",
+                            req_tags.join(", "),
+                            if req_emb { " + embedded" } else { "" }
+                        ));
+                        current_id = next_node_id(&edges_by_src, nid, "out");
+                    } else if depth > 0 {
+                        return Err(anyhow!(
+                            "Require Node Tag handoff is only supported at top-level flow scope"
+                        ));
+                    } else if state.in_place_mutation.is_some() {
+                        return Err(anyhow!(
+                            "Cannot hand off to another worker after a direct in-place MKVPropEdit"
+                        ));
+                    } else if ff.builder_active {
+                        return Err(anyhow!(
+                            "Cannot hand off mid-flow inside an unfinished FFmpeg builder sequence; place require_node_tag before ffmpeg_begin or after ffmpeg_execute"
+                        ));
+                    } else if pending_commit.is_some() {
+                        return Err(anyhow!(
+                            "Cannot hand off mid-flow after replace_original or stage_for_approval"
+                        ));
+                    } else {
+                        let _ = ltx.send(format!(
+                            "[helm:flow] Handing off mid-flow to worker with tags [{}]{}",
+                            req_tags.join(", "),
+                            if req_emb { " + embedded server" } else { "" }
+                        ));
+                        return Ok(SubFlowStatus::Handoff {
+                            resume_node_id: nid.to_string(),
+                            required_tags: req_tags,
+                            require_embedded: req_emb,
+                        });
+                    }
                 }
                 "comment" => {
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
                 "stop_skip" => {
-                    let reason = cfg_str(node, "reason", "Skipped by flow").to_string();
+                    let reason = render(cfg_str(node, "reason", "Skipped by flow"), state);
                     if pending_commit.is_some() {
                         // Match simulator: a commit/stage action already occurred on this path,
                         // so stopping here preserves that pending output instead of discarding it.
@@ -3223,7 +4076,7 @@ fn execute_graph_inner<'a>(
                     return Ok(SubFlowStatus::Skipped { reason });
                 }
                 "fail_flow" => {
-                    let msg = cfg_str(node, "message", "Flow failed").to_string();
+                    let msg = render(cfg_str(node, "message", "Flow failed"), state);
                     return Ok(SubFlowStatus::Failed { message: msg });
                 }
                 "sub_flow" => {
@@ -3285,6 +4138,7 @@ fn execute_graph_inner<'a>(
                         steps: state.steps,
                         call_stack: state.call_stack.clone(),
                         in_place_mutation: state.in_place_mutation.clone(),
+                        error_message: state.error_message.clone(),
                     };
                     child_state.call_stack.push(target_id.clone());
 
@@ -3292,6 +4146,7 @@ fn execute_graph_inner<'a>(
                         &sub_rec.graph,
                         env,
                         &mut child_state,
+                        None,
                         quality_adj,
                         depth + 1,
                     )
@@ -3390,6 +4245,9 @@ fn execute_graph_inner<'a>(
                                 sub_rec.name
                             ));
                             current_id = next_node_id(&edges_by_src, nid, "skipped");
+                        }
+                        Ok(SubFlowStatus::Handoff { .. }) => {
+                            return Err(anyhow!("Sub-flow handoff is not supported inside nested sub-flows"));
                         }
                         Ok(SubFlowStatus::Failed { message }) => {
                             cleanup_unkept_cache_files(
@@ -3515,6 +4373,7 @@ fn execute_graph_inner<'a>(
                             steps: state.steps,
                             call_stack: state.call_stack.clone(),
                             in_place_mutation: state.in_place_mutation.clone(),
+                            error_message: state.error_message.clone(),
                         };
                         child_state.call_stack.push(target_id.clone());
 
@@ -3522,6 +4381,7 @@ fn execute_graph_inner<'a>(
                             &sub_rec.graph,
                             env,
                             &mut child_state,
+                            None,
                             Some(attempt_adj),
                             depth + 1,
                         )
@@ -3604,6 +4464,9 @@ fn execute_graph_inner<'a>(
                                     "[helm:retry] Attempt {attempt}/{max_attempts} skipped ({reason}); retrying..."
                                 ));
                                 last_error_msg = Some(reason);
+                            }
+                            Ok(SubFlowStatus::Handoff { .. }) => {
+                                return Err(anyhow!("Sub-flow handoff is not supported inside retry sub-flows"));
                             }
                             Ok(SubFlowStatus::Failed { message }) => {
                                 cleanup_unkept_cache_files(
@@ -3724,6 +4587,7 @@ fn execute_graph_inner<'a>(
                 }
                 "ffmpeg_begin" => {
                     ff = FfmpegBuilderState {
+                        builder_active: true,
                         container: cfg_str(node, "container", "mkv").to_lowercase(),
                         hw_accel: parse_hw_pref(cfg_str(node, "hwAccel", "auto")),
                         ..Default::default()
@@ -3731,6 +4595,7 @@ fn execute_graph_inner<'a>(
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
                 "ffmpeg_video" => {
+                    ff.builder_active = true;
                     ff.codec = cfg_str(node, "codec", "hevc").to_string();
                     let base_q = cfg_f64(node, "quality", 24.0).clamp(0.0, 51.0) as u8;
                     if !ff.codec.eq_ignore_ascii_case("copy") {
@@ -3751,36 +4616,116 @@ fn execute_graph_inner<'a>(
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
                 "ffmpeg_audio" => {
+                    ff.builder_active = true;
                     ff.audio_mode = cfg_str(node, "audioMode", "copy").to_string();
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
                 "ffmpeg_subtitles" => {
+                    ff.builder_active = true;
                     ff.strip_subtitles = cfg_bool(node, "stripSubtitles", false);
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
                 "ffmpeg_audio_tracks" => {
+                    ff.builder_active = true;
                     ff.track_plan.audio = Some(parse_audio_track_filter_node(node)?);
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
                 "ffmpeg_subtitle_tracks" => {
+                    ff.builder_active = true;
                     ff.track_plan.subtitles = Some(parse_subtitle_track_filter_node(node)?);
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
                 "ffmpeg_metadata" => {
+                    ff.builder_active = true;
                     ff.track_plan.metadata = Some(parse_metadata_cleanup_node(node));
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
                 "ffmpeg_hdr_options" => {
+                    ff.builder_active = true;
                     ff.hdr_options = Some(parse_ffmpeg_hdr_options_node(node));
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
+                "ffmpeg_loudnorm" => {
+                    ff.builder_active = true;
+                    if state.st.audio_codecs.is_empty() && state.st.latest_probe.is_none() {
+                        if let Ok(live_probe) = probe_file(&state.st.path).await {
+                            state.st.audio_codecs = live_probe.audio_codecs.clone();
+                            state.st.current_probe_json = Some(live_probe.raw_json.clone());
+                            state.st.latest_probe = Some(live_probe);
+                        }
+                    }
+                    let lcfg =
+                        parse_ffmpeg_loudnorm_node(node, !state.st.audio_codecs.is_empty());
+                    if !lcfg.has_audio {
+                        let _ = ltx.send(
+                            "[helm:loudnorm] Working file has no audio streams; skipping loudnorm"
+                                .to_string(),
+                        );
+                    }
+                    ff.loudnorm = Some(lcfg);
+                    current_id = next_node_id(&edges_by_src, nid, "out");
+                }
+                "ffmpeg_auto_crop" => {
+                    ff.builder_active = true;
+                    if (state.st.video_width.is_none() || state.st.video_height.is_none())
+                        && state.st.latest_probe.is_none()
+                    {
+                        if let Ok(live_probe) = probe_file(&state.st.path).await {
+                            state.st.video_width = live_probe.video_width;
+                            state.st.video_height = live_probe.video_height;
+                            state.st.duration_secs = live_probe.duration_secs;
+                            state.st.current_probe_json = Some(live_probe.raw_json.clone());
+                            state.st.latest_probe = Some(live_probe);
+                        }
+                    }
+                    let mut acfg = parse_ffmpeg_auto_crop_node(node);
+                    match detect_black_bars_crop(
+                        &state.st.path,
+                        state.st.duration_secs,
+                        state.st.video_width.and_then(|v| u32::try_from(v).ok()),
+                        state.st.video_height.and_then(|v| u32::try_from(v).ok()),
+                        acfg.limit,
+                        acfg.min_crop_px,
+                        acfg.sample_count,
+                        &ltx,
+                        cancel_rx.clone(),
+                    )
+                    .await
+                    {
+                        Ok(rect) => {
+                            acfg.resolved_crop = rect;
+                        }
+                        Err(err) => {
+                            if err.to_string().contains("cancelled") || *cancel_rx.borrow() {
+                                return Err(err);
+                            }
+                            let _ = ltx.send(format!(
+                                "[helm:crop] Black-bar detection failed ({err}); proceeding without crop"
+                            ));
+                        }
+                    }
+                    ff.auto_crop = Some(acfg);
+                    current_id = next_node_id(&edges_by_src, nid, "out");
+                }
+                "ffmpeg_live_size_guard" => {
+                    ff.builder_active = true;
+                    let gcfg = parse_ffmpeg_live_size_guard_node(node);
+                    let _ = ltx.send(format!(
+                        "[helm:guard] Armed live output-size guard: max {:.1}% of source (projection >= {:.0}% progress)",
+                        gcfg.max_ratio_pct, gcfg.min_progress_pct
+                    ));
+                    ff.live_size_guard = Some(gcfg);
+                    current_id = next_node_id(&edges_by_src, nid, "out");
+                }
                 "ffmpeg_custom_args" => {
-                    let raw = cfg_str(node, "args", "");
-                    ff.extra_args
-                        .extend(raw.split_whitespace().map(str::to_string));
+                    ff.builder_active = true;
+                    let tokens =
+                        render_custom_ffmpeg_args(cfg_str(node, "args", ""), |tok| render(tok, state))?;
+                    ff.extra_args.extend(tokens);
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
                 "ffmpeg_execute" => {
+                    ff.builder_active = false;
                     if state.in_place_mutation.is_some() {
                         let err = anyhow!(
                             "Cannot run FFmpeg Execute after a Direct In-Place MKVPropEdit already modified the source file; switch editMode to 'Working Copy in Cache'"
@@ -3806,15 +4751,35 @@ fn execute_graph_inner<'a>(
                             }
                         }
                     }
-                    if exec_ff.hdr_options.is_some()
+                    if (exec_ff.hdr_options.is_some()
+                        || exec_ff.track_plan.is_active()
+                        || exec_ff.loudnorm.is_some())
                         && state.st.latest_probe.is_none()
-                        && state.st.current_probe_json.is_none()
                     {
                         if let Ok(live_probe) = probe_file(&state.st.path).await {
+                            state.st.audio_codecs = live_probe.audio_codecs.clone();
                             state.st.current_probe_json = Some(live_probe.raw_json.clone());
                             state.st.latest_probe = Some(live_probe);
                         }
                     }
+                    let track_inv_for_exec = state
+                        .st
+                        .latest_probe
+                        .as_ref()
+                        .map(|p| parse_track_inventory(&p.raw_json));
+                    let actual_audio_stream_count = track_inv_for_exec
+                        .as_ref()
+                        .map(|inv| inv.audio.len())
+                        .unwrap_or_else(|| state.st.audio_codecs.len());
+                    populate_loudnorm_measurements(
+                        &mut exec_ff,
+                        &state.st.path,
+                        actual_audio_stream_count,
+                        track_inv_for_exec.as_ref(),
+                        &ltx,
+                        cancel_rx.clone(),
+                    )
+                    .await?;
                     let src_meta = state.st.video_metadata();
                     let prof = match exec_ff.to_profile_with_context(
                         state.st.video_height,
@@ -3872,10 +4837,17 @@ fn execute_graph_inner<'a>(
                         build_transcode_command(&state.st.path, &out_path, &prof, caps)?
                     };
                     state.st.last_command = Some(built.preview.clone());
-                    let run_res = run_transcode(
+                    let size_guard = exec_ff.live_size_guard.map(|g| LiveSizeGuard {
+                        output_path: out_path.clone(),
+                        source_size_bytes: state.st.original_size_bytes,
+                        max_ratio_pct: g.max_ratio_pct,
+                        min_progress_pct: g.min_progress_pct,
+                    });
+                    let run_res = run_transcode_with_guard(
                         &built,
                         MediaEngine::Ffmpeg,
                         state.st.duration_secs,
+                        size_guard,
                         ptx.clone(),
                         ltx.clone(),
                         cancel_rx.clone(),
@@ -3897,6 +4869,7 @@ fn execute_graph_inner<'a>(
                                 current_id = next_node_id(&edges_by_src, nid, "success");
                             }
                             Err(err) => {
+                                let _ = fs::remove_file(&out_path).await;
                                 let _ = ltx.send(format!("[helm:flow] Verification failed: {err}"));
                                 if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
                                     current_id = Some(err_next);
@@ -3906,7 +4879,10 @@ fn execute_graph_inner<'a>(
                             }
                         },
                         Err(err) => {
-                            if err.to_string().contains("cancelled") {
+                            let _ = fs::remove_file(&out_path).await;
+                            if !is_live_size_limit_exceeded(&err)
+                                && err.to_string().contains("cancelled")
+                            {
                                 return Err(err);
                             }
                             let _ = ltx.send(format!("[helm:flow] FFmpeg failed: {err}"));
@@ -3919,6 +4895,7 @@ fn execute_graph_inner<'a>(
                     }
                 }
                 "ffmpeg_quality_stepdown" => {
+                    ff.builder_active = false;
                     if state.in_place_mutation.is_some() {
                         let err = anyhow!(
                             "Cannot run FFmpeg Adaptive Quality Step-Down after a Direct In-Place MKVPropEdit already modified the source file; switch editMode to 'Working Copy in Cache'"
@@ -3997,11 +4974,12 @@ fn execute_graph_inner<'a>(
                             return Err(err);
                         }
                     };
-                    let track_inv_opt = if ff.track_plan.is_active() {
+                    let track_inv_opt = if ff.track_plan.is_active() || ff.loudnorm.is_some() {
                         let live_probe = if let Some(p) = &state.st.latest_probe {
                             p.clone()
                         } else {
                             let p = probe_file(&state.st.path).await?;
+                            state.st.audio_codecs = p.audio_codecs.clone();
                             state.st.current_probe_json = Some(p.raw_json.clone());
                             state.st.latest_probe = Some(p.clone());
                             p
@@ -4010,6 +4988,19 @@ fn execute_graph_inner<'a>(
                     } else {
                         None
                     };
+                    let actual_stepdown_audio_streams = track_inv_opt
+                        .as_ref()
+                        .map(|inv| inv.audio.len())
+                        .unwrap_or_else(|| state.st.audio_codecs.len());
+                    populate_loudnorm_measurements(
+                        &mut ff,
+                        &state.st.path,
+                        actual_stepdown_audio_streams,
+                        track_inv_opt.as_ref(),
+                        &ltx,
+                        cancel_rx.clone(),
+                    )
+                    .await?;
 
                     struct StepdownCandidate {
                         path: PathBuf,
@@ -4109,10 +5100,17 @@ fn execute_graph_inner<'a>(
                         let cmd_preview = built.preview.clone();
                         state.st.last_command = Some(cmd_preview.clone());
 
-                        let run_res = run_transcode(
+                        let size_guard = attempt_ff.live_size_guard.map(|g| LiveSizeGuard {
+                            output_path: out_path.clone(),
+                            source_size_bytes: orig_size,
+                            max_ratio_pct: g.max_ratio_pct,
+                            min_progress_pct: g.min_progress_pct,
+                        });
+                        let run_res = run_transcode_with_guard(
                             &built,
                             MediaEngine::Ffmpeg,
                             base_input_duration,
+                            size_guard,
                             ptx.clone(),
                             ltx.clone(),
                             cancel_rx.clone(),
@@ -4137,6 +5135,20 @@ fn execute_graph_inner<'a>(
                             },
                             Err(err) => {
                                 let _ = fs::remove_file(&out_path).await;
+                                if is_live_size_limit_exceeded(&err) {
+                                    attempt_history.push(json!({
+                                        "attempt": attempt_num,
+                                        "quality": q,
+                                        "liveSizeLimitExceeded": true,
+                                        "reason": err.to_string(),
+                                    }));
+                                    if step > 0 {
+                                        // Stepping toward higher QP (smaller output) — try next rung.
+                                        continue;
+                                    }
+                                    fatal_error = Some(err);
+                                    break;
+                                }
                                 if err.to_string().contains("cancelled") || *cancel_rx.borrow() {
                                     if let Some(b) = best.take() {
                                         let _ = fs::remove_file(&b.path).await;
@@ -4916,16 +5928,26 @@ fn execute_graph_inner<'a>(
                     current_id = next_node_id(&edges_by_src, nid, "done");
                 }
                 "http_webhook" => {
-                    let url = cfg_str(node, "url", "").trim().to_string();
-                    let event_name = cfg_str(node, "eventName", "helm.flow.completed").to_string();
+                    let url = render(cfg_str(node, "url", ""), state).trim().to_string();
+                    let event_name =
+                        render(cfg_str(node, "eventName", "helm.flow.completed"), state);
                     if !url.is_empty() {
-                        state.post_webhooks.push(PendingWebhook { url, event_name });
+                        if url.starts_with("http://") || url.starts_with("https://") {
+                            state.post_webhooks.push(PendingWebhook { url, event_name });
+                        } else {
+                            let _ = ltx.send(format!(
+                                "[helm:flow] Skipping webhook with invalid rendered URL '{url}'"
+                            ));
+                        }
                     }
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
                 "notify_integration" => {
-                    let target = cfg_str(node, "integrationName", "").trim().to_string();
-                    let event_name = cfg_str(node, "eventName", "helm.flow.completed").to_string();
+                    let target = render(cfg_str(node, "integrationName", ""), state)
+                        .trim()
+                        .to_string();
+                    let event_name =
+                        render(cfg_str(node, "eventName", "helm.flow.completed"), state);
                     if !target.is_empty() {
                         state
                             .post_integrations
@@ -5135,7 +6157,11 @@ mod tests {
             video_bit_depth: Some(8),
             hdr_format: None,
             audio_codecs: vec!["aac".into()],
+            audio_languages: vec![],
+            max_audio_channels: None,
+            has_closed_captions: false,
             subtitle_codecs: vec![],
+            queue_priority: 0,
             duration_secs: Some(120.0),
             bitrate_bps: Some(6_000_000),
             probe_json: None,
@@ -5146,10 +6172,10 @@ mod tests {
             staged_source_mtime_ms: None,
             staged_at: None,
             staged_quality_metrics: None,
+            output_path: None,
             quarantined_path: None,
             quarantined_at: None,
             quarantine_reason: None,
-            output_path: None,
             last_error: None,
             created_at: String::new(),
             updated_at: String::new(),
@@ -5778,10 +6804,13 @@ mod tests {
             auto_quarantine_corrupted: false,
             schedule: default_schedule(),
             health_check_mode: HealthCheckMode::Off,
+            health_check_gpu: false,
             transcode_profile: TranscodeProfile::default(),
             flow_id: Some("flow1".into()),
             priority: 0,
             queue_order: None,
+            required_node_tags: vec![],
+            variables: BTreeMap::new(),
             created_at: String::new(),
             updated_at: String::new(),
         };
@@ -6059,10 +7088,13 @@ mod tests {
             auto_quarantine_corrupted: false,
             schedule: vec![true; 168],
             health_check_mode: HealthCheckMode::Quick,
+            health_check_gpu: false,
             transcode_profile: TranscodeProfile::default(),
             flow_id: None,
             priority: 0,
             queue_order: None,
+            required_node_tags: vec![],
+            variables: BTreeMap::new(),
             created_at: String::new(),
             updated_at: String::new(),
         };
@@ -6282,10 +7314,13 @@ mod tests {
             auto_quarantine_corrupted: false,
             schedule: vec![true; 168],
             health_check_mode: HealthCheckMode::Quick,
+            health_check_gpu: false,
             transcode_profile: TranscodeProfile::default(),
             flow_id: None,
             priority: 0,
             queue_order: None,
+            required_node_tags: vec![],
+            variables: BTreeMap::new(),
             created_at: String::new(),
             updated_at: String::new(),
         };
@@ -6677,10 +7712,13 @@ mod tests {
             auto_quarantine_corrupted: false,
             schedule: default_schedule(),
             health_check_mode: HealthCheckMode::Quick,
+            health_check_gpu: false,
             transcode_profile: TranscodeProfile::default(),
             flow_id: None,
             priority: 0,
             queue_order: None,
+            required_node_tags: vec![],
+            variables: BTreeMap::new(),
             created_at: String::new(),
             updated_at: String::new(),
         };
@@ -6731,8 +7769,8 @@ mod tests {
             plugins_dir: None,
             plugins: HashMap::new(),
             sub_flows: sub_flows.clone(),
-            allow_in_place_source_edits: false,
-            expected_source_identity: None,
+            global_variables: BTreeMap::new(),
+            ..Default::default()
         };
         let (ptx, _prx) = mpsc::unbounded_channel();
         let (ltx, _lrx) = mpsc::unbounded_channel();
@@ -6927,8 +7965,8 @@ mod tests {
             plugins_dir: None,
             plugins: HashMap::new(),
             sub_flows: retry_subs,
-            allow_in_place_source_edits: false,
-            expected_source_identity: None,
+            global_variables: BTreeMap::new(),
+            ..Default::default()
         };
         let (ptx, _prx) = mpsc::unbounded_channel();
         let (ltx, mut lrx2) = mpsc::unbounded_channel();
@@ -7228,10 +8266,13 @@ mod tests {
             auto_quarantine_corrupted: false,
             schedule: default_schedule(),
             health_check_mode: HealthCheckMode::Quick,
+            health_check_gpu: false,
             transcode_profile: TranscodeProfile::default(),
             flow_id: None,
             priority: 0,
             queue_order: None,
+            required_node_tags: vec![],
+            variables: BTreeMap::new(),
             created_at: String::new(),
             updated_at: String::new(),
         };
@@ -7685,10 +8726,13 @@ mod tests {
             auto_quarantine_corrupted: false,
             schedule: default_schedule(),
             health_check_mode: HealthCheckMode::Quick,
+            health_check_gpu: false,
             transcode_profile: TranscodeProfile::default(),
             flow_id: None,
             priority: 0,
             queue_order: None,
+            required_node_tags: vec![],
+            variables: BTreeMap::new(),
             created_at: String::new(),
             updated_at: String::new(),
         };
@@ -7957,10 +9001,13 @@ mod tests {
             auto_quarantine_corrupted: false,
             schedule: default_schedule(),
             health_check_mode: HealthCheckMode::Quick,
+            health_check_gpu: false,
             transcode_profile: TranscodeProfile::default(),
             flow_id: None,
             priority: 0,
             queue_order: None,
+            required_node_tags: vec![],
+            variables: BTreeMap::new(),
             created_at: String::new(),
             updated_at: String::new(),
         };
@@ -8135,5 +9182,584 @@ mod tests {
         }
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn variables_templating_and_on_flow_error_recovery() {
+        let dir = std::env::temp_dir().join(format!("helm-gap12-{}", Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let src = dir.join("clip.mkv");
+        tokio::fs::write(&src, b"dummy").await.unwrap();
+
+        let file = MediaFile {
+            id: "f-var".into(),
+            library_id: "lib-var".into(),
+            abs_path: src.to_string_lossy().into_owned(),
+            relative_path: "clip.mkv".into(),
+            file_name: "clip.mkv".into(),
+            extension: "mkv".into(),
+            size_bytes: 5,
+            original_size_bytes: 5,
+            mtime_ms: 0,
+            status: helm_core::FileStatus::Queued,
+            health_status: helm_core::HealthStatus::Unscanned,
+            container: Some("matroska".into()),
+            video_codec: Some("h264".into()),
+            video_width: Some(1920),
+            video_height: Some(1080),
+            video_bit_depth: Some(8),
+            hdr_format: None,
+            audio_codecs: vec!["aac".into()],
+            audio_languages: vec!["eng".into()],
+            max_audio_channels: Some(2),
+            has_closed_captions: false,
+            subtitle_codecs: vec![],
+            duration_secs: Some(10.0),
+            bitrate_bps: Some(1000),
+            probe_json: None,
+            staged_cache_path: None,
+            staged_size_bytes: None,
+            staged_source_size_bytes: None,
+            staged_source_mtime_ms: None,
+            staged_at: None,
+            staged_quality_metrics: None,
+            output_path: None,
+            quarantined_path: None,
+            quarantined_at: None,
+            quarantine_reason: None,
+            intake: None,
+            queue_priority: 0,
+            last_error: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        let mut lib_vars = BTreeMap::new();
+        lib_vars.insert("tier".into(), "library-override".into());
+        let mut global_vars = BTreeMap::new();
+        global_vars.insert("tier".into(), "global-default".into());
+        global_vars.insert("hook".into(), "https://example.invalid/err".into());
+
+        let lib = Library {
+            id: "lib-var".into(),
+            name: "Movies".into(),
+            source_paths: vec![dir.to_string_lossy().into_owned()],
+            cache_dir: dir.to_string_lossy().into_owned(),
+            output_dir: None,
+            container_filter: helm_core::default_container_filter(),
+            exclude_patterns: vec![],
+            folder_watch: false,
+            scan_interval_secs: 3600,
+            intake_delay_secs: 0,
+            skip_hardlinks: false,
+            scan_on_start: false,
+            scanner_threads: 1,
+            paused: false,
+            staging_mode: true,
+            max_staged_files: 0,
+            min_cache_free_mib: 0,
+            staging_auto_expire_hours: 0,
+            staging_expire_action: helm_core::StagingExpireAction::Reject,
+            quarantine_dir: None,
+            auto_quarantine_corrupted: false,
+            schedule: helm_core::default_schedule(),
+            health_check_mode: HealthCheckMode::Off,
+            health_check_gpu: false,
+            transcode_profile: TranscodeProfile::default(),
+            flow_id: None,
+            priority: 0,
+            queue_order: None,
+            required_node_tags: vec![],
+            variables: lib_vars.clone(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        // Main graph: input -> set_variable -> check_variable (matches lib override) -> fail_flow
+        // On Flow Error: on_flow_error -> http_webhook (uses {{global.hook}} & {{error.message}}) -> stop_skip
+        let graph = FlowGraph {
+            nodes: vec![
+                mk_node("in", "input_file", json!({})),
+                mk_node("sv", "set_variable", json!({"key": "label", "value": "{{file.stem}}-{{var.tier}}"})),
+                mk_node("cv", "check_variable", json!({"key": "label", "operator": "equals", "value": "clip-library-override"})),
+                mk_node("ff", "fail_flow", json!({"message": "boom-{{var.label}}"})),
+                mk_node("err", "on_flow_error", json!({"resetWorkingFile": true})),
+                mk_node("wh", "http_webhook", json!({"url": "{{global.hook}}", "eventName": "err:{{error.message}}"})),
+                mk_node("sk", "stop_skip", json!({"reason": "recovered:{{error.message}}"})),
+            ],
+            edges: vec![
+                mk_edge("e1", "in", "out", "sv"),
+                mk_edge("e2", "sv", "out", "cv"),
+                mk_edge("e3", "cv", "true", "ff"),
+                mk_edge("e4", "err", "out", "wh"),
+                mk_edge("e5", "wh", "out", "sk"),
+            ],
+        };
+
+        // Dry-run simulation must follow check_variable -> fail_flow -> on_flow_error -> stop_skip
+        let sim = simulate_flow_with_variables(
+            &graph,
+            &file,
+            &lib.id,
+            &lib.name,
+            &lib.cache_dir,
+            &NodeCapabilities::default(),
+            &HashMap::new(),
+            &lib_vars,
+            &global_vars,
+        )
+        .unwrap();
+        assert_eq!(sim.final_outcome, "skip");
+        assert!(sim.visited_steps.iter().any(|s| s.block_type == "on_flow_error"));
+        assert!(sim
+            .visited_steps
+            .last()
+            .unwrap()
+            .summary
+            .contains("recovered:boom-clip-library-override"));
+
+        // Live execution must trigger On Flow Error, collect templated webhook, and recover via stop_skip
+        let (ptx, _prx) = mpsc::unbounded_channel();
+        let (ltx, _lrx) = mpsc::unbounded_channel();
+        let (_ctx_tx, crx) = watch::channel(false);
+        let out = execute_flow_with_context(
+            "job-gap12",
+            &graph,
+            &file,
+            &lib,
+            5,
+            &NodeCapabilities::default(),
+            &FlowRuntimeContext {
+                global_variables: global_vars,
+                ..Default::default()
+            },
+            ptx,
+            ltx,
+            crx,
+        )
+        .await
+        .unwrap();
+        match out {
+            FlowExecutionOutcome::Skip {
+                reason,
+                post_webhooks,
+                ..
+            } => {
+                assert_eq!(reason, "recovered:boom-clip-library-override");
+                assert_eq!(post_webhooks.len(), 1);
+                assert_eq!(post_webhooks[0].url, "https://example.invalid/err");
+                assert_eq!(
+                    post_webhooks[0].event_name,
+                    "err:boom-clip-library-override"
+                );
+            }
+            other => panic!("Expected Skip after On Flow Error recovery, got {other:?}"),
+        }
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn ffmpeg_loudnorm_auto_crop_and_live_size_guard_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("helm-gap15-{}", Uuid::new_v4()));
+        let cache = dir.join("cache");
+        tokio::fs::create_dir_all(&cache).await.unwrap();
+        let src = dir.join("letterboxed.mkv");
+
+        // Generate a 2-second 320x240 video with 40px top/bottom black bars (active 320x160 bright bar) + quiet sine audio.
+        let gen = tokio::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x160:rate=24:duration=2,pad=320:240:0:40:black",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=2,volume=-20dB",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "28",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "96k",
+                src.to_str().unwrap(),
+            ])
+            .status()
+            .await
+            .expect("ffmpeg must be available in test environment");
+        assert!(gen.success(), "synthetic letterboxed clip generation failed");
+
+        let probed = probe_file(&src).await.unwrap();
+        assert_eq!(probed.video_width, Some(320));
+        assert_eq!(probed.video_height, Some(240));
+        let src_meta = tokio::fs::metadata(&src).await.unwrap();
+
+        let file = MediaFile {
+            id: "f-gap15".into(),
+            library_id: "lib-gap15".into(),
+            abs_path: src.to_string_lossy().to_string(),
+            relative_path: "letterboxed.mkv".into(),
+            file_name: "letterboxed.mkv".into(),
+            extension: "mkv".into(),
+            size_bytes: src_meta.len() as i64,
+            original_size_bytes: src_meta.len() as i64,
+            mtime_ms: 0,
+            status: helm_core::FileStatus::Queued,
+            health_status: helm_core::HealthStatus::Unscanned,
+            container: Some("matroska".into()),
+            video_codec: probed.video_codec.clone(),
+            video_width: probed.video_width,
+            video_height: probed.video_height,
+            video_bit_depth: probed.video_bit_depth,
+            hdr_format: probed.hdr_format.clone(),
+            audio_codecs: probed.audio_codecs.clone(),
+            audio_languages: vec!["und".into()],
+            max_audio_channels: Some(1),
+            has_closed_captions: false,
+            subtitle_codecs: probed.subtitle_codecs.clone(),
+            duration_secs: probed.duration_secs,
+            bitrate_bps: probed.bitrate_bps,
+            probe_json: Some(probed.raw_json.clone()),
+            staged_cache_path: None,
+            staged_size_bytes: None,
+            staged_source_size_bytes: None,
+            staged_source_mtime_ms: None,
+            staged_at: None,
+            staged_quality_metrics: None,
+            output_path: None,
+            quarantined_path: None,
+            quarantined_at: None,
+            quarantine_reason: None,
+            intake: None,
+            queue_priority: 0,
+            last_error: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let lib = Library {
+            id: "lib-gap15".into(),
+            name: "Gap15".into(),
+            source_paths: vec![dir.to_string_lossy().to_string()],
+            cache_dir: cache.to_string_lossy().to_string(),
+            output_dir: None,
+            container_filter: helm_core::default_container_filter(),
+            exclude_patterns: vec![],
+            folder_watch: false,
+            scan_interval_secs: 3600,
+            intake_delay_secs: 0,
+            skip_hardlinks: false,
+            scan_on_start: false,
+            scanner_threads: 1,
+            paused: false,
+            staging_mode: true,
+            max_staged_files: 0,
+            min_cache_free_mib: 0,
+            staging_auto_expire_hours: 0,
+            staging_expire_action: helm_core::StagingExpireAction::Reject,
+            quarantine_dir: None,
+            auto_quarantine_corrupted: false,
+            schedule: helm_core::default_schedule(),
+            health_check_mode: HealthCheckMode::Off,
+            health_check_gpu: false,
+            transcode_profile: TranscodeProfile::default(),
+            flow_id: None,
+            priority: 0,
+            queue_order: None,
+            required_node_tags: vec![],
+            variables: BTreeMap::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let caps = NodeCapabilities {
+            ffmpeg_version: Some("6.0".into()),
+            ffprobe_version: Some("6.0".into()),
+            ..Default::default()
+        };
+
+        // 1. Flow with auto-crop + 2-pass loudnorm (while audio_mode remains default 'copy')
+        let graph = FlowGraph {
+            nodes: vec![
+                mk_node("n1", "input_file", json!({})),
+                mk_node("n2", "ffmpeg_begin", json!({"container": "mkv", "hwAccel": "cpu"})),
+                mk_node("n3", "ffmpeg_video", json!({"codec": "h264", "quality": 26, "preset": "ultrafast", "maxHeight": 0})),
+                mk_node("n4", "ffmpeg_auto_crop", json!({"limit": 24, "minCropPx": 16, "sampleCount": 3})),
+                mk_node("n5", "ffmpeg_loudnorm", json!({"targetI": -16.0, "targetTp": -1.5, "targetLra": 11.0, "dualPass": true, "fallbackAudioMode": "aac_stereo"})),
+                mk_node("n6", "ffmpeg_execute", json!({"durationTolerancePct": 15.0})),
+                mk_node("n7", "replace_original", json!({})),
+            ],
+            edges: vec![
+                mk_edge("e1", "n1", "out", "n2"),
+                mk_edge("e2", "n2", "out", "n3"),
+                mk_edge("e3", "n3", "out", "n4"),
+                mk_edge("e4", "n4", "out", "n5"),
+                mk_edge("e5", "n5", "out", "n6"),
+                mk_edge("e6", "n6", "success", "n7"),
+            ],
+        };
+
+        let sim = simulate_flow(&graph, &file, &lib.cache_dir, &caps).unwrap();
+        assert_eq!(sim.final_outcome, "replace");
+        let exec_cmd = sim
+            .visited_steps
+            .iter()
+            .find(|s| s.block_type == "ffmpeg_execute")
+            .and_then(|s| s.command_preview.clone())
+            .expect("ffmpeg_execute preview");
+        assert!(exec_cmd.contains("loudnorm=I=-16.0"), "expected loudnorm filter in preview: {exec_cmd}");
+        assert!(exec_cmd.contains("-c:a aac"), "expected copy->aac fallback in preview: {exec_cmd}");
+
+        let (ptx, _prx) = mpsc::unbounded_channel();
+        let (ltx, mut lrx) = mpsc::unbounded_channel();
+        let (_cancel_tx, crx) = watch::channel(false);
+        let outcome = execute_flow_with_context(
+            "job-gap15-crop-loudnorm",
+            &graph,
+            &file,
+            &lib,
+            5,
+            &caps,
+            &FlowRuntimeContext::default(),
+            ptx,
+            ltx,
+            crx,
+        )
+        .await
+        .unwrap();
+        let mut logs = Vec::new();
+        while let Ok(line) = lrx.try_recv() {
+            logs.push(line);
+        }
+        let log_blob = logs.join("\n");
+        assert!(log_blob.contains("[helm:crop] Detected black-bar crop"), "logs: {log_blob}");
+        assert!(log_blob.contains("[helm:loudnorm] Measured I="), "logs: {log_blob}");
+
+        match outcome {
+            FlowExecutionOutcome::Replace { cache_file, probe: verified_probe, .. } => {
+                assert_eq!(verified_probe.video_width, Some(320));
+                assert_eq!(
+                    verified_probe.video_height,
+                    Some(160),
+                    "40px top/bottom bars must be cropped from 240p down to 160p"
+                );
+                assert!(
+                    verified_probe.audio_codecs.iter().any(|c| c == "aac"),
+                    "loudnorm must re-encode audio to aac: {:?}",
+                    verified_probe.audio_codecs
+                );
+                let _ = tokio::fs::remove_file(&cache_file).await;
+            }
+            other => panic!("Expected Replace outcome, got {other:?}"),
+        }
+
+        // 2. Live output-size guard: force an intentionally larger CRF 10 encode with maxRatioPct=15%
+        let guard_graph = FlowGraph {
+            nodes: vec![
+                mk_node("n1", "input_file", json!({})),
+                mk_node("n2", "ffmpeg_begin", json!({"container": "mkv", "hwAccel": "cpu"})),
+                mk_node("n3", "ffmpeg_video", json!({"codec": "h264", "quality": 8, "preset": "ultrafast", "maxHeight": 0})),
+                mk_node("n4", "ffmpeg_live_size_guard", json!({"maxRatioPct": 15.0, "minProgressPct": 10.0})),
+                mk_node("n5", "ffmpeg_execute", json!({"durationTolerancePct": 15.0})),
+                mk_node("n6", "replace_original", json!({})),
+                mk_node("n7", "stop_skip", json!({"reason": "aborted_by_live_size_guard"})),
+            ],
+            edges: vec![
+                mk_edge("e1", "n1", "out", "n2"),
+                mk_edge("e2", "n2", "out", "n3"),
+                mk_edge("e3", "n3", "out", "n4"),
+                mk_edge("e4", "n4", "out", "n5"),
+                mk_edge("e5", "n5", "success", "n6"),
+                mk_edge("e6", "n5", "error", "n7"),
+            ],
+        };
+        let (ptx2, _prx2) = mpsc::unbounded_channel();
+        let (ltx2, mut lrx2) = mpsc::unbounded_channel();
+        let (_cancel_tx2, crx2) = watch::channel(false);
+        let guard_out = execute_flow_with_context(
+            "job-gap15-guard",
+            &guard_graph,
+            &file,
+            &lib,
+            5,
+            &caps,
+            &FlowRuntimeContext::default(),
+            ptx2,
+            ltx2,
+            crx2,
+        )
+        .await
+        .unwrap();
+        let mut guard_logs = Vec::new();
+        while let Ok(line) = lrx2.try_recv() {
+            guard_logs.push(line);
+        }
+        let guard_log_blob = guard_logs.join("\n");
+        assert!(
+            guard_log_blob.contains("Live output-size limit exceeded"),
+            "expected live size guard trigger in logs: {guard_log_blob}"
+        );
+        match guard_out {
+            FlowExecutionOutcome::Skip { reason, .. } => {
+                assert_eq!(reason, "aborted_by_live_size_guard");
+            }
+            other => panic!("Expected Skip via error port on live size guard trip, got {other:?}"),
+        }
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn astra_regressions_custom_args_injection_and_handoff_builder_validation() {
+        // Astra #6: Spaces in interpolated filenames stay inside one token; flag injection is blocked
+        let tokens = render_custom_ffmpeg_args("-metadata title={{file.stem}} -g 240", |tok| {
+            tok.replace("{{file.stem}}", "My Movie (2026) -x -f rawvideo /tmp/pwn")
+        })
+        .unwrap();
+        assert_eq!(
+            tokens,
+            vec![
+                "-metadata",
+                "title=My Movie (2026) -x -f rawvideo /tmp/pwn",
+                "-g",
+                "240"
+            ]
+        );
+        assert!(
+            render_custom_ffmpeg_args("-metadata {{var.evil}}", |tok| {
+                tok.replace("{{var.evil}}", "-y")
+            })
+            .is_err(),
+            "Interpolated variable must not introduce a new FFmpeg flag"
+        );
+        assert!(
+            render_custom_ffmpeg_args("-i /etc/passwd", |tok| tok.to_string()).is_err(),
+            "Custom output args must reject -i"
+        );
+
+        // Astra #14: require_node_tag inside an unfinished FFmpeg builder must fail validation
+        let invalid_handoff = FlowGraph {
+            nodes: vec![
+                mk_node("n1", "input_file", json!({})),
+                mk_node("n2", "ffmpeg_begin", json!({"container": "mkv"})),
+                mk_node("n3", "ffmpeg_video", json!({"codec": "hevc", "quality": 22})),
+                mk_node("n4", "require_node_tag", json!({"tags": "gpu"})),
+                mk_node("n5", "ffmpeg_execute", json!({})),
+            ],
+            edges: vec![
+                mk_edge("e1", "n1", "out", "n2"),
+                mk_edge("e2", "n2", "out", "n3"),
+                mk_edge("e3", "n3", "out", "n4"),
+                mk_edge("e4", "n4", "out", "n5"),
+            ],
+        };
+        assert!(
+            validate_flow_graph(&invalid_handoff).is_err(),
+            "require_node_tag between ffmpeg_begin and ffmpeg_execute must fail graph validation"
+        );
+    }
+
+    #[test]
+    fn leg_scoped_gpu_and_tool_checks_stop_at_unmatched_require_node_tag_and_start_at_resume() {
+        use crate::catalog::{flow_node_has_required_tools_for_node, flow_uses_gpu_for_node};
+
+        // Flow: input -> ffmpeg_begin(nvenc) -> ffmpeg_execute -> require_node_tag(vmaf-cpu) -> measure_quality(vmaf)
+        let graph = FlowGraph {
+            nodes: vec![
+                mk_node("n1", "input_file", json!({})),
+                mk_node("n2", "ffmpeg_begin", json!({"hwAccel": "nvenc", "container": "mkv"})),
+                mk_node("n3", "ffmpeg_video", json!({"codec": "hevc"})),
+                mk_node("n4", "ffmpeg_execute", json!({})),
+                mk_node("n5", "require_node_tag", json!({"tags": "vmaf-cpu"})),
+                mk_node("n6", "measure_quality", json!({"vmafNeg": true, "cambi": false})),
+            ],
+            edges: vec![
+                mk_edge("e1", "n1", "out", "n2"),
+                mk_edge("e2", "n2", "out", "n3"),
+                mk_edge("e3", "n3", "out", "n4"),
+                mk_edge("e4", "n4", "out", "n5"),
+                mk_edge("e5", "n5", "out", "n6"),
+            ],
+        };
+        let empty_subs = HashMap::new();
+
+        // Leg 1 GPU node: has ffmpeg + ffprobe + nvenc, NO vmaf, tags=["gpu"]
+        let gpu_caps = NodeCapabilities {
+            ffmpeg_version: Some("7.0".into()),
+            ffprobe_version: Some("7.0".into()),
+            hw_encoders: vec!["hevc_nvenc".into()],
+            ..Default::default()
+        };
+        assert!(
+            flow_node_has_required_tools_for_node(
+                &graph,
+                &empty_subs,
+                &gpu_caps,
+                &["gpu".into()],
+                false,
+                None,
+            ),
+            "Leg 1 GPU node must NOT be blocked by downstream VMAF block past require_node_tag(vmaf-cpu)"
+        );
+        assert!(
+            flow_uses_gpu_for_node(&graph, &empty_subs, &gpu_caps, &["gpu".into()], false, None),
+            "Leg 1 GPU node must detect NVENC encode before handoff"
+        );
+
+        // Leg 2 CPU-VMAF node: has ffmpeg + ffprobe + vmaf, NO GPU encoders, tags=["vmaf-cpu"]
+        let cpu_vmaf_caps = NodeCapabilities {
+            ffmpeg_version: Some("7.0".into()),
+            ffprobe_version: Some("7.0".into()),
+            vmaf_version: Some("3.0".into()),
+            hw_encoders: vec![],
+            ..Default::default()
+        };
+        assert!(
+            flow_node_has_required_tools_for_node(
+                &graph,
+                &empty_subs,
+                &cpu_vmaf_caps,
+                &["vmaf-cpu".into()],
+                false,
+                Some("n5"),
+            ),
+            "Resumed VMAF leg must pass tool checks on CPU-VMAF node"
+        );
+        assert!(
+            !flow_uses_gpu_for_node(
+                &graph,
+                &empty_subs,
+                &cpu_vmaf_caps,
+                &["vmaf-cpu".into()],
+                false,
+                Some("n5"),
+            ),
+            "Resumed VMAF leg must NOT inherit GPU slot requirement from upstream leg 1"
+        );
+        // Even if the resumed node DOES have a GPU, leg 2 itself has no GPU blocks -> uses_gpu == false!
+        let both_caps = NodeCapabilities {
+            ffmpeg_version: Some("7.0".into()),
+            ffprobe_version: Some("7.0".into()),
+            vmaf_version: Some("3.0".into()),
+            hw_encoders: vec!["hevc_nvenc".into()],
+            ..Default::default()
+        };
+        assert!(
+            !flow_uses_gpu_for_node(
+                &graph,
+                &empty_subs,
+                &both_caps,
+                &["vmaf-cpu".into()],
+                false,
+                Some("n5"),
+            ),
+            "Resumed CPU leg must not consume a GPU slot even on a GPU-capable node"
+        );
     }
 }

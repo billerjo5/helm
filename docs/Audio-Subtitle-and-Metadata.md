@@ -54,6 +54,15 @@ Place any combination of these blocks between `ffmpeg_begin` and `ffmpeg_execute
 | `stripChapters` | `false` | Passes `-map_chapters -1` to strip chapter markers. |
 | `normalizeAudioTitles` | `false` | Generates clean Plex/Jellyfin audio labels such as `English 7.1 (TrueHD)` or `English Stereo (AAC)`. |
 
+### 4. `ffmpeg_loudnorm` — EBU R128 Audio Loudness Normalization
+| Option | Default | Behavior |
+|---|---|---|
+| `targetI` | `-16.0` | Target integrated loudness in LUFS (`-70` to `-5`; typical values: `-16` streaming/mobile, `-23` broadcast). |
+| `targetTp` | `-1.5` | Maximum true peak in dBTP (`-9` to `0`). |
+| `targetLra` | `11.0` | Target loudness range in LU (`1` to `20`). |
+| `dualPass` | `true` | Runs pass-1 measurement on `0:a:0` and injects measured parameters with `linear=true` on pass 2 (gracefully falls back to single-pass if measurement is non-finite or unavailable). |
+| `fallbackAudioMode` | `"aac_51"` | Automatically upgrades audio encoding from `copy` to `aac_51`, `aac_stereo`, or `opus` so `-af loudnorm=...` never collides with stream copy. |
+
 ---
 
 ## Track Condition Blocks

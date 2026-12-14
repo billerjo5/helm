@@ -1131,10 +1131,13 @@ mod tests {
                 auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
+                health_check_gpu: false,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 0,
                 queue_order: None,
+                required_node_tags: vec![],
+                variables: std::collections::BTreeMap::new(),
             })
             .await
             .unwrap();
@@ -1244,10 +1247,13 @@ mod tests {
                 auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
+                health_check_gpu: false,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 0,
                 queue_order: None,
+                required_node_tags: vec![],
+                variables: std::collections::BTreeMap::new(),
             })
             .await
             .unwrap();
@@ -1277,10 +1283,13 @@ mod tests {
                 auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
+                health_check_gpu: false,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 0,
                 queue_order: None,
+                required_node_tags: vec![],
+                variables: std::collections::BTreeMap::new(),
             })
             .await
             .unwrap();

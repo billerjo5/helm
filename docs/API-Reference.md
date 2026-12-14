@@ -13,7 +13,10 @@ When local authentication is enabled, authenticate using either a session cookie
 | `GET` | `/health` | Unauthenticated server health check (`ok`, `version`, `uptimeSecs`, `authEnabled`, `serverScheduleSlot`, `serverTimezone`, and `dataDir` when permitted). |
 | `GET` | `/api/v1/events` | Server-Sent Events (SSE) stream of live `LiveEvent` updates. |
 | `GET` | `/api/v1/dashboard` | Summary counters, space saved, online nodes, and active jobs. |
-| `GET` | `/api/v1/analytics` | Breakdown buckets by video codec, container, resolution, and status. |
+| `GET` | `/api/v1/analytics` | Media distributions plus historical analytics (`?range=7d\|30d\|90d\|all&libraryId=...`), per-node throughput & success rates, per-library savings, and daily saved-space series. |
+| `GET` | `/api/v1/analytics/export.csv` | Download historical throughput, node stats, and library savings as CSV (`?range=...&libraryId=...`). |
+| `GET` | `/api/v1/duplicates` | Read-only duplicate media report separating same-inode hardlinks (0 extra bytes) from exact SHA-256 duplicates and media-property matches (`?libraryId=...`). |
+| `POST` | `/api/v1/duplicates/scan` | Compute sampled (default) or full SHA-256 fingerprints & inode keys without modifying any media files (`{ libraryId?, mode?: "sampled" \| "full" }`). |
 | `GET` | `/api/v1/fs/list?path=...` | Server filesystem directory browser for library path pickers. |
 
 ## Libraries
@@ -40,8 +43,9 @@ Use `status=intake` to list files waiting for a stable source or a single hardli
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/api/v1/staging/capacity` | One entry per cache with enabled limits. Returns `cacheDir`, `libraryIds`, effective limits, `availableBytes`, `staged`, `processing` and nullable `blockedReason`. If a cache path cannot be resolved, one entry reports the unresolved path and all paused library IDs. |
-| `GET` | `/api/v1/files` | Paginated file query (`status`, `healthStatus`, `quarantined`, `libraryId`, `search`, `videoCodec`, `container`, `hdr`, `minHeight`, `maxHeight`, `minSizeMb`, `maxSizeMb`, `pathPrefix`, `sortBy`, `sortDir`, `limit`, `offset`). `sortBy=queue_order` previews worker dispatch priority and per-library queue order across matching libraries. |
-| `POST` | `/api/v1/files/bulk` | Apply `requeue`, `health_check`, `hold`, `skip` or `delete` to eligible files. Staging decisions use `approve`, `reject` or `fail`. |
+| `GET` | `/api/v1/files` | Paginated file query (`status`, `healthStatus`, `quarantined`, `libraryId`, `search`, `videoCodec`, `container`, `hdr`, `audioLanguage`, `minAudioChannels`, `maxAudioChannels`, `closedCaptions`, `minHeight`, `maxHeight`, `minSizeMb`, `maxSizeMb`, `pathPrefix`, `sortBy`, `sortDir`, `limit`, `offset`). `sortBy=queue_order` previews worker dispatch priority (including per-file `queuePriority` overrides) and per-library queue order across matching libraries. |
+| `POST` | `/api/v1/files/bulk` | Apply `requeue`, `health_check`, `hold`, `skip`, `delete`, `bump_priority`, `defer_priority`, or `reset_priority` to eligible files. Staging decisions use `approve`, `reject` or `fail`. |
+| `PATCH` | `/api/v1/files/{id}/priority` | Set an individual file's queue priority (`{ priority: -1000..=1000 }` or `{ action: "bump" \| "defer" \| "reset" }`) across both transcode and health-check queues. |
 | `GET` | `/api/v1/files/{id}` | Get file record including `probeJson`, `stagedQualityMetrics`, `stagedAt`, and quarantine metadata. |
 | `DELETE` | `/api/v1/files/{id}` | Remove file record from database (blocked while quarantined so disk files are not orphaned). |
 | `POST` | `/api/v1/files/{id}/requeue` | Requeue a file for transcoding. |
@@ -75,6 +79,7 @@ Read `affected` and `results` even on HTTP 200. Each distinct ID returns `fileId
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/api/v1/jobs` | List recent jobs (`limit`, `status`, `fileId`). |
+| `GET` | `/api/v1/jobs/search-logs` | Search across archived job logs and error summaries (`q`, `status`, `libraryId`, `jobType`, `limit`). |
 | `GET` | `/api/v1/jobs/{id}` | Get a single job record including `qualityMetrics` and `commandPreview`. |
 | `GET` | `/api/v1/jobs/{id}/log` | Read persisted job log output. |
 | `POST` | `/api/v1/jobs/{id}/cancel` | Cancel a running embedded or remote job immediately. |
@@ -99,10 +104,14 @@ Read `affected` and `results` even on HTTP 200. Each distinct ID returns `fileId
 | `GET` | `/api/v1/profiles/presets` | List curated Quick Transcode Profile presets for 1-click library configuration. |
 | `POST` | `/api/v1/profiles/validate` | Validate and normalize a `helm.profile` v1 bundle or raw `TranscodeProfile` JSON object. |
 | `GET` | `/api/v1/automations` | List all automation rules. |
-| `POST` | `/api/v1/automations` | Create an automation rule. |
+| `POST` | `/api/v1/automations` | Create an automation rule (`cron`, `startup`, `interval`, `event`, `manual`; supports `run_flow` across chosen libraries/nodes with `allowOverlap`). |
 | `PATCH` | `/api/v1/automations/{id}` | Update an automation rule. |
 | `DELETE` | `/api/v1/automations/{id}` | Delete an automation rule. |
-| `POST` | `/api/v1/automations/{id}/run` | Run an automation immediately. |
+| `POST` | `/api/v1/automations/{id}/run` | Run an automation immediately and return the created `AutomationRunRecord`. |
+| `GET` | `/api/v1/automations/{id}/runs` | List per-run history for a specific automation (`?limit=50`). |
+| `GET` | `/api/v1/automation-runs` | List recent automation runs across all automations (`?limit=50`). |
+| `GET` | `/api/v1/system/variables` | Fetch global Flow template variables. |
+| `PUT` | `/api/v1/system/variables` | Replace global Flow template variables (**admin-only**). |
 
 ## Worker Nodes & HTTP Relay
 
@@ -110,7 +119,9 @@ Read `affected` and `results` even on HTTP 200. Each distinct ID returns `fileId
 |---|---|---|
 | `GET` | `/api/v1/nodes` | List embedded and remote worker nodes with capabilities & telemetry. |
 | `GET` | `/api/v1/nodes/ws` | WebSocket control plane for `helm node` agents. |
-| `PATCH` | `/api/v1/nodes/{id}` | Update node name, worker limits, priority, allowed libraries, path mappings, storage mode, manual `paused`, or 168-hour `schedule`. |
+| `PATCH` | `/api/v1/nodes/{id}` | Update node name, worker limits (including `healthCheckGpu`), `tags`, priority, allowed libraries, path mappings, storage mode, manual `paused`, or 168-hour `schedule`. |
+| `GET` | `/api/v1/system/waiting-reasons` | List active routing waiting reasons (unmatched library tags, missing GPU health workers, or waiting mid-flow handoffs). |
+| `GET` | `/api/v1/handoffs` | List active waiting/running mid-flow worker handoff checkpoints. |
 | `DELETE` | `/api/v1/nodes/{id}` | Remove a remote worker node. |
 | `POST` | `/api/v1/nodes/{id}/redetect` | Re-detect binaries & GPU encoders on a node. |
 | `POST` | `/api/v1/nodes/{id}/test-mappings` | Run path mapping existence/read/write checks on a remote worker. |
@@ -167,10 +178,13 @@ All three fields are nonnegative integers and default to zero (disabled). Relay 
 | `GET` | `/api/v1/system/backups/{name}/download` | Download a backup `.db` file. |
 | `POST` | `/api/v1/system/backups/{name}/restore` | Live-restore a backup (auto-creates a safety snapshot first). |
 | `DELETE` | `/api/v1/system/backups/{name}` | Delete a backup file. |
-| `GET` | `/api/v1/auth/status` | Auth enabled state, `hasUsers`, and current user info. |
+| `GET` | `/api/v1/auth/status` | Auth enabled state, `hasUsers`, `oidcEnabled`, `oidcProviderName`, and current user info. |
 | `POST` | `/api/v1/auth/setup` | Initialize first admin account and enable local auth. |
 | `POST` | `/api/v1/auth/login` | Sign in with username/password (sets `HttpOnly` session cookie). |
 | `POST` | `/api/v1/auth/logout` | Sign out and invalidate current session. |
+| `GET` / `PUT` | `/api/v1/auth/oidc/config` | View (secret redacted) or update optional OIDC/SSO provider settings (admin only). |
+| `GET` | `/api/v1/auth/oidc/login` | Start PKCE S256 OpenID Connect authorization redirect. |
+| `GET` | `/api/v1/auth/oidc/callback` | Verify OIDC callback, JWKS signature, nonce, provision/link user, and issue session cookie. |
 | `POST` | `/api/v1/auth/change-password` | Update current user password. |
 | `POST` | `/api/v1/auth/mode` | Enable or disable local auth (admin only). |
 | `GET` / `POST` | `/api/v1/auth/users` | List or create users (admin only). |

@@ -1,6 +1,6 @@
 # Flow Studio & Automations
 
-Helm includes a native visual **DAG Flow Studio** (powered by React Flow) with **41 built-in blocks**, reusable **Sub-Flows**, **Bounded Quality Step-Down / Retry Loops**, strict graph validation, starter templates, and a **Dry-Run Flow Simulator**.
+Helm includes a native visual **DAG Flow Studio** (powered by React Flow) with **48 built-in blocks**, reusable **Sub-Flows**, **Bounded Quality Step-Down / Retry Loops**, **Reusable Global & Library Variables**, **Flow-Wide Error Recovery (`on_flow_error`)**, **Mid-Flow Tag Handoff (`require_node_tag`)**, strict graph validation, starter templates, and a **Dry-Run Flow Simulator**.
 
 ## Flows Overview & Editor
 
@@ -35,12 +35,16 @@ Click **Simulate** in Flow Studio and pick any scanned file from any library. He
 
 ---
 
-## Complete Built-in Block Reference (41 Blocks)
+## Complete Built-in Block Reference (45 Blocks)
 
 ### Entry & Control
 | Block Type | Name | Ports | Purpose |
 |---|---|---|---|
 | `input_file` | Input File | `out` | Flow entry point receiving the queued file and `ffprobe` metadata. |
+| `on_flow_error` | On Flow Error | `out` | Optional flow-wide error handler triggered on unhandled failures (exposes `{{error.message}}`, optionally resets the working file to source, and runs recovery/notification blocks). |
+| `set_variable` | Set Variable | `out` | Sets a flow-scoped variable usable downstream via `{{var.key}}` (supports `{{file.*}}`, `{{lib.*}}`, `{{global.*}}`, `{{error.message}}`). |
+| `check_variable` | Check Variable | `true`, `false` | Branches on a resolved flow/library/global variable (`equals`, `not_equals`, `contains`, `exists`, `gt`, `lt`). |
+| `require_node_tag` | Require Node Tag / Handoff | `out` | Hands off execution mid-flow to a worker node carrying the requested tags (or back to the embedded server via `requireEmbedded: true` to preserve server-only credential handling). |
 | `stop_skip` | Stop / Skip File | *(none)* | Cleanly ends the flow without replacing the file (marks `skipped`). |
 | `fail_flow` | Fail Flow | *(none)* | Aborts the flow with a custom error message (preserves measured quality metrics on the job report). |
 | `comment` | Comment / Passthrough | `out` | Adds inline documentation and passes execution straight through. |
@@ -76,6 +80,9 @@ Click **Simulate** in Flow Studio and pick any scanned file from any library. He
 | `ffmpeg_subtitle_tracks` | FFmpeg Filter / Clean Subtitles | `out` | Track-level language/bitmap/SDH/commentary filtering, forced preservation, default normalization, and text conversion. |
 | `ffmpeg_metadata` | FFmpeg Clean Metadata / Titles | `out` | Strips noisy container/stream titles, metadata, or chapters, and optionally normalizes audio titles. |
 | `ffmpeg_hdr_options` | FFmpeg HDR, Color & Deinterlace | `out` | Preserves HDR10/HLG color tags & 10-bit output, strips Dolby Vision RPU on HEVC copy (`filter_units=remove_types=62\|63`, with Profile 5 safety guard), tone-maps HDR→SDR (`zscale` + `tonemap`), auto/force deinterlaces (`bwdif`/`yadif`), and sets encoder-safe `-tune`. |
+| `ffmpeg_loudnorm` | FFmpeg Audio Loudness Normalization | `out` | EBU R128 loudness normalization (`targetI`, `targetTp`, `targetLra`) with true two-pass linear measurement (automatic single-pass fallback) and automatic audio codec selection (`aac_51`/`aac_stereo`/`opus`) when audio mode is `copy`. |
+| `ffmpeg_auto_crop` | FFmpeg Auto Black-Bar Crop | `out` | Samples multiple timestamps with `cropdetect` to compute a conservative even-aligned union crop rectangle (`crop=W:H:X:Y`) removing letterbox/pillarbox black bars above `minCropPx`. |
+| `ffmpeg_live_size_guard` | FFmpeg Live Output Size Guard | `out` | Monitors growing output file size during FFmpeg encoding and aborts early (cleaning up partial cache files and routing to `error`) if actual or projected size exceeds `maxRatioPct` of source size. |
 | `ffmpeg_custom_args` | FFmpeg Extra Output Args | `out` | Appends raw whitespace-split output args (no shell expansion). |
 | `ffmpeg_execute` | FFmpeg Execute | `success`, `error` | Executes the built FFmpeg command into cache and verifies output with `ffprobe` + duration tolerance. |
 | `ffmpeg_quality_stepdown` | FFmpeg Adaptive Quality Step-Down | `pass`, `exhausted`, `error` | Runs the active FFmpeg builder in a bounded encode → verify → measure-quality → step-CRF loop (always from the pre-loop input, zero generational loss) until the perceptual metric and optional `maxSizePct` pass. |
@@ -148,13 +155,22 @@ Every edit to a Flow is saved as a monotonic revision (`Rev #1`, `Rev #2`, … u
 ## Automations
 
 Under **Automations**, create automated rules triggered by:
+- **Cron Schedule** (5-field local-time cron expressions like `0 2 * * *`, `*/30 * * * *`, or macros `@hourly`, `@daily`, `@weekly`, `@monthly`)
 - **Interval** (every N minutes)
+- **Server Startup** (`startup`, fires once shortly after Helm starts)
 - **Events:** `on_job_completed`, `on_job_failed`, `on_scan_added`
-- **Manual** (on-demand **Run Now**)
+- **Manual / API** (on-demand **Run Now** or `POST /api/v1/automations/{id}/run`)
 
 Supported actions:
-- Scan all libraries or a specific library
+- **Run Selected Flow** (`run_flow`) across one or more chosen libraries and optional target worker nodes, with configurable file scope (`queued`, `unprocessed`, `errors`, or `all`)
+- Scan one or more libraries
 - Requeue errored files
 - Queue unscanned files for health check
 - Send an HTTP webhook
 - Trigger a configured Integration
+
+Every execution creates an individual **Automation Run** record (`automation_runs`) tracking trigger source, status (`running`, `ok`, `error`, `skipped_overlap`), per-file progress, and summary message. Overlap prevention is enabled by default (`allowOverlap: false`) so a new trigger is safely skipped while a prior run is still active.
+
+## Reusable Global & Library Variables
+
+Define global variables in **Settings → Global Flow Variables** (`PUT /api/v1/system/variables`, admin-only) and per-library overrides in **Libraries → Edit Library → Library Flow Variables**. Inside Flow blocks (webhooks, integrations, custom FFmpeg arguments, skip/fail reasons, `set_variable`, `check_variable`), reference templates such as `{{var.key}}` (flow → library → global precedence), `{{lib.key}}`, `{{global.key}}`, `{{file.stem}}`, `{{file.codec}}`, `{{library.name}}`, and `{{error.message}}`.

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -424,6 +426,34 @@ pub struct QuarantineFileRequest {
     pub reason: Option<String>,
 }
 
+pub fn normalize_node_tags(raw: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in raw {
+        for piece in item.split(',') {
+            let cleaned: String = piece
+                .trim()
+                .to_ascii_lowercase()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                .take(48)
+                .collect();
+            if !cleaned.is_empty() && !out.iter().any(|x| x == &cleaned) {
+                out.push(cleaned);
+            }
+        }
+    }
+    out
+}
+
+pub fn node_matches_required_tags(node_tags: &[String], required_tags: &[String]) -> bool {
+    if required_tags.is_empty() {
+        return true;
+    }
+    required_tags
+        .iter()
+        .all(|req| node_tags.iter().any(|t| t.eq_ignore_ascii_case(req)))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Library {
@@ -460,12 +490,18 @@ pub struct Library {
     pub auto_quarantine_corrupted: bool,
     pub schedule: Vec<bool>,
     pub health_check_mode: HealthCheckMode,
+    #[serde(default)]
+    pub health_check_gpu: bool,
     pub transcode_profile: TranscodeProfile,
     pub flow_id: Option<String>,
     #[serde(default)]
     pub priority: i32,
     #[serde(default)]
     pub queue_order: Option<QueueOrder>,
+    #[serde(default)]
+    pub required_node_tags: Vec<String>,
+    #[serde(default)]
+    pub variables: BTreeMap<String, String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -514,12 +550,18 @@ pub struct CreateLibraryRequest {
     #[serde(default = "default_health_mode")]
     pub health_check_mode: HealthCheckMode,
     #[serde(default)]
+    pub health_check_gpu: bool,
+    #[serde(default)]
     pub transcode_profile: TranscodeProfile,
     pub flow_id: Option<String>,
     #[serde(default)]
     pub priority: i32,
     #[serde(default)]
     pub queue_order: Option<QueueOrder>,
+    #[serde(default)]
+    pub required_node_tags: Vec<String>,
+    #[serde(default)]
+    pub variables: BTreeMap<String, String>,
 }
 
 fn default_true() -> bool {
@@ -573,12 +615,16 @@ pub struct UpdateLibraryRequest {
     pub auto_quarantine_corrupted: Option<bool>,
     pub schedule: Option<Vec<bool>>,
     pub health_check_mode: Option<HealthCheckMode>,
+    pub health_check_gpu: Option<bool>,
     pub transcode_profile: Option<TranscodeProfile>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub flow_id: Option<Option<String>>,
     pub priority: Option<i32>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub queue_order: Option<Option<QueueOrder>>,
+    pub required_node_tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub variables: Option<BTreeMap<String, String>>,
 }
 
 /// A file remains ineligible for both queues until a successful stability check.
@@ -613,7 +659,15 @@ pub struct MediaFile {
     pub video_bit_depth: Option<i64>,
     pub hdr_format: Option<String>,
     pub audio_codecs: Vec<String>,
+    #[serde(default)]
+    pub audio_languages: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_audio_channels: Option<i64>,
+    #[serde(default)]
+    pub has_closed_captions: bool,
     pub subtitle_codecs: Vec<String>,
+    #[serde(default)]
+    pub queue_priority: i32,
     pub duration_secs: Option<f64>,
     pub bitrate_bps: Option<i64>,
     pub probe_json: Option<serde_json::Value>,
@@ -774,6 +828,8 @@ pub struct WorkerLimits {
     pub transcode_gpu: u32,
     pub health_check: u32,
     #[serde(default)]
+    pub health_check_gpu: u32,
+    #[serde(default)]
     pub relay_download_mbps: u32,
     #[serde(default)]
     pub relay_upload_mbps: u32,
@@ -787,6 +843,7 @@ impl Default for WorkerLimits {
             transcode_cpu: 1,
             transcode_gpu: 1,
             health_check: 2,
+            health_check_gpu: 0,
             relay_download_mbps: 0,
             relay_upload_mbps: 0,
             min_free_vram_mb: 0,
@@ -810,6 +867,7 @@ pub struct WorkerLimitsPatch {
     pub transcode_cpu: Option<u32>,
     pub transcode_gpu: Option<u32>,
     pub health_check: Option<u32>,
+    pub health_check_gpu: Option<u32>,
     pub relay_download_mbps: Option<u32>,
     pub relay_upload_mbps: Option<u32>,
     pub min_free_vram_mb: Option<u32>,
@@ -820,6 +878,7 @@ impl WorkerLimitsPatch {
         limits.transcode_cpu = self.transcode_cpu.unwrap_or(limits.transcode_cpu);
         limits.transcode_gpu = self.transcode_gpu.unwrap_or(limits.transcode_gpu);
         limits.health_check = self.health_check.unwrap_or(limits.health_check);
+        limits.health_check_gpu = self.health_check_gpu.unwrap_or(limits.health_check_gpu);
         limits.relay_download_mbps = self.relay_download_mbps.unwrap_or(limits.relay_download_mbps);
         limits.relay_upload_mbps = self.relay_upload_mbps.unwrap_or(limits.relay_upload_mbps);
         limits.min_free_vram_mb = self.min_free_vram_mb.unwrap_or(limits.min_free_vram_mb);
@@ -861,6 +920,8 @@ pub struct NodeRecord {
     pub path_mappings: Vec<PathMapping>,
     #[serde(default)]
     pub allowed_library_ids: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
     pub paused: bool,
     #[serde(default = "default_schedule")]
     pub schedule: Vec<bool>,
@@ -876,10 +937,61 @@ pub struct UpdateNodeRequest {
     pub worker_limits: Option<WorkerLimitsPatch>,
     pub path_mappings: Option<Vec<PathMapping>>,
     pub allowed_library_ids: Option<Vec<String>>,
+    pub tags: Option<Vec<String>>,
     pub storage_mode: Option<StorageMode>,
     pub paused: Option<bool>,
     pub schedule: Option<Vec<bool>>,
     pub priority: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowHandoffRecord {
+    pub id: String,
+    pub file_id: String,
+    pub library_id: String,
+    pub flow_id: String,
+    pub resume_node_id: String,
+    #[serde(default)]
+    pub required_tags: Vec<String>,
+    #[serde(default)]
+    pub require_embedded: bool,
+    pub working_cache_path: Option<String>,
+    pub working_target_container: Option<String>,
+    #[serde(default)]
+    pub working_is_modified: bool,
+    #[serde(default)]
+    pub flow_variables: serde_json::Map<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_metrics: Option<QualityMetricsSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    pub automation_item_id: Option<String>,
+    #[serde(default)]
+    pub source_size_bytes: Option<i64>,
+    #[serde(default)]
+    pub source_mtime_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_snapshot_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_flows_snapshot_json: Option<String>,
+    #[serde(default)]
+    pub allowed_node_ids: Vec<String>,
+    pub status: String, // "waiting" | "running" | "completed" | "failed"
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutingWaitingReason {
+    pub kind: String, // "library_tags" | "handoff" | "gpu_health"
+    pub scope_id: String,
+    pub scope_name: String,
+    #[serde(default)]
+    pub required_tags: Vec<String>,
+    pub queued_count: i64,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1041,12 +1153,18 @@ pub struct AutomationRecord {
     pub id: String,
     pub name: String,
     pub enabled: bool,
-    pub trigger_type: String, // "manual" | "interval" | "event"
+    pub trigger_type: String, // "manual" | "interval" | "cron" | "startup" | "event"
     pub trigger_config: serde_json::Value,
-    pub action_type: String, // "scan_library" | "requeue_errors" | "queue_health_checks" | "http_webhook"
+    pub action_type: String, // "scan_library" | "requeue_errors" | "queue_health_checks" | "http_webhook" | "notify_integration" | "run_flow"
     pub target_library_id: Option<String>,
+    #[serde(default)]
+    pub target_library_ids: Vec<String>,
+    #[serde(default)]
+    pub target_node_ids: Vec<String>,
     pub flow_id: Option<String>,
     pub action_config: serde_json::Value,
+    #[serde(default)]
+    pub allow_overlap: bool,
     pub last_run_at: Option<String>,
     pub last_status: Option<String>,
     pub last_message: Option<String>,
@@ -1065,9 +1183,15 @@ pub struct CreateAutomationRequest {
     pub trigger_config: serde_json::Value,
     pub action_type: String,
     pub target_library_id: Option<String>,
+    #[serde(default)]
+    pub target_library_ids: Vec<String>,
+    #[serde(default)]
+    pub target_node_ids: Vec<String>,
     pub flow_id: Option<String>,
     #[serde(default)]
     pub action_config: serde_json::Value,
+    #[serde(default)]
+    pub allow_overlap: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1080,9 +1204,66 @@ pub struct UpdateAutomationRequest {
     pub action_type: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub target_library_id: Option<Option<String>>,
+    pub target_library_ids: Option<Vec<String>>,
+    pub target_node_ids: Option<Vec<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub flow_id: Option<Option<String>>,
     pub action_config: Option<serde_json::Value>,
+    pub allow_overlap: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationRunRecord {
+    pub id: String,
+    pub automation_id: String,
+    pub trigger_source: String,
+    pub status: String, // "running" | "ok" | "error" | "skipped_overlap"
+    pub message: String,
+    pub target_flow_id: Option<String>,
+    #[serde(default)]
+    pub target_library_ids: Vec<String>,
+    #[serde(default)]
+    pub target_node_ids: Vec<String>,
+    pub total_files: i64,
+    pub completed_files: i64,
+    pub failed_files: i64,
+    pub skipped_files: i64,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationRunItem {
+    pub id: String,
+    pub run_id: String,
+    pub automation_id: String,
+    pub file_id: String,
+    pub library_id: String,
+    pub flow_id: String,
+    #[serde(default)]
+    pub allowed_node_ids: Vec<String>,
+    #[serde(default)]
+    pub seq: i64,
+    #[serde(default = "default_file_scope")]
+    pub file_scope: String,
+    pub status: String,
+    pub job_id: Option<String>,
+    pub error_message: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+fn default_file_scope() -> String {
+    "queued".to_string()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalVariablesPayload {
+    #[serde(default)]
+    pub variables: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1108,6 +1289,8 @@ pub struct DashboardSummary {
     pub libraries_count: i64,
     pub paused_libraries: i64,
     pub online_nodes: i64,
+    #[serde(default)]
+    pub waiting_reasons: Vec<RoutingWaitingReason>,
     pub server_version: String,
     pub uptime_secs: u64,
 }
@@ -1122,6 +1305,40 @@ pub struct BucketCount {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LibrarySavingsStat {
+    pub library_id: String,
+    pub library_name: String,
+    pub file_count: i64,
+    pub current_size_bytes: i64,
+    pub original_size_bytes: i64,
+    pub space_saved_bytes: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeThroughputStat {
+    pub node_id: String,
+    pub node_name: String,
+    pub total_jobs: i64,
+    pub completed_jobs: i64,
+    pub failed_jobs: i64,
+    pub cancelled_jobs: i64,
+    pub success_rate_pct: f64,
+    pub space_saved_bytes: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnalyticsHistoryPoint {
+    pub date: String,
+    pub completed_jobs: i64,
+    pub failed_jobs: i64,
+    pub space_saved_bytes: i64,
+    pub cumulative_saved_bytes: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AnalyticsSummary {
     pub by_codec: Vec<BucketCount>,
     pub by_container: Vec<BucketCount>,
@@ -1130,6 +1347,78 @@ pub struct AnalyticsSummary {
     pub total_files: i64,
     pub total_size_bytes: i64,
     pub space_saved_bytes: i64,
+    #[serde(default)]
+    pub range: String,
+    #[serde(default)]
+    pub by_library: Vec<LibrarySavingsStat>,
+    #[serde(default)]
+    pub node_throughput: Vec<NodeThroughputStat>,
+    #[serde(default)]
+    pub history_series: Vec<AnalyticsHistoryPoint>,
+    #[serde(default)]
+    pub jobs_in_range: i64,
+    #[serde(default)]
+    pub overall_success_rate_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateFileEntry {
+    pub file_id: String,
+    pub library_id: String,
+    pub library_name: String,
+    pub file_name: String,
+    pub relative_path: String,
+    pub abs_path: String,
+    pub size_bytes: i64,
+    pub video_codec: Option<String>,
+    pub video_height: Option<i64>,
+    pub duration_secs: Option<f64>,
+    pub inode_key: Option<String>,
+    pub content_hash: Option<String>,
+    pub content_hash_mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateGroup {
+    pub key: String,
+    pub kind: String, // "hardlink" | "exact_hash" | "media_properties"
+    pub label: String,
+    pub files: Vec<DuplicateFileEntry>,
+    pub reclaimable_bytes: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateReport {
+    pub hardlink_groups: Vec<DuplicateGroup>,
+    pub exact_hash_groups: Vec<DuplicateGroup>,
+    pub property_groups: Vec<DuplicateGroup>,
+    pub total_hardlink_groups: usize,
+    pub total_exact_duplicate_groups: usize,
+    pub total_property_duplicate_groups: usize,
+    pub estimated_reclaimable_bytes: i64,
+    pub hashed_files: i64,
+    pub total_indexed_files: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateScanRequest {
+    pub library_id: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>, // "sampled" | "full"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateScanResult {
+    pub mode: String,
+    pub scanned_files: usize,
+    pub hashed_files: usize,
+    pub skipped_unreadable: usize,
+    pub report: DuplicateReport,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1182,6 +1471,40 @@ impl From<bool> for StagingDecision {
             Self::Reject
         }
     }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateFilePriorityRequest {
+    /// Explicit priority override (`-1000..=1000`). Takes precedence over `action` when set.
+    #[serde(default)]
+    pub priority: Option<i32>,
+    /// Convenience action: `"bump"` (+100), `"defer"` (-100), or `"reset"` (0).
+    #[serde(default)]
+    pub action: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobLogMatchedLine {
+    pub line_number: usize,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobLogSearchMatch {
+    pub job: Job,
+    pub matched_lines: Vec<JobLogMatchedLine>,
+    pub total_matches_in_job: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobLogSearchResponse {
+    pub query: String,
+    pub scanned_jobs: usize,
+    pub results: Vec<JobLogSearchMatch>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1576,6 +1899,147 @@ pub struct AuthStatusResponse {
     pub has_users: bool,
     pub authenticated: bool,
     pub user: Option<UserRecord>,
+    #[serde(default)]
+    pub oidc_enabled: bool,
+    #[serde(default)]
+    pub oidc_provider_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OidcStoredConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_oidc_provider_name")]
+    pub provider_name: String,
+    #[serde(default)]
+    pub issuer_url: String,
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub client_secret: String,
+    #[serde(default)]
+    pub redirect_uri: String,
+    #[serde(default = "default_oidc_scopes")]
+    pub scopes: String,
+    #[serde(default = "default_oidc_role_claim")]
+    pub role_claim: String,
+    #[serde(default)]
+    pub admin_groups: Vec<String>,
+    #[serde(default)]
+    pub operator_groups: Vec<String>,
+    #[serde(default = "default_oidc_default_role")]
+    pub default_role: UserRole,
+    #[serde(default = "default_true")]
+    pub auto_provision_users: bool,
+    #[serde(default = "default_true")]
+    pub sync_role_on_login: bool,
+}
+
+fn default_oidc_provider_name() -> String {
+    "SSO".to_string()
+}
+
+fn default_oidc_scopes() -> String {
+    "openid email profile".to_string()
+}
+
+fn default_oidc_role_claim() -> String {
+    "groups".to_string()
+}
+
+fn default_oidc_default_role() -> UserRole {
+    UserRole::Viewer
+}
+
+impl Default for OidcStoredConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider_name: default_oidc_provider_name(),
+            issuer_url: String::new(),
+            client_id: String::new(),
+            client_secret: String::new(),
+            redirect_uri: String::new(),
+            scopes: default_oidc_scopes(),
+            role_claim: default_oidc_role_claim(),
+            admin_groups: Vec::new(),
+            operator_groups: Vec::new(),
+            default_role: default_oidc_default_role(),
+            auto_provision_users: true,
+            sync_role_on_login: true,
+        }
+    }
+}
+
+impl OidcStoredConfig {
+    pub fn to_view(&self) -> OidcConfigView {
+        OidcConfigView {
+            enabled: self.enabled,
+            provider_name: self.provider_name.clone(),
+            issuer_url: self.issuer_url.clone(),
+            client_id: self.client_id.clone(),
+            has_client_secret: !self.client_secret.trim().is_empty(),
+            redirect_uri: self.redirect_uri.clone(),
+            scopes: self.scopes.clone(),
+            role_claim: self.role_claim.clone(),
+            admin_groups: self.admin_groups.clone(),
+            operator_groups: self.operator_groups.clone(),
+            default_role: self.default_role,
+            auto_provision_users: self.auto_provision_users,
+            sync_role_on_login: self.sync_role_on_login,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OidcConfigView {
+    pub enabled: bool,
+    pub provider_name: String,
+    pub issuer_url: String,
+    pub client_id: String,
+    pub has_client_secret: bool,
+    pub redirect_uri: String,
+    pub scopes: String,
+    pub role_claim: String,
+    pub admin_groups: Vec<String>,
+    pub operator_groups: Vec<String>,
+    pub default_role: UserRole,
+    pub auto_provision_users: bool,
+    pub sync_role_on_login: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateOidcConfigRequest {
+    pub enabled: bool,
+    #[serde(default = "default_oidc_provider_name")]
+    pub provider_name: String,
+    #[serde(default)]
+    pub issuer_url: String,
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub client_secret: Option<String>,
+    #[serde(default)]
+    pub clear_client_secret: bool,
+    #[serde(default)]
+    pub redirect_uri: String,
+    #[serde(default = "default_oidc_scopes")]
+    pub scopes: String,
+    #[serde(default = "default_oidc_role_claim")]
+    pub role_claim: String,
+    #[serde(default)]
+    pub admin_groups: Vec<String>,
+    #[serde(default)]
+    pub operator_groups: Vec<String>,
+    #[serde(default = "default_oidc_default_role")]
+    pub default_role: UserRole,
+    #[serde(default = "default_true")]
+    pub auto_provision_users: bool,
+    #[serde(default = "default_true")]
+    pub sync_role_on_login: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]

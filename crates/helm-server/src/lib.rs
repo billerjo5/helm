@@ -1,6 +1,8 @@
 pub mod auth;
 pub mod automations;
+pub mod cron;
 pub mod nodes_ws;
+pub mod oidc;
 pub mod phase4_routes;
 pub mod scanner;
 
@@ -25,7 +27,7 @@ use helm_core::*;
 use helm_db::{Database, FileQuery};
 use helm_flow::{
     builtin_blocks, curated_profile_presets, find_registry_plugin, referenced_plugin_slugs,
-    referenced_sub_flow_ids, remap_sub_flow_ids, simulate_flow_with_subflows,
+    referenced_sub_flow_ids, remap_sub_flow_ids, simulate_flow_with_variables,
     starter_flow_templates, validate_flow_graph, validate_flow_references,
 };
 use helm_worker::WorkerManager;
@@ -68,6 +70,7 @@ pub struct AppState {
     pub version: String,
     pub login_limiter: auth::LoginRateLimiter,
     pub backups: BackupCoordinator,
+    pub oidc_states: oidc::OidcStateStore,
 }
 
 async fn seed_initial_starter_templates(db: &Database) -> Result<usize> {
@@ -146,6 +149,7 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
         version,
         login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
+        oidc_states: oidc::OidcStateStore::default(),
     };
 
     spawn_automation_loops(state.clone());
@@ -220,6 +224,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/events", get(sse_events))
         .route("/dashboard", get(get_dashboard))
         .route("/analytics", get(get_analytics))
+        .route("/analytics/export.csv", get(export_analytics_csv))
+        .route("/duplicates", get(get_duplicates))
+        .route("/duplicates/scan", post(scan_duplicates))
         .route("/libraries", get(list_libraries).post(create_library))
         .route(
             "/libraries/{id}",
@@ -241,6 +248,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/files/{id}/health-check", post(queue_health_check))
         .route("/files/{id}/rescan", post(rescan_file))
         .route("/files/{id}/release-intake", post(release_intake))
+        .route("/files/{id}/priority", patch(update_file_priority))
         .route("/files/{id}/verdict", post(file_staging_verdict))
         .route(
             "/files/{id}/quarantine",
@@ -251,6 +259,7 @@ pub fn build_router(state: AppState) -> Router {
             post(restore_quarantined_file_handler),
         )
         .route("/jobs", get(list_jobs))
+        .route("/jobs/search-logs", get(search_job_logs))
         .route("/jobs/{id}", get(get_job))
         .route("/jobs/{id}/log", get(get_job_log))
         .route("/jobs/{id}/cancel", post(cancel_job))
@@ -273,11 +282,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/profiles/presets", get(list_profile_presets))
         .route("/profiles/validate", post(validate_profile_bundle))
         .route("/automations", get(list_automations).post(create_automation))
+        .route("/automation-runs", get(list_all_automation_runs))
         .route(
             "/automations/{id}",
             patch(update_automation).delete(delete_automation),
         )
         .route("/automations/{id}/run", post(run_automation_now))
+        .route("/automations/{id}/runs", get(list_automation_runs_by_id))
         .route("/nodes", get(list_nodes))
         .route("/nodes/ws", get(nodes_ws::node_ws_upgrade))
         .route(
@@ -305,6 +316,12 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/system/capabilities", get(get_capabilities))
         .route("/system/settings", get(get_settings).put(put_settings))
+        .route(
+            "/system/variables",
+            get(get_global_variables).put(put_global_variables),
+        )
+        .route("/system/waiting-reasons", get(get_waiting_reasons))
+        .route("/handoffs", get(list_active_handoffs))
         .route("/system/backup", post(create_backup))
         .route("/system/backups", get(phase4_routes::list_backups))
         .route(
@@ -357,6 +374,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/auth/setup", post(auth::setup_initial_admin))
         .route("/auth/login", post(auth::login))
         .route("/auth/logout", post(auth::logout))
+        .route(
+            "/auth/oidc/config",
+            get(oidc::get_oidc_config).put(oidc::update_oidc_config),
+        )
+        .route("/auth/oidc/login", get(oidc::oidc_login))
+        .route("/auth/oidc/callback", get(oidc::oidc_callback))
         .route("/auth/change-password", post(auth::change_password))
         .route("/auth/mode", post(auth::set_auth_mode))
         .route("/auth/users", get(auth::list_users).post(auth::create_user))
@@ -477,15 +500,334 @@ async fn sse_events(
 }
 
 async fn get_dashboard(State(state): State<AppState>) -> ApiResult<DashboardSummary> {
-    let summary = state
+    let mut summary = state
         .db
         .dashboard_summary(&state.version, state.started_at.elapsed().as_secs())
         .await?;
+    summary.waiting_reasons = state.workers.compute_waiting_reasons().await.unwrap_or_default();
     Ok(Json(summary))
 }
 
-async fn get_analytics(State(state): State<AppState>) -> ApiResult<AnalyticsSummary> {
-    Ok(Json(state.db.analytics_summary().await?))
+async fn get_waiting_reasons(
+    State(state): State<AppState>,
+) -> ApiResult<Vec<RoutingWaitingReason>> {
+    Ok(Json(state.workers.compute_waiting_reasons().await?))
+}
+
+async fn list_active_handoffs(
+    State(state): State<AppState>,
+) -> ApiResult<Vec<FlowHandoffRecord>> {
+    Ok(Json(state.db.list_active_flow_handoffs(100).await?))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AnalyticsQuery {
+    range: Option<String>,
+    library_id: Option<String>,
+}
+
+async fn get_analytics(
+    State(state): State<AppState>,
+    Query(q): Query<AnalyticsQuery>,
+) -> ApiResult<AnalyticsSummary> {
+    let range = q.range.as_deref().unwrap_or("30d");
+    Ok(Json(
+        state
+            .db
+            .analytics_summary_filtered(range, q.library_id.as_deref())
+            .await?,
+    ))
+}
+
+fn csv_escape(field: &str) -> String {
+    // Neutralize spreadsheet formula injection (Excel / Calc / Sheets) including leading whitespace/control chars
+    let trimmed_start = field.trim_start_matches([' ', '\t', '\r', '\n']);
+    let dangerous = field.starts_with(['=', '+', '-', '@', '\t', '\r'])
+        || trimmed_start.starts_with(['=', '+', '-', '@']);
+    let safe = if dangerous {
+        format!("'{field}")
+    } else {
+        field.to_string()
+    };
+    if safe.contains(',') || safe.contains('"') || safe.contains('\n') || safe.contains('\r') {
+        format!("\"{}\"", safe.replace('"', "\"\""))
+    } else {
+        safe
+    }
+}
+
+async fn export_analytics_csv(
+    State(state): State<AppState>,
+    Query(q): Query<AnalyticsQuery>,
+) -> std::result::Result<Response, ApiError> {
+    let range = q.range.as_deref().unwrap_or("30d");
+    let summary = state
+        .db
+        .analytics_summary_filtered(range, q.library_id.as_deref())
+        .await?;
+
+    let mut csv = String::new();
+    csv.push_str("# Daily Throughput & Space Saved\n");
+    csv.push_str("date,completed_jobs,failed_jobs,space_saved_bytes,cumulative_saved_bytes\n");
+    for pt in &summary.history_series {
+        csv.push_str(&format!(
+            "{},{},{},{},{}\n",
+            csv_escape(&pt.date),
+            pt.completed_jobs,
+            pt.failed_jobs,
+            pt.space_saved_bytes,
+            pt.cumulative_saved_bytes
+        ));
+    }
+    csv.push_str("\n# Node Throughput & Success Rate\n");
+    csv.push_str("node_id,node_name,total_jobs,completed_jobs,failed_jobs,cancelled_jobs,success_rate_pct,space_saved_bytes\n");
+    for n in &summary.node_throughput {
+        csv.push_str(&format!(
+            "{},{},{},{},{},{},{:.1},{}\n",
+            csv_escape(&n.node_id),
+            csv_escape(&n.node_name),
+            n.total_jobs,
+            n.completed_jobs,
+            n.failed_jobs,
+            n.cancelled_jobs,
+            n.success_rate_pct,
+            n.space_saved_bytes
+        ));
+    }
+    csv.push_str("\n# Library Space Savings\n");
+    csv.push_str("library_id,library_name,file_count,current_size_bytes,original_size_bytes,space_saved_bytes\n");
+    for l in &summary.by_library {
+        csv.push_str(&format!(
+            "{},{},{},{},{},{}\n",
+            csv_escape(&l.library_id),
+            csv_escape(&l.library_name),
+            l.file_count,
+            l.current_size_bytes,
+            l.original_size_bytes,
+            l.space_saved_bytes
+        ));
+    }
+
+    let filename = format!("helm-analytics-{}.csv", summary.range);
+    let mut resp = Response::new(axum::body::Body::from(csv));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("text/csv; charset=utf-8"),
+    );
+    if let Ok(cd) = header::HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, cd);
+    }
+    Ok(resp)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DuplicatesQuery {
+    library_id: Option<String>,
+}
+
+async fn get_duplicates(
+    State(state): State<AppState>,
+    Query(q): Query<DuplicatesQuery>,
+) -> ApiResult<DuplicateReport> {
+    Ok(Json(
+        state.db.duplicate_report(q.library_id.as_deref()).await?,
+    ))
+}
+
+fn metadata_mtime_ms(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn metadata_inode_key(meta: &std::fs::Metadata) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(format!("{}:{}", meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+fn compute_file_fingerprint_blocking(
+    path: &Path,
+    full_mode: bool,
+) -> std::io::Result<(Option<String>, String, &'static str, i64, i64)> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Seek, SeekFrom};
+
+    // Open descriptor first and compare identity before & after hashing so concurrent replacement
+    // or writes cannot store a stale fingerprint for a newer file version.
+    let mut file = std::fs::File::open(path)?;
+    let before = file.metadata()?;
+    let len = before.len();
+    let mtime_before = metadata_mtime_ms(&before);
+    let inode_before = metadata_inode_key(&before);
+
+    let mut hasher = Sha256::new();
+    const SAMPLE_CHUNK: usize = 64 * 1024;
+    let effective_mode = if full_mode || len <= (SAMPLE_CHUNK as u64) * 3 {
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        "full"
+    } else {
+        // Sampled fingerprint: size header + first 64 KiB + middle 64 KiB + last 64 KiB
+        hasher.update(len.to_le_bytes());
+        let mut buf = vec![0u8; SAMPLE_CHUNK];
+        let offsets = [
+            0u64,
+            (len / 2).saturating_sub((SAMPLE_CHUNK / 2) as u64),
+            len - SAMPLE_CHUNK as u64,
+        ];
+        for off in offsets {
+            file.seek(SeekFrom::Start(off))?;
+            let mut remaining = SAMPLE_CHUNK;
+            while remaining > 0 {
+                let n = file.read(&mut buf[..remaining])?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                remaining -= n;
+            }
+        }
+        "sampled"
+    };
+
+    let after_fd = file.metadata()?;
+    let after_path = std::fs::metadata(path)?;
+    if after_fd.len() != len
+        || metadata_mtime_ms(&after_fd) != mtime_before
+        || metadata_inode_key(&after_fd) != inode_before
+        || after_path.len() != len
+        || metadata_mtime_ms(&after_path) != mtime_before
+        || metadata_inode_key(&after_path) != inode_before
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "File changed during fingerprint hashing",
+        ));
+    }
+
+    Ok((
+        inode_before,
+        hex::encode(hasher.finalize()),
+        effective_mode,
+        len as i64,
+        mtime_before,
+    ))
+}
+
+async fn scan_duplicates(
+    State(state): State<AppState>,
+    body: Option<Json<DuplicateScanRequest>>,
+) -> ApiResult<DuplicateScanResult> {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let mode = match req
+        .mode
+        .as_deref()
+        .unwrap_or("sampled")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "full" => "full",
+        _ => "sampled",
+    };
+    let full_mode = mode == "full";
+    let files = state
+        .db
+        .list_files_for_duplicate_scan(req.library_id.as_deref())
+        .await?;
+    let scanned_files = files.len();
+    let mut hashed_files = 0usize;
+    let mut skipped_unreadable = 0usize;
+
+    for (file_id, abs_path, expected_size, expected_mtime, existing_inode_key, existing_hash_mode) in
+        files
+    {
+        let p = PathBuf::from(&abs_path);
+        // Preserve already-verified full SHA-256 hashes during quick sampled scans ONLY when the
+        // physical file identity (size + mtime + non-null inode) matches the stored fingerprint.
+        let keep_full = !full_mode
+            && existing_hash_mode.as_deref() == Some("full")
+            && existing_inode_key.is_some();
+        let fp_res = tokio::task::spawn_blocking(
+            move || -> std::io::Result<(Option<String>, Option<String>, &'static str, i64, i64)> {
+                if keep_full {
+                    let meta = std::fs::metadata(&p)?;
+                    let actual_size = meta.len() as i64;
+                    let actual_mtime = metadata_mtime_ms(&meta);
+                    let inode = metadata_inode_key(&meta);
+                    if actual_size == expected_size
+                        && actual_mtime == expected_mtime
+                        && inode.is_some()
+                        && inode == existing_inode_key
+                    {
+                        return Ok((inode, None, "sampled", actual_size, actual_mtime));
+                    }
+                }
+                let (inode, hash, eff_mode, actual_size, actual_mtime) =
+                    compute_file_fingerprint_blocking(&p, full_mode)?;
+                Ok((inode, Some(hash), eff_mode, actual_size, actual_mtime))
+            },
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("Fingerprint task panicked: {e}"))?;
+        match fp_res {
+            Ok((inode_key, hash, eff_mode, actual_size, actual_mtime)) => {
+                if actual_size != expected_size || actual_mtime != expected_mtime {
+                    skipped_unreadable += 1;
+                    continue;
+                }
+                if state
+                    .db
+                    .update_file_fingerprint_if_unchanged(
+                        &file_id,
+                        expected_size,
+                        expected_mtime,
+                        inode_key.as_deref(),
+                        hash.as_deref(),
+                        Some(eff_mode),
+                    )
+                    .await?
+                {
+                    hashed_files += 1;
+                } else {
+                    skipped_unreadable += 1;
+                }
+            }
+            Err(_) => {
+                skipped_unreadable += 1;
+            }
+        }
+    }
+
+    let report = state
+        .db
+        .duplicate_report(req.library_id.as_deref())
+        .await?;
+    Ok(Json(DuplicateScanResult {
+        mode: mode.to_string(),
+        scanned_files,
+        hashed_files,
+        skipped_unreadable,
+        report,
+    }))
 }
 
 // Libraries
@@ -816,10 +1158,13 @@ async fn restore_library_revision(
         auto_quarantine_corrupted: Some(snapshot.auto_quarantine_corrupted),
         schedule: Some(snapshot.schedule),
         health_check_mode: Some(snapshot.health_check_mode),
+        health_check_gpu: Some(snapshot.health_check_gpu),
         transcode_profile: Some(snapshot.transcode_profile),
         flow_id: Some(snapshot.flow_id),
         priority: Some(snapshot.priority),
         queue_order: Some(snapshot.queue_order),
+        required_node_tags: Some(snapshot.required_node_tags),
+        variables: Some(snapshot.variables),
     };
     let summary = format!("Restored from revision #{revision}");
     apply_validated_library_update(&state, &id, req, Some(&summary)).await
@@ -886,6 +1231,10 @@ struct FilesQueryParams {
     video_codec: Option<String>,
     container: Option<String>,
     hdr: Option<String>,
+    audio_language: Option<String>,
+    min_audio_channels: Option<i64>,
+    max_audio_channels: Option<i64>,
+    closed_captions: Option<bool>,
     min_height: Option<i64>,
     max_height: Option<i64>,
     min_size_mb: Option<f64>,
@@ -988,6 +1337,27 @@ async fn list_files(
             return Err(ApiError::bad_request("minSizeMb cannot exceed maxSizeMb"));
         }
     }
+    if let Some(min_ch) = q.min_audio_channels {
+        if min_ch < 0 {
+            return Err(ApiError::bad_request(
+                "minAudioChannels must be non-negative",
+            ));
+        }
+    }
+    if let Some(max_ch) = q.max_audio_channels {
+        if max_ch < 0 {
+            return Err(ApiError::bad_request(
+                "maxAudioChannels must be non-negative",
+            ));
+        }
+    }
+    if let (Some(min_ch), Some(max_ch)) = (q.min_audio_channels, q.max_audio_channels) {
+        if min_ch > max_ch {
+            return Err(ApiError::bad_request(
+                "minAudioChannels cannot exceed maxAudioChannels",
+            ));
+        }
+    }
     let res = state
         .db
         .list_files(FileQuery {
@@ -998,6 +1368,10 @@ async fn list_files(
             video_codec: q.video_codec,
             container: q.container,
             hdr: q.hdr,
+            audio_language: q.audio_language,
+            min_audio_channels: q.min_audio_channels,
+            max_audio_channels: q.max_audio_channels,
+            closed_captions: q.closed_captions,
             min_height: q.min_height,
             max_height: q.max_height,
             min_size_bytes,
@@ -1011,6 +1385,43 @@ async fn list_files(
         })
         .await?;
     Ok(Json(res))
+}
+
+async fn update_file_priority(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<UpdateFilePriorityRequest>,
+) -> ApiResult<MediaFile> {
+    let updated = if let Some(p) = req.priority {
+        if !(-1000..=1000).contains(&p) {
+            return Err(ApiError::bad_request(
+                "File queue priority must be between -1000 and 1000",
+            ));
+        }
+        state.db.update_file_queue_priority(&id, p).await?
+    } else if let Some(action) = req.action.as_deref().map(str::trim) {
+        match action {
+            "bump" => state.db.adjust_file_queue_priority(&id, 100).await?,
+            "defer" => state.db.adjust_file_queue_priority(&id, -100).await?,
+            "reset" => state.db.update_file_queue_priority(&id, 0).await?,
+            other => {
+                return Err(ApiError::bad_request(format!(
+                    "Unknown priority action '{other}' (expected bump, defer, or reset)"
+                )));
+            }
+        }
+    } else {
+        return Err(ApiError::bad_request(
+            "Provide either 'priority' (-1000..=1000) or 'action' (bump, defer, reset)",
+        ));
+    }
+    .ok_or_else(|| ApiError::not_found("File not found"))?;
+    let _ = state.events.send(LiveEvent::FileUpdated {
+        file_id: updated.id.clone(),
+        library_id: updated.library_id.clone(),
+    });
+    state.workers.notify_work();
+    Ok(Json(updated))
 }
 
 async fn get_file(
@@ -1279,6 +1690,27 @@ async fn bulk_file_action(
         return review_staged_batch(&state, req, decision).await;
     }
 
+    if matches!(
+        req.action.as_str(),
+        "bump_priority" | "defer_priority" | "reset_priority"
+    ) {
+        let delta_or_reset = match req.action.as_str() {
+            "bump_priority" => Some(100),
+            "defer_priority" => Some(-100),
+            _ => None,
+        };
+        let affected = state
+            .db
+            .bulk_update_file_queue_priority(&req.file_ids, delta_or_reset)
+            .await?;
+        state.workers.notify_work();
+        return Ok(Json(json!({
+            "affected": affected,
+            "skippedActive": 0,
+            "skippedStaged": 0,
+        })));
+    }
+
     let valid_action = matches!(
         req.action.as_str(),
         "requeue" | "skip" | "hold" | "health_check" | "delete"
@@ -1400,6 +1832,120 @@ async fn list_jobs(
         .list_jobs(q.limit, q.status.as_deref(), q.file_id.as_deref())
         .await?;
     Ok(Json(jobs))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct SearchJobLogsParams {
+    q: Option<String>,
+    status: Option<String>,
+    library_id: Option<String>,
+    job_type: Option<String>,
+    #[serde(default = "default_log_search_limit")]
+    limit: usize,
+}
+
+fn default_log_search_limit() -> usize {
+    50
+}
+
+async fn search_job_logs(
+    State(state): State<AppState>,
+    Query(params): Query<SearchJobLogsParams>,
+) -> ApiResult<JobLogSearchResponse> {
+    let query_str = params.q.unwrap_or_default().trim().to_string();
+    if query_str.is_empty() {
+        return Err(ApiError::bad_request("Query parameter 'q' is required"));
+    }
+    if query_str.len() > 256 {
+        return Err(ApiError::bad_request("Query parameter 'q' must be 256 characters or fewer"));
+    }
+    let max_results = params.limit.clamp(1, 200);
+    let jobs = state
+        .db
+        .list_jobs_for_log_search(
+            params.status.as_deref(),
+            params.library_id.as_deref(),
+            params.job_type.as_deref(),
+            500,
+        )
+        .await?;
+    let reports_dir = state.workers.reports_dir();
+    let query_lower = query_str.to_ascii_lowercase();
+
+    let (results, scanned_jobs) =
+        tokio::task::spawn_blocking(move || -> (Vec<JobLogSearchMatch>, usize) {
+            use std::io::{BufRead, Read};
+
+            const MAX_LOG_BYTES_PER_JOB: u64 = 2 * 1024 * 1024;
+            const MAX_SNIPPETS_PER_JOB: usize = 5;
+
+            let canon_dir = std::fs::canonicalize(&reports_dir).ok();
+            let mut matches = Vec::new();
+            let mut examined = 0usize;
+
+            for job in jobs {
+                if matches.len() >= max_results {
+                    break;
+                }
+                examined += 1;
+                let mut matched_lines: Vec<JobLogMatchedLine> = Vec::new();
+                let mut total_matches = 0usize;
+
+                // Check error_summary & command_preview first as line 0 fallback if log file is absent or empty
+                if let Some(err) = job.error_summary.as_deref() {
+                    if err.to_ascii_lowercase().contains(&query_lower) {
+                        total_matches += 1;
+                        if matched_lines.len() < MAX_SNIPPETS_PER_JOB {
+                            matched_lines.push(JobLogMatchedLine {
+                                line_number: 0,
+                                text: format!("[error] {}", err.chars().take(240).collect::<String>()),
+                            });
+                        }
+                    }
+                }
+
+                if let (Some(cdir), Ok(parsed_uuid)) = (canon_dir.as_ref(), Uuid::parse_str(&job.id)) {
+                    let candidate = reports_dir.join(format!("{parsed_uuid}.log"));
+                    if let Ok(canon_file) = std::fs::canonicalize(&candidate) {
+                        if canon_file.starts_with(cdir) {
+                            if let Ok(file) = std::fs::File::open(&canon_file) {
+                                let reader = std::io::BufReader::new(file.take(MAX_LOG_BYTES_PER_JOB));
+                                for (idx, line_res) in reader.lines().enumerate() {
+                                    let Ok(line) = line_res else { break };
+                                    if line.to_ascii_lowercase().contains(&query_lower) {
+                                        total_matches += 1;
+                                        if matched_lines.len() < MAX_SNIPPETS_PER_JOB {
+                                            matched_lines.push(JobLogMatchedLine {
+                                                line_number: idx + 1,
+                                                text: line.chars().take(280).collect(),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if total_matches > 0 {
+                    matches.push(JobLogSearchMatch {
+                        job,
+                        matched_lines,
+                        total_matches_in_job: total_matches,
+                    });
+                }
+            }
+            (matches, examined)
+        })
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(JobLogSearchResponse {
+        query: query_str,
+        scanned_jobs,
+        results,
+    }))
 }
 
 async fn get_job(
@@ -1765,15 +2311,30 @@ async fn simulate_flow_handler(
         .get_file(&req.file_id)
         .await?
         .ok_or_else(|| ApiError::not_found("File not found"))?;
-    let cache_dir = state
-        .db
-        .get_library(&file.library_id)
-        .await?
-        .map(|l| l.cache_dir)
+    let lib = state.db.get_library(&file.library_id).await?;
+    let cache_dir = lib
+        .as_ref()
+        .map(|l| l.cache_dir.clone())
         .unwrap_or_else(|| "/tmp/helm-cache".to_string());
+    let lib_name = lib.as_ref().map(|l| l.name.as_str()).unwrap_or("");
+    let lib_vars = lib
+        .as_ref()
+        .map(|l| l.variables.clone())
+        .unwrap_or_default();
+    let global_vars = state.db.get_global_variables().await.unwrap_or_default();
     let caps = state.workers.capabilities().await;
-    let sim = simulate_flow_with_subflows(&graph, &file, &cache_dir, &caps, &all_flows)
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let sim = simulate_flow_with_variables(
+        &graph,
+        &file,
+        &file.library_id,
+        lib_name,
+        &cache_dir,
+        &caps,
+        &all_flows,
+        &lib_vars,
+        &global_vars,
+    )
+    .map_err(|e| ApiError::bad_request(e.to_string()))?;
     Ok(Json(sim))
 }
 
@@ -2120,9 +2681,54 @@ async fn validate_profile_bundle(
     }))
 }
 
-// Automations
+// Automations & Global Variables
+async fn get_global_variables(
+    State(state): State<AppState>,
+) -> ApiResult<GlobalVariablesPayload> {
+    let variables = state.db.get_global_variables().await?;
+    Ok(Json(GlobalVariablesPayload { variables }))
+}
+
+async fn put_global_variables(
+    State(state): State<AppState>,
+    Json(req): Json<GlobalVariablesPayload>,
+) -> ApiResult<GlobalVariablesPayload> {
+    let variables = state.db.set_global_variables(req.variables).await?;
+    Ok(Json(GlobalVariablesPayload { variables }))
+}
+
+#[derive(Debug, Deserialize)]
+struct RunsQuery {
+    limit: Option<i64>,
+}
+
 async fn list_automations(State(state): State<AppState>) -> ApiResult<Vec<AutomationRecord>> {
     Ok(Json(state.db.list_automations().await?))
+}
+
+async fn list_all_automation_runs(
+    State(state): State<AppState>,
+    Query(q): Query<RunsQuery>,
+) -> ApiResult<Vec<AutomationRunRecord>> {
+    Ok(Json(
+        state
+            .db
+            .list_automation_runs(None, q.limit.unwrap_or(50))
+            .await?,
+    ))
+}
+
+async fn list_automation_runs_by_id(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<RunsQuery>,
+) -> ApiResult<Vec<AutomationRunRecord>> {
+    Ok(Json(
+        state
+            .db
+            .list_automation_runs(Some(&id), q.limit.unwrap_or(50))
+            .await?,
+    ))
 }
 
 async fn create_automation(
@@ -2134,11 +2740,23 @@ async fn create_automation(
     }
     if let Err(msg) = validate_automation_request(
         &req.trigger_type,
+        &req.trigger_config,
         &req.action_type,
         req.target_library_id.as_deref(),
+        &req.target_library_ids,
+        req.flow_id.as_deref(),
         &req.action_config,
     ) {
         return Err(ApiError::bad_request(msg));
+    }
+    if req.action_type == "run_flow" {
+        if let Some(fid) = req.flow_id.as_deref() {
+            if state.db.get_flow(fid).await?.is_none() {
+                return Err(ApiError::bad_request(format!(
+                    "Target flow '{fid}' does not exist"
+                )));
+            }
+        }
     }
     Ok(Json(state.db.create_automation(req).await?))
 }
@@ -2154,14 +2772,49 @@ async fn update_automation(
         .await?
         .ok_or_else(|| ApiError::not_found("Automation not found"))?;
     let next_trigger = req.trigger_type.as_deref().unwrap_or(&existing.trigger_type);
+    let next_trigger_cfg = req
+        .trigger_config
+        .as_ref()
+        .unwrap_or(&existing.trigger_config);
     let next_action = req.action_type.as_deref().unwrap_or(&existing.action_type);
     let next_lib: Option<&str> = match &req.target_library_id {
         Some(opt) => opt.as_deref(),
         None => existing.target_library_id.as_deref(),
     };
+    let next_libs: Vec<String> = match &req.target_library_ids {
+        Some(v) => v.clone(),
+        None => {
+            if req.target_library_id.is_some() {
+                next_lib.map(|s| vec![s.to_string()]).unwrap_or_default()
+            } else {
+                existing.target_library_ids.clone()
+            }
+        }
+    };
+    let next_flow: Option<&str> = match &req.flow_id {
+        Some(opt) => opt.as_deref(),
+        None => existing.flow_id.as_deref(),
+    };
     let next_cfg = req.action_config.as_ref().unwrap_or(&existing.action_config);
-    if let Err(msg) = validate_automation_request(next_trigger, next_action, next_lib, next_cfg) {
+    if let Err(msg) = validate_automation_request(
+        next_trigger,
+        next_trigger_cfg,
+        next_action,
+        next_lib,
+        &next_libs,
+        next_flow,
+        next_cfg,
+    ) {
         return Err(ApiError::bad_request(msg));
+    }
+    if next_action == "run_flow" {
+        if let Some(fid) = next_flow {
+            if state.db.get_flow(fid).await?.is_none() {
+                return Err(ApiError::bad_request(format!(
+                    "Target flow '{fid}' does not exist"
+                )));
+            }
+        }
     }
     let updated = state
         .db
@@ -2191,10 +2844,14 @@ async fn run_automation_now(
         .get_automation(&id)
         .await?
         .ok_or_else(|| ApiError::not_found("Automation not found"))?;
-    let message = execute_automation(&state, &auto)
+    let (run, message) = execute_automation(&state, &auto, "api")
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
-    Ok(Json(json!({ "ok": true, "message": message })))
+    Ok(Json(json!({
+        "ok": run.status != "error",
+        "message": message,
+        "run": run,
+    })))
 }
 
 // Nodes & Enrollment Tokens
@@ -2312,10 +2969,20 @@ async fn get_capabilities(State(state): State<AppState>) -> ApiResult<NodeCapabi
     Ok(Json(state.workers.capabilities().await))
 }
 
+fn filter_public_settings(
+    mut map: serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    // Never expose secret-bearing auth settings via the generic settings endpoint.
+    map.remove("oidc_config");
+    map
+}
+
 async fn get_settings(
     State(state): State<AppState>,
 ) -> ApiResult<serde_json::Map<String, serde_json::Value>> {
-    Ok(Json(state.db.list_settings().await?))
+    Ok(Json(filter_public_settings(
+        state.db.list_settings().await?,
+    )))
 }
 
 async fn put_settings(
@@ -2323,6 +2990,11 @@ async fn put_settings(
     Json(mut body): Json<serde_json::Map<String, serde_json::Value>>,
 ) -> ApiResult<serde_json::Map<String, serde_json::Value>> {
     let mut notify_workers = false;
+    if body.contains_key("oidc_config") {
+        return Err(ApiError::bad_request(
+            "OIDC configuration must be managed via /api/v1/auth/oidc/config",
+        ));
+    }
     if let Some(raw_order) = body.get("queue_order") {
         let Some(s) = raw_order.as_str() else {
             return Err(ApiError::bad_request(
@@ -2357,7 +3029,9 @@ async fn put_settings(
     if notify_workers {
         state.workers.notify_work();
     }
-    Ok(Json(state.db.list_settings().await?))
+    Ok(Json(filter_public_settings(
+        state.db.list_settings().await?,
+    )))
 }
 
 async fn create_backup(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
@@ -2662,10 +3336,13 @@ mod tests {
                 auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Off,
+                health_check_gpu: false,
                 transcode_profile: profile,
                 flow_id: None,
                 priority: 0,
                 queue_order: None,
+                required_node_tags: vec![],
+                variables: std::collections::BTreeMap::new(),
             })
             .await
             .unwrap();
@@ -2695,6 +3372,7 @@ mod tests {
             version: "0.1.0-test".into(),
             login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
+        oidc_states: oidc::OidcStateStore::default(),
         };
 
         let app = build_router(state.clone());
@@ -2866,10 +3544,13 @@ mod tests {
                 auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Off,
+                health_check_gpu: false,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 0,
                 queue_order: None,
+                required_node_tags: vec![],
+                variables: std::collections::BTreeMap::new(),
             })
             .await
             .unwrap();
@@ -3013,10 +3694,13 @@ mod tests {
                 auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Off,
+                health_check_gpu: false,
                 transcode_profile: hb_profile,
                 flow_id: None,
                 priority: 0,
                 queue_order: None,
+                required_node_tags: vec![],
+                variables: std::collections::BTreeMap::new(),
             })
             .await
             .unwrap();
@@ -3283,10 +3967,13 @@ mod tests {
                 auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Off,
+                health_check_gpu: false,
                 transcode_profile: quick_mkv,
                 flow_id: Some(mp4_flow.id.clone()),
                 priority: 0,
                 queue_order: None,
+                required_node_tags: vec![],
+                variables: std::collections::BTreeMap::new(),
             })
             .await
             .unwrap();
@@ -3514,10 +4201,13 @@ mod tests {
                 auto_quarantine_corrupted: false,
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Off,
+                health_check_gpu: false,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: Some(stage_only_flow.id.clone()),
                 priority: 0,
                 queue_order: None,
+                required_node_tags: vec![],
+                variables: std::collections::BTreeMap::new(),
             })
             .await
             .unwrap();
@@ -3630,6 +4320,7 @@ mod tests {
             version: "0.1.0-test".into(),
             login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
+        oidc_states: oidc::OidcStateStore::default(),
         };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3907,6 +4598,7 @@ mod tests {
             version: "test".into(),
             login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
+        oidc_states: oidc::OidcStateStore::default(),
         };
         let app = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4043,6 +4735,7 @@ mod tests {
             version: "test".into(),
             login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
+        oidc_states: oidc::OidcStateStore::default(),
         };
         let app = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4244,6 +4937,7 @@ mod tests {
             version: "test".into(),
             login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
+        oidc_states: oidc::OidcStateStore::default(),
         };
         let app = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4556,6 +5250,7 @@ mod tests {
             version: "test".into(),
             login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
+        oidc_states: oidc::OidcStateStore::default(),
         };
         let app = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5156,6 +5851,7 @@ mod tests {
             version: "test".into(),
             login_limiter: auth::LoginRateLimiter::default(),
             backups: BackupCoordinator::default(),
+        oidc_states: oidc::OidcStateStore::default(),
         };
         let app = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5847,5 +6543,1395 @@ mod tests {
         );
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn per_file_priority_track_filters_and_log_search_end_to_end() {
+        let dir = TempDir::new().unwrap();
+        let media_dir = dir.path().join("media");
+        let cache_dir = dir.path().join("cache");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let db = Database::connect(&dir.path().join("helm.db")).await.unwrap();
+        let (events, _) = broadcast::channel(64);
+        let workers = WorkerManager::new(
+            db.clone(),
+            events.clone(),
+            dir.path().to_path_buf(),
+            "test".into(),
+        )
+        .await
+        .unwrap();
+        let watchers = FolderWatchManager::new(
+            db.clone(),
+            events.clone(),
+            Arc::new(|| {}),
+            workers.clone(),
+        );
+        let state = AppState {
+            db: db.clone(),
+            workers: workers.clone(),
+            watchers,
+            events: events.clone(),
+            data_dir: dir.path().to_path_buf(),
+            web_dir: None,
+            started_at: Instant::now(),
+            version: "test".into(),
+            login_limiter: auth::LoginRateLimiter::default(),
+            backups: BackupCoordinator::default(),
+        oidc_states: oidc::OidcStateStore::default(),
+        };
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::new();
+
+        let lib: Library = client
+            .post(format!("{base}/api/v1/libraries"))
+            .json(&json!({
+                "name": "Anime & Movies",
+                "sourcePaths": [media_dir.to_string_lossy()],
+                "cacheDir": cache_dir.to_string_lossy()
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let insert_with_probe = |name: &str, probe: serde_json::Value| {
+            let db = db.clone();
+            let lib_id = lib.id.clone();
+            let p = media_dir.join(name);
+            let name_s = name.to_string();
+            async move {
+                std::fs::write(&p, b"media").unwrap();
+                db.upsert_scanned_file(helm_db::UpsertScannedFile {
+                    library_id: lib_id,
+                    abs_path: p.to_string_lossy().to_string(),
+                    relative_path: name_s.clone(),
+                    file_name: name_s,
+                    extension: "mkv".into(),
+                    size_bytes: 1000,
+                    mtime_ms: 1000,
+                    initial_status: FileStatus::Queued,
+                    initial_health_status: HealthStatus::Queued,
+                    container: Some("matroska".into()),
+                    video_codec: Some("h264".into()),
+                    video_width: Some(1920),
+                    video_height: Some(1080),
+                    video_bit_depth: Some(8),
+                    hdr_format: None,
+                    audio_codecs: vec!["aac".into()],
+                    subtitle_codecs: vec![],
+                    duration_secs: Some(60.0),
+                    bitrate_bps: Some(1000),
+                    probe_json: Some(probe),
+                })
+                .await
+                .unwrap()
+                .0
+            }
+        };
+
+        let f_eng_cc = insert_with_probe(
+            "a_eng_stereo_cc.mkv",
+            json!({
+                "streams": [
+                    { "codec_type": "video", "closed_captions": 1 },
+                    { "codec_type": "audio", "channels": 2, "tags": { "language": "en" } }
+                ]
+            }),
+        )
+        .await;
+        let f_jpn_51 = insert_with_probe(
+            "b_jpn_surround.mkv",
+            json!({
+                "streams": [
+                    { "codec_type": "video", "closed_captions": 0 },
+                    { "codec_type": "audio", "channels": 6, "tags": { "language": "jpn" } }
+                ]
+            }),
+        )
+        .await;
+        let f_spa_71 = insert_with_probe(
+            "c_spa_atmos.mkv",
+            json!({
+                "streams": [
+                    { "codec_type": "video", "closed_captions": 0 },
+                    { "codec_type": "audio", "channels": 8, "tags": { "language": "spa" } }
+                ]
+            }),
+        )
+        .await;
+
+        // Track filters
+        let by_lang: PagedResult<MediaFile> = client
+            .get(format!("{base}/api/v1/files?audioLanguage=ja"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(by_lang.total, 1);
+        assert_eq!(by_lang.items[0].id, f_jpn_51.id);
+
+        let by_surround: PagedResult<MediaFile> = client
+            .get(format!("{base}/api/v1/files?minAudioChannels=6"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(by_surround.total, 2);
+
+        let by_stereo: PagedResult<MediaFile> = client
+            .get(format!("{base}/api/v1/files?maxAudioChannels=2"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(by_stereo.total, 1);
+        assert_eq!(by_stereo.items[0].id, f_eng_cc.id);
+
+        let by_cc: PagedResult<MediaFile> = client
+            .get(format!("{base}/api/v1/files?closedCaptions=true"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(by_cc.total, 1);
+        assert_eq!(by_cc.items[0].id, f_eng_cc.id);
+
+        // Per-file priority override: bump c_spa_atmos (+100), defer a_eng_stereo_cc (-100)
+        let bumped: MediaFile = client
+            .patch(format!("{base}/api/v1/files/{}/priority", f_spa_71.id))
+            .json(&json!({ "action": "bump" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(bumped.queue_priority, 100);
+        let deferred: MediaFile = client
+            .patch(format!("{base}/api/v1/files/{}/priority", f_eng_cc.id))
+            .json(&json!({ "action": "defer" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(deferred.queue_priority, -100);
+
+        // Preview order must match actual worker claim order: f_spa_71 -> f_jpn_51 -> f_eng_cc
+        let preview: PagedResult<MediaFile> = client
+            .get(format!("{base}/api/v1/files?sortBy=queue_order&status=queued"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let preview_ids: Vec<String> = preview.items.iter().map(|f| f.id.clone()).collect();
+        assert_eq!(
+            preview_ids,
+            vec![f_spa_71.id.clone(), f_jpn_51.id.clone(), f_eng_cc.id.clone()]
+        );
+
+        let allowed = vec![(lib.id.clone(), lib.priority, QueueOrder::OldestFirst)];
+        let claimed1 = db
+            .claim_next_transcode_file_ordered(&allowed, &[])
+            .await
+            .unwrap()
+            .unwrap();
+        let claimed2 = db
+            .claim_next_transcode_file_ordered(&allowed, &[])
+            .await
+            .unwrap()
+            .unwrap();
+        let claimed3 = db
+            .claim_next_transcode_file_ordered(&allowed, &[])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            vec![claimed1.id, claimed2.id, claimed3.id],
+            preview_ids
+        );
+
+        // Cross-job archived log search
+        let j1_id = Uuid::new_v4().to_string();
+        let j2_id = Uuid::new_v4().to_string();
+        let mk_job = |id: &str, file: &MediaFile, status: JobStatus, err: Option<&str>| Job {
+            id: id.into(),
+            file_id: file.id.clone(),
+            library_id: lib.id.clone(),
+            file_name: file.file_name.clone(),
+            job_type: JobType::Transcode,
+            engine: MediaEngine::Ffmpeg,
+            node_id: helm_worker::EMBEDDED_NODE_ID.into(),
+            worker_slot: "gpu".into(),
+            status,
+            priority: 0,
+            progress_pct: 100.0,
+            fps: 0.0,
+            speed: 0.0,
+            eta_secs: None,
+            current_step: "Done".into(),
+            input_size_bytes: 1000,
+            output_size_bytes: None,
+            command_preview: None,
+            started_at: Utc::now().to_rfc3339(),
+            finished_at: Some(Utc::now().to_rfc3339()),
+            report_path: Some(workers.report_path(id).to_string_lossy().to_string()),
+            error_summary: err.map(str::to_string),
+            quality_metrics: None,
+        };
+        db.insert_job(&mk_job(&j1_id, &f_spa_71, JobStatus::Failed, Some("NVENC session limit")))
+            .await
+            .unwrap();
+        db.insert_job(&mk_job(&j2_id, &f_jpn_51, JobStatus::Completed, None))
+            .await
+            .unwrap();
+        std::fs::write(
+            workers.report_path(&j1_id),
+            "line1 ok\n[hevc_nvenc] OpenEncodeSessionEx failed: out of memory\n",
+        )
+        .unwrap();
+        std::fs::write(workers.report_path(&j2_id), "encoded cleanly\n").unwrap();
+
+        let search_res: JobLogSearchResponse = client
+            .get(format!("{base}/api/v1/jobs/search-logs?q=OpenEncodeSessionEx&status=failed"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(search_res.results.len(), 1);
+        assert_eq!(search_res.results[0].job.id, j1_id);
+        assert_eq!(search_res.results[0].matched_lines[0].line_number, 2);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cron_flow_automation_variables_and_overlap_guard_end_to_end() {
+        let tmp = TempDir::new().unwrap();
+        let media_dir = tmp.path().join("media");
+        let cache_dir = tmp.path().join("cache");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let clip_path = media_dir.join("sample.mkv");
+        std::fs::write(&clip_path, b"not-even-encoded-skipped-by-var").unwrap();
+
+        let db = Database::connect(&tmp.path().join("helm.db")).await.unwrap();
+        let (events_tx, _) = broadcast::channel::<LiveEvent>(256);
+        let workers = WorkerManager::new(
+            db.clone(),
+            events_tx.clone(),
+            tmp.path().to_path_buf(),
+            "test".into(),
+        )
+        .await
+        .unwrap();
+        let watchers = FolderWatchManager::new(
+            db.clone(),
+            events_tx.clone(),
+            Arc::new(|| {}),
+            workers.clone(),
+        );
+        let state = AppState {
+            db: db.clone(),
+            workers: workers.clone(),
+            watchers: watchers.clone(),
+            events: events_tx.clone(),
+            web_dir: None,
+            data_dir: tmp.path().to_path_buf(),
+            version: "test".into(),
+            started_at: Instant::now(),
+            login_limiter: auth::LoginRateLimiter::default(),
+            backups: BackupCoordinator::default(),
+        oidc_states: oidc::OidcStateStore::default(),
+        };
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 1. Set global variables via API
+        let vars_res: GlobalVariablesPayload = client
+            .put(format!("{base}/api/v1/system/variables"))
+            .json(&json!({ "variables": { "mode": "nightly", "owner": "global" } }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(vars_res.variables.get("mode").map(String::as_str), Some("nightly"));
+
+        // 2. Create paused library with library variable override + 1 file
+        let lib: Library = client
+            .post(format!("{base}/api/v1/libraries"))
+            .json(&json!({
+                "name": "Nightly Lib",
+                "sourcePaths": [media_dir.to_string_lossy()],
+                "cacheDir": cache_dir.to_string_lossy(),
+                "paused": true,
+                "healthCheckMode": "off",
+                "variables": { "owner": "lib-override" }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(lib.variables.get("owner").map(String::as_str), Some("lib-override"));
+
+        db.upsert_scanned_file(helm_db::UpsertScannedFile {
+            library_id: lib.id.clone(),
+            abs_path: clip_path.to_string_lossy().into_owned(),
+            relative_path: "sample.mkv".into(),
+            file_name: "sample.mkv".into(),
+            extension: "mkv".into(),
+            size_bytes: 31,
+            mtime_ms: 0,
+            initial_status: FileStatus::Queued,
+            initial_health_status: HealthStatus::Unscanned,
+            container: Some("matroska".into()),
+            video_codec: Some("h264".into()),
+            video_width: Some(1920),
+            video_height: Some(1080),
+            video_bit_depth: Some(8),
+            hdr_format: None,
+            audio_codecs: vec!["aac".into()],
+            subtitle_codecs: vec![],
+            duration_secs: Some(10.0),
+            bitrate_bps: Some(1000),
+            probe_json: None,
+        })
+        .await
+        .unwrap();
+
+        // 3. Create a Flow that checks var.owner == "lib-override" and skips cleanly (works without FFmpeg!)
+        let flow: FlowRecord = client
+            .post(format!("{base}/api/v1/flows"))
+            .json(&json!({
+                "name": "Nightly Var Check",
+                "description": "Tests variables in scheduled run_flow",
+                "graph": {
+                    "nodes": [
+                        {"id": "in", "blockType": "input_file", "label": "Input", "position": {"x": 0, "y": 0}, "config": {}},
+                        {"id": "cv", "blockType": "check_variable", "label": "Check Owner", "position": {"x": 200, "y": 0}, "config": {"key": "owner", "operator": "equals", "value": "lib-override"}},
+                        {"id": "sk", "blockType": "stop_skip", "label": "Done", "position": {"x": 400, "y": 0}, "config": {"reason": "matched-{{var.mode}}-{{var.owner}}"}}
+                    ],
+                    "edges": [
+                        {"id": "e1", "source": "in", "sourceHandle": "out", "target": "cv", "targetHandle": "in"},
+                        {"id": "e2", "source": "cv", "sourceHandle": "true", "target": "sk", "targetHandle": "in"}
+                    ]
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // 4. Invalid cron expression must be rejected with 400
+        let bad_cron = client
+            .post(format!("{base}/api/v1/automations"))
+            .json(&json!({
+                "name": "Bad Cron",
+                "triggerType": "cron",
+                "triggerConfig": { "cron": "99 * * * *" },
+                "actionType": "run_flow",
+                "targetLibraryIds": [lib.id],
+                "flowId": flow.id
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_cron.status(), StatusCode::BAD_REQUEST);
+
+        // 5. Create valid cron run_flow automation targeting the embedded node with allowOverlap=false
+        let auto: AutomationRecord = client
+            .post(format!("{base}/api/v1/automations"))
+            .json(&json!({
+                "name": "Nightly Flow",
+                "triggerType": "cron",
+                "triggerConfig": { "cron": "0 3 * * *" },
+                "actionType": "run_flow",
+                "targetLibraryIds": [lib.id],
+                "targetNodeIds": [helm_worker::EMBEDDED_NODE_ID],
+                "flowId": flow.id,
+                "actionConfig": { "fileScope": "queued" },
+                "allowOverlap": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(auto.trigger_type, "cron");
+        assert_eq!(auto.action_type, "run_flow");
+        assert!(!auto.allow_overlap);
+
+        // 6. Trigger via API -> creates a running AutomationRun; triggering again immediately while
+        //    running must record a `skipped_overlap` run instead of overlapping!
+        let run1: serde_json::Value = client
+            .post(format!("{base}/api/v1/automations/{}/run", auto.id))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(run1["run"]["status"], "running");
+        assert_eq!(run1["run"]["totalFiles"], 1);
+
+        let run2: serde_json::Value = client
+            .post(format!("{base}/api/v1/automations/{}/run", auto.id))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(run2["run"]["status"], "skipped_overlap");
+
+        // 7. Start workers and wait for the dispatched automation item to complete on embedded node
+        workers.start_background_loops();
+        workers.notify_work();
+        let mut finished_ok = false;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let runs: Vec<AutomationRunRecord> = client
+                .get(format!("{base}/api/v1/automations/{}/runs", auto.id))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if runs.iter().any(|r| r.id == run1["run"]["id"].as_str().unwrap() && r.status == "ok" && r.skipped_files == 1) {
+                finished_ok = true;
+                break;
+            }
+        }
+        assert!(finished_ok, "run_flow automation item should execute on embedded node and finalize automation_runs");
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn gpu_health_node_tags_waiting_reasons_and_midflow_handoff_end_to_end() {
+        let tmp = TempDir::new().unwrap();
+        let media_dir = tmp.path().join("media");
+        let cache_dir = tmp.path().join("cache");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let clip_path = media_dir.join("tagged.mkv");
+        std::fs::write(&clip_path, b"tagged-media-stub").unwrap();
+
+        let db = Database::connect(&tmp.path().join("helm.db")).await.unwrap();
+        let (events_tx, _) = broadcast::channel::<LiveEvent>(256);
+        let workers = WorkerManager::new(
+            db.clone(),
+            events_tx.clone(),
+            tmp.path().to_path_buf(),
+            "test".into(),
+        )
+        .await
+        .unwrap();
+        let watchers = FolderWatchManager::new(
+            db.clone(),
+            events_tx.clone(),
+            Arc::new(|| {}),
+            workers.clone(),
+        );
+        let state = AppState {
+            db: db.clone(),
+            workers: workers.clone(),
+            watchers,
+            events: events_tx,
+            web_dir: None,
+            data_dir: tmp.path().to_path_buf(),
+            version: "test".into(),
+            started_at: Instant::now(),
+            login_limiter: auth::LoginRateLimiter::default(),
+            backups: BackupCoordinator::default(),
+        oidc_states: oidc::OidcStateStore::default(),
+        };
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 1. Verify flow_requires_embedded_node_from allows remote leg before requireEmbedded handoff
+        //    while enforcing embedded execution on the resumed leg!
+        let handoff_flow: FlowRecord = client
+            .post(format!("{base}/api/v1/flows"))
+            .json(&json!({
+                "name": "Tag Handoff Flow",
+                "description": "Hands off mid-flow to node with tag 'finalizer'",
+                "graph": {
+                    "nodes": [
+                        {"id": "in", "blockType": "input_file", "label": "Input", "position": {"x": 0, "y": 0}, "config": {}},
+                        {"id": "sv", "blockType": "set_variable", "label": "Mark Leg 1", "position": {"x": 150, "y": 0}, "config": {"key": "leg1", "value": "done"}},
+                        {"id": "ho", "blockType": "require_node_tag", "label": "Need Finalizer", "position": {"x": 300, "y": 0}, "config": {"tags": "finalizer", "requireEmbedded": true}},
+                        {"id": "cv", "blockType": "check_variable", "label": "Verify Leg 1 Var", "position": {"x": 450, "y": 0}, "config": {"key": "leg1", "operator": "equals", "value": "done"}},
+                        {"id": "sk", "blockType": "stop_skip", "label": "Finished", "position": {"x": 600, "y": 0}, "config": {"reason": "handoff-ok"}}
+                    ],
+                    "edges": [
+                        {"id": "e1", "source": "in", "sourceHandle": "out", "target": "sv", "targetHandle": "in"},
+                        {"id": "e2", "source": "sv", "sourceHandle": "out", "target": "ho", "targetHandle": "in"},
+                        {"id": "e3", "source": "ho", "sourceHandle": "out", "target": "cv", "targetHandle": "in"},
+                        {"id": "e4", "source": "cv", "sourceHandle": "true", "target": "sk", "targetHandle": "in"}
+                    ]
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // 2. Create library requiring node tag "intake" AND GPU thorough health checks
+        let lib: Library = client
+            .post(format!("{base}/api/v1/libraries"))
+            .json(&json!({
+                "name": "Tagged Lib",
+                "sourcePaths": [media_dir.to_string_lossy()],
+                "cacheDir": cache_dir.to_string_lossy(),
+                "healthCheckMode": "thorough",
+                "healthCheckGpu": true,
+                "requiredNodeTags": ["intake"],
+                "flowId": handoff_flow.id
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(lib.required_node_tags, vec!["intake".to_string()]);
+        assert!(lib.health_check_gpu);
+
+        let (inserted_file, _) = db
+            .upsert_scanned_file(helm_db::UpsertScannedFile {
+                library_id: lib.id.clone(),
+                abs_path: clip_path.to_string_lossy().into_owned(),
+                relative_path: "tagged.mkv".into(),
+                file_name: "tagged.mkv".into(),
+                extension: "mkv".into(),
+                size_bytes: 17,
+                mtime_ms: 1000,
+                initial_status: FileStatus::Queued,
+                initial_health_status: HealthStatus::Queued,
+                container: Some("matroska".into()),
+                video_codec: Some("h264".into()),
+                video_width: Some(1920),
+                video_height: Some(1080),
+                video_bit_depth: Some(8),
+                hdr_format: None,
+                audio_codecs: vec!["aac".into()],
+                subtitle_codecs: vec![],
+                duration_secs: Some(10.0),
+                bitrate_bps: Some(1000),
+                probe_json: None,
+            })
+            .await
+            .unwrap();
+
+        // 3. Before tagging the embedded node, waiting_reasons must explain the missing 'intake' tag!
+        let reasons: Vec<RoutingWaitingReason> = client
+            .get(format!("{base}/api/v1/system/waiting-reasons"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            reasons.iter().any(|r| r.kind == "library_tags" && r.required_tags == vec!["intake"]),
+            "expected library_tags waiting reason, got {reasons:?}"
+        );
+
+        // 4. Tag embedded node with 'intake' (NOT 'finalizer' yet) & start workers -> leg 1 runs,
+        //    hits require_node_tag('finalizer'), and creates a waiting flow_handoff!
+        let updated_node: NodeRecord = client
+            .patch(format!("{base}/api/v1/nodes/{}", helm_worker::EMBEDDED_NODE_ID))
+            .json(&json!({
+                "tags": ["intake"],
+                "workerLimits": { "healthCheckGpu": 0 }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(updated_node.tags, vec!["intake".to_string()]);
+
+        workers.start_background_loops();
+        workers.notify_work();
+
+        let mut saw_handoff_reason = false;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let r: Vec<RoutingWaitingReason> = client
+                .get(format!("{base}/api/v1/system/waiting-reasons"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if r.iter().any(|x| x.kind == "handoff" && x.required_tags == vec!["finalizer"])
+                && r.iter().any(|x| x.kind == "gpu_health")
+            {
+                saw_handoff_reason = true;
+                break;
+            }
+        }
+        assert!(
+            saw_handoff_reason,
+            "expected both mid-flow handoff waiting reason and gpu_health waiting reason"
+        );
+
+        // 5. Add 'finalizer' tag to embedded node -> waiting handoff resumes, preserves leg1='done',
+        //    and finishes cleanly (FileStatus::Skipped)!
+        client
+            .patch(format!("{base}/api/v1/nodes/{}", helm_worker::EMBEDDED_NODE_ID))
+            .json(&json!({ "tags": ["intake", "finalizer"] }))
+            .send()
+            .await
+            .unwrap();
+
+        let mut resumed_ok = false;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let f = db.get_file(&inserted_file.id).await.unwrap().unwrap();
+            if f.status == FileStatus::Skipped {
+                resumed_ok = true;
+                break;
+            }
+        }
+        assert!(resumed_ok, "mid-flow handoff should resume and complete once matching node tag is available");
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn duplicates_hardlinks_vs_copies_historical_analytics_and_csv_end_to_end() {
+        let tmp = TempDir::new().unwrap();
+        let media_dir = tmp.path().join("media");
+        let cache_dir = tmp.path().join("cache");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        // 1. Create a hardlink pair (same inode) + an exact independent copy + a same-title/duration different-codec file
+        let f_orig = media_dir.join("Movie A.mkv");
+        let f_link = media_dir.join("Movie A (hardlink).mkv");
+        let f_copy = media_dir.join("Movie A Copy.mkv");
+        let f_prop1 = media_dir.join("Show S01E01.mkv");
+        let f_prop2 = media_dir.join("Show S01E01.mp4");
+        let payload = vec![0x42u8; 24_000];
+        std::fs::write(&f_orig, &payload).unwrap();
+        std::fs::hard_link(&f_orig, &f_link).unwrap();
+        std::fs::write(&f_copy, &payload).unwrap();
+        std::fs::write(&f_prop1, vec![0x11u8; 10_000]).unwrap();
+        std::fs::write(&f_prop2, vec![0x22u8; 6_000]).unwrap();
+
+        let db = Database::connect(&tmp.path().join("helm.db")).await.unwrap();
+        let (events_tx, _) = broadcast::channel::<LiveEvent>(128);
+        let workers = WorkerManager::new(
+            db.clone(),
+            events_tx.clone(),
+            tmp.path().to_path_buf(),
+            "test".into(),
+        )
+        .await
+        .unwrap();
+        let watchers = FolderWatchManager::new(
+            db.clone(),
+            events_tx.clone(),
+            Arc::new(|| {}),
+            workers.clone(),
+        );
+        let state = AppState {
+            db: db.clone(),
+            workers,
+            watchers,
+            events: events_tx,
+            web_dir: None,
+            data_dir: tmp.path().to_path_buf(),
+            version: "test".into(),
+            started_at: Instant::now(),
+            login_limiter: auth::LoginRateLimiter::default(),
+            backups: BackupCoordinator::default(),
+        oidc_states: oidc::OidcStateStore::default(),
+        };
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        let lib: Library = client
+            .post(format!("{base}/api/v1/libraries"))
+            .json(&json!({
+                "name": "Insight Lib",
+                "sourcePaths": [media_dir.to_string_lossy()],
+                "cacheDir": cache_dir.to_string_lossy(),
+                "paused": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let mut inserted_ids = Vec::new();
+        for (path, ext, size, dur) in [
+            (&f_orig, "mkv", 24_000i64, 120.0f64),
+            (&f_link, "mkv", 24_000, 120.0),
+            (&f_copy, "mkv", 24_000, 120.0),
+            (&f_prop1, "mkv", 10_000, 300.0),
+            (&f_prop2, "mp4", 6_000, 300.4),
+        ] {
+            let fname = path.file_name().unwrap().to_string_lossy().into_owned();
+            let real_mtime_ms = metadata_mtime_ms(&std::fs::metadata(path).unwrap());
+            let (rec, _) = db
+                .upsert_scanned_file(helm_db::UpsertScannedFile {
+                    library_id: lib.id.clone(),
+                    abs_path: path.to_string_lossy().into_owned(),
+                    relative_path: fname.clone(),
+                    file_name: fname,
+                    extension: ext.into(),
+                    size_bytes: size,
+                    mtime_ms: real_mtime_ms,
+                    initial_status: FileStatus::Completed,
+                    initial_health_status: HealthStatus::Healthy,
+                    container: Some(ext.into()),
+                    video_codec: Some("h264".into()),
+                    video_width: Some(1920),
+                    video_height: Some(1080),
+                    video_bit_depth: Some(8),
+                    hdr_format: None,
+                    audio_codecs: vec!["aac".into()],
+                    subtitle_codecs: vec![],
+                    duration_secs: Some(dur),
+                    bitrate_bps: Some(1000),
+                    probe_json: None,
+                })
+                .await
+                .unwrap();
+            inserted_ids.push(rec.id);
+        }
+
+        // 2. Run read-only sampled duplicate scan
+        let scan_res: DuplicateScanResult = client
+            .post(format!("{base}/api/v1/duplicates/scan"))
+            .json(&json!({ "mode": "sampled" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(scan_res.scanned_files, 5);
+        assert_eq!(scan_res.hashed_files, 5);
+        // Hardlinks (f_orig & f_link) MUST be separated into hardlink_groups with 0 reclaimable bytes!
+        assert_eq!(scan_res.report.total_hardlink_groups, 1);
+        assert_eq!(scan_res.report.hardlink_groups[0].reclaimable_bytes, 0);
+        // Exact hash group contains f_orig, f_link, f_copy across 2 physical inodes -> 24_000 reclaimable!
+        assert_eq!(scan_res.report.total_exact_duplicate_groups, 1);
+        assert_eq!(scan_res.report.exact_hash_groups[0].reclaimable_bytes, 24_000);
+        // Media property group catches Show S01E01.mkv + Show S01E01.mp4!
+        assert_eq!(scan_res.report.total_property_duplicate_groups, 1);
+        assert_eq!(scan_res.report.property_groups[0].reclaimable_bytes, 6_000);
+        // Strictly read-only: all 5 files still exist on disk untouched
+        assert!(f_orig.exists() && f_link.exists() && f_copy.exists() && f_prop1.exists() && f_prop2.exists());
+
+        // 3. Insert completed + failed jobs and verify historical analytics + CSV export
+        let now_iso = Utc::now().to_rfc3339();
+        let j_ok = Job {
+            id: Uuid::new_v4().to_string(),
+            file_id: inserted_ids[0].clone(),
+            library_id: lib.id.clone(),
+            file_name: "Movie A.mkv".into(),
+            job_type: JobType::Transcode,
+            engine: MediaEngine::Ffmpeg,
+            node_id: helm_worker::EMBEDDED_NODE_ID.into(),
+            worker_slot: "gpu".into(),
+            status: JobStatus::Completed,
+            priority: 0,
+            progress_pct: 100.0,
+            fps: 60.0,
+            speed: 2.0,
+            eta_secs: Some(0.0),
+            current_step: "Done".into(),
+            input_size_bytes: 100_000,
+            output_size_bytes: Some(40_000),
+            command_preview: None,
+            started_at: now_iso.clone(),
+            finished_at: Some(now_iso.clone()),
+            report_path: None,
+            error_summary: None,
+            quality_metrics: None,
+        };
+        let mut j_fail = j_ok.clone();
+        j_fail.id = Uuid::new_v4().to_string();
+        j_fail.status = JobStatus::Failed;
+        j_fail.output_size_bytes = None;
+        db.insert_job(&j_ok).await.unwrap();
+        db.insert_job(&j_fail).await.unwrap();
+
+        let analytics: AnalyticsSummary = client
+            .get(format!("{base}/api/v1/analytics?range=7d"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(analytics.range, "7d");
+        assert_eq!(analytics.jobs_in_range, 2);
+        assert!((analytics.overall_success_rate_pct - 50.0).abs() < 0.1);
+        assert_eq!(analytics.node_throughput.len(), 1);
+        assert_eq!(analytics.node_throughput[0].space_saved_bytes, 60_000);
+        assert_eq!(analytics.history_series.len(), 1);
+        assert_eq!(analytics.history_series[0].cumulative_saved_bytes, 60_000);
+
+        let csv_resp = client
+            .get(format!("{base}/api/v1/analytics/export.csv?range=7d"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(csv_resp.status(), StatusCode::OK);
+        let csv_text = csv_resp.text().await.unwrap();
+        assert!(csv_text.contains("# Daily Throughput & Space Saved"));
+        assert!(csv_text.contains("60000"));
+        assert!(csv_text.contains("Insight Lib"));
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn oidc_sso_pkce_jwks_role_mapping_and_secret_protection_end_to_end() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
+        use ring::rand::SystemRandom;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use sha2::{Digest, Sha256};
+
+        // 1. Spin up a real local mock OIDC IdP with an ephemeral Ed25519 signing keypair
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let keypair = Arc::new(Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap());
+        let pub_x = URL_SAFE_NO_PAD.encode(keypair.public_key().as_ref());
+        let kid = "test-ed25519-key-1".to_string();
+
+        #[derive(Clone)]
+        struct MockIdpState {
+            issuer: String,
+            pub_x: String,
+            kid: String,
+            keypair: Arc<Ed25519KeyPair>,
+            expected_nonce: Arc<tokio::sync::Mutex<String>>,
+            expected_challenge: Arc<tokio::sync::Mutex<String>>,
+            expected_secret: String,
+        }
+
+        let idp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let idp_addr = idp_listener.local_addr().unwrap();
+        let idp_base = format!("http://{idp_addr}");
+
+        let idp_state = MockIdpState {
+            issuer: idp_base.clone(),
+            pub_x,
+            kid,
+            keypair,
+            expected_nonce: Arc::new(tokio::sync::Mutex::new(String::new())),
+            expected_challenge: Arc::new(tokio::sync::Mutex::new(String::new())),
+            expected_secret: "super-secret-client-42".into(),
+        };
+
+        let idp_router = Router::new()
+            .route(
+                "/.well-known/openid-configuration",
+                get(|State(st): State<MockIdpState>| async move {
+                    Json(json!({
+                        "issuer": st.issuer,
+                        "authorization_endpoint": format!("{}/authorize", st.issuer),
+                        "token_endpoint": format!("{}/token", st.issuer),
+                        "jwks_uri": format!("{}/jwks.json", st.issuer),
+                    }))
+                }),
+            )
+            .route(
+                "/jwks.json",
+                get(|State(st): State<MockIdpState>| async move {
+                    Json(json!({
+                        "keys": [{
+                            "kty": "OKP",
+                            "crv": "Ed25519",
+                            "kid": st.kid,
+                            "alg": "EdDSA",
+                            "use": "sig",
+                            "x": st.pub_x,
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/token",
+                post(
+                    |State(st): State<MockIdpState>,
+                     headers: axum::http::HeaderMap,
+                     body: String| async move {
+                        use base64::engine::general_purpose::STANDARD;
+                        let params: HashMap<String, String> =
+                            url::form_urlencoded::parse(body.as_bytes())
+                                .into_owned()
+                                .collect();
+                        assert_eq!(params.get("code").map(String::as_str), Some("mock-code-123"));
+                        // Discovery omitted token_endpoint_auth_methods_supported -> OIDC Core
+                        // default is client_secret_basic (HTTP Basic auth, not form client_secret).
+                        let auth_hdr = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .expect("client_secret_basic Authorization header");
+                        let b64 = auth_hdr
+                            .strip_prefix("Basic ")
+                            .expect("Basic auth scheme");
+                        let decoded = String::from_utf8(STANDARD.decode(b64).unwrap()).unwrap();
+                        assert_eq!(decoded, format!("helm-test-client:{}", st.expected_secret));
+                        assert!(
+                            !params.contains_key("client_secret"),
+                            "client_secret_basic must not duplicate client_secret in form body"
+                        );
+                        let verifier = params.get("code_verifier").expect("pkce code_verifier");
+                        let computed = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+                        let expected_ch = st.expected_challenge.lock().await.clone();
+                        assert_eq!(computed, expected_ch, "PKCE S256 challenge must match");
+
+                        let nonce = st.expected_nonce.lock().await.clone();
+                        let exp = (Utc::now() + chrono::Duration::minutes(10)).timestamp();
+                        let header_b64 = URL_SAFE_NO_PAD.encode(
+                            serde_json::to_vec(&json!({
+                                "alg": "EdDSA",
+                                "typ": "JWT",
+                                "kid": st.kid,
+                            }))
+                            .unwrap(),
+                        );
+                        let payload_b64 = URL_SAFE_NO_PAD.encode(
+                            serde_json::to_vec(&json!({
+                                "iss": st.issuer,
+                                "aud": "helm-test-client",
+                                "sub": "idp-subject-999",
+                                "nonce": nonce,
+                                "exp": exp,
+                                // Intentionally collide with local 'admin' username to verify anti-hijack
+                                "preferred_username": "admin",
+                                "email": "ops@example.test",
+                                "groups": ["media-operators"],
+                            }))
+                            .unwrap(),
+                        );
+                        let signing_input = format!("{header_b64}.{payload_b64}");
+                        let sig = st.keypair.sign(signing_input.as_bytes());
+                        let sig_b64 = URL_SAFE_NO_PAD.encode(sig.as_ref());
+                        let id_token = format!("{signing_input}.{sig_b64}");
+                        Json(json!({
+                            "access_token": "mock-access",
+                            "token_type": "Bearer",
+                            "id_token": id_token,
+                        }))
+                    },
+                ),
+            )
+            .with_state(idp_state.clone());
+
+        let idp_task = tokio::spawn(async move {
+            axum::serve(idp_listener, idp_router).await.unwrap();
+        });
+
+        // 2. Spin up Helm server
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Database::connect(&tmp.path().join("helm.db")).await.unwrap();
+        let (events_tx, _) = broadcast::channel(64);
+        let workers = WorkerManager::new(
+            db.clone(),
+            events_tx.clone(),
+            tmp.path().to_path_buf(),
+            "test".into(),
+        )
+        .await
+        .unwrap();
+        let watchers = FolderWatchManager::new(
+            db.clone(),
+            events_tx.clone(),
+            Arc::new(|| {}),
+            workers.clone(),
+        );
+        let state = AppState {
+            db: db.clone(),
+            workers,
+            watchers,
+            events: events_tx,
+            data_dir: tmp.path().to_path_buf(),
+            web_dir: None,
+            started_at: Instant::now(),
+            version: "test".into(),
+            login_limiter: auth::LoginRateLimiter::default(),
+            backups: BackupCoordinator::default(),
+            oidc_states: oidc::OidcStateStore::default(),
+        };
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        // Setup local break-glass admin account
+        let setup_resp = client
+            .post(format!("{base}/api/v1/auth/setup"))
+            .json(&json!({ "username": "admin", "password": "LocalAdminPassword123!" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(setup_resp.status(), StatusCode::OK);
+        let admin_cookie = setup_resp
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find_map(|s| s.split(';').next().map(str::to_string))
+            .expect("admin session cookie");
+
+        // Unauthenticated GET /auth/oidc/config must be blocked (401)
+        let unauth_cfg = client
+            .get(format!("{base}/api/v1/auth/oidc/config"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_cfg.status(), StatusCode::UNAUTHORIZED);
+
+        // Admin configures OIDC
+        let cfg_resp = client
+            .put(format!("{base}/api/v1/auth/oidc/config"))
+            .header(header::COOKIE, &admin_cookie)
+            .json(&json!({
+                "enabled": true,
+                "providerName": "Authentik",
+                "issuerUrl": idp_base,
+                "clientId": "helm-test-client",
+                "clientSecret": "super-secret-client-42",
+                "redirectUri": format!("{base}/api/v1/auth/oidc/callback"),
+                "scopes": "openid email profile",
+                "roleClaim": "groups",
+                "adminGroups": ["helm-admins"],
+                "operatorGroups": ["media-operators"],
+                "defaultRole": "viewer",
+                "autoProvisionUsers": true,
+                "syncRoleOnLogin": true,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cfg_resp.status(), StatusCode::OK);
+        let cfg_view: OidcConfigView = cfg_resp.json().await.unwrap();
+        assert!(cfg_view.enabled);
+        assert!(cfg_view.has_client_secret);
+        assert_eq!(cfg_view.provider_name, "Authentik");
+
+        // Public /auth/status advertises OIDC without revealing secrets
+        let status_pub: AuthStatusResponse = client
+            .get(format!("{base}/api/v1/auth/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(status_pub.oidc_enabled);
+        assert_eq!(status_pub.oidc_provider_name.as_deref(), Some("Authentik"));
+
+        // Start OIDC login flow -> capture redirect query & state cookie
+        let login_resp = client
+            .get(format!("{base}/api/v1/auth/oidc/login"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login_resp.status(), StatusCode::FOUND);
+        let loc = login_resp
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let auth_url = url::Url::parse(loc).unwrap();
+        let qmap: HashMap<String, String> = auth_url.query_pairs().into_owned().collect();
+        let state_tok = qmap.get("state").cloned().expect("state param");
+        let nonce_tok = qmap.get("nonce").cloned().expect("nonce param");
+        let challenge_tok = qmap
+            .get("code_challenge")
+            .cloned()
+            .expect("code_challenge param");
+        assert_eq!(
+            qmap.get("code_challenge_method").map(String::as_str),
+            Some("S256")
+        );
+        *idp_state.expected_nonce.lock().await = nonce_tok;
+        *idp_state.expected_challenge.lock().await = challenge_tok;
+
+        let state_cookie = login_resp
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find_map(|s| s.split(';').next().map(str::to_string))
+            .expect("helm_oidc_state cookie");
+
+        // Mismatched state cookie must be rejected cleanly with oidc_error and no session cookie
+        let bad_cb = client
+            .get(format!(
+                "{base}/api/v1/auth/oidc/callback?code=mock-code-123&state={state_tok}"
+            ))
+            .header(header::COOKIE, "helm_oidc_state=wrong-state")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_cb.status(), StatusCode::FOUND);
+        assert!(bad_cb
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("oidc_error="));
+
+        // Valid callback verifies EdDSA signature, PKCE, nonce, and auto-provisions without hijacking local 'admin'
+        let ok_cb = client
+            .get(format!(
+                "{base}/api/v1/auth/oidc/callback?code=mock-code-123&state={state_tok}"
+            ))
+            .header(header::COOKIE, &state_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_cb.status(), StatusCode::FOUND);
+        assert_eq!(
+            ok_cb.headers().get(header::LOCATION).unwrap().to_str().unwrap(),
+            "/"
+        );
+        let sso_session_cookie = ok_cb
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find(|s| s.starts_with("helm_session="))
+            .and_then(|s| s.split(';').next().map(str::to_string))
+            .expect("helm_session cookie from OIDC callback");
+
+        let sso_status: AuthStatusResponse = client
+            .get(format!("{base}/api/v1/auth/status"))
+            .header(header::COOKIE, &sso_session_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(sso_status.authenticated);
+        let sso_user = sso_status.user.expect("authenticated SSO user");
+        assert_eq!(
+            sso_user.username, "admin-sso",
+            "SSO user must not hijack existing local 'admin' account"
+        );
+        assert_eq!(sso_user.role, UserRole::Operator);
+
+        // Operator SSO user cannot read admin-only OIDC config (403)
+        let op_cfg = client
+            .get(format!("{base}/api/v1/auth/oidc/config"))
+            .header(header::COOKIE, &sso_session_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(op_cfg.status(), StatusCode::FORBIDDEN);
+
+        // SSO-only user cannot log in with local password
+        let pw_attempt = client
+            .post(format!("{base}/api/v1/auth/login"))
+            .json(&json!({ "username": "admin-sso", "password": "!oidc-only" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pw_attempt.status(), StatusCode::UNAUTHORIZED);
+
+        // Changing issuerUrl without a new clientSecret must clear the stored secret
+        let changed_resp: OidcConfigView = client
+            .put(format!("{base}/api/v1/auth/oidc/config"))
+            .header(header::COOKIE, &admin_cookie)
+            .json(&json!({
+                "enabled": false,
+                "providerName": "Other",
+                "issuerUrl": "https://other-idp.example.invalid",
+                "clientId": "helm-test-client",
+                "redirectUri": "",
+                "scopes": "openid email profile",
+                "roleClaim": "groups",
+                "adminGroups": [],
+                "operatorGroups": [],
+                "defaultRole": "viewer",
+                "autoProvisionUsers": true,
+                "syncRoleOnLogin": true,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            !changed_resp.has_client_secret,
+            "Changing issuerUrl must clear previous clientSecret"
+        );
+
+        // Astra #1: Generic GET /api/v1/system/settings MUST NEVER expose `oidc_config` (neither to
+        // admins nor to viewers / read-scoped keys), and PUT /system/settings must reject it.
+        let read_key = db
+            .create_api_key(
+                CreateApiKeyRequest {
+                    name: "viewer-key".into(),
+                    scope: ApiKeyScope::Read,
+                    expires_in_days: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let settings_via_read: serde_json::Map<String, serde_json::Value> = client
+            .get(format!("{base}/api/v1/system/settings"))
+            .header("X-API-Key", &read_key.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            !settings_via_read.contains_key("oidc_config"),
+            "GET /system/settings must never expose oidc_config"
+        );
+        let put_oidc_generic = client
+            .put(format!("{base}/api/v1/system/settings"))
+            .header(header::COOKIE, &admin_cookie)
+            .json(&json!({ "oidc_config": { "enabled": true } }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_oidc_generic.status(), StatusCode::BAD_REQUEST);
+
+        // Astra #18: Non-loopback plain HTTP OIDC issuer URL must be rejected
+        let insecure_oidc = client
+            .put(format!("{base}/api/v1/auth/oidc/config"))
+            .header(header::COOKIE, &admin_cookie)
+            .json(&json!({
+                "enabled": true,
+                "providerName": "BadHTTP",
+                "issuerUrl": "http://idp.example.com/o/helm",
+                "clientId": "helm-client",
+                "redirectUri": "",
+                "scopes": "openid",
+                "roleClaim": "groups",
+                "adminGroups": [],
+                "operatorGroups": [],
+                "defaultRole": "viewer",
+                "autoProvisionUsers": true,
+                "syncRoleOnLogin": true,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(insecure_oidc.status(), StatusCode::BAD_REQUEST);
+
+        // Astra #19: Scalar string group claim "Media Admin" must NOT match admin group "Admin"
+        let role_cfg = OidcStoredConfig {
+            role_claim: "groups".into(),
+            admin_groups: vec!["Admin".into()],
+            operator_groups: vec!["Media Admin".into()],
+            default_role: UserRole::Viewer,
+            ..Default::default()
+        };
+        assert_eq!(
+            oidc::map_oidc_role(&role_cfg, &json!({ "groups": "Media Admin" })),
+            UserRole::Operator
+        );
+
+        // Astra #5: Backup restore with include_auth=false must preserve live oidc_config & oidc_identities
+        let backup_path = tmp.path().join("pre-restore-test.db");
+        db.backup_to(&backup_path).await.unwrap();
+        // Change live OIDC provider name AFTER taking backup, then restore with include_auth=false
+        let mut live_cfg = db.get_oidc_config().await.unwrap();
+        live_cfg.provider_name = "LivePreservedIdP".into();
+        db.set_oidc_config(&live_cfg).await.unwrap();
+        db.restore_from(&backup_path, false).await.unwrap();
+        assert_eq!(
+            db.get_oidc_config().await.unwrap().provider_name,
+            "LivePreservedIdP",
+            "include_auth=false restore must preserve live oidc_config"
+        );
+
+        // Astra #26: CSV formula injection neutralization
+        assert_eq!(csv_escape("=cmd|' /C calc'!A0"), "'=cmd|' /C calc'!A0");
+        assert_eq!(csv_escape(" +1+1"), "' +1+1");
+        assert_eq!(csv_escape("@SUM(A1:A2)"), "'@SUM(A1:A2)");
+        assert_eq!(csv_escape("-2+3"), "'-2+3");
+        assert_eq!(csv_escape("Movies, 4K"), "\"Movies, 4K\"");
+
+        server_task.abort();
+        idp_task.abort();
     }
 }
