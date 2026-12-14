@@ -1179,6 +1179,13 @@ impl WorkerManager {
                             saw_unclaimed_handoff = true;
                             continue;
                         }
+                        // Resuming a modified working checkpoint always probes the checkpoint file
+                        // with ffprobe before executing downstream nodes (even when downstream blocks
+                        // only inspect variables, stage, or skip).
+                        if h.working_is_modified && node_caps.ffprobe_version.is_none() {
+                            saw_unclaimed_handoff = true;
+                            continue;
+                        }
                         if !flow_node_has_required_tools_for_node(
                             &flow.graph,
                             &subs,
@@ -2939,9 +2946,10 @@ impl WorkerManager {
         }
 
         for h in &handoffs {
-            let has_node = eligible_nodes.iter().any(|(n, _)| {
+            let has_node = eligible_nodes.iter().any(|(n, caps)| {
                 (!h.require_embedded || n.is_embedded)
                     && node_matches_required_tags(&n.tags, &h.required_tags)
+                    && (!h.working_is_modified || caps.ffprobe_version.is_some())
             });
             if !has_node {
                 let file_name = self
@@ -2958,6 +2966,9 @@ impl WorkerManager {
                 }
                 if h.require_embedded {
                     req_desc.push("embedded server node".to_string());
+                }
+                if h.working_is_modified {
+                    req_desc.push("ffprobe".to_string());
                 }
                 reasons.push(RoutingWaitingReason {
                     kind: "handoff".to_string(),

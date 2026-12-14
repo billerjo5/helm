@@ -4649,17 +4649,17 @@ impl Database {
     pub async fn list_files_for_duplicate_scan(
         &self,
         library_id: Option<&str>,
-    ) -> Result<Vec<(String, String, i64, i64, Option<String>)>> {
+    ) -> Result<Vec<(String, String, i64, i64, Option<String>, Option<String>)>> {
         let rows = if let Some(lid) = library_id.map(str::trim).filter(|s| !s.is_empty()) {
             sqlx::query(
-                "SELECT id, abs_path, size_bytes, mtime_ms, content_hash_mode FROM media_files WHERE library_id = ? AND quarantined_path IS NULL ORDER BY id ASC",
+                "SELECT id, abs_path, size_bytes, mtime_ms, inode_key, content_hash_mode FROM media_files WHERE library_id = ? AND quarantined_path IS NULL ORDER BY id ASC",
             )
             .bind(lid)
             .fetch_all(&self.pool)
             .await?
         } else {
             sqlx::query(
-                "SELECT id, abs_path, size_bytes, mtime_ms, content_hash_mode FROM media_files WHERE quarantined_path IS NULL ORDER BY id ASC",
+                "SELECT id, abs_path, size_bytes, mtime_ms, inode_key, content_hash_mode FROM media_files WHERE quarantined_path IS NULL ORDER BY id ASC",
             )
             .fetch_all(&self.pool)
             .await?
@@ -4672,6 +4672,7 @@ impl Database {
                     r.get("abs_path"),
                     r.get("size_bytes"),
                     r.get("mtime_ms"),
+                    r.try_get::<Option<String>, _>("inode_key").ok().flatten(),
                     r.try_get::<Option<String>, _>("content_hash_mode")
                         .ok()
                         .flatten(),
@@ -4689,18 +4690,30 @@ impl Database {
         content_hash: Option<&str>,
         mode: Option<&str>,
     ) -> Result<bool> {
-        // Never downgrade a verified 'full' SHA-256 hash back to 'sampled' on an unchanged file.
+        // Never downgrade a verified 'full' SHA-256 hash back to 'sampled' on the exact same
+        // physical file (size + mtime + non-null matching inode_key). If the inode changed (e.g.
+        // a same-size replacement preserving mtime), overwrite with the freshly computed fingerprint.
         let res = sqlx::query(
             r#"
             UPDATE media_files
             SET inode_key = ?,
                 content_hash = CASE
-                    WHEN ? = 'sampled' AND content_hash_mode = 'full' AND content_hash IS NOT NULL
+                    WHEN ? = 'sampled'
+                         AND content_hash_mode = 'full'
+                         AND content_hash IS NOT NULL
+                         AND inode_key IS NOT NULL
+                         AND ? IS NOT NULL
+                         AND inode_key = ?
                     THEN content_hash
                     ELSE ?
                 END,
                 content_hash_mode = CASE
-                    WHEN ? = 'sampled' AND content_hash_mode = 'full' AND content_hash IS NOT NULL
+                    WHEN ? = 'sampled'
+                         AND content_hash_mode = 'full'
+                         AND content_hash IS NOT NULL
+                         AND inode_key IS NOT NULL
+                         AND ? IS NOT NULL
+                         AND inode_key = ?
                     THEN content_hash_mode
                     ELSE ?
                 END
@@ -4709,8 +4722,12 @@ impl Database {
         )
         .bind(inode_key)
         .bind(mode)
+        .bind(inode_key)
+        .bind(inode_key)
         .bind(content_hash)
         .bind(mode)
+        .bind(inode_key)
+        .bind(inode_key)
         .bind(mode)
         .bind(file_id)
         .bind(expected_size_bytes)
@@ -4921,10 +4938,10 @@ impl Database {
             });
             let mut cluster_idx = 0usize;
             let mut cur_cluster: Vec<DuplicateFileEntry> = Vec::new();
-            let mut prev_dur: Option<f64> = None;
+            let mut cluster_min_dur: Option<f64> = None;
             for (d, f) in with_dur {
-                if let Some(pd) = prev_dur {
-                    if (d - pd) > 2.0 {
+                if let Some(min_d) = cluster_min_dur {
+                    if (d - min_d) > 2.0 {
                         if !cur_cluster.is_empty() {
                             prop_clusters.push((
                                 format!("{stem}::dur{cluster_idx}"),
@@ -4933,10 +4950,12 @@ impl Database {
                             ));
                             cluster_idx += 1;
                         }
+                        cluster_min_dur = Some(d);
                     }
+                } else {
+                    cluster_min_dur = Some(d);
                 }
                 cur_cluster.push(f);
-                prev_dur = Some(d);
             }
             if !cur_cluster.is_empty() {
                 prop_clusters.push((
@@ -6900,9 +6919,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            list_fp[0].4.as_deref(),
+            list_fp[0].5.as_deref(),
             Some("full"),
-            "sampled scan must never downgrade a verified full SHA-256 hash"
+            "sampled scan must never downgrade a verified full SHA-256 hash on the same inode"
+        );
+        // If the file is replaced with a different inode (same size & mtime), sampled scan MUST
+        // overwrite the stale full hash instead of keeping old content hash on the new inode!
+        assert!(db
+            .update_file_fingerprint_if_unchanged(
+                &err_file.id,
+                5000,
+                1000,
+                Some("1:200"),
+                Some("sampled-new-inode"),
+                Some("sampled"),
+            )
+            .await
+            .unwrap());
+        let list_replaced = db
+            .list_files_for_duplicate_scan(Some(&lib.id))
+            .await
+            .unwrap();
+        assert_eq!(
+            list_replaced[0].5.as_deref(),
+            Some("sampled"),
+            "replaced file with new inode must overwrite stale full hash"
         );
         db.refresh_file_metadata(
             &err_file.id,
@@ -6927,7 +6968,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            list_after[0].4, None,
+            list_after[0].5, None,
             "refresh_file_metadata must invalidate stale content_hash_mode"
         );
 
@@ -6984,11 +7025,37 @@ mod tests {
             .await
             .unwrap()
             .0;
+        let _chained_copy = db
+            .upsert_scanned_file(UpsertScannedFile {
+                library_id: lib.id.clone(),
+                abs_path: "/media/r1/chain/broken.mkv".into(),
+                relative_path: "chain/broken.mkv".into(),
+                file_name: "broken.mkv".into(),
+                extension: "mkv".into(),
+                size_bytes: 3500,
+                mtime_ms: 1000,
+                initial_status: FileStatus::Completed,
+                initial_health_status: HealthStatus::Healthy,
+                container: Some("matroska".into()),
+                video_codec: Some("hevc".into()),
+                video_width: Some(1920),
+                video_height: Some(1080),
+                video_bit_depth: Some(8),
+                hdr_format: None,
+                audio_codecs: vec!["aac".into()],
+                subtitle_codecs: vec![],
+                duration_secs: Some(303.0),
+                bitrate_bps: Some(900),
+                probe_json: None,
+            })
+            .await
+            .unwrap()
+            .0;
         let dup_rep = db.duplicate_report(Some(&lib.id)).await.unwrap();
         assert_eq!(
             dup_rep.property_groups.len(),
             1,
-            "300.9s and 301.1s must cluster together while 305.5s stays separate"
+            "300.9s and 301.1s cluster together (span <= 2.0s), while 303.0s (2.1s from 300.9s) and 305.5s must not chain into the cluster"
         );
         assert_eq!(dup_rep.property_groups[0].files.len(), 2);
 

@@ -757,26 +757,35 @@ async fn scan_duplicates(
     let mut hashed_files = 0usize;
     let mut skipped_unreadable = 0usize;
 
-    for (file_id, abs_path, expected_size, expected_mtime, existing_hash_mode) in files {
+    for (file_id, abs_path, expected_size, expected_mtime, existing_inode_key, existing_hash_mode) in
+        files
+    {
         let p = PathBuf::from(&abs_path);
-        // Preserve already-verified full SHA-256 hashes during quick sampled scans on unchanged
-        // files (and skip unnecessary re-reads while still verifying on-disk size/mtime).
-        let keep_full = !full_mode && existing_hash_mode.as_deref() == Some("full");
+        // Preserve already-verified full SHA-256 hashes during quick sampled scans ONLY when the
+        // physical file identity (size + mtime + non-null inode) matches the stored fingerprint.
+        let keep_full = !full_mode
+            && existing_hash_mode.as_deref() == Some("full")
+            && existing_inode_key.is_some();
         let fp_res = tokio::task::spawn_blocking(
             move || -> std::io::Result<(Option<String>, Option<String>, &'static str, i64, i64)> {
-            if keep_full {
-                let meta = std::fs::metadata(&p)?;
-                let actual_size = meta.len() as i64;
-                let actual_mtime = metadata_mtime_ms(&meta);
-                if actual_size == expected_size && actual_mtime == expected_mtime {
+                if keep_full {
+                    let meta = std::fs::metadata(&p)?;
+                    let actual_size = meta.len() as i64;
+                    let actual_mtime = metadata_mtime_ms(&meta);
                     let inode = metadata_inode_key(&meta);
-                    return Ok((inode, None, "sampled", actual_size, actual_mtime));
+                    if actual_size == expected_size
+                        && actual_mtime == expected_mtime
+                        && inode.is_some()
+                        && inode == existing_inode_key
+                    {
+                        return Ok((inode, None, "sampled", actual_size, actual_mtime));
+                    }
                 }
-            }
-            let (inode, hash, eff_mode, actual_size, actual_mtime) =
-                compute_file_fingerprint_blocking(&p, full_mode)?;
-            Ok((inode, Some(hash), eff_mode, actual_size, actual_mtime))
-        })
+                let (inode, hash, eff_mode, actual_size, actual_mtime) =
+                    compute_file_fingerprint_blocking(&p, full_mode)?;
+                Ok((inode, Some(hash), eff_mode, actual_size, actual_mtime))
+            },
+        )
         .await
         .map_err(|e| anyhow::anyhow!("Fingerprint task panicked: {e}"))?;
         match fp_res {
