@@ -2,6 +2,8 @@ import { StagingCapacity, useStagingReview, type ReviewFile } from '../component
 import { useEffect, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  ArrowDown,
+  ArrowUp,
   FileVideo,
   Filter,
   ListOrdered,
@@ -121,6 +123,9 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
   const [videoCodec, setVideoCodec] = useState('all');
   const [container, setContainer] = useState('all');
   const [hdr, setHdr] = useState('all');
+  const [audioLanguage, setAudioLanguage] = useState('');
+  const [channelPreset, setChannelPreset] = useState<'all' | 'stereo' | 'surround51' | 'surround71'>('all');
+  const [closedCaptions, setClosedCaptions] = useState<'all' | 'yes' | 'no'>('all');
   const [resPreset, setResPreset] = useState<ResolutionPreset>('all');
   const [minSizeMbText, setMinSizeMbText] = useState('');
   const [maxSizeMbText, setMaxSizeMbText] = useState('');
@@ -186,10 +191,19 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
   const invalidSizeRange =
     minSizeMb !== undefined && maxSizeMb !== undefined && minSizeMb > maxSizeMb;
 
+  const minAudioChannels =
+    channelPreset === 'surround71' ? 8 : channelPreset === 'surround51' ? 6 : undefined;
+  const maxAudioChannels = channelPreset === 'stereo' ? 2 : undefined;
+  const closedCaptionsBool =
+    closedCaptions === 'yes' ? true : closedCaptions === 'no' ? false : undefined;
+
   const activeFilterCount = [
     videoCodec !== 'all',
     container !== 'all',
     hdr !== 'all',
+    audioLanguage.trim().length > 0,
+    channelPreset !== 'all',
+    closedCaptions !== 'all',
     resPreset !== 'all',
     minSizeMb !== undefined,
     maxSizeMb !== undefined,
@@ -200,6 +214,9 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
     setVideoCodec('all');
     setContainer('all');
     setHdr('all');
+    setAudioLanguage('');
+    setChannelPreset('all');
+    setClosedCaptions('all');
     setResPreset('all');
     setMinSizeMbText('');
     setMaxSizeMbText('');
@@ -232,6 +249,10 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
         videoCodec,
         container,
         hdr,
+        audioLanguage,
+        minAudioChannels,
+        maxAudioChannels,
+        closedCaptions: closedCaptionsBool,
         minHeight,
         maxHeight,
         minSizeMb,
@@ -252,6 +273,10 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
         videoCodec: videoCodec !== 'all' ? videoCodec : undefined,
         container: container !== 'all' ? container : undefined,
         hdr: hdr !== 'all' ? hdr : undefined,
+        audioLanguage: audioLanguage.trim() || undefined,
+        minAudioChannels,
+        maxAudioChannels,
+        closedCaptions: closedCaptionsBool,
         minHeight,
         maxHeight,
         minSizeMb,
@@ -612,6 +637,55 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
               }}
             />
           </div>
+          <div>
+            <label className="block text-[10px] uppercase tracking-wider text-slate-500 mb-1">
+              Audio Lang
+            </label>
+            <Input
+              className="!w-24 font-mono"
+              placeholder="eng, jpn"
+              value={audioLanguage}
+              onChange={(e) => {
+                setAudioLanguage(e.target.value);
+                setPage(0);
+              }}
+            />
+          </div>
+          <div>
+            <label className="block text-[10px] uppercase tracking-wider text-slate-500 mb-1">
+              Audio Channels
+            </label>
+            <Select
+              className="!w-36"
+              value={channelPreset}
+              onChange={(e) => {
+                setChannelPreset(e.target.value as 'all' | 'stereo' | 'surround51' | 'surround71');
+                setPage(0);
+              }}
+            >
+              <option value="all">Any Channels</option>
+              <option value="stereo">Stereo / Mono (≤ 2ch)</option>
+              <option value="surround51">Surround 5.1+ (≥ 6ch)</option>
+              <option value="surround71">Surround 7.1+ (≥ 8ch)</option>
+            </Select>
+          </div>
+          <div>
+            <label className="block text-[10px] uppercase tracking-wider text-slate-500 mb-1">
+              Closed Captions
+            </label>
+            <Select
+              className="!w-32"
+              value={closedCaptions}
+              onChange={(e) => {
+                setClosedCaptions(e.target.value as 'all' | 'yes' | 'no');
+                setPage(0);
+              }}
+            >
+              <option value="all">Any CC</option>
+              <option value="yes">Has CC</option>
+              <option value="no">No CC</option>
+            </Select>
+          </div>
           <div className="flex-1 min-w-[160px]">
             <label className="block text-[10px] uppercase tracking-wider text-slate-500 mb-1">
               Folder / Path Contains
@@ -688,6 +762,12 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
               </>
             ) : (
               <>
+                <Button variant="secondary" size="xs" onClick={() => runBulk('bump_priority')}>
+                  <ArrowUp className="h-3.5 w-3.5" /> Bump Priority
+                </Button>
+                <Button variant="secondary" size="xs" onClick={() => runBulk('defer_priority')}>
+                  <ArrowDown className="h-3.5 w-3.5" /> Defer
+                </Button>
                 <Button variant="secondary" size="xs" onClick={() => runBulk('requeue')}>
                   <RotateCcw className="h-3.5 w-3.5" /> Requeue
                 </Button>
@@ -779,6 +859,21 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                               </Badge>
                             );
                           })()}
+                          {(f.queuePriority ?? 0) !== 0 && (
+                            <span title="Per-file queue priority override">
+                              <Badge
+                                variant={(f.queuePriority ?? 0) > 0 ? 'cyan' : 'amber'}
+                                className="font-mono !text-[10px]"
+                              >
+                                Item {(f.queuePriority ?? 0) > 0 ? `+${f.queuePriority}` : f.queuePriority}
+                              </Badge>
+                            </span>
+                          )}
+                          {f.hasClosedCaptions && (
+                            <Badge variant="neutral" className="!text-[10px]">
+                              CC
+                            </Badge>
+                          )}
                           <span className="truncate">{f.relativePath}</span>
                         </div>
                       </button>
@@ -872,6 +967,36 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                                   <ShieldAlert className="h-3.5 w-3.5" />
                                 </Button>
                               )}
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              title="Bump item queue priority (+100)"
+                              onClick={async () => {
+                                try {
+                                  await helmApi.updateFilePriority(f.id, { action: 'bump' });
+                                  qc.invalidateQueries({ queryKey: ['files'] });
+                                } catch (e) {
+                                  notify('error', 'Priority update failed', e instanceof Error ? e.message : undefined);
+                                }
+                              }}
+                            >
+                              <ArrowUp className="h-3.5 w-3.5" />
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              title="Defer item queue priority (-100)"
+                              onClick={async () => {
+                                try {
+                                  await helmApi.updateFilePriority(f.id, { action: 'defer' });
+                                  qc.invalidateQueries({ queryKey: ['files'] });
+                                } catch (e) {
+                                  notify('error', 'Priority update failed', e instanceof Error ? e.message : undefined);
+                                }
+                              }}
+                            >
+                              <ArrowDown className="h-3.5 w-3.5" />
+                            </Button>
                             <Button
                               variant="ghost"
                               size="xs"

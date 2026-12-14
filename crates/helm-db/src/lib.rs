@@ -41,6 +41,10 @@ pub struct FileQuery {
     pub video_codec: Option<String>,
     pub container: Option<String>,
     pub hdr: Option<String>,
+    pub audio_language: Option<String>,
+    pub min_audio_channels: Option<i64>,
+    pub max_audio_channels: Option<i64>,
+    pub closed_captions: Option<bool>,
     pub min_height: Option<i64>,
     pub max_height: Option<i64>,
     pub min_size_bytes: Option<i64>,
@@ -74,20 +78,30 @@ fn escape_like_literal(s: &str) -> String {
 
 fn queue_order_sql(order: QueueOrder, prefix: &str) -> String {
     match order {
-        QueueOrder::OldestFirst => format!("{prefix}created_at ASC, {prefix}id ASC"),
-        QueueOrder::NewestFirst => format!("{prefix}created_at DESC, {prefix}id ASC"),
+        QueueOrder::OldestFirst => {
+            format!("{prefix}queue_priority DESC, {prefix}created_at ASC, {prefix}id ASC")
+        }
+        QueueOrder::NewestFirst => {
+            format!("{prefix}queue_priority DESC, {prefix}created_at DESC, {prefix}id ASC")
+        }
         QueueOrder::LargestFirst => {
-            format!("{prefix}size_bytes DESC, {prefix}created_at ASC, {prefix}id ASC")
+            format!("{prefix}queue_priority DESC, {prefix}size_bytes DESC, {prefix}created_at ASC, {prefix}id ASC")
         }
         QueueOrder::SmallestFirst => {
-            format!("{prefix}size_bytes ASC, {prefix}created_at ASC, {prefix}id ASC")
+            format!("{prefix}queue_priority DESC, {prefix}size_bytes ASC, {prefix}created_at ASC, {prefix}id ASC")
         }
-        QueueOrder::PathAsc => format!("LOWER({prefix}relative_path) ASC, {prefix}id ASC"),
-        QueueOrder::PathDesc => format!("LOWER({prefix}relative_path) DESC, {prefix}id ASC"),
+        QueueOrder::PathAsc => {
+            format!("{prefix}queue_priority DESC, LOWER({prefix}relative_path) ASC, {prefix}id ASC")
+        }
+        QueueOrder::PathDesc => {
+            format!("{prefix}queue_priority DESC, LOWER({prefix}relative_path) DESC, {prefix}id ASC")
+        }
         QueueOrder::BitrateDesc => {
-            format!("COALESCE({prefix}bitrate_bps, 0) DESC, {prefix}size_bytes DESC, {prefix}id ASC")
+            format!("{prefix}queue_priority DESC, COALESCE({prefix}bitrate_bps, 0) DESC, {prefix}size_bytes DESC, {prefix}id ASC")
         }
-        QueueOrder::ModifiedNewest => format!("{prefix}mtime_ms DESC, {prefix}id ASC"),
+        QueueOrder::ModifiedNewest => {
+            format!("{prefix}queue_priority DESC, {prefix}mtime_ms DESC, {prefix}id ASC")
+        }
     }
 }
 
@@ -110,15 +124,126 @@ fn partition_libraries_by_priority_and_order(
 }
 
 /// Canonical tie-breaker when multiple libraries in the same priority tier use different
-/// `QueueOrder` policies: compare each policy group's head candidate by earliest `created_at`,
-/// then `id`. Shared by both worker claim scheduling and `list_files(sortBy=queue_order)`.
+/// `QueueOrder` policies: compare per-file `queue_priority` (highest first), then earliest
+/// `created_at`, then `id`. Shared by both worker claim scheduling and `list_files(sortBy=queue_order)`.
 fn compare_tier_candidates(
+    a_queue_priority: i32,
     a_created_at: &str,
     a_id: &str,
+    b_queue_priority: i32,
     b_created_at: &str,
     b_id: &str,
 ) -> std::cmp::Ordering {
-    a_created_at.cmp(b_created_at).then_with(|| a_id.cmp(b_id))
+    b_queue_priority
+        .cmp(&a_queue_priority)
+        .then_with(|| a_created_at.cmp(b_created_at))
+        .then_with(|| a_id.cmp(b_id))
+}
+
+pub fn normalize_language_filter_code(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let base = trimmed.split(['-', '_']).next().unwrap_or("").trim();
+    match base {
+        "en" => "eng".into(),
+        "es" => "spa".into(),
+        "fr" => "fra".into(),
+        "de" => "deu".into(),
+        "it" => "ita".into(),
+        "pt" => "por".into(),
+        "ja" => "jpn".into(),
+        "ko" => "kor".into(),
+        "zh" => "zho".into(),
+        "ru" => "rus".into(),
+        "nl" => "nld".into(),
+        "pl" => "pol".into(),
+        "sv" => "swe".into(),
+        "no" => "nor".into(),
+        "da" => "dan".into(),
+        "fi" => "fin".into(),
+        "tr" => "tur".into(),
+        "ar" => "ara".into(),
+        "hi" => "hin".into(),
+        "cs" => "ces".into(),
+        "hu" => "hun".into(),
+        "ro" => "ron".into(),
+        "el" => "ell".into(),
+        "he" => "heb".into(),
+        "th" => "tha".into(),
+        "vi" => "vie".into(),
+        "uk" => "ukr".into(),
+        "ger" => "deu".into(),
+        "fre" => "fra".into(),
+        "chi" => "zho".into(),
+        "dut" => "nld".into(),
+        "cze" => "ces".into(),
+        "rum" => "ron".into(),
+        "gre" => "ell".into(),
+        other => other.to_string(),
+    }
+}
+
+fn extract_track_metadata_from_probe(
+    probe_json: Option<&serde_json::Value>,
+) -> (Vec<String>, Option<i64>, bool) {
+    let Some(streams) = probe_json
+        .and_then(|v| v.get("streams"))
+        .and_then(|s| s.as_array())
+    else {
+        return (Vec::new(), None, false);
+    };
+
+    let mut langs: Vec<String> = Vec::new();
+    let mut max_channels: Option<i64> = None;
+    let mut has_cc = false;
+
+    for s in streams {
+        let ctype = s.get("codec_type").and_then(|v| v.as_str()).unwrap_or("");
+        match ctype {
+            "audio" => {
+                if let Some(ch) = s.get("channels").and_then(|v| v.as_i64()) {
+                    if ch > 0 {
+                        max_channels = Some(max_channels.map_or(ch, |m| m.max(ch)));
+                    }
+                }
+                if let Some(raw_lang) = s
+                    .get("tags")
+                    .and_then(|t| t.get("language").or_else(|| t.get("LANGUAGE")))
+                    .and_then(|v| v.as_str())
+                {
+                    let norm = normalize_language_filter_code(raw_lang);
+                    if !norm.is_empty() && !langs.contains(&norm) {
+                        langs.push(norm);
+                    }
+                }
+            }
+            "video" => {
+                let cc_num = s
+                    .get("closed_captions")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                let cc_bool = s
+                    .get("closed_captions")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if cc_num > 0 || cc_bool {
+                    has_cc = true;
+                }
+            }
+            "subtitle" => {
+                let cname = s
+                    .get("codec_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if matches!(cname.as_str(), "eia_608" | "cea_608" | "cea_708" | "cc_dec") {
+                    has_cc = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    langs.sort();
+    (langs, max_channels, has_cc)
 }
 
 #[derive(Debug, Clone)]
@@ -168,7 +293,40 @@ impl Database {
 
         sqlx::migrate!("./migrations").run(&pool).await?;
 
-        Ok(Self { pool })
+        let db = Self { pool };
+        let _ = db.backfill_track_filter_metadata().await;
+        Ok(db)
+    }
+
+    async fn backfill_track_filter_metadata(&self) -> Result<()> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            r#"
+            SELECT id, probe_json FROM media_files
+            WHERE probe_json IS NOT NULL
+              AND max_audio_channels IS NULL
+              AND audio_languages_json = '[]'
+              AND has_closed_captions = 0
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        for (id, raw) in rows {
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) {
+                let (langs, max_ch, has_cc) = extract_track_metadata_from_probe(Some(&parsed));
+                if !langs.is_empty() || max_ch.is_some() || has_cc {
+                    let _ = sqlx::query(
+                        "UPDATE media_files SET audio_languages_json = ?, max_audio_channels = ?, has_closed_captions = ? WHERE id = ?",
+                    )
+                    .bind(serde_json::to_string(&langs)?)
+                    .bind(max_ch)
+                    .bind(if has_cc { 1i64 } else { 0i64 })
+                    .bind(&id)
+                    .execute(&self.pool)
+                    .await;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn pool(&self) -> &SqlitePool {
@@ -580,6 +738,9 @@ impl Database {
         hold: Option<IntakeHold>,
     ) -> Result<(MediaFile, bool)> {
         let now = Utc::now().to_rfc3339();
+        let (audio_languages, max_audio_channels, has_closed_captions) =
+            extract_track_metadata_from_probe(input.probe_json.as_ref());
+        let audio_languages_json = serde_json::to_string(&audio_languages)?;
         if let Some(existing) = self.get_file_by_path(&input.abs_path).await? {
             anyhow::ensure!(
                 existing.library_id == input.library_id,
@@ -629,7 +790,8 @@ impl Database {
                     END,
                     container = ?, video_codec = ?, video_width = ?, video_height = ?,
                     video_bit_depth = ?, hdr_format = ?,
-                    audio_codecs_json = ?, subtitle_codecs_json = ?,
+                    audio_codecs_json = ?, audio_languages_json = ?, max_audio_channels = ?, has_closed_captions = ?,
+                    subtitle_codecs_json = ?,
                     duration_secs = ?, bitrate_bps = ?, probe_json = ?,
                     updated_at = ?
                 WHERE id = ? AND status != 'processing' AND quarantined_path IS NULL
@@ -661,6 +823,9 @@ impl Database {
             .bind(input.video_bit_depth)
             .bind(&input.hdr_format)
             .bind(serde_json::to_string(&input.audio_codecs)?)
+            .bind(&audio_languages_json)
+            .bind(max_audio_channels)
+            .bind(if has_closed_captions { 1i64 } else { 0i64 })
             .bind(serde_json::to_string(&input.subtitle_codecs)?)
             .bind(input.duration_secs)
             .bind(input.bitrate_bps)
@@ -685,9 +850,10 @@ impl Database {
                 size_bytes, original_size_bytes, mtime_ms,
                 status, health_status,
                 container, video_codec, video_width, video_height, video_bit_depth, hdr_format,
-                audio_codecs_json, subtitle_codecs_json, duration_secs, bitrate_bps, probe_json,
+                audio_codecs_json, audio_languages_json, max_audio_channels, has_closed_captions,
+                subtitle_codecs_json, duration_secs, bitrate_bps, probe_json,
                 intake_since_ms, intake_check_ms, intake_links, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&id)
@@ -708,6 +874,9 @@ impl Database {
         .bind(input.video_bit_depth)
         .bind(&input.hdr_format)
         .bind(serde_json::to_string(&input.audio_codecs)?)
+        .bind(&audio_languages_json)
+        .bind(max_audio_channels)
+        .bind(if has_closed_captions { 1i64 } else { 0i64 })
         .bind(serde_json::to_string(&input.subtitle_codecs)?)
         .bind(input.duration_secs)
         .bind(input.bitrate_bps)
@@ -982,6 +1151,33 @@ impl Database {
                 _ => {}
             }
         }
+        if let Some(lang) = &query.audio_language {
+            let norm = normalize_language_filter_code(lang);
+            if !norm.is_empty() && norm != "all" {
+                where_clauses.push(
+                    "EXISTS (SELECT 1 FROM json_each(f.audio_languages_json) WHERE LOWER(value) = ?)"
+                        .into(),
+                );
+                binds.push(SqlBind::Text(norm));
+            }
+        }
+        if let Some(min_ch) = query.min_audio_channels {
+            where_clauses
+                .push("f.max_audio_channels IS NOT NULL AND f.max_audio_channels >= ?".into());
+            binds.push(SqlBind::Int(min_ch));
+        }
+        if let Some(max_ch) = query.max_audio_channels {
+            where_clauses
+                .push("f.max_audio_channels IS NOT NULL AND f.max_audio_channels <= ?".into());
+            binds.push(SqlBind::Int(max_ch));
+        }
+        if let Some(cc) = query.closed_captions {
+            where_clauses.push(if cc {
+                "f.has_closed_captions = 1".into()
+            } else {
+                "f.has_closed_captions = 0".into()
+            });
+        }
         if let Some(q) = query.quarantined {
             if q {
                 where_clauses.push("f.quarantined_path IS NOT NULL".into());
@@ -1225,13 +1421,13 @@ impl Database {
                 // Multiple QueueOrder policies share this priority tier: perform the exact same
                 // k-way head merge used by `claim_next_file_ordered`.
                 let need = remaining_skip + take_from_tier;
-                let mut streams: Vec<VecDeque<(String, String)>> =
+                let mut streams: Vec<VecDeque<(String, i32, String)>> =
                     Vec::with_capacity(order_groups.len());
                 for (&order, lib_ids) in &order_groups {
                     let lib_ph = lib_ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
                     let order_sql = queue_order_sql(order, "f.");
                     let sql = format!(
-                        "SELECT f.id, f.created_at FROM media_files f JOIN libraries l ON l.id = f.library_id WHERE {where_sql} AND f.library_id IN ({lib_ph}) ORDER BY {order_sql} LIMIT ?"
+                        "SELECT f.id, f.queue_priority, f.created_at FROM media_files f JOIN libraries l ON l.id = f.library_id WHERE {where_sql} AND f.library_id IN ({lib_ph}) ORDER BY {order_sql} LIMIT ?"
                     );
                     let mut q = sqlx::query(&sql);
                     for b in binds {
@@ -1244,11 +1440,12 @@ impl Database {
                         q = q.bind(id);
                     }
                     let rows = q.bind(need).fetch_all(&self.pool).await?;
-                    let stream: VecDeque<(String, String)> = rows
+                    let stream: VecDeque<(String, i32, String)> = rows
                         .iter()
                         .map(|r| {
                             Ok((
                                 r.try_get::<String, _>("id")?,
+                                r.try_get::<i32, _>("queue_priority").unwrap_or(0),
                                 r.try_get::<String, _>("created_at")?,
                             ))
                         })
@@ -1264,12 +1461,12 @@ impl Database {
                         .iter()
                         .enumerate()
                         .filter_map(|(i, s)| s.front().map(|head| (i, head)))
-                        .min_by(|(_, (a_id, a_created)), (_, (b_id, b_created))| {
-                            compare_tier_candidates(a_created, a_id, b_created, b_id)
+                        .min_by(|(_, (a_id, a_prio, a_created)), (_, (b_id, b_prio, b_created))| {
+                            compare_tier_candidates(*a_prio, a_created, a_id, *b_prio, b_created, b_id)
                         })
                         .map(|(i, _)| i);
                     let Some(idx) = best_idx else { break };
-                    let (id, _created_at) = streams[idx].pop_front().unwrap();
+                    let (id, _prio, _created_at) = streams[idx].pop_front().unwrap();
                     if step >= remaining_skip {
                         page_ids.push(id);
                     }
@@ -1302,6 +1499,58 @@ impl Database {
         }
 
         Ok(items)
+    }
+
+    pub async fn update_file_queue_priority(&self, id: &str, priority: i32) -> Result<Option<MediaFile>> {
+        let clamped = priority.clamp(-1000, 1000);
+        let now = Utc::now().to_rfc3339();
+        let res = sqlx::query("UPDATE media_files SET queue_priority = ?, updated_at = ? WHERE id = ?")
+            .bind(clamped)
+            .bind(&now)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        if res.rows_affected() == 0 {
+            return Ok(None);
+        }
+        self.get_file(id).await
+    }
+
+    pub async fn bulk_update_file_queue_priority(
+        &self,
+        ids: &[String],
+        delta_or_reset: Option<i32>,
+    ) -> Result<u64> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let now = Utc::now().to_rfc3339();
+        let mut affected = 0u64;
+        for id in ids {
+            let res = match delta_or_reset {
+                None => {
+                    sqlx::query(
+                        "UPDATE media_files SET queue_priority = 0, updated_at = ? WHERE id = ?",
+                    )
+                    .bind(&now)
+                    .bind(id)
+                    .execute(&self.pool)
+                    .await?
+                }
+                Some(delta) => {
+                    sqlx::query(
+                        "UPDATE media_files SET queue_priority = MAX(-1000, MIN(1000, queue_priority + ?)), updated_at = ? WHERE id = ?",
+                    )
+                    .bind(delta)
+                    .bind(&now)
+                    .bind(id)
+                    .execute(&self.pool)
+                    .await?
+                }
+            };
+            affected += res.rows_affected();
+        }
+        Ok(affected)
     }
 
     pub async fn update_file_status(
@@ -1444,6 +1693,8 @@ impl Database {
         probe_json: Option<&serde_json::Value>,
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
+        let (audio_languages, max_audio_channels, has_closed_captions) =
+            extract_track_metadata_from_probe(probe_json);
         sqlx::query(
             r#"
             UPDATE media_files SET
@@ -1458,7 +1709,8 @@ impl Database {
                 last_error = NULL,
                 container = ?, video_codec = ?, video_width = ?, video_height = ?,
                 video_bit_depth = ?, hdr_format = ?,
-                audio_codecs_json = ?, subtitle_codecs_json = ?,
+                audio_codecs_json = ?, audio_languages_json = ?, max_audio_channels = ?, has_closed_captions = ?,
+                subtitle_codecs_json = ?,
                 duration_secs = ?, bitrate_bps = ?, probe_json = ?,
                 updated_at = ?
             WHERE id = ?
@@ -1477,6 +1729,9 @@ impl Database {
         .bind(video_bit_depth)
         .bind(hdr_format)
         .bind(serde_json::to_string(audio_codecs)?)
+        .bind(serde_json::to_string(&audio_languages)?)
+        .bind(max_audio_channels)
+        .bind(if has_closed_captions { 1i64 } else { 0i64 })
         .bind(serde_json::to_string(subtitle_codecs)?)
         .bind(duration_secs)
         .bind(bitrate_bps)
@@ -1509,13 +1764,16 @@ impl Database {
         probe_json: Option<&serde_json::Value>,
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
+        let (audio_languages, max_audio_channels, has_closed_captions) =
+            extract_track_metadata_from_probe(probe_json);
         sqlx::query(
             r#"
             UPDATE media_files SET
                 size_bytes = ?, mtime_ms = ?,
                 container = ?, video_codec = ?, video_width = ?, video_height = ?,
                 video_bit_depth = ?, hdr_format = ?,
-                audio_codecs_json = ?, subtitle_codecs_json = ?,
+                audio_codecs_json = ?, audio_languages_json = ?, max_audio_channels = ?, has_closed_captions = ?,
+                subtitle_codecs_json = ?,
                 duration_secs = ?, bitrate_bps = ?, probe_json = ?,
                 updated_at = ?
             WHERE id = ?
@@ -1530,6 +1788,9 @@ impl Database {
         .bind(video_bit_depth)
         .bind(hdr_format)
         .bind(serde_json::to_string(audio_codecs)?)
+        .bind(serde_json::to_string(&audio_languages)?)
+        .bind(max_audio_channels)
+        .bind(if has_closed_captions { 1i64 } else { 0i64 })
         .bind(serde_json::to_string(subtitle_codecs)?)
         .bind(duration_secs)
         .bind(bitrate_bps)
@@ -1802,7 +2063,14 @@ impl Database {
             // If libraries in the same priority tier used different QueueOrders, break ties fairly
             // and deterministically using the exact same comparator as `list_files(sortBy=queue_order)`.
             tier_candidates.sort_by(|a, b| {
-                compare_tier_candidates(&a.created_at, &a.id, &b.created_at, &b.id)
+                compare_tier_candidates(
+                    a.queue_priority,
+                    &a.created_at,
+                    &a.id,
+                    b.queue_priority,
+                    &b.created_at,
+                    &b.id,
+                )
             });
             let winner = &tier_candidates[0];
             let now = Utc::now().to_rfc3339();
@@ -1981,6 +2249,46 @@ impl Database {
         }
         q = q.bind(limit);
         let rows = q.fetch_all(&self.pool).await?;
+        Ok(rows.iter().map(row_to_job).collect())
+    }
+
+    pub async fn list_jobs_for_log_search(
+        &self,
+        status: Option<&str>,
+        library_id: Option<&str>,
+        job_type: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<Job>> {
+        let limit = limit.clamp(1, 500);
+        let mut clauses = vec!["1=1".to_string()];
+        let mut binds: Vec<String> = Vec::new();
+        if let Some(st) = status {
+            if !st.is_empty() && st != "all" {
+                clauses.push("status = ?".to_string());
+                binds.push(st.to_string());
+            }
+        }
+        if let Some(lid) = library_id {
+            if !lid.is_empty() && lid != "all" {
+                clauses.push("library_id = ?".to_string());
+                binds.push(lid.to_string());
+            }
+        }
+        if let Some(jt) = job_type {
+            if !jt.is_empty() && jt != "all" {
+                clauses.push("job_type = ?".to_string());
+                binds.push(jt.to_string());
+            }
+        }
+        let sql = format!(
+            "SELECT * FROM jobs WHERE {} ORDER BY started_at DESC LIMIT ?",
+            clauses.join(" AND ")
+        );
+        let mut q = sqlx::query(&sql);
+        for b in &binds {
+            q = q.bind(b);
+        }
+        let rows = q.bind(limit).fetch_all(&self.pool).await?;
         Ok(rows.iter().map(row_to_job).collect())
     }
 
@@ -3035,6 +3343,20 @@ fn row_to_library(r: &sqlx::sqlite::SqliteRow) -> Result<Library> {
 
 fn row_to_file(r: &sqlx::sqlite::SqliteRow) -> Result<MediaFile> {
     let audio_codecs: Vec<String> = serde_json::from_str(r.get("audio_codecs_json")).unwrap_or_default();
+    let audio_languages: Vec<String> = r
+        .try_get::<String, _>("audio_languages_json")
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let max_audio_channels: Option<i64> = r
+        .try_get::<Option<i64>, _>("max_audio_channels")
+        .ok()
+        .flatten();
+    let has_closed_captions: bool = r
+        .try_get::<i64, _>("has_closed_captions")
+        .map(|v| v != 0)
+        .unwrap_or(false);
+    let queue_priority: i32 = r.try_get::<i32, _>("queue_priority").unwrap_or(0);
     let subtitle_codecs: Vec<String> =
         serde_json::from_str(r.get("subtitle_codecs_json")).unwrap_or_default();
     let probe_raw: Option<String> = r.get("probe_json");
@@ -3064,7 +3386,11 @@ fn row_to_file(r: &sqlx::sqlite::SqliteRow) -> Result<MediaFile> {
         video_bit_depth: r.get("video_bit_depth"),
         hdr_format: r.get("hdr_format"),
         audio_codecs,
+        audio_languages,
+        max_audio_channels,
+        has_closed_captions,
         subtitle_codecs,
+        queue_priority,
         duration_secs: r.get("duration_secs"),
         bitrate_bps: r.get("bitrate_bps"),
         probe_json,

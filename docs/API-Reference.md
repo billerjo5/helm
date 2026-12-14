@@ -40,8 +40,9 @@ Use `status=intake` to list files waiting for a stable source or a single hardli
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/api/v1/staging/capacity` | One entry per cache with enabled limits. Returns `cacheDir`, `libraryIds`, effective limits, `availableBytes`, `staged`, `processing` and nullable `blockedReason`. If a cache path cannot be resolved, one entry reports the unresolved path and all paused library IDs. |
-| `GET` | `/api/v1/files` | Paginated file query (`status`, `healthStatus`, `quarantined`, `libraryId`, `search`, `videoCodec`, `container`, `hdr`, `minHeight`, `maxHeight`, `minSizeMb`, `maxSizeMb`, `pathPrefix`, `sortBy`, `sortDir`, `limit`, `offset`). `sortBy=queue_order` previews worker dispatch priority and per-library queue order across matching libraries. |
-| `POST` | `/api/v1/files/bulk` | Apply `requeue`, `health_check`, `hold`, `skip` or `delete` to eligible files. Staging decisions use `approve`, `reject` or `fail`. |
+| `GET` | `/api/v1/files` | Paginated file query (`status`, `healthStatus`, `quarantined`, `libraryId`, `search`, `videoCodec`, `container`, `hdr`, `audioLanguage`, `minAudioChannels`, `maxAudioChannels`, `closedCaptions`, `minHeight`, `maxHeight`, `minSizeMb`, `maxSizeMb`, `pathPrefix`, `sortBy`, `sortDir`, `limit`, `offset`). `sortBy=queue_order` previews worker dispatch priority (including per-file `queuePriority` overrides) and per-library queue order across matching libraries. |
+| `POST` | `/api/v1/files/bulk` | Apply `requeue`, `health_check`, `hold`, `skip`, `delete`, `bump_priority`, `defer_priority`, or `reset_priority` to eligible files. Staging decisions use `approve`, `reject` or `fail`. |
+| `PATCH` | `/api/v1/files/{id}/priority` | Set an individual file's queue priority (`{ priority: -1000..=1000 }` or `{ action: "bump" \| "defer" \| "reset" }`) across both transcode and health-check queues. |
 | `GET` | `/api/v1/files/{id}` | Get file record including `probeJson`, `stagedQualityMetrics`, `stagedAt`, and quarantine metadata. |
 | `DELETE` | `/api/v1/files/{id}` | Remove file record from database (blocked while quarantined so disk files are not orphaned). |
 | `POST` | `/api/v1/files/{id}/requeue` | Requeue a file for transcoding. |
@@ -75,6 +76,7 @@ Read `affected` and `results` even on HTTP 200. Each distinct ID returns `fileId
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/api/v1/jobs` | List recent jobs (`limit`, `status`, `fileId`). |
+| `GET` | `/api/v1/jobs/search-logs` | Search across archived job logs and error summaries (`q`, `status`, `libraryId`, `jobType`, `limit`). |
 | `GET` | `/api/v1/jobs/{id}` | Get a single job record including `qualityMetrics` and `commandPreview`. |
 | `GET` | `/api/v1/jobs/{id}/log` | Read persisted job log output. |
 | `POST` | `/api/v1/jobs/{id}/cancel` | Cancel a running embedded or remote job immediately. |

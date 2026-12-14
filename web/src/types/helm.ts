@@ -137,7 +137,11 @@ export interface MediaFile {
   videoBitDepth: number | null;
   hdrFormat: string | null;
   audioCodecs: string[];
+  audioLanguages?: string[];
+  maxAudioChannels?: number | null;
+  hasClosedCaptions?: boolean;
   subtitleCodecs: string[];
+  queuePriority?: number;
   durationSecs: number | null;
   bitrateBps: number | null;
   probeJson: Record<string, unknown> | null;
@@ -152,6 +156,23 @@ export interface MediaFile {
   lastError: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface JobLogMatchedLine {
+  lineNumber: number;
+  text: string;
+}
+
+export interface JobLogSearchMatch {
+  job: Job;
+  matchedLines: JobLogMatchedLine[];
+  totalMatchesInJob: number;
+}
+
+export interface JobLogSearchResponse {
+  query: string;
+  scannedJobs: number;
+  results: JobLogSearchMatch[];
 }
 
 export interface Job {

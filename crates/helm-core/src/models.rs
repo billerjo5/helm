@@ -613,7 +613,15 @@ pub struct MediaFile {
     pub video_bit_depth: Option<i64>,
     pub hdr_format: Option<String>,
     pub audio_codecs: Vec<String>,
+    #[serde(default)]
+    pub audio_languages: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_audio_channels: Option<i64>,
+    #[serde(default)]
+    pub has_closed_captions: bool,
     pub subtitle_codecs: Vec<String>,
+    #[serde(default)]
+    pub queue_priority: i32,
     pub duration_secs: Option<f64>,
     pub bitrate_bps: Option<i64>,
     pub probe_json: Option<serde_json::Value>,
@@ -1182,6 +1190,40 @@ impl From<bool> for StagingDecision {
             Self::Reject
         }
     }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateFilePriorityRequest {
+    /// Explicit priority override (`-1000..=1000`). Takes precedence over `action` when set.
+    #[serde(default)]
+    pub priority: Option<i32>,
+    /// Convenience action: `"bump"` (+100), `"defer"` (-100), or `"reset"` (0).
+    #[serde(default)]
+    pub action: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobLogMatchedLine {
+    pub line_number: usize,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobLogSearchMatch {
+    pub job: Job,
+    pub matched_lines: Vec<JobLogMatchedLine>,
+    pub total_matches_in_job: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobLogSearchResponse {
+    pub query: String,
+    pub scanned_jobs: usize,
+    pub results: Vec<JobLogSearchMatch>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

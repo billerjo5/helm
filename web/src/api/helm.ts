@@ -31,6 +31,7 @@ import type {
   IntegrationRecord,
   IntegrationTestResult,
   Job,
+  JobLogSearchResponse,
   Library,
   MediaFile,
   NodeCapabilities,
@@ -135,6 +136,10 @@ export const helmApi = {
     videoCodec?: string;
     container?: string;
     hdr?: string;
+    audioLanguage?: string;
+    minAudioChannels?: number;
+    maxAudioChannels?: number;
+    closedCaptions?: boolean;
     minHeight?: number;
     maxHeight?: number;
     minSizeMb?: number;
@@ -155,6 +160,14 @@ export const helmApi = {
     if (params.videoCodec && params.videoCodec !== 'all') qs.set('videoCodec', params.videoCodec);
     if (params.container && params.container !== 'all') qs.set('container', params.container);
     if (params.hdr && params.hdr !== 'all') qs.set('hdr', params.hdr);
+    if (params.audioLanguage && params.audioLanguage !== 'all')
+      qs.set('audioLanguage', params.audioLanguage);
+    if (params.minAudioChannels !== undefined && params.minAudioChannels >= 0)
+      qs.set('minAudioChannels', String(params.minAudioChannels));
+    if (params.maxAudioChannels !== undefined && params.maxAudioChannels >= 0)
+      qs.set('maxAudioChannels', String(params.maxAudioChannels));
+    if (params.closedCaptions !== undefined)
+      qs.set('closedCaptions', String(params.closedCaptions));
     if (params.minHeight !== undefined && params.minHeight >= 0)
       qs.set('minHeight', String(params.minHeight));
     if (params.maxHeight !== undefined && params.maxHeight >= 0)
@@ -178,6 +191,14 @@ export const helmApi = {
     }),
   requeueFile: (id: string) =>
     apiFetch<MediaFile>(`/api/v1/files/${encodeURIComponent(id)}/requeue`, { method: 'POST' }),
+  updateFilePriority: (
+    id: string,
+    body: { priority?: number; action?: 'bump' | 'defer' | 'reset' },
+  ) =>
+    apiFetch<MediaFile>(`/api/v1/files/${encodeURIComponent(id)}/priority`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
   queueHealthCheck: (id: string) =>
     apiFetch<MediaFile>(`/api/v1/files/${encodeURIComponent(id)}/health-check`, { method: 'POST' }),
   releaseIntake: (id: string) =>
@@ -220,6 +241,21 @@ export const helmApi = {
   getJob: (id: string) => apiFetch<Job>(`/api/v1/jobs/${encodeURIComponent(id)}`),
   getJobLog: (id: string) =>
     apiFetch<{ jobId: string; log: string }>(`/api/v1/jobs/${encodeURIComponent(id)}/log`),
+  searchJobLogs: (params: {
+    q: string;
+    status?: string;
+    libraryId?: string;
+    jobType?: string;
+    limit?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    qs.set('q', params.q);
+    if (params.status && params.status !== 'all') qs.set('status', params.status);
+    if (params.libraryId && params.libraryId !== 'all') qs.set('libraryId', params.libraryId);
+    if (params.jobType && params.jobType !== 'all') qs.set('jobType', params.jobType);
+    if (params.limit) qs.set('limit', String(params.limit));
+    return apiFetch<JobLogSearchResponse>(`/api/v1/jobs/search-logs?${qs.toString()}`);
+  },
   cancelJob: (id: string) =>
     apiFetch<{ cancelled: boolean }>(`/api/v1/jobs/${encodeURIComponent(id)}/cancel`, {
       method: 'POST',

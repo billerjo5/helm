@@ -241,6 +241,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/files/{id}/health-check", post(queue_health_check))
         .route("/files/{id}/rescan", post(rescan_file))
         .route("/files/{id}/release-intake", post(release_intake))
+        .route("/files/{id}/priority", patch(update_file_priority))
         .route("/files/{id}/verdict", post(file_staging_verdict))
         .route(
             "/files/{id}/quarantine",
@@ -251,6 +252,7 @@ pub fn build_router(state: AppState) -> Router {
             post(restore_quarantined_file_handler),
         )
         .route("/jobs", get(list_jobs))
+        .route("/jobs/search-logs", get(search_job_logs))
         .route("/jobs/{id}", get(get_job))
         .route("/jobs/{id}/log", get(get_job_log))
         .route("/jobs/{id}/cancel", post(cancel_job))
@@ -886,6 +888,10 @@ struct FilesQueryParams {
     video_codec: Option<String>,
     container: Option<String>,
     hdr: Option<String>,
+    audio_language: Option<String>,
+    min_audio_channels: Option<i64>,
+    max_audio_channels: Option<i64>,
+    closed_captions: Option<bool>,
     min_height: Option<i64>,
     max_height: Option<i64>,
     min_size_mb: Option<f64>,
@@ -988,6 +994,27 @@ async fn list_files(
             return Err(ApiError::bad_request("minSizeMb cannot exceed maxSizeMb"));
         }
     }
+    if let Some(min_ch) = q.min_audio_channels {
+        if min_ch < 0 {
+            return Err(ApiError::bad_request(
+                "minAudioChannels must be non-negative",
+            ));
+        }
+    }
+    if let Some(max_ch) = q.max_audio_channels {
+        if max_ch < 0 {
+            return Err(ApiError::bad_request(
+                "maxAudioChannels must be non-negative",
+            ));
+        }
+    }
+    if let (Some(min_ch), Some(max_ch)) = (q.min_audio_channels, q.max_audio_channels) {
+        if min_ch > max_ch {
+            return Err(ApiError::bad_request(
+                "minAudioChannels cannot exceed maxAudioChannels",
+            ));
+        }
+    }
     let res = state
         .db
         .list_files(FileQuery {
@@ -998,6 +1025,10 @@ async fn list_files(
             video_codec: q.video_codec,
             container: q.container,
             hdr: q.hdr,
+            audio_language: q.audio_language,
+            min_audio_channels: q.min_audio_channels,
+            max_audio_channels: q.max_audio_channels,
+            closed_captions: q.closed_captions,
             min_height: q.min_height,
             max_height: q.max_height,
             min_size_bytes,
@@ -1011,6 +1042,53 @@ async fn list_files(
         })
         .await?;
     Ok(Json(res))
+}
+
+async fn update_file_priority(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<UpdateFilePriorityRequest>,
+) -> ApiResult<MediaFile> {
+    let existing = state
+        .db
+        .get_file(&id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("File not found"))?;
+    let next_priority = if let Some(p) = req.priority {
+        if !(-1000..=1000).contains(&p) {
+            return Err(ApiError::bad_request(
+                "File queue priority must be between -1000 and 1000",
+            ));
+        }
+        p
+    } else if let Some(action) = req.action.as_deref().map(str::trim) {
+        match action {
+            "bump" => (existing.queue_priority + 100).clamp(-1000, 1000),
+            "defer" => (existing.queue_priority - 100).clamp(-1000, 1000),
+            "reset" => 0,
+            other => {
+                return Err(ApiError::bad_request(format!(
+                    "Unknown priority action '{other}' (expected bump, defer, or reset)"
+                )));
+            }
+        }
+    } else {
+        return Err(ApiError::bad_request(
+            "Provide either 'priority' (-1000..=1000) or 'action' (bump, defer, reset)",
+        ));
+    };
+
+    let updated = state
+        .db
+        .update_file_queue_priority(&id, next_priority)
+        .await?
+        .ok_or_else(|| ApiError::not_found("File not found"))?;
+    let _ = state.events.send(LiveEvent::FileUpdated {
+        file_id: updated.id.clone(),
+        library_id: updated.library_id.clone(),
+    });
+    state.workers.notify_work();
+    Ok(Json(updated))
 }
 
 async fn get_file(
@@ -1279,6 +1357,27 @@ async fn bulk_file_action(
         return review_staged_batch(&state, req, decision).await;
     }
 
+    if matches!(
+        req.action.as_str(),
+        "bump_priority" | "defer_priority" | "reset_priority"
+    ) {
+        let delta_or_reset = match req.action.as_str() {
+            "bump_priority" => Some(100),
+            "defer_priority" => Some(-100),
+            _ => None,
+        };
+        let affected = state
+            .db
+            .bulk_update_file_queue_priority(&req.file_ids, delta_or_reset)
+            .await?;
+        state.workers.notify_work();
+        return Ok(Json(json!({
+            "affected": affected,
+            "skippedActive": 0,
+            "skippedStaged": 0,
+        })));
+    }
+
     let valid_action = matches!(
         req.action.as_str(),
         "requeue" | "skip" | "hold" | "health_check" | "delete"
@@ -1400,6 +1499,118 @@ async fn list_jobs(
         .list_jobs(q.limit, q.status.as_deref(), q.file_id.as_deref())
         .await?;
     Ok(Json(jobs))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct SearchJobLogsParams {
+    q: Option<String>,
+    status: Option<String>,
+    library_id: Option<String>,
+    job_type: Option<String>,
+    #[serde(default = "default_log_search_limit")]
+    limit: usize,
+}
+
+fn default_log_search_limit() -> usize {
+    50
+}
+
+async fn search_job_logs(
+    State(state): State<AppState>,
+    Query(params): Query<SearchJobLogsParams>,
+) -> ApiResult<JobLogSearchResponse> {
+    let query_str = params.q.unwrap_or_default().trim().to_string();
+    if query_str.is_empty() {
+        return Err(ApiError::bad_request("Query parameter 'q' is required"));
+    }
+    if query_str.len() > 256 {
+        return Err(ApiError::bad_request("Query parameter 'q' must be 256 characters or fewer"));
+    }
+    let max_results = params.limit.clamp(1, 200);
+    let jobs = state
+        .db
+        .list_jobs_for_log_search(
+            params.status.as_deref(),
+            params.library_id.as_deref(),
+            params.job_type.as_deref(),
+            500,
+        )
+        .await?;
+    let scanned_jobs = jobs.len();
+    let reports_dir = state.workers.reports_dir();
+    let query_lower = query_str.to_ascii_lowercase();
+
+    let results = tokio::task::spawn_blocking(move || -> Vec<JobLogSearchMatch> {
+        use std::io::{BufRead, Read};
+
+        const MAX_LOG_BYTES_PER_JOB: u64 = 2 * 1024 * 1024;
+        const MAX_SNIPPETS_PER_JOB: usize = 5;
+
+        let canon_dir = std::fs::canonicalize(&reports_dir).ok();
+        let mut matches = Vec::new();
+
+        for job in jobs {
+            if matches.len() >= max_results {
+                break;
+            }
+            let mut matched_lines: Vec<JobLogMatchedLine> = Vec::new();
+            let mut total_matches = 0usize;
+
+            // Check error_summary & command_preview first as line 0 fallback if log file is absent or empty
+            if let Some(err) = job.error_summary.as_deref() {
+                if err.to_ascii_lowercase().contains(&query_lower) {
+                    total_matches += 1;
+                    if matched_lines.len() < MAX_SNIPPETS_PER_JOB {
+                        matched_lines.push(JobLogMatchedLine {
+                            line_number: 0,
+                            text: format!("[error] {}", err.chars().take(240).collect::<String>()),
+                        });
+                    }
+                }
+            }
+
+            if let (Some(cdir), Ok(parsed_uuid)) = (canon_dir.as_ref(), Uuid::parse_str(&job.id)) {
+                let candidate = reports_dir.join(format!("{parsed_uuid}.log"));
+                if let Ok(canon_file) = std::fs::canonicalize(&candidate) {
+                    if canon_file.starts_with(cdir) {
+                        if let Ok(file) = std::fs::File::open(&canon_file) {
+                            let reader = std::io::BufReader::new(file.take(MAX_LOG_BYTES_PER_JOB));
+                            for (idx, line_res) in reader.lines().enumerate() {
+                                let Ok(line) = line_res else { break };
+                                if line.to_ascii_lowercase().contains(&query_lower) {
+                                    total_matches += 1;
+                                    if matched_lines.len() < MAX_SNIPPETS_PER_JOB {
+                                        matched_lines.push(JobLogMatchedLine {
+                                            line_number: idx + 1,
+                                            text: line.chars().take(280).collect(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if total_matches > 0 {
+                matches.push(JobLogSearchMatch {
+                    job,
+                    matched_lines,
+                    total_matches_in_job: total_matches,
+                });
+            }
+        }
+        matches
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(JobLogSearchResponse {
+        query: query_str,
+        scanned_jobs,
+        results,
+    }))
 }
 
 async fn get_job(
@@ -5845,6 +6056,289 @@ mod tests {
                 .count(),
             1
         );
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn per_file_priority_track_filters_and_log_search_end_to_end() {
+        let dir = TempDir::new().unwrap();
+        let media_dir = dir.path().join("media");
+        let cache_dir = dir.path().join("cache");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let db = Database::connect(&dir.path().join("helm.db")).await.unwrap();
+        let (events, _) = broadcast::channel(64);
+        let workers = WorkerManager::new(
+            db.clone(),
+            events.clone(),
+            dir.path().to_path_buf(),
+            "test".into(),
+        )
+        .await
+        .unwrap();
+        let watchers = FolderWatchManager::new(
+            db.clone(),
+            events.clone(),
+            Arc::new(|| {}),
+            workers.clone(),
+        );
+        let state = AppState {
+            db: db.clone(),
+            workers: workers.clone(),
+            watchers,
+            events: events.clone(),
+            data_dir: dir.path().to_path_buf(),
+            web_dir: None,
+            started_at: Instant::now(),
+            version: "test".into(),
+            login_limiter: auth::LoginRateLimiter::default(),
+            backups: BackupCoordinator::default(),
+        };
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::new();
+
+        let lib: Library = client
+            .post(format!("{base}/api/v1/libraries"))
+            .json(&json!({
+                "name": "Anime & Movies",
+                "sourcePaths": [media_dir.to_string_lossy()],
+                "cacheDir": cache_dir.to_string_lossy()
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let insert_with_probe = |name: &str, probe: serde_json::Value| {
+            let db = db.clone();
+            let lib_id = lib.id.clone();
+            let p = media_dir.join(name);
+            let name_s = name.to_string();
+            async move {
+                std::fs::write(&p, b"media").unwrap();
+                db.upsert_scanned_file(helm_db::UpsertScannedFile {
+                    library_id: lib_id,
+                    abs_path: p.to_string_lossy().to_string(),
+                    relative_path: name_s.clone(),
+                    file_name: name_s,
+                    extension: "mkv".into(),
+                    size_bytes: 1000,
+                    mtime_ms: 1000,
+                    initial_status: FileStatus::Queued,
+                    initial_health_status: HealthStatus::Queued,
+                    container: Some("matroska".into()),
+                    video_codec: Some("h264".into()),
+                    video_width: Some(1920),
+                    video_height: Some(1080),
+                    video_bit_depth: Some(8),
+                    hdr_format: None,
+                    audio_codecs: vec!["aac".into()],
+                    subtitle_codecs: vec![],
+                    duration_secs: Some(60.0),
+                    bitrate_bps: Some(1000),
+                    probe_json: Some(probe),
+                })
+                .await
+                .unwrap()
+                .0
+            }
+        };
+
+        let f_eng_cc = insert_with_probe(
+            "a_eng_stereo_cc.mkv",
+            json!({
+                "streams": [
+                    { "codec_type": "video", "closed_captions": 1 },
+                    { "codec_type": "audio", "channels": 2, "tags": { "language": "en" } }
+                ]
+            }),
+        )
+        .await;
+        let f_jpn_51 = insert_with_probe(
+            "b_jpn_surround.mkv",
+            json!({
+                "streams": [
+                    { "codec_type": "video", "closed_captions": 0 },
+                    { "codec_type": "audio", "channels": 6, "tags": { "language": "jpn" } }
+                ]
+            }),
+        )
+        .await;
+        let f_spa_71 = insert_with_probe(
+            "c_spa_atmos.mkv",
+            json!({
+                "streams": [
+                    { "codec_type": "video", "closed_captions": 0 },
+                    { "codec_type": "audio", "channels": 8, "tags": { "language": "spa" } }
+                ]
+            }),
+        )
+        .await;
+
+        // Track filters
+        let by_lang: PagedResult<MediaFile> = client
+            .get(format!("{base}/api/v1/files?audioLanguage=ja"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(by_lang.total, 1);
+        assert_eq!(by_lang.items[0].id, f_jpn_51.id);
+
+        let by_surround: PagedResult<MediaFile> = client
+            .get(format!("{base}/api/v1/files?minAudioChannels=6"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(by_surround.total, 2);
+
+        let by_stereo: PagedResult<MediaFile> = client
+            .get(format!("{base}/api/v1/files?maxAudioChannels=2"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(by_stereo.total, 1);
+        assert_eq!(by_stereo.items[0].id, f_eng_cc.id);
+
+        let by_cc: PagedResult<MediaFile> = client
+            .get(format!("{base}/api/v1/files?closedCaptions=true"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(by_cc.total, 1);
+        assert_eq!(by_cc.items[0].id, f_eng_cc.id);
+
+        // Per-file priority override: bump c_spa_atmos (+100), defer a_eng_stereo_cc (-100)
+        let bumped: MediaFile = client
+            .patch(format!("{base}/api/v1/files/{}/priority", f_spa_71.id))
+            .json(&json!({ "action": "bump" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(bumped.queue_priority, 100);
+        let deferred: MediaFile = client
+            .patch(format!("{base}/api/v1/files/{}/priority", f_eng_cc.id))
+            .json(&json!({ "action": "defer" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(deferred.queue_priority, -100);
+
+        // Preview order must match actual worker claim order: f_spa_71 -> f_jpn_51 -> f_eng_cc
+        let preview: PagedResult<MediaFile> = client
+            .get(format!("{base}/api/v1/files?sortBy=queue_order&status=queued"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let preview_ids: Vec<String> = preview.items.iter().map(|f| f.id.clone()).collect();
+        assert_eq!(
+            preview_ids,
+            vec![f_spa_71.id.clone(), f_jpn_51.id.clone(), f_eng_cc.id.clone()]
+        );
+
+        let allowed = vec![(lib.id.clone(), lib.priority, QueueOrder::OldestFirst)];
+        let claimed1 = db
+            .claim_next_transcode_file_ordered(&allowed, &[])
+            .await
+            .unwrap()
+            .unwrap();
+        let claimed2 = db
+            .claim_next_transcode_file_ordered(&allowed, &[])
+            .await
+            .unwrap()
+            .unwrap();
+        let claimed3 = db
+            .claim_next_transcode_file_ordered(&allowed, &[])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            vec![claimed1.id, claimed2.id, claimed3.id],
+            preview_ids
+        );
+
+        // Cross-job archived log search
+        let j1_id = Uuid::new_v4().to_string();
+        let j2_id = Uuid::new_v4().to_string();
+        let mk_job = |id: &str, file: &MediaFile, status: JobStatus, err: Option<&str>| Job {
+            id: id.into(),
+            file_id: file.id.clone(),
+            library_id: lib.id.clone(),
+            file_name: file.file_name.clone(),
+            job_type: JobType::Transcode,
+            engine: MediaEngine::Ffmpeg,
+            node_id: helm_worker::EMBEDDED_NODE_ID.into(),
+            worker_slot: "gpu".into(),
+            status,
+            priority: 0,
+            progress_pct: 100.0,
+            fps: 0.0,
+            speed: 0.0,
+            eta_secs: None,
+            current_step: "Done".into(),
+            input_size_bytes: 1000,
+            output_size_bytes: None,
+            command_preview: None,
+            started_at: Utc::now().to_rfc3339(),
+            finished_at: Some(Utc::now().to_rfc3339()),
+            report_path: Some(workers.report_path(id).to_string_lossy().to_string()),
+            error_summary: err.map(str::to_string),
+            quality_metrics: None,
+        };
+        db.insert_job(&mk_job(&j1_id, &f_spa_71, JobStatus::Failed, Some("NVENC session limit")))
+            .await
+            .unwrap();
+        db.insert_job(&mk_job(&j2_id, &f_jpn_51, JobStatus::Completed, None))
+            .await
+            .unwrap();
+        std::fs::write(
+            workers.report_path(&j1_id),
+            "line1 ok\n[hevc_nvenc] OpenEncodeSessionEx failed: out of memory\n",
+        )
+        .unwrap();
+        std::fs::write(workers.report_path(&j2_id), "encoded cleanly\n").unwrap();
+
+        let search_res: JobLogSearchResponse = client
+            .get(format!("{base}/api/v1/jobs/search-logs?q=OpenEncodeSessionEx&status=failed"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(search_res.results.len(), 1);
+        assert_eq!(search_res.results[0].job.id, j1_id);
+        assert_eq!(search_res.results[0].matched_lines[0].line_number, 2);
 
         server_task.abort();
     }
