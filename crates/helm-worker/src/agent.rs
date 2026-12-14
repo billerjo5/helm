@@ -766,6 +766,7 @@ async fn execute_remote_assignment(
                 error: msg,
                 cancelled,
                 quality_metrics: None,
+                post_webhooks: Vec::new(),
             }
         }
     };
@@ -935,6 +936,7 @@ async fn execute_local_media_work(
                         error: msg,
                         cancelled: true,
                         quality_metrics: None,
+                        post_webhooks: Vec::new(),
                     })
                 } else if is_confirmed_health_corruption(&err) {
                     Ok(RemoteJobResult::HealthCorrupted { error: msg, confirmed: true })
@@ -943,6 +945,7 @@ async fn execute_local_media_work(
                         error: msg,
                         cancelled: false,
                         quality_metrics: None,
+                        post_webhooks: Vec::new(),
                     })
                 }
             }
@@ -961,27 +964,34 @@ async fn execute_local_media_work(
             flow.name, flow.version, file.file_name
         ));
 
-        let (resume_from_node_id, initial_working_file, initial_flow_variables) =
-            if let Some(ref h) = assignment.resume_handoff {
-                let init_file = if h.working_is_modified {
-                    Some((
-                        local_src.to_path_buf(),
-                        h.working_target_container
-                            .clone()
-                            .unwrap_or_else(|| file.extension.clone()),
-                        true,
-                    ))
-                } else {
-                    None
-                };
-                (
-                    Some(h.resume_node_id.clone()),
-                    init_file,
-                    h.flow_variables.clone(),
-                )
+        let (
+            resume_from_node_id,
+            initial_working_file,
+            initial_flow_variables,
+            initial_quality_metrics,
+            initial_error_message,
+        ) = if let Some(ref h) = assignment.resume_handoff {
+            let init_file = if h.working_is_modified {
+                Some((
+                    local_src.to_path_buf(),
+                    h.working_target_container
+                        .clone()
+                        .unwrap_or_else(|| file.extension.clone()),
+                    true,
+                ))
             } else {
-                (None, None, serde_json::Map::new())
+                None
             };
+            (
+                Some(h.resume_node_id.clone()),
+                init_file,
+                h.flow_variables.clone(),
+                h.quality_metrics.clone(),
+                h.error_message.clone(),
+            )
+        } else {
+            (None, None, serde_json::Map::new(), None, None)
+        };
 
         let runtime_ctx = FlowRuntimeContext {
             plugins_dir: None,
@@ -993,6 +1003,8 @@ async fn execute_local_media_work(
             resume_from_node_id,
             initial_working_file,
             initial_flow_variables,
+            initial_quality_metrics,
+            initial_error_message,
             allow_in_place_source_edits: false,
             expected_source_identity: None,
         };
@@ -1036,6 +1048,8 @@ async fn execute_local_media_work(
                 target_container,
                 working_is_modified,
                 flow_variables,
+                quality_metrics,
+                error_message,
                 post_webhooks,
                 ..
             } => {
@@ -1084,6 +1098,8 @@ async fn execute_local_media_work(
                     cache_file_name,
                     uploaded_to_relay,
                     flow_variables,
+                    quality_metrics,
+                    error_message,
                     post_webhooks: post_webhooks
                         .into_iter()
                         .map(|w| RemoteWebhook {
@@ -1096,6 +1112,7 @@ async fn execute_local_media_work(
             FlowExecutionOutcome::Fail {
                 message,
                 quality_metrics,
+                post_webhooks,
                 ..
             } => {
                 let _ = ltx.send(format!("[helm:node] Flow failed: {message}"));
@@ -1103,6 +1120,13 @@ async fn execute_local_media_work(
                     error: message,
                     cancelled: false,
                     quality_metrics,
+                    post_webhooks: post_webhooks
+                        .into_iter()
+                        .map(|w| RemoteWebhook {
+                            url: w.url,
+                            event_name: w.event_name,
+                        })
+                        .collect(),
                 })
             }
             FlowExecutionOutcome::Stage {
@@ -1176,6 +1200,7 @@ async fn execute_local_media_work(
                     error: err,
                     cancelled: false,
                     quality_metrics: None,
+                    post_webhooks: Vec::new(),
                 })
             }
         };

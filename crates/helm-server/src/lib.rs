@@ -757,10 +757,25 @@ async fn scan_duplicates(
     let mut hashed_files = 0usize;
     let mut skipped_unreadable = 0usize;
 
-    for (file_id, abs_path, expected_size, expected_mtime) in files {
+    for (file_id, abs_path, expected_size, expected_mtime, existing_hash_mode) in files {
         let p = PathBuf::from(&abs_path);
-        let fp_res = tokio::task::spawn_blocking(move || {
-            compute_file_fingerprint_blocking(&p, full_mode)
+        // Preserve already-verified full SHA-256 hashes during quick sampled scans on unchanged
+        // files (and skip unnecessary re-reads while still verifying on-disk size/mtime).
+        let keep_full = !full_mode && existing_hash_mode.as_deref() == Some("full");
+        let fp_res = tokio::task::spawn_blocking(
+            move || -> std::io::Result<(Option<String>, Option<String>, &'static str, i64, i64)> {
+            if keep_full {
+                let meta = std::fs::metadata(&p)?;
+                let actual_size = meta.len() as i64;
+                let actual_mtime = metadata_mtime_ms(&meta);
+                if actual_size == expected_size && actual_mtime == expected_mtime {
+                    let inode = metadata_inode_key(&meta);
+                    return Ok((inode, None, "sampled", actual_size, actual_mtime));
+                }
+            }
+            let (inode, hash, eff_mode, actual_size, actual_mtime) =
+                compute_file_fingerprint_blocking(&p, full_mode)?;
+            Ok((inode, Some(hash), eff_mode, actual_size, actual_mtime))
         })
         .await
         .map_err(|e| anyhow::anyhow!("Fingerprint task panicked: {e}"))?;
@@ -777,7 +792,7 @@ async fn scan_duplicates(
                         expected_size,
                         expected_mtime,
                         inode_key.as_deref(),
-                        Some(&hash),
+                        hash.as_deref(),
                         Some(eff_mode),
                     )
                     .await?
@@ -7495,15 +7510,29 @@ mod tests {
             .route(
                 "/token",
                 post(
-                    |State(st): State<MockIdpState>, body: String| async move {
+                    |State(st): State<MockIdpState>,
+                     headers: axum::http::HeaderMap,
+                     body: String| async move {
+                        use base64::engine::general_purpose::STANDARD;
                         let params: HashMap<String, String> =
                             url::form_urlencoded::parse(body.as_bytes())
                                 .into_owned()
                                 .collect();
                         assert_eq!(params.get("code").map(String::as_str), Some("mock-code-123"));
-                        assert_eq!(
-                            params.get("client_secret").map(String::as_str),
-                            Some(st.expected_secret.as_str())
+                        // Discovery omitted token_endpoint_auth_methods_supported -> OIDC Core
+                        // default is client_secret_basic (HTTP Basic auth, not form client_secret).
+                        let auth_hdr = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .expect("client_secret_basic Authorization header");
+                        let b64 = auth_hdr
+                            .strip_prefix("Basic ")
+                            .expect("Basic auth scheme");
+                        let decoded = String::from_utf8(STANDARD.decode(b64).unwrap()).unwrap();
+                        assert_eq!(decoded, format!("helm-test-client:{}", st.expected_secret));
+                        assert!(
+                            !params.contains_key("client_secret"),
+                            "client_secret_basic must not duplicate client_secret in form body"
                         );
                         let verifier = params.get("code_verifier").expect("pkce code_verifier");
                         let computed = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));

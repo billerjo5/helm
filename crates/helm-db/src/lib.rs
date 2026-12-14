@@ -390,6 +390,47 @@ impl Database {
 
     pub async fn recover_stale_processing(&self) -> Result<u64> {
         let now = Utc::now().to_rfc3339();
+        // First restore any files owned by interrupted automation items back to their pre-claim
+        // status (e.g. 'error' for an errors-scope automation) BEFORE the generic reset to 'queued',
+        // so retrying an errors-scope automation does not lose eligibility or get hijacked by normal queue.
+        let r0 = sqlx::query(
+            r#"
+            UPDATE media_files
+            SET status = (
+                SELECT CASE
+                    WHEN i.previous_file_status IN ('queued', 'completed', 'skipped', 'error')
+                    THEN i.previous_file_status
+                    ELSE 'queued'
+                END
+                FROM automation_run_items i
+                WHERE i.file_id = media_files.id
+                  AND i.status = 'running'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM flow_handoffs h
+                      WHERE h.automation_item_id = i.id
+                        AND h.status IN ('waiting', 'running')
+                  )
+                ORDER BY i.updated_at DESC
+                LIMIT 1
+            ),
+            updated_at = ?
+            WHERE status = 'processing'
+              AND EXISTS (
+                  SELECT 1 FROM automation_run_items i
+                  WHERE i.file_id = media_files.id
+                    AND i.status = 'running'
+                    AND NOT EXISTS (
+                        SELECT 1 FROM flow_handoffs h
+                        WHERE h.automation_item_id = i.id
+                          AND h.status IN ('waiting', 'running')
+                    )
+              )
+            "#,
+        )
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+
         let r1 = sqlx::query(
             "UPDATE media_files SET status = 'queued', updated_at = ? WHERE status = 'processing'",
         )
@@ -418,11 +459,12 @@ impl Database {
         .execute(&self.pool)
         .await?;
 
-        // Re-queue interrupted automation run items ONLY when not owned by an active mid-flow handoff.
+        // Re-queue interrupted automation run items ONLY when not owned by an active mid-flow handoff,
+        // marking retried = 1 so interrupted retries remain claimable even on pre-0019 rows.
         let r3 = sqlx::query(
             r#"
             UPDATE automation_run_items
-            SET status = 'queued', job_id = NULL, updated_at = ?
+            SET status = 'queued', job_id = NULL, retried = 1, updated_at = ?
             WHERE status = 'running'
               AND NOT EXISTS (
                   SELECT 1 FROM flow_handoffs h
@@ -443,16 +485,29 @@ impl Database {
         .execute(&self.pool)
         .await?;
 
-        // Finalize any automation runs marked 'running' that have zero queued/running/handed_off items remaining
-        // (e.g. a synchronous action interrupted mid-flight on crash/restart or cascade-deleted items).
-        self.reconcile_orphaned_automation_runs().await?;
+        // At startup no synchronous automation is executing in-process, so finalize ALL 'running'
+        // automation runs that have zero queued/running/handed_off items (including crashed sync runs).
+        self.reconcile_orphaned_automation_runs(true).await?;
 
-        Ok(r1.rows_affected() + r2.rows_affected() + r3.rows_affected() + r4.rows_affected())
+        Ok(r0.rows_affected()
+            + r1.rows_affected()
+            + r2.rows_affected()
+            + r3.rows_affected()
+            + r4.rows_affected())
     }
 
-    pub async fn reconcile_orphaned_automation_runs(&self) -> Result<u64> {
+    /// Reconcile `automation_runs` stuck in `'running'` after all of their items were resolved or
+    /// cascade-deleted. Pass `include_synchronous = false` during live operation so active
+    /// synchronous actions (`total_files = 0`, e.g. scan/health/requeue/backup) are never
+    /// prematurely finalized while still executing; pass `true` only during startup crash recovery.
+    pub async fn reconcile_orphaned_automation_runs(&self, include_synchronous: bool) -> Result<u64> {
         let now = Utc::now().to_rfc3339();
-        let res = sqlx::query(
+        let sync_guard = if include_synchronous {
+            ""
+        } else {
+            " AND total_files > 0"
+        };
+        let sql = format!(
             r#"
             UPDATE automation_runs
             SET status = CASE WHEN failed_files > 0 THEN 'error' ELSE 'ok' END,
@@ -461,17 +516,18 @@ impl Database {
                     ELSE message
                 END,
                 finished_at = COALESCE(finished_at, ?)
-            WHERE status = 'running'
+            WHERE status = 'running'{sync_guard}
               AND NOT EXISTS (
                   SELECT 1 FROM automation_run_items i
                   WHERE i.run_id = automation_runs.id
                     AND i.status IN ('queued', 'running', 'handed_off')
               )
-            "#,
-        )
-        .bind(&now)
-        .execute(&self.pool)
-        .await?;
+            "#
+        );
+        let res = sqlx::query(&sql)
+            .bind(&now)
+            .execute(&self.pool)
+            .await?;
         Ok(res.rows_affected())
     }
 
@@ -811,7 +867,7 @@ impl Database {
         }
         tx.commit().await?;
         if res.rows_affected() > 0 {
-            let _ = self.reconcile_orphaned_automation_runs().await;
+            let _ = self.reconcile_orphaned_automation_runs(false).await;
         }
         Ok(res.rows_affected() > 0)
     }
@@ -1101,7 +1157,7 @@ impl Database {
             .execute(&self.pool)
             .await?;
         if res.rows_affected() > 0 {
-            let _ = self.reconcile_orphaned_automation_runs().await;
+            let _ = self.reconcile_orphaned_automation_runs(false).await;
         }
         Ok(res.rows_affected() > 0)
     }
@@ -1115,7 +1171,7 @@ impl Database {
         .execute(&self.pool)
         .await?;
         if res.rows_affected() > 0 {
-            let _ = self.reconcile_orphaned_automation_runs().await;
+            let _ = self.reconcile_orphaned_automation_runs(false).await;
         }
         Ok(res.rows_affected() > 0)
     }
@@ -1943,6 +1999,7 @@ impl Database {
                 audio_codecs_json = ?, audio_languages_json = ?, max_audio_channels = ?, has_closed_captions = ?,
                 subtitle_codecs_json = ?,
                 duration_secs = ?, bitrate_bps = ?, probe_json = ?,
+                inode_key = NULL, content_hash = NULL, content_hash_mode = NULL,
                 updated_at = ?
             WHERE id = ?
             "#,
@@ -2600,10 +2657,15 @@ impl Database {
         flow_snapshot_json: Option<&str>,
         sub_flows_snapshot_json: Option<&str>,
         allowed_node_ids: &[String],
+        quality_metrics: Option<&QualityMetricsSummary>,
+        error_message: Option<&str>,
     ) -> Result<FlowHandoffRecord> {
         let now = Utc::now().to_rfc3339();
         let id = Uuid::new_v4().to_string();
         let norm_tags = normalize_node_tags(required_tags);
+        let quality_metrics_json = quality_metrics
+            .map(serde_json::to_string)
+            .transpose()?;
         let mut tx = self.pool.begin().await?;
         sqlx::query(
             r#"
@@ -2614,8 +2676,9 @@ impl Database {
                 flow_variables_json, automation_item_id,
                 source_size_bytes, source_mtime_ms,
                 flow_snapshot_json, sub_flows_snapshot_json, allowed_node_ids_json,
+                quality_metrics_json, error_message,
                 status, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'waiting', ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'waiting', ?, ?)
             "#,
         )
         .bind(&id)
@@ -2635,6 +2698,8 @@ impl Database {
         .bind(flow_snapshot_json)
         .bind(sub_flows_snapshot_json)
         .bind(serde_json::to_string(allowed_node_ids)?)
+        .bind(&quality_metrics_json)
+        .bind(error_message)
         .bind(&now)
         .bind(&now)
         .execute(&mut *tx)
@@ -2680,6 +2745,8 @@ impl Database {
             flow_snapshot_json: flow_snapshot_json.map(str::to_string),
             sub_flows_snapshot_json: sub_flows_snapshot_json.map(str::to_string),
             allowed_node_ids: allowed_node_ids.to_vec(),
+            quality_metrics: quality_metrics.cloned(),
+            error_message: error_message.map(str::to_string),
             status: "waiting".to_string(),
             created_at: now.clone(),
             updated_at: now,
@@ -2687,12 +2754,33 @@ impl Database {
     }
 
     pub async fn list_waiting_flow_handoffs(&self, limit: i64) -> Result<Vec<FlowHandoffRecord>> {
-        let rows = sqlx::query(
-            "SELECT * FROM flow_handoffs WHERE status = 'waiting' ORDER BY created_at ASC, id ASC LIMIT ?",
-        )
-        .bind(limit.clamp(1, 5000))
-        .fetch_all(&self.pool)
-        .await?;
+        self.list_waiting_flow_handoffs_page(None, limit).await
+    }
+
+    pub async fn list_waiting_flow_handoffs_page(
+        &self,
+        after: Option<(&str, &str)>,
+        limit: i64,
+    ) -> Result<Vec<FlowHandoffRecord>> {
+        let clamped = limit.clamp(1, 5000);
+        let rows = if let Some((created_at, id)) = after {
+            sqlx::query(
+                "SELECT * FROM flow_handoffs WHERE status = 'waiting' AND (created_at > ? OR (created_at = ? AND id > ?)) ORDER BY created_at ASC, id ASC LIMIT ?",
+            )
+            .bind(created_at)
+            .bind(created_at)
+            .bind(id)
+            .bind(clamped)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                "SELECT * FROM flow_handoffs WHERE status = 'waiting' ORDER BY created_at ASC, id ASC LIMIT ?",
+            )
+            .bind(clamped)
+            .fetch_all(&self.pool)
+            .await?
+        };
         rows.iter().map(row_to_flow_handoff).collect()
     }
 
@@ -3337,7 +3425,7 @@ impl Database {
         }
         tx.commit().await?;
         if res.rows_affected() > 0 {
-            let _ = self.reconcile_orphaned_automation_runs().await;
+            let _ = self.reconcile_orphaned_automation_runs(false).await;
         }
         Ok(res.rows_affected() > 0)
     }
@@ -3525,7 +3613,7 @@ impl Database {
     }
 
     pub async fn has_running_automation_run(&self, automation_id: &str) -> Result<bool> {
-        let _ = self.reconcile_orphaned_automation_runs().await;
+        let _ = self.reconcile_orphaned_automation_runs(false).await;
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM automation_runs WHERE automation_id = ? AND status = 'running'",
         )
@@ -3790,12 +3878,46 @@ impl Database {
     }
 
     pub async fn list_queued_automation_run_items(&self, limit: i64) -> Result<Vec<AutomationRunItem>> {
-        let rows = sqlx::query(
-            "SELECT * FROM automation_run_items WHERE status = 'queued' ORDER BY created_at ASC, seq ASC, id ASC LIMIT ?",
-        )
-        .bind(limit.clamp(1, 5000))
-        .fetch_all(&self.pool)
-        .await?;
+        self.list_queued_automation_run_items_page(None, limit).await
+    }
+
+    pub async fn list_queued_automation_run_items_page(
+        &self,
+        after: Option<(&str, i64, &str)>,
+        limit: i64,
+    ) -> Result<Vec<AutomationRunItem>> {
+        let clamped = limit.clamp(1, 5000);
+        let rows = if let Some((created_at, seq, id)) = after {
+            sqlx::query(
+                r#"
+                SELECT * FROM automation_run_items
+                WHERE status = 'queued'
+                  AND (
+                      created_at > ?
+                      OR (created_at = ? AND seq > ?)
+                      OR (created_at = ? AND seq = ? AND id > ?)
+                  )
+                ORDER BY created_at ASC, seq ASC, id ASC
+                LIMIT ?
+                "#,
+            )
+            .bind(created_at)
+            .bind(created_at)
+            .bind(seq)
+            .bind(created_at)
+            .bind(seq)
+            .bind(id)
+            .bind(clamped)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                "SELECT * FROM automation_run_items WHERE status = 'queued' ORDER BY created_at ASC, seq ASC, id ASC LIMIT ?",
+            )
+            .bind(clamped)
+            .fetch_all(&self.pool)
+            .await?
+        };
         rows.iter().map(row_to_automation_run_item).collect()
     }
 
@@ -3836,6 +3958,14 @@ impl Database {
             return Ok(Err("already_claimed"));
         }
 
+        let item_meta = sqlx::query(
+            "SELECT retried FROM automation_run_items WHERE id = ?",
+        )
+        .bind(item_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let retried: i64 = item_meta.try_get("retried").unwrap_or(0);
+
         let file_row = sqlx::query(
             "SELECT status, quarantined_path, intake_since_ms FROM media_files WHERE id = ?",
         )
@@ -3865,12 +3995,15 @@ impl Database {
             tx.rollback().await?;
             return Ok(Err("ineligible_status"));
         }
-        let scope_ok = match file_scope.trim().to_ascii_lowercase().as_str() {
-            "all" | "all_eligible" => matches!(status.as_str(), "queued" | "completed" | "skipped" | "error"),
-            "errors" | "error" => status == "error",
-            "unprocessed" => matches!(status.as_str(), "queued" | "error"),
-            _ => status == "queued",
-        };
+        let scope_ok = (retried != 0 && status == "queued")
+            || match file_scope.trim().to_ascii_lowercase().as_str() {
+                "all" | "all_eligible" => {
+                    matches!(status.as_str(), "queued" | "completed" | "skipped" | "error")
+                }
+                "errors" | "error" => status == "error",
+                "unprocessed" => matches!(status.as_str(), "queued" | "error"),
+                _ => status == "queued",
+            };
         if !scope_ok {
             tx.rollback().await?;
             return Ok(Err("ineligible_scope"));
@@ -3886,6 +4019,16 @@ impl Database {
             tx.rollback().await?;
             return Ok(Err("busy"));
         }
+
+        // Persist the original pre-claim file status once so any retry/requeue can restore it
+        // faithfully (e.g. keeping 'error' files eligible for an errors-scope automation).
+        sqlx::query(
+            "UPDATE automation_run_items SET previous_file_status = COALESCE(previous_file_status, ?) WHERE id = ?",
+        )
+        .bind(&status)
+        .bind(item_id)
+        .execute(&mut *tx)
+        .await?;
 
         let upd = sqlx::query(
             "UPDATE media_files SET status = 'processing', updated_at = ? WHERE id = ? AND status = ?",
@@ -3910,7 +4053,7 @@ impl Database {
         let res = sqlx::query(
             r#"
             UPDATE automation_run_items
-            SET status = 'queued', job_id = NULL, updated_at = ?
+            SET status = 'queued', job_id = NULL, retried = 1, updated_at = ?
             WHERE id = ? AND status = 'running'
               AND NOT EXISTS (
                   SELECT 1 FROM flow_handoffs h
@@ -3924,9 +4067,21 @@ impl Database {
         .execute(&mut *tx)
         .await?;
         if res.rows_affected() > 0 {
-            sqlx::query(
-                "UPDATE media_files SET status = 'queued', updated_at = ? WHERE id = ? AND status = 'processing'",
+            let prev: Option<String> = sqlx::query_scalar(
+                "SELECT previous_file_status FROM automation_run_items WHERE id = ?",
             )
+            .bind(item_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten();
+            let restore_status = match prev.as_deref() {
+                Some("queued" | "completed" | "skipped" | "error") => prev.as_deref().unwrap(),
+                _ => "queued",
+            };
+            sqlx::query(
+                "UPDATE media_files SET status = ?, updated_at = ? WHERE id = ? AND status = 'processing'",
+            )
+            .bind(restore_status)
             .bind(&now)
             .bind(file_id)
             .execute(&mut *tx)
@@ -4494,17 +4649,17 @@ impl Database {
     pub async fn list_files_for_duplicate_scan(
         &self,
         library_id: Option<&str>,
-    ) -> Result<Vec<(String, String, i64, i64)>> {
+    ) -> Result<Vec<(String, String, i64, i64, Option<String>)>> {
         let rows = if let Some(lid) = library_id.map(str::trim).filter(|s| !s.is_empty()) {
             sqlx::query(
-                "SELECT id, abs_path, size_bytes, mtime_ms FROM media_files WHERE library_id = ? AND quarantined_path IS NULL ORDER BY id ASC",
+                "SELECT id, abs_path, size_bytes, mtime_ms, content_hash_mode FROM media_files WHERE library_id = ? AND quarantined_path IS NULL ORDER BY id ASC",
             )
             .bind(lid)
             .fetch_all(&self.pool)
             .await?
         } else {
             sqlx::query(
-                "SELECT id, abs_path, size_bytes, mtime_ms FROM media_files WHERE quarantined_path IS NULL ORDER BY id ASC",
+                "SELECT id, abs_path, size_bytes, mtime_ms, content_hash_mode FROM media_files WHERE quarantined_path IS NULL ORDER BY id ASC",
             )
             .fetch_all(&self.pool)
             .await?
@@ -4517,6 +4672,9 @@ impl Database {
                     r.get("abs_path"),
                     r.get("size_bytes"),
                     r.get("mtime_ms"),
+                    r.try_get::<Option<String>, _>("content_hash_mode")
+                        .ok()
+                        .flatten(),
                 )
             })
             .collect())
@@ -4531,11 +4689,28 @@ impl Database {
         content_hash: Option<&str>,
         mode: Option<&str>,
     ) -> Result<bool> {
+        // Never downgrade a verified 'full' SHA-256 hash back to 'sampled' on an unchanged file.
         let res = sqlx::query(
-            "UPDATE media_files SET inode_key = ?, content_hash = ?, content_hash_mode = ? WHERE id = ? AND size_bytes = ? AND mtime_ms = ? AND quarantined_path IS NULL",
+            r#"
+            UPDATE media_files
+            SET inode_key = ?,
+                content_hash = CASE
+                    WHEN ? = 'sampled' AND content_hash_mode = 'full' AND content_hash IS NOT NULL
+                    THEN content_hash
+                    ELSE ?
+                END,
+                content_hash_mode = CASE
+                    WHEN ? = 'sampled' AND content_hash_mode = 'full' AND content_hash IS NOT NULL
+                    THEN content_hash_mode
+                    ELSE ?
+                END
+            WHERE id = ? AND size_bytes = ? AND mtime_ms = ? AND quarantined_path IS NULL
+            "#,
         )
         .bind(inode_key)
+        .bind(mode)
         .bind(content_hash)
+        .bind(mode)
         .bind(mode)
         .bind(file_id)
         .bind(expected_size_bytes)
@@ -4715,9 +4890,10 @@ impl Database {
             }
         }
 
-        // 3. Media-property duplicates (normalized title stem + duration bucket within 2s, distinct inodes,
-        //    excluding groups already grouped by exact or sampled hash)
-        let mut by_props: BTreeMap<String, Vec<DuplicateFileEntry>> = BTreeMap::new();
+        // 3. Media-property duplicates (normalized title stem + duration within ±2.0s via
+        //    sorted proximity clustering instead of fixed bucket boundaries, distinct inodes,
+        //    excluding groups already grouped by exact or sampled hash).
+        let mut by_stem: BTreeMap<String, Vec<DuplicateFileEntry>> = BTreeMap::new();
         for e in &entries {
             if exact_grouped_file_ids.contains(&e.file_id) {
                 continue;
@@ -4726,17 +4902,54 @@ impl Database {
             if stem.len() < 3 {
                 continue;
             }
-            let dur_bucket = e
-                .duration_secs
-                .filter(|d| d.is_finite() && *d > 0.0)
-                .map(|d| (d / 2.0).round() as i64);
-            let key = match dur_bucket {
-                Some(b) => format!("{stem}::dur{b}"),
-                None => format!("{stem}::nodur"),
-            };
-            by_props.entry(key).or_default().push(e.clone());
+            by_stem.entry(stem).or_default().push(e.clone());
         }
-        for (k, files) in by_props {
+        let mut prop_clusters: Vec<(String, String, Vec<DuplicateFileEntry>)> = Vec::new();
+        for (stem, stem_files) in by_stem {
+            let mut with_dur: Vec<(f64, DuplicateFileEntry)> = Vec::new();
+            let mut no_dur: Vec<DuplicateFileEntry> = Vec::new();
+            for f in stem_files {
+                if let Some(d) = f.duration_secs.filter(|d| d.is_finite() && *d > 0.0) {
+                    with_dur.push((d, f));
+                } else {
+                    no_dur.push(f);
+                }
+            }
+            with_dur.sort_by(|a, b| {
+                a.0.total_cmp(&b.0)
+                    .then_with(|| a.1.file_id.cmp(&b.1.file_id))
+            });
+            let mut cluster_idx = 0usize;
+            let mut cur_cluster: Vec<DuplicateFileEntry> = Vec::new();
+            let mut prev_dur: Option<f64> = None;
+            for (d, f) in with_dur {
+                if let Some(pd) = prev_dur {
+                    if (d - pd) > 2.0 {
+                        if !cur_cluster.is_empty() {
+                            prop_clusters.push((
+                                format!("{stem}::dur{cluster_idx}"),
+                                stem.clone(),
+                                std::mem::take(&mut cur_cluster),
+                            ));
+                            cluster_idx += 1;
+                        }
+                    }
+                }
+                cur_cluster.push(f);
+                prev_dur = Some(d);
+            }
+            if !cur_cluster.is_empty() {
+                prop_clusters.push((
+                    format!("{stem}::dur{cluster_idx}"),
+                    stem.clone(),
+                    cur_cluster,
+                ));
+            }
+            if !no_dur.is_empty() {
+                prop_clusters.push((format!("{stem}::nodur"), stem, no_dur));
+            }
+        }
+        for (k, display_title, files) in prop_clusters {
             let mut distinct_inodes: HashMap<String, i64> = HashMap::new();
             for f in &files {
                 let storage_key = f
@@ -4751,10 +4964,6 @@ impl Database {
                 let total_distinct: i64 = distinct_inodes.values().sum();
                 let max_one = distinct_inodes.values().copied().max().unwrap_or(0);
                 let reclaimable = (total_distinct - max_one).max(0);
-                let display_title = files
-                    .first()
-                    .map(|f| normalize_media_stem(&f.file_name))
-                    .unwrap_or_else(|| k.clone());
                 property_groups.push(DuplicateGroup {
                     key: format!("prop:{k}"),
                     kind: "media_properties".to_string(),
@@ -5080,6 +5289,15 @@ fn row_to_flow_handoff(r: &sqlx::sqlite::SqliteRow) -> Result<FlowHandoffRecord>
             .ok()
             .flatten(),
         allowed_node_ids,
+        quality_metrics: r
+            .try_get::<Option<String>, _>("quality_metrics_json")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<QualityMetricsSummary>(&s).ok()),
+        error_message: r
+            .try_get::<Option<String>, _>("error_message")
+            .ok()
+            .flatten(),
         status: r.get("status"),
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
@@ -6417,6 +6635,8 @@ mod tests {
                 None,
                 None,
                 &[],
+                None,
+                None,
             )
             .await
             .unwrap();
@@ -6440,5 +6660,386 @@ mod tests {
         let runs = db.list_automation_runs(Some(&auto.id), 10).await.unwrap();
         assert_eq!(runs[0].id, run.id);
         assert_ne!(runs[0].status, "running");
+    }
+
+    #[tokio::test]
+    async fn greptile_r1_regressions_errors_retry_sync_reconcile_fingerprints_and_duration_clustering() {
+        let tmp = TempDir::new().unwrap();
+        let db = Database::connect(&tmp.path().join("helm.db")).await.unwrap();
+
+        let lib = db
+            .create_library(CreateLibraryRequest {
+                name: "R1 Regressions".into(),
+                source_paths: vec!["/media/r1".into()],
+                cache_dir: "/tmp/r1-cache".into(),
+                output_dir: None,
+                container_filter: vec!["mkv".into()],
+                exclude_patterns: vec![],
+                folder_watch: false,
+                scan_interval_secs: 0,
+                intake_delay_secs: 0,
+                skip_hardlinks: false,
+                scan_on_start: false,
+                scanner_threads: 1,
+                paused: false,
+                staging_mode: false,
+                max_staged_files: 0,
+                min_cache_free_mib: 0,
+                staging_auto_expire_hours: 0,
+                staging_expire_action: StagingExpireAction::Reject,
+                quarantine_dir: None,
+                auto_quarantine_corrupted: false,
+                schedule: default_schedule(),
+                health_check_mode: HealthCheckMode::Off,
+                health_check_gpu: false,
+                transcode_profile: TranscodeProfile::default(),
+                flow_id: None,
+                priority: 0,
+                queue_order: None,
+                required_node_tags: vec![],
+                variables: BTreeMap::new(),
+            })
+            .await
+            .unwrap();
+
+        let flow = db
+            .create_flow(CreateFlowRequest {
+                name: "Simple Flow".into(),
+                description: "".into(),
+                graph: FlowGraph {
+                    nodes: vec![FlowNode {
+                        id: "n1".into(),
+                        block_type: "input_file".into(),
+                        label: "Input".into(),
+                        position: FlowPosition { x: 0.0, y: 0.0 },
+                        config: serde_json::Map::new(),
+                    }],
+                    edges: vec![],
+                },
+                is_template: false,
+            })
+            .await
+            .unwrap();
+
+        // 1. Thread #6: errors-scope automation retry preserves 'error' status across BOTH
+        //    requeue_automation_run_item AND recover_stale_processing!
+        let err_file = db
+            .upsert_scanned_file(UpsertScannedFile {
+                library_id: lib.id.clone(),
+                abs_path: "/media/r1/broken.mkv".into(),
+                relative_path: "broken.mkv".into(),
+                file_name: "broken.mkv".into(),
+                extension: "mkv".into(),
+                size_bytes: 5000,
+                mtime_ms: 1000,
+                initial_status: FileStatus::Error,
+                initial_health_status: HealthStatus::Unscanned,
+                container: Some("matroska".into()),
+                video_codec: Some("h264".into()),
+                video_width: Some(1920),
+                video_height: Some(1080),
+                video_bit_depth: Some(8),
+                hdr_format: None,
+                audio_codecs: vec!["aac".into()],
+                subtitle_codecs: vec![],
+                duration_secs: Some(300.9),
+                bitrate_bps: Some(1000),
+                probe_json: None,
+            })
+            .await
+            .unwrap()
+            .0;
+
+        let auto = db
+            .create_automation(CreateAutomationRequest {
+                name: "Retry Errors".into(),
+                enabled: true,
+                trigger_type: "manual".into(),
+                trigger_config: serde_json::json!({}),
+                action_type: "run_flow".into(),
+                target_library_id: Some(lib.id.clone()),
+                target_library_ids: vec![lib.id.clone()],
+                target_node_ids: vec![],
+                flow_id: Some(flow.id.clone()),
+                action_config: serde_json::json!({"fileScope": "errors"}),
+                allow_overlap: false,
+            })
+            .await
+            .unwrap();
+
+        let _run = db
+            .create_automation_run_with_items(
+                &auto.id,
+                "manual",
+                "retry errors",
+                &flow.id,
+                &[lib.id.clone()],
+                &[],
+                "errors",
+                &[err_file.clone()],
+            )
+            .await
+            .unwrap();
+        let items = db.list_queued_automation_run_items(10).await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(db
+            .claim_automation_run_item_with_file(&items[0].id, &err_file.id, "errors")
+            .await
+            .unwrap()
+            .is_ok());
+        // Simulate worker disconnect / dispatch failure requeue
+        db.requeue_automation_run_item(&items[0].id, &err_file.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.get_file(&err_file.id).await.unwrap().unwrap().status,
+            FileStatus::Error,
+            "requeue_automation_run_item must restore original error status"
+        );
+        // Must still be claimable under 'errors' scope!
+        assert!(db
+            .claim_automation_run_item_with_file(&items[0].id, &err_file.id, "errors")
+            .await
+            .unwrap()
+            .is_ok());
+        // Simulate crash/restart recovery
+        db.recover_stale_processing().await.unwrap();
+        assert_eq!(
+            db.get_file(&err_file.id).await.unwrap().unwrap().status,
+            FileStatus::Error,
+            "recover_stale_processing must restore pre-claim error status for interrupted automation items"
+        );
+        assert!(db
+            .claim_automation_run_item_with_file(&items[0].id, &err_file.id, "errors")
+            .await
+            .unwrap()
+            .is_ok());
+
+        // 2. Thread #11: live reconcile_orphaned_automation_runs(false) must NOT finish a live
+        //    synchronous automation run (total_files == 0), while startup recovery(true) DOES.
+        let sync_auto = db
+            .create_automation(CreateAutomationRequest {
+                name: "Sync Scan".into(),
+                enabled: true,
+                trigger_type: "manual".into(),
+                trigger_config: serde_json::json!({}),
+                action_type: "scan_library".into(),
+                target_library_id: Some(lib.id.clone()),
+                target_library_ids: vec![lib.id.clone()],
+                target_node_ids: vec![],
+                flow_id: None,
+                action_config: serde_json::json!({}),
+                allow_overlap: false,
+            })
+            .await
+            .unwrap();
+        let sync_run = db
+            .create_automation_run(
+                &sync_auto.id,
+                "manual",
+                "running",
+                "scanning",
+                None,
+                &[lib.id.clone()],
+                &[],
+                0,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(
+            db.has_running_automation_run(&sync_auto.id).await.unwrap(),
+            "live synchronous automation run must remain running across live reconcile"
+        );
+        assert_eq!(db.reconcile_orphaned_automation_runs(false).await.unwrap(), 0);
+        assert_eq!(
+            db.list_automation_runs(Some(&sync_auto.id), 10)
+                .await
+                .unwrap()[0]
+                .status,
+            "running"
+        );
+        // Startup crash recovery (include_synchronous = true) finalizes the crashed sync run.
+        assert!(db.reconcile_orphaned_automation_runs(true).await.unwrap() >= 1);
+        assert_ne!(
+            db.list_automation_runs(Some(&sync_auto.id), 10)
+                .await
+                .unwrap()[0]
+                .status,
+            "running"
+        );
+        let _ = sync_run;
+
+        // 3. Threads #12 & #13: full hash preserved on sampled update, and cleared on refresh_file_metadata.
+        assert!(db
+            .update_file_fingerprint_if_unchanged(
+                &err_file.id,
+                5000,
+                1000,
+                Some("1:100"),
+                Some("fullhash-abc"),
+                Some("full"),
+            )
+            .await
+            .unwrap());
+        assert!(db
+            .update_file_fingerprint_if_unchanged(
+                &err_file.id,
+                5000,
+                1000,
+                Some("1:100"),
+                Some("sampled-xyz"),
+                Some("sampled"),
+            )
+            .await
+            .unwrap());
+        let rep = db.duplicate_report(Some(&lib.id)).await.unwrap();
+        assert_eq!(rep.hashed_files, 1);
+        let list_fp = db
+            .list_files_for_duplicate_scan(Some(&lib.id))
+            .await
+            .unwrap();
+        assert_eq!(
+            list_fp[0].4.as_deref(),
+            Some("full"),
+            "sampled scan must never downgrade a verified full SHA-256 hash"
+        );
+        db.refresh_file_metadata(
+            &err_file.id,
+            5100,
+            2000,
+            Some("matroska"),
+            Some("h264"),
+            Some(1920),
+            Some(1080),
+            Some(8),
+            None,
+            &["aac".into()],
+            &[],
+            Some(300.9),
+            Some(1000),
+            None,
+        )
+        .await
+        .unwrap();
+        let list_after = db
+            .list_files_for_duplicate_scan(Some(&lib.id))
+            .await
+            .unwrap();
+        assert_eq!(
+            list_after[0].4, None,
+            "refresh_file_metadata must invalidate stale content_hash_mode"
+        );
+
+        // 4. Thread #14: duration proximity clustering matches 300.9s & 301.1s across fixed 2s boundary
+        let _near_copy = db
+            .upsert_scanned_file(UpsertScannedFile {
+                library_id: lib.id.clone(),
+                abs_path: "/media/r1/sub/broken.mp4".into(),
+                relative_path: "sub/broken.mp4".into(),
+                file_name: "broken.mp4".into(),
+                extension: "mp4".into(),
+                size_bytes: 4000,
+                mtime_ms: 1000,
+                initial_status: FileStatus::Completed,
+                initial_health_status: HealthStatus::Healthy,
+                container: Some("mp4".into()),
+                video_codec: Some("hevc".into()),
+                video_width: Some(1920),
+                video_height: Some(1080),
+                video_bit_depth: Some(8),
+                hdr_format: None,
+                audio_codecs: vec!["aac".into()],
+                subtitle_codecs: vec![],
+                duration_secs: Some(301.1),
+                bitrate_bps: Some(900),
+                probe_json: None,
+            })
+            .await
+            .unwrap()
+            .0;
+        let _far_copy = db
+            .upsert_scanned_file(UpsertScannedFile {
+                library_id: lib.id.clone(),
+                abs_path: "/media/r1/other/broken.mkv".into(),
+                relative_path: "other/broken.mkv".into(),
+                file_name: "broken.mkv".into(),
+                extension: "mkv".into(),
+                size_bytes: 3000,
+                mtime_ms: 1000,
+                initial_status: FileStatus::Completed,
+                initial_health_status: HealthStatus::Healthy,
+                container: Some("matroska".into()),
+                video_codec: Some("hevc".into()),
+                video_width: Some(1920),
+                video_height: Some(1080),
+                video_bit_depth: Some(8),
+                hdr_format: None,
+                audio_codecs: vec!["aac".into()],
+                subtitle_codecs: vec![],
+                duration_secs: Some(305.5),
+                bitrate_bps: Some(900),
+                probe_json: None,
+            })
+            .await
+            .unwrap()
+            .0;
+        let dup_rep = db.duplicate_report(Some(&lib.id)).await.unwrap();
+        assert_eq!(
+            dup_rep.property_groups.len(),
+            1,
+            "300.9s and 301.1s must cluster together while 305.5s stays separate"
+        );
+        assert_eq!(dup_rep.property_groups[0].files.len(), 2);
+
+        // 5. Thread #3: handoff persists quality_metrics & error_message cleanly
+        let qm = QualityMetricsSummary {
+            vmaf_neg: Some(QualityMetricStats {
+                mean: 95.4,
+                min: 90.0,
+                p5: 91.5,
+                p95: 98.0,
+                max: 99.0,
+                frames: 120,
+            }),
+            ..Default::default()
+        };
+        let ho = db
+            .create_flow_handoff(
+                &err_file.id,
+                &lib.id,
+                &flow.id,
+                "n_tag",
+                vec!["gpu".into()],
+                false,
+                None,
+                Some("mkv"),
+                false,
+                &serde_json::Map::new(),
+                None,
+                Some(5100),
+                Some(2000),
+                None,
+                None,
+                &[],
+                Some(&qm),
+                Some("recoverable upstream error"),
+            )
+            .await
+            .unwrap();
+        let fetched = db.list_waiting_flow_handoffs_page(None, 10).await.unwrap();
+        let found = fetched.iter().find(|h| h.id == ho.id).unwrap();
+        assert_eq!(
+            found
+                .quality_metrics
+                .as_ref()
+                .and_then(|m| m.vmaf_neg.as_ref())
+                .map(|s| s.mean),
+            Some(95.4)
+        );
+        assert_eq!(
+            found.error_message.as_deref(),
+            Some("recoverable upstream error")
+        );
     }
 }

@@ -2947,6 +2947,25 @@ pub fn flow_uses_gpu(graph: &FlowGraph, caps: &NodeCapabilities) -> bool {
     flow_uses_gpu_with_subflows(graph, &HashMap::new(), caps)
 }
 
+fn node_passes_require_node_tag(
+    node: &FlowNode,
+    node_tags: &[String],
+    is_embedded: bool,
+) -> bool {
+    let raw_tags = node
+        .config
+        .get("tags")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let req_tags = helm_core::normalize_node_tags(vec![raw_tags.to_string()]);
+    let req_emb = node
+        .config
+        .get("requireEmbedded")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    (!req_emb || is_embedded) && helm_core::node_matches_required_tags(node_tags, &req_tags)
+}
+
 pub fn flow_uses_gpu_with_subflows(
     graph: &FlowGraph,
     sub_flows: &HashMap<String, FlowRecord>,
@@ -2954,8 +2973,43 @@ pub fn flow_uses_gpu_with_subflows(
 ) -> bool {
     let mut active_stack = HashSet::new();
     let mut memo: HashMap<(String, usize), bool> = HashMap::new();
-    let (uses_gpu, _) =
-        flow_uses_gpu_inner(graph, sub_flows, caps, &mut active_stack, &mut memo, 0);
+    let (uses_gpu, _) = flow_uses_gpu_inner(
+        graph,
+        sub_flows,
+        caps,
+        None,
+        None,
+        &mut active_stack,
+        &mut memo,
+        0,
+    );
+    uses_gpu
+}
+
+/// Leg-aware variant of [`flow_uses_gpu_with_subflows`]: starts traversal at `start_node_id`
+/// (or `input_file` when `None`) and stops at any top-level `require_node_tag` boundary (other
+/// than `start_node_id`) that the target node does not satisfy, because execution will hand off
+/// there instead of running downstream blocks on this node.
+pub fn flow_uses_gpu_for_node(
+    graph: &FlowGraph,
+    sub_flows: &HashMap<String, FlowRecord>,
+    caps: &NodeCapabilities,
+    node_tags: &[String],
+    is_embedded: bool,
+    start_node_id: Option<&str>,
+) -> bool {
+    let mut active_stack = HashSet::new();
+    let mut memo: HashMap<(String, usize), bool> = HashMap::new();
+    let (uses_gpu, _) = flow_uses_gpu_inner(
+        graph,
+        sub_flows,
+        caps,
+        Some((node_tags, is_embedded)),
+        start_node_id,
+        &mut active_stack,
+        &mut memo,
+        0,
+    );
     uses_gpu
 }
 
@@ -2963,6 +3017,8 @@ fn flow_uses_gpu_inner(
     graph: &FlowGraph,
     sub_flows: &HashMap<String, FlowRecord>,
     caps: &NodeCapabilities,
+    node_ctx: Option<(&[String], bool)>,
+    start_node_id: Option<&str>,
     active_stack: &mut HashSet<String>,
     memo: &mut HashMap<(String, usize), bool>,
     depth: usize,
@@ -2970,12 +3026,19 @@ fn flow_uses_gpu_inner(
     if depth > MAX_SUBFLOW_DEPTH {
         return (false, false);
     }
-    let Some(entry) = graph.nodes.iter().find(|n| n.block_type == "input_file") else {
-        return (false, false);
-    };
-
     let node_map: HashMap<&str, &helm_core::FlowNode> =
         graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let entry_id = if let Some(sid) = start_node_id {
+        if !node_map.contains_key(sid) {
+            return (false, false);
+        }
+        sid
+    } else {
+        let Some(entry) = graph.nodes.iter().find(|n| n.block_type == "input_file") else {
+            return (false, false);
+        };
+        entry.id.as_str()
+    };
     let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
     for edge in &graph.edges {
         if node_map.contains_key(edge.source.as_str()) && node_map.contains_key(edge.target.as_str())
@@ -2989,9 +3052,15 @@ fn flow_uses_gpu_inner(
     // Track (node_id, active_ff_hw_accel, active_ff_codec) along each reachable branch
     let mut visited: HashSet<(&str, &'static str, String)> = HashSet::new();
     let mut stack: Vec<(&str, HwAccelPreference, String)> =
-        vec![(entry.id.as_str(), HwAccelPreference::Auto, "hevc".to_string())];
-    if let Some(err_entry) = graph.nodes.iter().find(|n| n.block_type == "on_flow_error") {
-        stack.push((err_entry.id.as_str(), HwAccelPreference::Auto, "hevc".to_string()));
+        vec![(entry_id, HwAccelPreference::Auto, "hevc".to_string())];
+    if depth == 0 {
+        if let Some(err_entry) = graph.nodes.iter().find(|n| n.block_type == "on_flow_error") {
+            stack.push((
+                err_entry.id.as_str(),
+                HwAccelPreference::Auto,
+                "hevc".to_string(),
+            ));
+        }
     }
     let mut hit_cycle = false;
 
@@ -3074,6 +3143,8 @@ fn flow_uses_gpu_inner(
                                 &sub.graph,
                                 sub_flows,
                                 caps,
+                                node_ctx,
+                                None,
                                 active_stack,
                                 memo,
                                 depth + 1,
@@ -3092,6 +3163,13 @@ fn flow_uses_gpu_inner(
                         }
                     }
                 }
+            }
+            "require_node_tag"
+                if depth == 0
+                    && start_node_id != Some(nid)
+                    && node_ctx.is_some_and(|(tags, emb)| !node_passes_require_node_tag(node, tags, emb)) =>
+            {
+                continue;
             }
             "stop_skip" | "fail_flow" => continue,
             _ => {}
@@ -3147,6 +3225,34 @@ pub fn flow_node_has_required_tools_with_subflows(
         graph,
         sub_flows,
         caps,
+        None,
+        None,
+        &mut active_stack,
+        &mut memo,
+        0,
+    );
+    ok
+}
+
+/// Leg-aware variant of [`flow_node_has_required_tools_with_subflows`]: starts traversal at
+/// `start_node_id` (or `input_file` when `None`) and stops at any top-level `require_node_tag`
+/// boundary (other than `start_node_id`) that the target node does not satisfy.
+pub fn flow_node_has_required_tools_for_node(
+    graph: &FlowGraph,
+    sub_flows: &HashMap<String, FlowRecord>,
+    caps: &NodeCapabilities,
+    node_tags: &[String],
+    is_embedded: bool,
+    start_node_id: Option<&str>,
+) -> bool {
+    let mut active_stack = HashSet::new();
+    let mut memo: HashMap<(String, usize), bool> = HashMap::new();
+    let (ok, _) = flow_node_has_required_tools_inner(
+        graph,
+        sub_flows,
+        caps,
+        Some((node_tags, is_embedded)),
+        start_node_id,
         &mut active_stack,
         &mut memo,
         0,
@@ -3158,6 +3264,8 @@ fn flow_node_has_required_tools_inner(
     graph: &FlowGraph,
     sub_flows: &HashMap<String, FlowRecord>,
     caps: &NodeCapabilities,
+    node_ctx: Option<(&[String], bool)>,
+    start_node_id: Option<&str>,
     active_stack: &mut HashSet<String>,
     memo: &mut HashMap<(String, usize), bool>,
     depth: usize,
@@ -3167,8 +3275,16 @@ fn flow_node_has_required_tools_inner(
     }
     let node_map: HashMap<&str, &FlowNode> =
         graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-    let Some(entry) = graph.nodes.iter().find(|n| n.block_type == "input_file") else {
-        return (false, false);
+    let entry_id = if let Some(sid) = start_node_id {
+        if !node_map.contains_key(sid) {
+            return (false, false);
+        }
+        sid
+    } else {
+        let Some(entry) = graph.nodes.iter().find(|n| n.block_type == "input_file") else {
+            return (false, false);
+        };
+        entry.id.as_str()
     };
 
     let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -3183,9 +3299,11 @@ fn flow_node_has_required_tools_inner(
     }
 
     let mut visited: HashSet<&str> = HashSet::new();
-    let mut stack: Vec<&str> = vec![entry.id.as_str()];
-    if let Some(err_entry) = graph.nodes.iter().find(|n| n.block_type == "on_flow_error") {
-        stack.push(err_entry.id.as_str());
+    let mut stack: Vec<&str> = vec![entry_id];
+    if depth == 0 {
+        if let Some(err_entry) = graph.nodes.iter().find(|n| n.block_type == "on_flow_error") {
+            stack.push(err_entry.id.as_str());
+        }
     }
     let mut hit_cycle = false;
 
@@ -3264,6 +3382,8 @@ fn flow_node_has_required_tools_inner(
                                 &sub.graph,
                                 sub_flows,
                                 caps,
+                                node_ctx,
+                                None,
                                 active_stack,
                                 memo,
                                 depth + 1,
@@ -3282,6 +3402,13 @@ fn flow_node_has_required_tools_inner(
                         }
                     }
                 }
+            }
+            "require_node_tag"
+                if depth == 0
+                    && start_node_id != Some(nid)
+                    && node_ctx.is_some_and(|(tags, emb)| !node_passes_require_node_tag(node, tags, emb)) =>
+            {
+                continue;
             }
             "stop_skip" | "fail_flow" => continue,
             _ => {}

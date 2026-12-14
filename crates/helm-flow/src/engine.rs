@@ -980,6 +980,10 @@ pub struct FlowRuntimeContext {
     pub initial_working_file: Option<(PathBuf, String, bool)>,
     /// Flow variables captured before a mid-flow worker handoff.
     pub initial_flow_variables: serde_json::Map<String, serde_json::Value>,
+    /// Quality measurements captured before a mid-flow worker handoff.
+    pub initial_quality_metrics: Option<QualityMetricsSummary>,
+    /// Flow error message captured before a mid-flow worker handoff (e.g. inside `on_flow_error`).
+    pub initial_error_message: Option<String>,
     /// Permitted only on the embedded server when Staging Mode is off and `output_dir` is unset.
     pub allow_in_place_source_edits: bool,
     /// Verified `(size_bytes, mtime_ms)` of the original source file captured at job start so
@@ -1032,6 +1036,8 @@ pub enum FlowExecutionOutcome {
         target_container: String,
         working_is_modified: bool,
         flow_variables: serde_json::Map<String, serde_json::Value>,
+        quality_metrics: Option<QualityMetricsSummary>,
+        error_message: Option<String>,
         post_webhooks: Vec<PendingWebhook>,
         post_integrations: Vec<PendingIntegration>,
     },
@@ -3637,6 +3643,9 @@ pub async fn execute_flow_with_context(
             initial_st.apply_in_place_probed(size, probe);
         }
     }
+    if let Some(ref qm) = runtime_ctx.initial_quality_metrics {
+        initial_st.quality_metrics = Some(qm.clone());
+    }
 
     let mut state = ExecState {
         st: initial_st,
@@ -3646,7 +3655,7 @@ pub async fn execute_flow_with_context(
         post_webhooks: Vec::new(),
         post_integrations: Vec::new(),
         flow_variables: runtime_ctx.initial_flow_variables.clone(),
-        error_message: None,
+        error_message: runtime_ctx.initial_error_message.clone(),
         steps: 0,
         call_stack: Vec::new(),
     };
@@ -3745,6 +3754,8 @@ pub async fn execute_flow_with_context(
             target_container: state.st.extension.clone(),
             working_is_modified: state.st.is_modified,
             flow_variables: std::mem::take(&mut state.flow_variables),
+            quality_metrics: state.st.quality_metrics.take(),
+            error_message: state.error_message.take(),
             post_webhooks: std::mem::take(&mut state.post_webhooks),
             post_integrations: std::mem::take(&mut state.post_integrations),
         }),
@@ -4756,10 +4767,14 @@ fn execute_graph_inner<'a>(
                         .latest_probe
                         .as_ref()
                         .map(|p| parse_track_inventory(&p.raw_json));
+                    let actual_audio_stream_count = track_inv_for_exec
+                        .as_ref()
+                        .map(|inv| inv.audio.len())
+                        .unwrap_or_else(|| state.st.audio_codecs.len());
                     populate_loudnorm_measurements(
                         &mut exec_ff,
                         &state.st.path,
-                        state.st.audio_codecs.len(),
+                        actual_audio_stream_count,
                         track_inv_for_exec.as_ref(),
                         &ltx,
                         cancel_rx.clone(),
@@ -4973,10 +4988,14 @@ fn execute_graph_inner<'a>(
                     } else {
                         None
                     };
+                    let actual_stepdown_audio_streams = track_inv_opt
+                        .as_ref()
+                        .map(|inv| inv.audio.len())
+                        .unwrap_or_else(|| state.st.audio_codecs.len());
                     populate_loudnorm_measurements(
                         &mut ff,
                         &state.st.path,
-                        state.st.audio_codecs.len(),
+                        actual_stepdown_audio_streams,
                         track_inv_opt.as_ref(),
                         &ltx,
                         cancel_rx.clone(),
@@ -9643,6 +9662,104 @@ mod tests {
         assert!(
             validate_flow_graph(&invalid_handoff).is_err(),
             "require_node_tag between ffmpeg_begin and ffmpeg_execute must fail graph validation"
+        );
+    }
+
+    #[test]
+    fn leg_scoped_gpu_and_tool_checks_stop_at_unmatched_require_node_tag_and_start_at_resume() {
+        use crate::catalog::{flow_node_has_required_tools_for_node, flow_uses_gpu_for_node};
+
+        // Flow: input -> ffmpeg_begin(nvenc) -> ffmpeg_execute -> require_node_tag(vmaf-cpu) -> measure_quality(vmaf)
+        let graph = FlowGraph {
+            nodes: vec![
+                mk_node("n1", "input_file", json!({})),
+                mk_node("n2", "ffmpeg_begin", json!({"hwAccel": "nvenc", "container": "mkv"})),
+                mk_node("n3", "ffmpeg_video", json!({"codec": "hevc"})),
+                mk_node("n4", "ffmpeg_execute", json!({})),
+                mk_node("n5", "require_node_tag", json!({"tags": "vmaf-cpu"})),
+                mk_node("n6", "measure_quality", json!({"vmafNeg": true, "cambi": false})),
+            ],
+            edges: vec![
+                mk_edge("e1", "n1", "out", "n2"),
+                mk_edge("e2", "n2", "out", "n3"),
+                mk_edge("e3", "n3", "out", "n4"),
+                mk_edge("e4", "n4", "out", "n5"),
+                mk_edge("e5", "n5", "out", "n6"),
+            ],
+        };
+        let empty_subs = HashMap::new();
+
+        // Leg 1 GPU node: has ffmpeg + ffprobe + nvenc, NO vmaf, tags=["gpu"]
+        let gpu_caps = NodeCapabilities {
+            ffmpeg_version: Some("7.0".into()),
+            ffprobe_version: Some("7.0".into()),
+            hw_encoders: vec!["hevc_nvenc".into()],
+            ..Default::default()
+        };
+        assert!(
+            flow_node_has_required_tools_for_node(
+                &graph,
+                &empty_subs,
+                &gpu_caps,
+                &["gpu".into()],
+                false,
+                None,
+            ),
+            "Leg 1 GPU node must NOT be blocked by downstream VMAF block past require_node_tag(vmaf-cpu)"
+        );
+        assert!(
+            flow_uses_gpu_for_node(&graph, &empty_subs, &gpu_caps, &["gpu".into()], false, None),
+            "Leg 1 GPU node must detect NVENC encode before handoff"
+        );
+
+        // Leg 2 CPU-VMAF node: has ffmpeg + ffprobe + vmaf, NO GPU encoders, tags=["vmaf-cpu"]
+        let cpu_vmaf_caps = NodeCapabilities {
+            ffmpeg_version: Some("7.0".into()),
+            ffprobe_version: Some("7.0".into()),
+            vmaf_version: Some("3.0".into()),
+            hw_encoders: vec![],
+            ..Default::default()
+        };
+        assert!(
+            flow_node_has_required_tools_for_node(
+                &graph,
+                &empty_subs,
+                &cpu_vmaf_caps,
+                &["vmaf-cpu".into()],
+                false,
+                Some("n5"),
+            ),
+            "Resumed VMAF leg must pass tool checks on CPU-VMAF node"
+        );
+        assert!(
+            !flow_uses_gpu_for_node(
+                &graph,
+                &empty_subs,
+                &cpu_vmaf_caps,
+                &["vmaf-cpu".into()],
+                false,
+                Some("n5"),
+            ),
+            "Resumed VMAF leg must NOT inherit GPU slot requirement from upstream leg 1"
+        );
+        // Even if the resumed node DOES have a GPU, leg 2 itself has no GPU blocks -> uses_gpu == false!
+        let both_caps = NodeCapabilities {
+            ffmpeg_version: Some("7.0".into()),
+            ffprobe_version: Some("7.0".into()),
+            vmaf_version: Some("3.0".into()),
+            hw_encoders: vec!["hevc_nvenc".into()],
+            ..Default::default()
+        };
+        assert!(
+            !flow_uses_gpu_for_node(
+                &graph,
+                &empty_subs,
+                &both_caps,
+                &["vmaf-cpu".into()],
+                false,
+                Some("n5"),
+            ),
+            "Resumed CPU leg must not consume a GPU slot even on a GPU-capable node"
         );
     }
 }

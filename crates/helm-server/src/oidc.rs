@@ -74,6 +74,8 @@ struct OidcDiscoveryDoc {
     authorization_endpoint: String,
     token_endpoint: String,
     jwks_uri: String,
+    #[serde(default)]
+    token_endpoint_auth_methods_supported: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -509,23 +511,43 @@ pub async fn oidc_callback(
         return redirect_with_error("OIDC issuer changed during login flow", secure);
     }
 
-    // Exchange authorization code + PKCE verifier for tokens
+    // Exchange authorization code + PKCE verifier for tokens.
+    // Honor the IdP's advertised `token_endpoint_auth_methods_supported` (OIDC Core defaults to
+    // `client_secret_basic` when omitted; fall back to `client_secret_post` only when Basic is
+    // not advertised and Post is supported).
+    let client_id = cfg.client_id.trim();
+    let client_secret = cfg.client_secret.trim();
+    let use_basic_auth = !client_secret.is_empty()
+        && match discovery.token_endpoint_auth_methods_supported.as_deref() {
+            None | Some([]) => true,
+            Some(methods) => {
+                methods.iter().any(|m| m == "client_secret_basic")
+                    || !methods.iter().any(|m| m == "client_secret_post")
+            }
+        };
+
     let mut form_params: Vec<(&str, String)> = vec![
         ("grant_type", "authorization_code".to_string()),
         ("code", code.to_string()),
         ("redirect_uri", pending.redirect_uri.clone()),
-        ("client_id", cfg.client_id.trim().to_string()),
         ("code_verifier", pending.code_verifier.clone()),
     ];
-    if !cfg.client_secret.trim().is_empty() {
-        form_params.push(("client_secret", cfg.client_secret.trim().to_string()));
+    let mut token_req = client.post(&discovery.token_endpoint);
+    if use_basic_auth {
+        // RFC 6749 §2.3.1: application/x-www-form-urlencoded encode client_id & client_secret
+        // before base64 encoding for HTTP Basic authentication.
+        let enc_id: String = url::form_urlencoded::byte_serialize(client_id.as_bytes()).collect();
+        let enc_sec: String =
+            url::form_urlencoded::byte_serialize(client_secret.as_bytes()).collect();
+        let creds = base64::engine::general_purpose::STANDARD.encode(format!("{enc_id}:{enc_sec}"));
+        token_req = token_req.header(axum::http::header::AUTHORIZATION, format!("Basic {creds}"));
+    } else {
+        form_params.push(("client_id", client_id.to_string()));
+        if !client_secret.is_empty() {
+            form_params.push(("client_secret", client_secret.to_string()));
+        }
     }
-    let token_resp = match client
-        .post(&discovery.token_endpoint)
-        .form(&form_params)
-        .send()
-        .await
-    {
+    let token_resp = match token_req.form(&form_params).send().await {
         Ok(r) => r,
         Err(e) => return redirect_with_error(&format!("Token exchange failed: {e}"), secure),
     };

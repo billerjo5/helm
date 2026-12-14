@@ -79,6 +79,10 @@ pub struct RemoteFlowHandoffResume {
     pub working_target_container: Option<String>,
     #[serde(default)]
     pub flow_variables: serde_json::Map<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_metrics: Option<QualityMetricsSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -150,6 +154,10 @@ pub enum RemoteJobResult {
         uploaded_to_relay: bool,
         #[serde(default)]
         flow_variables: serde_json::Map<String, serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quality_metrics: Option<QualityMetricsSummary>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_message: Option<String>,
         #[serde(default)]
         post_webhooks: Vec<RemoteWebhook>,
     },
@@ -159,6 +167,8 @@ pub enum RemoteJobResult {
         cancelled: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         quality_metrics: Option<QualityMetricsSummary>,
+        #[serde(default)]
+        post_webhooks: Vec<RemoteWebhook>,
     },
 }
 

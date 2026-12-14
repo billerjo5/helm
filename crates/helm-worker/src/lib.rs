@@ -16,9 +16,9 @@ use helm_core::*;
 use helm_db::{generate_secret_token, hash_secret_token, Database};
 use helm_flow::{
     collect_sub_flow_snapshots, dispatch_integration, execute_flow_with_context,
-    flow_node_has_required_tools_with_subflows, flow_output_verification_spec_with_subflows,
+    flow_node_has_required_tools_for_node, flow_output_verification_spec_with_subflows,
     flow_requires_embedded_node_from, flow_requires_embedded_node_with_subflows,
-    flow_uses_gpu_with_subflows, sanitize_integration_error, send_webhook, FlowExecutionOutcome,
+    flow_uses_gpu_for_node, sanitize_integration_error, send_webhook, FlowExecutionOutcome,
     FlowOutputVerificationSpec, FlowRuntimeContext, PendingIntegration, PendingWebhook,
 };
 use helm_media::{
@@ -859,18 +859,20 @@ impl WorkerManager {
             .map(|lib| (lib.id.clone(), lib))
             .collect();
 
-        let queued_auto_items = self
+        let mut has_queued_auto_items = !self
             .db
-            .list_queued_automation_run_items(2000)
+            .list_queued_automation_run_items_page(None, 1)
             .await
-            .unwrap_or_default();
-        let mut remaining_handoffs = self
+            .unwrap_or_default()
+            .is_empty();
+        let mut has_waiting_handoffs = !self
             .db
-            .list_waiting_flow_handoffs(2000)
+            .list_waiting_flow_handoffs_page(None, 1)
             .await
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .is_empty();
 
-        if active_libs.is_empty() && queued_auto_items.is_empty() && remaining_handoffs.is_empty() {
+        if active_libs.is_empty() && !has_queued_auto_items && !has_waiting_handoffs {
             return Ok(());
         }
 
@@ -882,8 +884,8 @@ impl WorkerManager {
         let mut flow_snapshots: HashMap<String, (FlowRecord, HashMap<String, FlowRecord>)> =
             HashMap::new();
         let mut all_flows: HashMap<String, FlowRecord> = HashMap::new();
-        let has_any_flow = !queued_auto_items.is_empty()
-            || !remaining_handoffs.is_empty()
+        let has_any_flow = has_queued_auto_items
+            || has_waiting_handoffs
             || active_libs
                 .values()
                 .any(|l| l.flow_id.as_deref().is_some_and(|s| !s.trim().is_empty()));
@@ -904,7 +906,6 @@ impl WorkerManager {
                 }
             }
         }
-        let mut remaining_auto_items: Vec<AutomationRunItem> = queued_auto_items;
 
         // Dispatch across all eligible nodes in priority order (highest priority first).
         let mut nodes = self.db.list_nodes().await?;
@@ -960,7 +961,7 @@ impl WorkerManager {
                 .map(|(k, v)| (k.clone(), v))
                 .collect();
 
-            if node_libs.is_empty() && remaining_auto_items.is_empty() && remaining_handoffs.is_empty() {
+            if node_libs.is_empty() && !has_queued_auto_items && !has_waiting_handoffs {
                 continue;
             }
 
@@ -992,87 +993,58 @@ impl WorkerManager {
                 (c, g, hc, hg)
             };
 
-            // 0a. Waiting mid-flow worker handoffs routed by required tags / embedded-server policy
-            if !remaining_handoffs.is_empty() {
-                let mut next_handoffs = Vec::with_capacity(remaining_handoffs.len());
-                for h in remaining_handoffs {
-                    if h.require_embedded && !node.is_embedded {
-                        next_handoffs.push(h);
-                        continue;
+            // 0a. Waiting mid-flow worker handoffs routed by required tags / embedded-server policy.
+            // Keyset-paginated so an arbitrarily large blocked batch never starves runnable handoffs behind it.
+            if has_waiting_handoffs {
+                const PAGE_SIZE: i64 = 500;
+                let mut cursor: Option<(String, String)> = None;
+                let mut saw_unclaimed_handoff = false;
+                let mut exhausted = false;
+                loop {
+                    let has_any_slot = running_cpu < node.worker_limits.transcode_cpu
+                        || (running_gpu < node.worker_limits.transcode_gpu
+                            && node.worker_limits.gpu_dispatch_allowed(&node.metrics));
+                    if !has_any_slot {
+                        saw_unclaimed_handoff = true;
+                        break;
                     }
-                    if !h.allowed_node_ids.is_empty()
-                        && !h.allowed_node_ids.iter().any(|id| id == &node.id)
-                    {
-                        next_handoffs.push(h);
-                        continue;
+                    let page = self
+                        .db
+                        .list_waiting_flow_handoffs_page(
+                            cursor.as_ref().map(|(c, id)| (c.as_str(), id.as_str())),
+                            PAGE_SIZE,
+                        )
+                        .await
+                        .unwrap_or_default();
+                    if page.is_empty() {
+                        exhausted = true;
+                        break;
                     }
-                    if !node_matches_required_tags(&node.tags, &h.required_tags) {
-                        next_handoffs.push(h);
-                        continue;
-                    }
-                    let Some(lib) = all_libs_map.get(&h.library_id).cloned() else {
-                        let _ = self.db.finish_flow_handoff(&h.id, "failed").await;
-                        if let Some(ref cp) = h.working_cache_path {
-                            let _ = fs::remove_file(cp).await;
+                    let page_len = page.len() as i64;
+                    cursor = page.last().map(|h| (h.created_at.clone(), h.id.clone()));
+                    for h in page {
+                        let has_any_slot = running_cpu < node.worker_limits.transcode_cpu
+                            || (running_gpu < node.worker_limits.transcode_gpu
+                                && node.worker_limits.gpu_dispatch_allowed(&node.metrics));
+                        if !has_any_slot {
+                            saw_unclaimed_handoff = true;
+                            break;
                         }
-                        if let Some(ref aid) = h.automation_item_id {
-                            let _ = self
-                                .db
-                                .complete_automation_run_item(aid, "failed", None, Some("Library removed before handoff"))
-                                .await;
-                        }
-                        continue;
-                    };
-                    // Enforce node-library authorization on every handoff leg!
-                    // (Node tag requirement for this leg is explicitly `h.required_tags` from `require_node_tag`.)
-                    if !node.allowed_library_ids.is_empty()
-                        && !node.allowed_library_ids.iter().any(|id| id == &lib.id)
-                    {
-                        next_handoffs.push(h);
-                        continue;
-                    }
-                    if !node.is_embedded && node.storage_mode == StorageMode::Direct {
-                        let cache_ok = translate_path(&lib.cache_dir, &node.path_mappings).is_some();
-                        let src_ok = !lib.source_paths.is_empty()
-                            && lib
-                                .source_paths
-                                .iter()
-                                .all(|sp| translate_path(sp, &node.path_mappings).is_some());
-                        if !cache_ok || !src_ok {
-                            next_handoffs.push(h);
+                        if h.require_embedded && !node.is_embedded {
+                            saw_unclaimed_handoff = true;
                             continue;
                         }
-                    }
-                    // Prefer the pinned flow & sub-flow snapshots captured at handoff creation so
-                    // mid-flight Flow edits can never panic or mutate the remaining leg.
-                    let (flow, subs) = if let Some(ref raw_flow) = h.flow_snapshot_json {
-                        match serde_json::from_str::<FlowRecord>(raw_flow) {
-                            Ok(pinned_flow) => {
-                                let pinned_subs: HashMap<String, FlowRecord> = h
-                                    .sub_flows_snapshot_json
-                                    .as_deref()
-                                    .and_then(|s| serde_json::from_str(s).ok())
-                                    .unwrap_or_else(|| {
-                                        collect_sub_flow_snapshots(&pinned_flow.graph, &all_flows)
-                                    });
-                                (pinned_flow, pinned_subs)
-                            }
-                            Err(_) => {
-                                let _ = self.db.finish_flow_handoff(&h.id, "failed").await;
-                                if let Some(ref cp) = h.working_cache_path {
-                                    let _ = fs::remove_file(cp).await;
-                                }
-                                if let Some(ref aid) = h.automation_item_id {
-                                    let _ = self
-                                        .db
-                                        .complete_automation_run_item(aid, "failed", None, Some("Corrupt pinned flow snapshot on handoff"))
-                                        .await;
-                                }
-                                continue;
-                            }
+                        if !h.allowed_node_ids.is_empty()
+                            && !h.allowed_node_ids.iter().any(|id| id == &node.id)
+                        {
+                            saw_unclaimed_handoff = true;
+                            continue;
                         }
-                    } else {
-                        let Some(f) = all_flows.get(&h.flow_id).cloned() else {
+                        if !node_matches_required_tags(&node.tags, &h.required_tags) {
+                            saw_unclaimed_handoff = true;
+                            continue;
+                        }
+                        let Some(lib) = all_libs_map.get(&h.library_id).cloned() else {
                             let _ = self.db.finish_flow_handoff(&h.id, "failed").await;
                             if let Some(ref cp) = h.working_cache_path {
                                 let _ = fs::remove_file(cp).await;
@@ -1080,308 +1052,476 @@ impl WorkerManager {
                             if let Some(ref aid) = h.automation_item_id {
                                 let _ = self
                                     .db
-                                    .complete_automation_run_item(aid, "failed", None, Some("Flow deleted before handoff resumed"))
+                                    .complete_automation_run_item(
+                                        aid,
+                                        "failed",
+                                        None,
+                                        Some("Library removed before handoff"),
+                                    )
                                     .await;
                             }
                             continue;
                         };
-                        let s = collect_sub_flow_snapshots(&f.graph, &all_flows);
-                        (f, s)
-                    };
-                    // Validate resume node still exists & is a require_node_tag boundary
-                    let resume_ok = flow
-                        .graph
-                        .nodes
-                        .iter()
-                        .any(|n| n.id == h.resume_node_id && n.block_type == "require_node_tag");
-                    if !resume_ok {
-                        let _ = self.db.finish_flow_handoff(&h.id, "failed").await;
-                        let _ = self
-                            .db
-                            .update_file_status(
-                                &h.file_id,
-                                FileStatus::Error,
-                                Some("Handoff resume node no longer exists or changed block type"),
-                            )
-                            .await;
-                        if let Some(ref cp) = h.working_cache_path {
-                            let _ = fs::remove_file(cp).await;
+                        // Enforce node-library authorization on every handoff leg!
+                        // (Node tag requirement for this leg is explicitly `h.required_tags` from `require_node_tag`.)
+                        if !node.allowed_library_ids.is_empty()
+                            && !node.allowed_library_ids.iter().any(|id| id == &lib.id)
+                        {
+                            saw_unclaimed_handoff = true;
+                            continue;
                         }
-                        if let Some(ref aid) = h.automation_item_id {
+                        if !node.is_embedded && node.storage_mode == StorageMode::Direct {
+                            let cache_ok =
+                                translate_path(&lib.cache_dir, &node.path_mappings).is_some();
+                            let src_ok = !lib.source_paths.is_empty()
+                                && lib
+                                    .source_paths
+                                    .iter()
+                                    .all(|sp| translate_path(sp, &node.path_mappings).is_some());
+                            if !cache_ok || !src_ok {
+                                saw_unclaimed_handoff = true;
+                                continue;
+                            }
+                        }
+                        // Prefer the pinned flow & sub-flow snapshots captured at handoff creation so
+                        // mid-flight Flow edits can never panic or mutate the remaining leg.
+                        let (flow, subs) = if let Some(ref raw_flow) = h.flow_snapshot_json {
+                            match serde_json::from_str::<FlowRecord>(raw_flow) {
+                                Ok(pinned_flow) => {
+                                    let pinned_subs: HashMap<String, FlowRecord> = h
+                                        .sub_flows_snapshot_json
+                                        .as_deref()
+                                        .and_then(|s| serde_json::from_str(s).ok())
+                                        .unwrap_or_else(|| {
+                                            collect_sub_flow_snapshots(&pinned_flow.graph, &all_flows)
+                                        });
+                                    (pinned_flow, pinned_subs)
+                                }
+                                Err(_) => {
+                                    let _ = self.db.finish_flow_handoff(&h.id, "failed").await;
+                                    if let Some(ref cp) = h.working_cache_path {
+                                        let _ = fs::remove_file(cp).await;
+                                    }
+                                    if let Some(ref aid) = h.automation_item_id {
+                                        let _ = self
+                                            .db
+                                            .complete_automation_run_item(
+                                                aid,
+                                                "failed",
+                                                None,
+                                                Some("Corrupt pinned flow snapshot on handoff"),
+                                            )
+                                            .await;
+                                    }
+                                    continue;
+                                }
+                            }
+                        } else {
+                            let Some(f) = all_flows.get(&h.flow_id).cloned() else {
+                                let _ = self.db.finish_flow_handoff(&h.id, "failed").await;
+                                if let Some(ref cp) = h.working_cache_path {
+                                    let _ = fs::remove_file(cp).await;
+                                }
+                                if let Some(ref aid) = h.automation_item_id {
+                                    let _ = self
+                                        .db
+                                        .complete_automation_run_item(
+                                            aid,
+                                            "failed",
+                                            None,
+                                            Some("Flow deleted before handoff resumed"),
+                                        )
+                                        .await;
+                                }
+                                continue;
+                            };
+                            let s = collect_sub_flow_snapshots(&f.graph, &all_flows);
+                            (f, s)
+                        };
+                        // Validate resume node still exists & is a require_node_tag boundary
+                        let resume_ok = flow.graph.nodes.iter().any(|n| {
+                            n.id == h.resume_node_id && n.block_type == "require_node_tag"
+                        });
+                        if !resume_ok {
+                            let _ = self.db.finish_flow_handoff(&h.id, "failed").await;
                             let _ = self
                                 .db
-                                .complete_automation_run_item(aid, "failed", None, Some("Handoff resume node invalid"))
+                                .update_file_status(
+                                    &h.file_id,
+                                    FileStatus::Error,
+                                    Some("Handoff resume node no longer exists or changed block type"),
+                                )
                                 .await;
+                            if let Some(ref cp) = h.working_cache_path {
+                                let _ = fs::remove_file(cp).await;
+                            }
+                            if let Some(ref aid) = h.automation_item_id {
+                                let _ = self
+                                    .db
+                                    .complete_automation_run_item(
+                                        aid,
+                                        "failed",
+                                        None,
+                                        Some("Handoff resume node invalid"),
+                                    )
+                                    .await;
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                    // Preserve server-only handling of credentials & external plugins on resumed leg
-                    if !node.is_embedded
-                        && flow_requires_embedded_node_from(
+                        // Preserve server-only handling of credentials & external plugins on resumed leg
+                        if !node.is_embedded
+                            && flow_requires_embedded_node_from(
+                                &flow.graph,
+                                &subs,
+                                Some(&h.resume_node_id),
+                            )
+                        {
+                            saw_unclaimed_handoff = true;
+                            continue;
+                        }
+                        if !flow_node_has_required_tools_for_node(
                             &flow.graph,
                             &subs,
+                            &node_caps,
+                            &node.tags,
+                            node.is_embedded,
                             Some(&h.resume_node_id),
-                        )
-                    {
-                        next_handoffs.push(h);
-                        continue;
-                    }
-                    if !flow_node_has_required_tools_with_subflows(&flow.graph, &subs, &node_caps) {
-                        next_handoffs.push(h);
-                        continue;
-                    }
-                    let uses_gpu = flow_uses_gpu_with_subflows(&flow.graph, &subs, &node_caps);
-                    let has_slot = if uses_gpu {
-                        running_gpu < node.worker_limits.transcode_gpu
-                            && node.worker_limits.gpu_dispatch_allowed(&node.metrics)
-                    } else {
-                        running_cpu < node.worker_limits.transcode_cpu
-                    };
-                    if !has_slot || !capacity.allows(&lib.id) {
-                        next_handoffs.push(h);
-                        continue;
-                    }
-                    let locked = self.locked_file_ids().await;
-                    if locked.iter().any(|id| id == &h.file_id) {
-                        next_handoffs.push(h);
-                        continue;
-                    }
-                    let Some(file) = self.db.get_file(&h.file_id).await? else {
-                        let _ = self.db.finish_flow_handoff(&h.id, "failed").await;
-                        if let Some(ref cp) = h.working_cache_path {
-                            let _ = fs::remove_file(cp).await;
+                        ) {
+                            saw_unclaimed_handoff = true;
+                            continue;
                         }
-                        continue;
-                    };
-                    if file.quarantined_path.is_some() || file.status == FileStatus::Hold {
-                        next_handoffs.push(h);
-                        continue;
-                    }
-                    if !self.db.claim_flow_handoff(&h.id, &h.file_id).await? {
-                        continue;
-                    }
-                    capacity.reserve(&lib.id);
-                    let auto_item = h.automation_item_id.clone();
-                    if node.is_embedded {
-                        self.spawn_transcode_job(
-                            file,
-                            lib,
-                            Some(flow),
-                            subs,
-                            node_caps.clone(),
-                            node.tags.clone(),
-                            uses_gpu,
-                            auto_item,
-                            Some(h),
-                        )
-                        .await?;
-                        if uses_gpu {
-                            running_gpu += 1;
+                        let uses_gpu = flow_uses_gpu_for_node(
+                            &flow.graph,
+                            &subs,
+                            &node_caps,
+                            &node.tags,
+                            node.is_embedded,
+                            Some(&h.resume_node_id),
+                        );
+                        let has_slot = if uses_gpu {
+                            running_gpu < node.worker_limits.transcode_gpu
+                                && node.worker_limits.gpu_dispatch_allowed(&node.metrics)
                         } else {
-                            running_cpu += 1;
+                            running_cpu < node.worker_limits.transcode_cpu
+                        };
+                        if !has_slot || !capacity.allows(&lib.id) {
+                            saw_unclaimed_handoff = true;
+                            continue;
                         }
-                    } else if self
-                        .spawn_remote_transcode_job(
-                            &node,
-                            file,
-                            lib,
-                            Some(flow),
-                            subs,
-                            uses_gpu,
-                            auto_item,
-                            Some(h.clone()),
-                        )
-                        .await?
-                    {
-                        if uses_gpu {
-                            running_gpu += 1;
+                        let locked = self.locked_file_ids().await;
+                        if locked.iter().any(|id| id == &h.file_id) {
+                            saw_unclaimed_handoff = true;
+                            continue;
+                        }
+                        let Some(file) = self.db.get_file(&h.file_id).await? else {
+                            let _ = self.db.finish_flow_handoff(&h.id, "failed").await;
+                            if let Some(ref cp) = h.working_cache_path {
+                                let _ = fs::remove_file(cp).await;
+                            }
+                            continue;
+                        };
+                        if file.quarantined_path.is_some() || file.status == FileStatus::Hold {
+                            saw_unclaimed_handoff = true;
+                            continue;
+                        }
+                        if !self.db.claim_flow_handoff(&h.id, &h.file_id).await? {
+                            continue;
+                        }
+                        capacity.reserve(&lib.id);
+                        let auto_item = h.automation_item_id.clone();
+                        if node.is_embedded {
+                            self.spawn_transcode_job(
+                                file,
+                                lib,
+                                Some(flow),
+                                subs,
+                                node_caps.clone(),
+                                node.tags.clone(),
+                                uses_gpu,
+                                auto_item,
+                                Some(h),
+                            )
+                            .await?;
+                            if uses_gpu {
+                                running_gpu += 1;
+                            } else {
+                                running_cpu += 1;
+                            }
+                        } else if self
+                            .spawn_remote_transcode_job(
+                                &node,
+                                file,
+                                lib,
+                                Some(flow),
+                                subs,
+                                uses_gpu,
+                                auto_item,
+                                Some(h.clone()),
+                            )
+                            .await?
+                        {
+                            if uses_gpu {
+                                running_gpu += 1;
+                            } else {
+                                running_cpu += 1;
+                            }
                         } else {
-                            running_cpu += 1;
+                            let _ = self.db.requeue_flow_handoff(&h.id, &h.file_id).await;
+                            saw_unclaimed_handoff = true;
                         }
-                    } else {
-                        let _ = self.db.requeue_flow_handoff(&h.id, &h.file_id).await;
-                        next_handoffs.push(h);
+                    }
+                    if page_len < PAGE_SIZE {
+                        exhausted = true;
+                        break;
                     }
                 }
-                remaining_handoffs = next_handoffs;
+                if exhausted && !saw_unclaimed_handoff {
+                    has_waiting_handoffs = false;
+                }
             }
 
-            // 0. Scheduled / API Flow automation run items routed to this node
-            if !remaining_auto_items.is_empty() {
-                let mut next_remaining = Vec::with_capacity(remaining_auto_items.len());
-                for item in remaining_auto_items {
-                    if !item.allowed_node_ids.is_empty()
-                        && !item.allowed_node_ids.iter().any(|id| id == &node.id)
-                    {
-                        next_remaining.push(item);
-                        continue;
+            // 0. Scheduled / API Flow automation run items routed to this node.
+            // Keyset-paginated so a large batch targeting another node never starves later items.
+            if has_queued_auto_items {
+                const PAGE_SIZE: i64 = 500;
+                let mut cursor: Option<(String, i64, String)> = None;
+                let mut saw_unclaimed_item = false;
+                let mut exhausted = false;
+                loop {
+                    let has_any_slot = running_cpu < node.worker_limits.transcode_cpu
+                        || (running_gpu < node.worker_limits.transcode_gpu
+                            && node.worker_limits.gpu_dispatch_allowed(&node.metrics));
+                    if !has_any_slot {
+                        saw_unclaimed_item = true;
+                        break;
                     }
-                    let Some(lib) = all_libs_map.get(&item.library_id).cloned() else {
-                        let _ = self
-                            .db
-                            .complete_automation_run_item(
-                                &item.id,
-                                "failed",
-                                None,
-                                Some("Target library no longer exists"),
-                            )
-                            .await;
-                        continue;
-                    };
-                    if !node.allowed_library_ids.is_empty()
-                        && !node.allowed_library_ids.iter().any(|id| id == &lib.id)
-                    {
-                        next_remaining.push(item);
-                        continue;
-                    }
-                    if !node_matches_required_tags(&node.tags, &lib.required_node_tags) {
-                        next_remaining.push(item);
-                        continue;
-                    }
-                    if !node.is_embedded && node.storage_mode == StorageMode::Direct {
-                        let cache_ok = translate_path(&lib.cache_dir, &node.path_mappings).is_some();
-                        let src_ok = !lib.source_paths.is_empty()
-                            && lib
-                                .source_paths
-                                .iter()
-                                .all(|sp| translate_path(sp, &node.path_mappings).is_some());
-                        if !cache_ok || !src_ok {
-                            next_remaining.push(item);
-                            continue;
-                        }
-                    }
-                    let Some(flow) = all_flows.get(&item.flow_id).cloned() else {
-                        let _ = self
-                            .db
-                            .complete_automation_run_item(
-                                &item.id,
-                                "failed",
-                                None,
-                                Some("Target flow no longer exists"),
-                            )
-                            .await;
-                        continue;
-                    };
-                    let subs = collect_sub_flow_snapshots(&flow.graph, &all_flows);
-                    if !node.is_embedded
-                        && flow_requires_embedded_node_with_subflows(&flow.graph, &subs)
-                    {
-                        next_remaining.push(item);
-                        continue;
-                    }
-                    if !flow_node_has_required_tools_with_subflows(&flow.graph, &subs, &node_caps) {
-                        next_remaining.push(item);
-                        continue;
-                    }
-                    let uses_gpu = flow_uses_gpu_with_subflows(&flow.graph, &subs, &node_caps);
-                    let has_slot = if uses_gpu {
-                        running_gpu < node.worker_limits.transcode_gpu
-                            && node.worker_limits.gpu_dispatch_allowed(&node.metrics)
-                    } else {
-                        running_cpu < node.worker_limits.transcode_cpu
-                    };
-                    if !has_slot || !capacity.allows(&lib.id) {
-                        next_remaining.push(item);
-                        continue;
-                    }
-                    let locked = self.locked_file_ids().await;
-                    if locked.iter().any(|id| id == &item.file_id) {
-                        next_remaining.push(item);
-                        continue;
-                    }
-                    let Some(file) = self.db.get_file(&item.file_id).await? else {
-                        let _ = self
-                            .db
-                            .complete_automation_run_item(
-                                &item.id,
-                                "failed",
-                                None,
-                                Some("Target media file no longer exists"),
-                            )
-                            .await;
-                        continue;
-                    };
-                    if !self.intake_ready(&file, &lib, JobType::Transcode).await? {
-                        next_remaining.push(item);
-                        continue;
-                    }
-                    match self
+                    let page = self
                         .db
-                        .claim_automation_run_item_with_file(
-                            &item.id,
-                            &item.file_id,
-                            &item.file_scope,
+                        .list_queued_automation_run_items_page(
+                            cursor
+                                .as_ref()
+                                .map(|(c, s, id)| (c.as_str(), *s, id.as_str())),
+                            PAGE_SIZE,
                         )
-                        .await?
-                    {
-                        Ok(()) => {}
-                        Err("busy") => {
-                            next_remaining.push(item);
+                        .await
+                        .unwrap_or_default();
+                    if page.is_empty() {
+                        exhausted = true;
+                        break;
+                    }
+                    let page_len = page.len() as i64;
+                    cursor = page
+                        .last()
+                        .map(|i| (i.created_at.clone(), i.seq, i.id.clone()));
+                    for item in page {
+                        let has_any_slot = running_cpu < node.worker_limits.transcode_cpu
+                            || (running_gpu < node.worker_limits.transcode_gpu
+                                && node.worker_limits.gpu_dispatch_allowed(&node.metrics));
+                        if !has_any_slot {
+                            saw_unclaimed_item = true;
+                            break;
+                        }
+                        if !item.allowed_node_ids.is_empty()
+                            && !item.allowed_node_ids.iter().any(|id| id == &node.id)
+                        {
+                            saw_unclaimed_item = true;
                             continue;
                         }
-                        Err("already_claimed") => {
-                            continue;
-                        }
-                        Err(reason) => {
-                            let msg = match reason {
-                                "quarantined" => "File is quarantined",
-                                "ineligible_status" => "File is held or staged",
-                                "ineligible_scope" => "File status no longer matches automation scope",
-                                _ => "Target media file no longer exists",
-                            };
+                        let Some(lib) = all_libs_map.get(&item.library_id).cloned() else {
                             let _ = self
                                 .db
-                                .complete_automation_run_item(&item.id, "skipped", None, Some(msg))
+                                .complete_automation_run_item(
+                                    &item.id,
+                                    "failed",
+                                    None,
+                                    Some("Target library no longer exists"),
+                                )
                                 .await;
                             continue;
+                        };
+                        if !node.allowed_library_ids.is_empty()
+                            && !node.allowed_library_ids.iter().any(|id| id == &lib.id)
+                        {
+                            saw_unclaimed_item = true;
+                            continue;
+                        }
+                        if !node_matches_required_tags(&node.tags, &lib.required_node_tags) {
+                            saw_unclaimed_item = true;
+                            continue;
+                        }
+                        if !node.is_embedded && node.storage_mode == StorageMode::Direct {
+                            let cache_ok =
+                                translate_path(&lib.cache_dir, &node.path_mappings).is_some();
+                            let src_ok = !lib.source_paths.is_empty()
+                                && lib
+                                    .source_paths
+                                    .iter()
+                                    .all(|sp| translate_path(sp, &node.path_mappings).is_some());
+                            if !cache_ok || !src_ok {
+                                saw_unclaimed_item = true;
+                                continue;
+                            }
+                        }
+                        let Some(flow) = all_flows.get(&item.flow_id).cloned() else {
+                            let _ = self
+                                .db
+                                .complete_automation_run_item(
+                                    &item.id,
+                                    "failed",
+                                    None,
+                                    Some("Target flow no longer exists"),
+                                )
+                                .await;
+                            continue;
+                        };
+                        let subs = collect_sub_flow_snapshots(&flow.graph, &all_flows);
+                        if !node.is_embedded
+                            && flow_requires_embedded_node_with_subflows(&flow.graph, &subs)
+                        {
+                            saw_unclaimed_item = true;
+                            continue;
+                        }
+                        if !flow_node_has_required_tools_for_node(
+                            &flow.graph,
+                            &subs,
+                            &node_caps,
+                            &node.tags,
+                            node.is_embedded,
+                            None,
+                        ) {
+                            saw_unclaimed_item = true;
+                            continue;
+                        }
+                        let uses_gpu = flow_uses_gpu_for_node(
+                            &flow.graph,
+                            &subs,
+                            &node_caps,
+                            &node.tags,
+                            node.is_embedded,
+                            None,
+                        );
+                        let has_slot = if uses_gpu {
+                            running_gpu < node.worker_limits.transcode_gpu
+                                && node.worker_limits.gpu_dispatch_allowed(&node.metrics)
+                        } else {
+                            running_cpu < node.worker_limits.transcode_cpu
+                        };
+                        if !has_slot || !capacity.allows(&lib.id) {
+                            saw_unclaimed_item = true;
+                            continue;
+                        }
+                        let locked = self.locked_file_ids().await;
+                        if locked.iter().any(|id| id == &item.file_id) {
+                            saw_unclaimed_item = true;
+                            continue;
+                        }
+                        let Some(file) = self.db.get_file(&item.file_id).await? else {
+                            let _ = self
+                                .db
+                                .complete_automation_run_item(
+                                    &item.id,
+                                    "failed",
+                                    None,
+                                    Some("Target media file no longer exists"),
+                                )
+                                .await;
+                            continue;
+                        };
+                        if !self.intake_ready(&file, &lib, JobType::Transcode).await? {
+                            saw_unclaimed_item = true;
+                            continue;
+                        }
+                        match self
+                            .db
+                            .claim_automation_run_item_with_file(
+                                &item.id,
+                                &item.file_id,
+                                &item.file_scope,
+                            )
+                            .await?
+                        {
+                            Ok(()) => {}
+                            Err("busy") => {
+                                saw_unclaimed_item = true;
+                                continue;
+                            }
+                            Err("already_claimed") => {
+                                continue;
+                            }
+                            Err(reason) => {
+                                let msg = match reason {
+                                    "quarantined" => "File is quarantined",
+                                    "ineligible_status" => "File is held or staged",
+                                    "ineligible_scope" => {
+                                        "File status no longer matches automation scope"
+                                    }
+                                    _ => "Target media file no longer exists",
+                                };
+                                let _ = self
+                                    .db
+                                    .complete_automation_run_item(
+                                        &item.id,
+                                        "skipped",
+                                        None,
+                                        Some(msg),
+                                    )
+                                    .await;
+                                continue;
+                            }
+                        }
+                        capacity.reserve(&lib.id);
+                        if node.is_embedded {
+                            self.spawn_transcode_job(
+                                file,
+                                lib,
+                                Some(flow),
+                                subs,
+                                node_caps.clone(),
+                                node.tags.clone(),
+                                uses_gpu,
+                                Some(item.id.clone()),
+                                None,
+                            )
+                            .await?;
+                            if uses_gpu {
+                                running_gpu += 1;
+                            } else {
+                                running_cpu += 1;
+                            }
+                        } else if self
+                            .spawn_remote_transcode_job(
+                                &node,
+                                file,
+                                lib,
+                                Some(flow),
+                                subs,
+                                uses_gpu,
+                                Some(item.id.clone()),
+                                None,
+                            )
+                            .await?
+                        {
+                            if uses_gpu {
+                                running_gpu += 1;
+                            } else {
+                                running_cpu += 1;
+                            }
+                        } else {
+                            let _ = self
+                                .db
+                                .requeue_automation_run_item(&item.id, &item.file_id)
+                                .await;
+                            saw_unclaimed_item = true;
                         }
                     }
-                    capacity.reserve(&lib.id);
-                    if node.is_embedded {
-                        self.spawn_transcode_job(
-                            file,
-                            lib,
-                            Some(flow),
-                            subs,
-                            node_caps.clone(),
-                            node.tags.clone(),
-                            uses_gpu,
-                            Some(item.id.clone()),
-                            None,
-                        )
-                        .await?;
-                        if uses_gpu {
-                            running_gpu += 1;
-                        } else {
-                            running_cpu += 1;
-                        }
-                    } else if self
-                        .spawn_remote_transcode_job(
-                            &node,
-                            file,
-                            lib,
-                            Some(flow),
-                            subs,
-                            uses_gpu,
-                            Some(item.id.clone()),
-                            None,
-                        )
-                        .await?
-                    {
-                        if uses_gpu {
-                            running_gpu += 1;
-                        } else {
-                            running_cpu += 1;
-                        }
-                    } else {
-                        let _ = self
-                            .db
-                            .requeue_automation_run_item(&item.id, &item.file_id)
-                            .await;
-                        next_remaining.push(item);
+                    if page_len < PAGE_SIZE {
+                        exhausted = true;
+                        break;
                     }
                 }
-                remaining_auto_items = next_remaining;
+                if exhausted && !saw_unclaimed_item {
+                    has_queued_auto_items = false;
+                }
             }
 
             // 1. Health checks for this node (separate GPU thorough decode pool + CPU health pool)
@@ -1504,14 +1644,24 @@ impl WorkerManager {
                                 {
                                     continue;
                                 }
-                                if !flow_node_has_required_tools_with_subflows(
+                                if !flow_node_has_required_tools_for_node(
                                     &flow.graph,
                                     subs,
                                     &node_caps,
+                                    &node.tags,
+                                    node.is_embedded,
+                                    None,
                                 ) {
                                     continue;
                                 }
-                                flow_uses_gpu_with_subflows(&flow.graph, subs, &node_caps)
+                                flow_uses_gpu_for_node(
+                                    &flow.graph,
+                                    subs,
+                                    &node_caps,
+                                    &node.tags,
+                                    node.is_embedded,
+                                    None,
+                                )
                             }
                             None => {
                                 warn!(library_id = %lib.id, flow_id = %flow_id, "Assigned flow missing");
@@ -2252,6 +2402,8 @@ impl WorkerManager {
                 initial_flow_variables: resume_handoff
                     .map(|h| h.flow_variables.clone())
                     .unwrap_or_default(),
+                initial_quality_metrics: resume_handoff.and_then(|h| h.quality_metrics.clone()),
+                initial_error_message: resume_handoff.and_then(|h| h.error_message.clone()),
                 allow_in_place_source_edits: !lib.staging_mode
                     && lib
                         .output_dir
@@ -2309,6 +2461,8 @@ impl WorkerManager {
                     target_container,
                     working_is_modified,
                     flow_variables,
+                    quality_metrics,
+                    error_message,
                     post_webhooks,
                     post_integrations,
                 } => {
@@ -2343,6 +2497,8 @@ impl WorkerManager {
                             flow_snap_json.as_deref(),
                             subs_snap_json.as_deref(),
                             &allowed_nodes,
+                            quality_metrics.as_ref(),
+                            error_message.as_deref(),
                         )
                         .await?;
                     // Leave file queued (excluded from fresh claims while handoff is active)
@@ -3962,6 +4118,8 @@ impl WorkerManager {
             working_is_modified: h.working_is_modified,
             working_target_container: h.working_target_container.clone(),
             flow_variables: h.flow_variables.clone(),
+            quality_metrics: h.quality_metrics.clone(),
+            error_message: h.error_message.clone(),
         });
         let assignment = RemoteJobAssignment {
             job_id: job_id.clone(),
@@ -4798,6 +4956,7 @@ impl WorkerManager {
                     &job_id,
                     storage_mode,
                     relay_upload_path.as_deref(),
+                    incoming_handoff_cache_path.as_deref(),
                     flow_verify_spec.as_ref(),
                     cache_file_name.as_deref(),
                     uploaded_to_relay,
@@ -4825,6 +4984,8 @@ impl WorkerManager {
                     cache_file_name,
                     uploaded_to_relay,
                     flow_variables,
+                    quality_metrics,
+                    error_message,
                     post_webhooks,
                 },
             ) => {
@@ -4884,9 +5045,11 @@ impl WorkerManager {
                                     .ok_or_else(|| anyhow!("Remote relay handoff missing uploaded artifact"))?
                             }
                             StorageMode::Direct => {
-                                let fname = validate_direct_job_filename(
+                                let fname = resolve_direct_job_filename(
                                     &job_id,
                                     cache_file_name.as_deref().unwrap_or(""),
+                                    &lib.cache_dir,
+                                    incoming_handoff_cache_path.as_deref(),
                                 )?;
                                 let candidate = PathBuf::from(&lib.cache_dir).join(fname);
                                 let meta = fs::symlink_metadata(&candidate).await.map_err(|e| {
@@ -4958,6 +5121,9 @@ impl WorkerManager {
                         flow_snap_json,
                         subs_snap_json,
                     )) => {
+                        let sanitized_handoff_metrics = quality_metrics
+                            .as_ref()
+                            .and_then(QualityMetricsSummary::sanitized);
                         let cache_str = cache_path.as_ref().map(|p| p.to_string_lossy().into_owned());
                         match self
                             .db
@@ -4978,6 +5144,8 @@ impl WorkerManager {
                                 Some(&flow_snap_json),
                                 Some(&subs_snap_json),
                                 &allowed_node_ids,
+                                sanitized_handoff_metrics.as_ref(),
+                                error_message.as_deref(),
                             )
                             .await
                         {
@@ -5013,7 +5181,15 @@ impl WorkerManager {
                     Err(e) => Err(e),
                 }
             }
-            (_, RemoteJobResult::Failed { error, cancelled, quality_metrics }) => {
+            (
+                _,
+                RemoteJobResult::Failed {
+                    error,
+                    cancelled,
+                    quality_metrics,
+                    post_webhooks,
+                },
+            ) => {
                 if let Some(qm) = quality_metrics.as_ref().and_then(QualityMetricsSummary::sanitized) {
                     let _ = self.db.set_job_quality_metrics(&job_id, &qm).await;
                 }
@@ -5029,6 +5205,16 @@ impl WorkerManager {
                     .db
                     .update_file_status(&file.id, fstatus, Some(&error))
                     .await;
+                if !post_webhooks.is_empty() {
+                    let hooks: Vec<PendingWebhook> = post_webhooks
+                        .into_iter()
+                        .map(|w| PendingWebhook {
+                            url: w.url,
+                            event_name: w.event_name,
+                        })
+                        .collect();
+                    fire_webhooks(&hooks, &ltx, &file, "failed", source_size, None).await;
+                }
                 Err(anyhow!(if cancelled {
                     format!("cancelled: {error}")
                 } else {
@@ -5191,6 +5377,7 @@ impl WorkerManager {
         job_id: &str,
         storage_mode: StorageMode,
         relay_upload_path: Option<&Path>,
+        incoming_handoff_cache_path: Option<&Path>,
         flow_verify_spec: Option<&FlowOutputVerificationSpec>,
         cache_file_name: Option<&str>,
         uploaded_to_relay: bool,
@@ -5256,9 +5443,11 @@ impl WorkerManager {
                     .ok_or_else(|| anyhow!("No relay output file was uploaded for job {job_id}"))?
             }
             StorageMode::Direct => {
-                let fname = validate_direct_job_filename(
+                let fname = resolve_direct_job_filename(
                     job_id,
                     cache_file_name.unwrap_or(""),
+                    &lib.cache_dir,
+                    incoming_handoff_cache_path,
                 )?;
                 let candidate = PathBuf::from(&lib.cache_dir).join(fname);
                 let meta = fs::symlink_metadata(&candidate).await.map_err(|e| {
@@ -5400,6 +5589,31 @@ fn sanitize_strict_container(raw: &str) -> Result<String> {
         ));
     }
     Ok(ext)
+}
+
+fn resolve_direct_job_filename<'a>(
+    job_id: &str,
+    raw: &'a str,
+    cache_dir: &str,
+    incoming_handoff_cache_path: Option<&Path>,
+) -> Result<&'a str> {
+    let fname = raw.trim();
+    if let Some(orig) = incoming_handoff_cache_path {
+        if let Some(orig_name) = orig.file_name().and_then(|n| n.to_str()) {
+            if !fname.is_empty()
+                && fname == orig_name
+                && !fname.contains('/')
+                && !fname.contains('\\')
+                && !fname.contains(':')
+                && !fname.contains('\0')
+                && !fname.contains("..")
+                && Path::new(cache_dir).join(fname) == orig
+            {
+                return Ok(fname);
+            }
+        }
+    }
+    validate_direct_job_filename(job_id, raw)
 }
 
 fn validate_direct_job_filename<'a>(job_id: &str, raw: &'a str) -> Result<&'a str> {
@@ -5678,5 +5892,44 @@ mod tests {
         assert!(validate_direct_job_filename("job123", "D:helm-job123.mkv").is_err());
         assert!(validate_direct_job_filename("job123", "../helm-job123.mkv").is_err());
         assert!(validate_direct_job_filename("job123", "sub/helm-job123.mkv").is_err());
+    }
+
+    #[test]
+    fn resolve_direct_job_filename_accepts_unchanged_resumed_handoff_cache_only() {
+        let cache_dir = "/srv/helm-cache";
+        let orig = PathBuf::from("/srv/helm-cache/helm-srv-prevjob-handoff-abc123.mkv");
+        assert_eq!(
+            resolve_direct_job_filename(
+                "job999",
+                "helm-srv-prevjob-handoff-abc123.mkv",
+                cache_dir,
+                Some(&orig),
+            )
+            .unwrap(),
+            "helm-srv-prevjob-handoff-abc123.mkv"
+        );
+        // Reject any other filename not owned by job999
+        assert!(resolve_direct_job_filename(
+            "job999",
+            "helm-srv-other-handoff-xyz.mkv",
+            cache_dir,
+            Some(&orig),
+        )
+        .is_err());
+        // Reject if incoming path is outside lib.cache_dir
+        let outside = PathBuf::from("/etc/helm-srv-prevjob-handoff-abc123.mkv");
+        assert!(resolve_direct_job_filename(
+            "job999",
+            "helm-srv-prevjob-handoff-abc123.mkv",
+            cache_dir,
+            Some(&outside),
+        )
+        .is_err());
+        // Still accepts fresh job-owned filenames
+        assert_eq!(
+            resolve_direct_job_filename("job999", "helm-job999-s2-new.mkv", cache_dir, Some(&orig))
+                .unwrap(),
+            "helm-job999-s2-new.mkv"
+        );
     }
 }

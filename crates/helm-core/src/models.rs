@@ -962,6 +962,10 @@ pub struct FlowHandoffRecord {
     pub working_is_modified: bool,
     #[serde(default)]
     pub flow_variables: serde_json::Map<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_metrics: Option<QualityMetricsSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
     pub automation_item_id: Option<String>,
     #[serde(default)]
     pub source_size_bytes: Option<i64>,

@@ -1,8 +1,9 @@
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use clap::{Args, Subcommand};
-use helm_core::DashboardSummary;
+use helm_core::{AutomationRunRecord, DashboardSummary, Job, RoutingWaitingReason};
 use serde_json::{json, Value};
 use url::Url;
 
@@ -272,17 +273,12 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
                     dashboard.transcode_errors + dashboard.health_errors
                 ),
             ];
-            if let Some(arr) = waiting.as_array() {
-                if !arr.is_empty() {
-                    lines.push("  Waiting      :".to_string());
-                    for w in arr {
-                        let summary = w
-                            .get("summary")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("waiting");
-                        let count = w.get("count").and_then(|v| v.as_i64()).unwrap_or(0);
-                        lines.push(format!("    - {summary} ({count})"));
-                    }
+            let waiting_reasons: Vec<RoutingWaitingReason> =
+                serde_json::from_value(waiting.clone()).unwrap_or_default();
+            if !waiting_reasons.is_empty() {
+                lines.push("  Waiting      :".to_string());
+                for w in &waiting_reasons {
+                    lines.push(format!("    - {} ({})", w.reason, w.queued_count));
                 }
             }
             Ok(CtlOutput {
@@ -432,12 +428,15 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
                         for j in arr {
                             let id = j.get("id").and_then(|v| v.as_str()).unwrap_or("");
                             let st = j.get("status").and_then(|v| v.as_str()).unwrap_or("");
-                            let kind = j.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                            let job_type = j
+                                .get("jobType")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
                             let pct = j
                                 .get("progressPct")
                                 .and_then(|v| v.as_f64())
                                 .unwrap_or(0.0);
-                            lines.push(format!("{id}  [{st}]  {kind}  {pct:.1}%"));
+                            lines.push(format!("{id}  [{st}]  {job_type}  {pct:.1}%"));
                         }
                     }
                 }
@@ -467,12 +466,28 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
             } => {
                 let started = Instant::now();
                 let poll_dur = Duration::from_secs(poll.clamp(1, 60));
-                let baseline_raw = client
-                    .request_json(reqwest::Method::GET, &["api", "v1", "dashboard"], &[], None)
-                    .await?;
-                let baseline_dash: DashboardSummary = serde_json::from_value(baseline_raw)
-                    .context("Failed to decode DashboardSummary from /api/v1/dashboard")?;
-                let baseline_errors = baseline_dash.transcode_errors + baseline_dash.health_errors;
+                let failed_query = vec![
+                    ("status", "failed".to_string()),
+                    ("limit", "500".to_string()),
+                ];
+                let auto_runs_query = vec![("limit", "200".to_string())];
+                let baseline_failed_raw = client
+                    .request_json(
+                        reqwest::Method::GET,
+                        &["api", "v1", "jobs"],
+                        &failed_query,
+                        None,
+                    )
+                    .await
+                    .context("Failed to fetch baseline failed jobs from /api/v1/jobs")?;
+                let baseline_failed: Vec<Job> = serde_json::from_value(baseline_failed_raw)
+                    .context("Failed to decode failed jobs from /api/v1/jobs")?;
+                let baseline_saturated = baseline_failed.len() >= 500;
+                let baseline_newest_ts = baseline_failed
+                    .first()
+                    .and_then(|j| j.finished_at.clone().or_else(|| Some(j.started_at.clone())));
+                let baseline_failed_ids: HashSet<String> =
+                    baseline_failed.into_iter().map(|j| j.id).collect();
 
                 loop {
                     let dash_raw = client
@@ -485,29 +500,76 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
                         .await?;
                     let dash: DashboardSummary = serde_json::from_value(dash_raw.clone())
                         .context("Failed to decode DashboardSummary from /api/v1/dashboard")?;
-                    let active_handoffs = client
+                    let handoffs_raw = client
                         .request_json(reqwest::Method::GET, &["api", "v1", "handoffs"], &[], None)
                         .await
-                        .ok()
-                        .and_then(|v| v.as_array().map(|a| a.len()))
-                        .unwrap_or(0);
+                        .context("Failed to query active handoffs from /api/v1/handoffs")?;
+                    let active_handoffs = handoffs_raw
+                        .as_array()
+                        .ok_or_else(|| anyhow!("Unexpected non-array response from /api/v1/handoffs"))?
+                        .len();
+                    let auto_runs_raw = client
+                        .request_json(
+                            reqwest::Method::GET,
+                            &["api", "v1", "automation-runs"],
+                            &auto_runs_query,
+                            None,
+                        )
+                        .await
+                        .context("Failed to query automation runs from /api/v1/automation-runs")?;
+                    let auto_runs: Vec<AutomationRunRecord> =
+                        serde_json::from_value(auto_runs_raw)
+                            .context("Failed to decode AutomationRunRecord list")?;
+                    let running_automations = auto_runs
+                        .iter()
+                        .filter(|r| r.status == "running")
+                        .count();
+
                     let active_jobs = dash.active_jobs.len();
                     let queued_transcode = dash.queued_transcode;
                     let queued_health = dash.health_queued;
                     let processing = dash.processing;
-                    let total_errors = dash.transcode_errors + dash.health_errors;
 
                     if active_jobs == 0
                         && queued_transcode == 0
                         && queued_health == 0
                         && processing == 0
                         && active_handoffs == 0
+                        && running_automations == 0
                     {
-                        let new_errors = (total_errors - baseline_errors).max(0);
+                        let current_failed_raw = client
+                            .request_json(
+                                reqwest::Method::GET,
+                                &["api", "v1", "jobs"],
+                                &failed_query,
+                                None,
+                            )
+                            .await
+                            .context("Failed to fetch failed jobs from /api/v1/jobs")?;
+                        let current_failed: Vec<Job> = serde_json::from_value(current_failed_raw)
+                            .context("Failed to decode failed jobs from /api/v1/jobs")?;
+                        let new_errors = current_failed
+                            .iter()
+                            .filter(|j| {
+                                if baseline_failed_ids.contains(&j.id) {
+                                    return false;
+                                }
+                                if baseline_saturated {
+                                    if let Some(ref floor_ts) = baseline_newest_ts {
+                                        let job_ts = j
+                                            .finished_at
+                                            .as_deref()
+                                            .unwrap_or(j.started_at.as_str());
+                                        return job_ts >= floor_ts.as_str();
+                                    }
+                                }
+                                true
+                            })
+                            .count();
                         let elapsed = started.elapsed().as_secs();
                         if new_errors > 0 && !ignore_errors {
                             return Err(anyhow!(
-                                "Queue drained after {elapsed}s with {new_errors} newly failed file(s)"
+                                "Queue drained after {elapsed}s with {new_errors} newly failed job(s)"
                             ));
                         }
                         return Ok(CtlOutput {
@@ -525,7 +587,7 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
 
                     if timeout > 0 && started.elapsed() >= Duration::from_secs(timeout) {
                         return Err(anyhow!(
-                            "Timed out after {}s waiting for queue to drain (activeJobs={active_jobs}, queuedTranscode={queued_transcode}, queuedHealth={queued_health}, processing={processing}, activeHandoffs={active_handoffs})",
+                            "Timed out after {}s waiting for queue to drain (activeJobs={active_jobs}, queuedTranscode={queued_transcode}, queuedHealth={queued_health}, processing={processing}, activeHandoffs={active_handoffs}, runningAutomations={running_automations})",
                             timeout
                         ));
                     }
@@ -793,7 +855,7 @@ mod tests {
         let lib = db.create_library(lib_req).await.unwrap();
         let fpath = lib_dir.join("busy.mkv");
         std::fs::write(&fpath, b"busy").unwrap();
-        db.upsert_scanned_file(helm_db::UpsertScannedFile {
+        let (busy_file, _) = db.upsert_scanned_file(helm_db::UpsertScannedFile {
             library_id: lib.id.clone(),
             abs_path: fpath.to_string_lossy().into_owned(),
             relative_path: "busy.mkv".into(),
@@ -834,6 +896,174 @@ mod tests {
         assert!(
             busy_wait.is_err(),
             "jobs wait must not report drained when queued_transcode > 0"
+        );
+
+        // Mark queued file completed, then test Greptile R1 regressions:
+        // - Thread #8: running automation run must prevent `jobs wait` from draining early
+        // - Thread #9: newly failed job ID must fail `jobs wait` even when net file error delta is 0
+        // - Thread #10: `jobs list` renders real `jobType` (not empty `kind`)
+        let busy_file_id = busy_file.id.clone();
+        let make_failed_job = |id: &str, file_id: &str, lib_id: &str, ts: &str| Job {
+            id: id.into(),
+            file_id: file_id.into(),
+            library_id: lib_id.into(),
+            file_name: "busy.mkv".into(),
+            job_type: helm_core::JobType::Transcode,
+            engine: helm_core::MediaEngine::Ffmpeg,
+            node_id: "embedded".into(),
+            worker_slot: "cpu-0".into(),
+            status: helm_core::JobStatus::Failed,
+            priority: 0,
+            progress_pct: 50.0,
+            fps: 0.0,
+            speed: 0.0,
+            eta_secs: None,
+            current_step: "Failed".into(),
+            input_size_bytes: 4,
+            output_size_bytes: None,
+            command_preview: None,
+            started_at: ts.into(),
+            finished_at: Some(ts.into()),
+            report_path: None,
+            error_summary: Some("failure".into()),
+            quality_metrics: None,
+        };
+        db.update_file_status(&busy_file_id, helm_core::FileStatus::Error, Some("old failure"))
+            .await
+            .unwrap();
+        db.insert_job(&make_failed_job(
+            "job-old-fail",
+            &busy_file_id,
+            &lib.id,
+            "2026-12-14T20:00:00Z",
+        ))
+        .await
+        .unwrap();
+
+        let jobs_out = execute_ctl(CtlArgs {
+            server: base.clone(),
+            api_key: Some(created_key.api_key.clone()),
+            json: false,
+            action: CtlAction::Jobs {
+                cmd: JobsCmd::List {
+                    status: Some("failed".into()),
+                    limit: 10,
+                },
+            },
+        })
+        .await
+        .unwrap();
+        assert!(
+            jobs_out.human.contains("transcode"),
+            "jobs list must render jobType, got: {}",
+            jobs_out.human
+        );
+
+        let sync_auto = db
+            .create_automation(helm_core::CreateAutomationRequest {
+                name: "Sync Hold".into(),
+                enabled: true,
+                trigger_type: "manual".into(),
+                trigger_config: json!({}),
+                action_type: "scan_library".into(),
+                target_library_id: Some(lib.id.clone()),
+                target_library_ids: vec![lib.id.clone()],
+                target_node_ids: vec![],
+                flow_id: None,
+                action_config: json!({}),
+                allow_overlap: false,
+            })
+            .await
+            .unwrap();
+        let running_auto = db
+            .create_automation_run(
+                &sync_auto.id,
+                "manual",
+                "running",
+                "scanning",
+                None,
+                &[lib.id.clone()],
+                &[],
+                0,
+                false,
+            )
+            .await
+            .unwrap();
+        let auto_wait = execute_ctl(CtlArgs {
+            server: base.clone(),
+            api_key: Some(created_key.api_key.clone()),
+            json: true,
+            action: CtlAction::Jobs {
+                cmd: JobsCmd::Wait {
+                    timeout: 1,
+                    poll: 1,
+                    ignore_errors: false,
+                },
+            },
+        })
+        .await;
+        assert!(
+            auto_wait.is_err(),
+            "jobs wait must not report drained while an automation run is running"
+        );
+        // Now simulate: while waiting, the automation finishes, the old error file recovers (net file error delta == 0),
+        // AND a new job fails — `jobs wait` MUST still detect the newly failed job!
+        let db_bg = db.clone();
+        let run_id_bg = running_auto.id.clone();
+        let fid_bg = busy_file_id.clone();
+        let lid_bg = lib.id.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let _ = db_bg
+                .update_file_status(&fid_bg, helm_core::FileStatus::Completed, None)
+                .await;
+            let _ = db_bg
+                .insert_job(&Job {
+                    id: "job-new-fail".into(),
+                    file_id: fid_bg.clone(),
+                    library_id: lid_bg.clone(),
+                    file_name: "busy.mkv".into(),
+                    job_type: helm_core::JobType::Transcode,
+                    engine: helm_core::MediaEngine::Ffmpeg,
+                    node_id: "embedded".into(),
+                    worker_slot: "cpu-0".into(),
+                    status: helm_core::JobStatus::Failed,
+                    priority: 0,
+                    progress_pct: 50.0,
+                    fps: 0.0,
+                    speed: 0.0,
+                    eta_secs: None,
+                    current_step: "Failed".into(),
+                    input_size_bytes: 4,
+                    output_size_bytes: None,
+                    command_preview: None,
+                    started_at: "2026-12-14T20:05:00Z".into(),
+                    finished_at: Some("2026-12-14T20:05:00Z".into()),
+                    report_path: None,
+                    error_summary: Some("brand new failure".into()),
+                    quality_metrics: None,
+                })
+                .await;
+            let _ = db_bg
+                .finish_automation_run(&run_id_bg, "ok", "done")
+                .await;
+        });
+        let net_zero_wait = execute_ctl(CtlArgs {
+            server: base.clone(),
+            api_key: Some(created_key.api_key.clone()),
+            json: true,
+            action: CtlAction::Jobs {
+                cmd: JobsCmd::Wait {
+                    timeout: 5,
+                    poll: 1,
+                    ignore_errors: false,
+                },
+            },
+        })
+        .await;
+        assert!(
+            net_zero_wait.is_err(),
+            "jobs wait must detect newly failed job IDs even when net error file count did not increase"
         );
 
         server_task.abort();
