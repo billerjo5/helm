@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowDown,
   ArrowUp,
+  Columns3,
   FileVideo,
   Filter,
   ListOrdered,
@@ -24,7 +25,47 @@ import { Badge, Button, EmptyState, Input, Panel, Select } from '../components/u
 import { QualityMetricBadges, QualityMetricsCard } from '../components/QualityMetricsCard';
 import { TrackInventoryPanel } from '../components/TrackInventoryPanel';
 import { useToast } from '../components/Toast';
-import { formatBytes, formatUptime } from '../lib/format';
+import { formatBytes, formatRelativeTime, formatUptime } from '../lib/format';
+
+type FileColumnKey =
+  | 'library'
+  | 'video'
+  | 'audio'
+  | 'size'
+  | 'bitrate'
+  | 'priority'
+  | 'status'
+  | 'health'
+  | 'updated';
+
+const FILE_COLUMNS_STORAGE_KEY = 'helm.files.columns.v1';
+
+const FILE_COLUMN_OPTIONS: { key: FileColumnKey; label: string; defaultVisible: boolean }[] = [
+  { key: 'library', label: 'Library', defaultVisible: false },
+  { key: 'video', label: 'Video', defaultVisible: true },
+  { key: 'audio', label: 'Audio', defaultVisible: true },
+  { key: 'size', label: 'Size', defaultVisible: true },
+  { key: 'bitrate', label: 'Bitrate', defaultVisible: false },
+  { key: 'priority', label: 'Priority', defaultVisible: false },
+  { key: 'status', label: 'Status', defaultVisible: true },
+  { key: 'health', label: 'Health', defaultVisible: true },
+  { key: 'updated', label: 'Updated', defaultVisible: false },
+];
+
+const DEFAULT_VISIBLE_COLUMNS: Record<FileColumnKey, boolean> = Object.fromEntries(
+  FILE_COLUMN_OPTIONS.map((c) => [c.key, c.defaultVisible]),
+) as Record<FileColumnKey, boolean>;
+
+function loadVisibleColumns(): Record<FileColumnKey, boolean> {
+  try {
+    const raw = window.localStorage.getItem(FILE_COLUMNS_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_VISIBLE_COLUMNS };
+    const parsed = JSON.parse(raw) as Partial<Record<FileColumnKey, boolean>>;
+    return { ...DEFAULT_VISIBLE_COLUMNS, ...parsed };
+  } catch {
+    return { ...DEFAULT_VISIBLE_COLUMNS };
+  }
+}
 
 function selectionOf({ id, absPath, status, stagedAt }: MediaFile): ReviewFile {
   return { id, absPath, status, stagedAt };
@@ -118,6 +159,30 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
   const [healthStatus, setHealthStatus] = useState('all');
   const [libraryId, setLibraryId] = useState('');
   const [search, setSearch] = useState('');
+  const [visibleCols, setVisibleCols] = useState<Record<FileColumnKey, boolean>>(loadVisibleColumns);
+  const [showColumnMenu, setShowColumnMenu] = useState(false);
+
+  const toggleColumn = (key: FileColumnKey) => {
+    setVisibleCols((prev) => {
+      const next = { ...prev, [key]: !prev[key] };
+      try {
+        window.localStorage.setItem(FILE_COLUMNS_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage errors in private browsing
+      }
+      return next;
+    });
+  };
+
+  const resetColumns = () => {
+    const next = { ...DEFAULT_VISIBLE_COLUMNS };
+    setVisibleCols(next);
+    try {
+      window.localStorage.setItem(FILE_COLUMNS_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage errors
+    }
+  };
   const [sortPresetId, setSortPresetId] = useState('updated_at:desc');
   const [showFilters, setShowFilters] = useState(false);
   const [videoCodec, setVideoCodec] = useState('all');
@@ -506,6 +571,48 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
             Filters{activeFilterCount > 0 ? ` (${activeFilterCount})` : ''}
           </Button>
 
+          <div className="relative">
+            <Button
+              variant={showColumnMenu ? 'primary' : 'secondary'}
+              size="xs"
+              onClick={() => setShowColumnMenu((v) => !v)}
+              title="Customize visible table columns"
+            >
+              <Columns3 className="h-3.5 w-3.5" />
+              Columns
+            </Button>
+            {showColumnMenu && (
+              <div className="absolute right-0 mt-1.5 z-30 w-52 rounded-xl border border-slate-700 bg-panel p-2.5 shadow-xl space-y-2">
+                <div className="flex items-center justify-between border-b border-slate-800 pb-1.5">
+                  <span className="text-[11px] font-semibold text-slate-200">Visible Columns</span>
+                  <button
+                    type="button"
+                    onClick={resetColumns}
+                    className="text-[10.5px] text-cyan-400 hover:text-cyan-300 cursor-pointer"
+                  >
+                    Reset
+                  </button>
+                </div>
+                <div className="space-y-1">
+                  {FILE_COLUMN_OPTIONS.map((col) => (
+                    <label
+                      key={col.key}
+                      className="flex items-center gap-2 rounded px-1.5 py-1 text-xs text-slate-200 hover:bg-slate-800/60 cursor-pointer"
+                    >
+                      <input
+                        type="checkbox"
+                        className="accent-cyan-500"
+                        checked={visibleCols[col.key]}
+                        onChange={() => toggleColumn(col.key)}
+                      />
+                      <span>{col.label}</span>
+                    </label>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
           <div className="relative w-52">
             <Search className="h-3.5 w-3.5 text-slate-500 absolute left-2.5 top-2" />
             <Input
@@ -812,11 +919,15 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                     />
                   </th>
                   <th className="px-3 py-2.5">File</th>
-                  <th className="px-3 py-2.5">Video</th>
-                  <th className="px-3 py-2.5">Audio</th>
-                  <th className="px-3 py-2.5">Size</th>
-                  <th className="px-3 py-2.5">Status</th>
-                  <th className="px-3 py-2.5">Health</th>
+                  {visibleCols.library && <th className="px-3 py-2.5">Library</th>}
+                  {visibleCols.video && <th className="px-3 py-2.5">Video</th>}
+                  {visibleCols.audio && <th className="px-3 py-2.5">Audio</th>}
+                  {visibleCols.size && <th className="px-3 py-2.5">Size</th>}
+                  {visibleCols.bitrate && <th className="px-3 py-2.5">Bitrate</th>}
+                  {visibleCols.priority && <th className="px-3 py-2.5">Priority</th>}
+                  {visibleCols.status && <th className="px-3 py-2.5">Status</th>}
+                  {visibleCols.health && <th className="px-3 py-2.5">Health</th>}
+                  {visibleCols.updated && <th className="px-3 py-2.5">Updated</th>}
                   <th className="px-3 py-2.5 text-right">Actions</th>
                 </tr>
               </thead>
@@ -897,40 +1008,76 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                         </div>
                       )}
                     </td>
-                    <td className="px-3 py-2 font-mono text-[11px] text-slate-300 whitespace-nowrap">
-                      {f.videoCodec ?? '—'}{' '}
-                      {f.videoHeight ? `${f.videoHeight}p` : ''}
-                      {f.hdrFormat ? ` · ${f.hdrFormat}` : ''}
-                    </td>
-                    <td className="px-3 py-2 font-mono text-[11px] text-slate-400">
-                      {f.audioCodecs.slice(0, 2).join(', ') || '—'}
-                    </td>
-                    <td className="px-3 py-2 font-mono text-[11px] text-slate-200 whitespace-nowrap tabular-nums">
-                      {formatBytes(f.sizeBytes)}
-                      {f.stagedSizeBytes != null && (
-                        <div className="text-amber-300">→ {formatBytes(f.stagedSizeBytes)}</div>
-                      )}
-                    </td>
-                    <td className="px-3 py-2 whitespace-nowrap">
-                      {f.quarantinedPath ? (
-                        <Badge variant="rose">quarantined</Badge>
-                      ) : (
-                        f.intake && f.status === 'queued' ? <Badge variant="amber">intake</Badge> : statusBadge(f.status)
-                      )}
-                    </td>
-                    <td className="px-3 py-2 whitespace-nowrap">
-                      <Badge
-                        variant={
-                          f.healthStatus === 'healthy'
-                            ? 'emerald'
-                            : f.healthStatus === 'corrupted' || f.healthStatus === 'error'
-                              ? 'rose'
-                              : 'neutral'
-                        }
-                      >
-                        {(f.intake || f.status === 'hold') && f.healthStatus === 'queued' ? 'waiting' : f.healthStatus}
-                      </Badge>
-                    </td>
+                    {visibleCols.library && (
+                      <td className="px-3 py-2 text-[11px] text-slate-300 whitespace-nowrap">
+                        {libraryMap.get(f.libraryId)?.name ?? f.libraryId}
+                      </td>
+                    )}
+                    {visibleCols.video && (
+                      <td className="px-3 py-2 font-mono text-[11px] text-slate-300 whitespace-nowrap">
+                        {f.videoCodec ?? '—'}{' '}
+                        {f.videoHeight ? `${f.videoHeight}p` : ''}
+                        {f.hdrFormat ? ` · ${f.hdrFormat}` : ''}
+                      </td>
+                    )}
+                    {visibleCols.audio && (
+                      <td className="px-3 py-2 font-mono text-[11px] text-slate-400">
+                        {f.audioCodecs.slice(0, 2).join(', ') || '—'}
+                      </td>
+                    )}
+                    {visibleCols.size && (
+                      <td className="px-3 py-2 font-mono text-[11px] text-slate-200 whitespace-nowrap tabular-nums">
+                        {formatBytes(f.sizeBytes)}
+                        {f.stagedSizeBytes != null && (
+                          <div className="text-amber-300">→ {formatBytes(f.stagedSizeBytes)}</div>
+                        )}
+                      </td>
+                    )}
+                    {visibleCols.bitrate && (
+                      <td className="px-3 py-2 font-mono text-[11px] text-slate-400 whitespace-nowrap tabular-nums">
+                        {f.bitrateBps ? `${(f.bitrateBps / 1_000_000).toFixed(1)} Mbps` : '—'}
+                      </td>
+                    )}
+                    {visibleCols.priority && (
+                      <td className="px-3 py-2 font-mono text-[11px] whitespace-nowrap">
+                        {(f.queuePriority ?? 0) !== 0 ? (
+                          <Badge variant={(f.queuePriority ?? 0) > 0 ? 'cyan' : 'amber'}>
+                            {(f.queuePriority ?? 0) > 0 ? `+${f.queuePriority}` : f.queuePriority}
+                          </Badge>
+                        ) : (
+                          <span className="text-slate-500">0</span>
+                        )}
+                      </td>
+                    )}
+                    {visibleCols.status && (
+                      <td className="px-3 py-2 whitespace-nowrap">
+                        {f.quarantinedPath ? (
+                          <Badge variant="rose">quarantined</Badge>
+                        ) : (
+                          f.intake && f.status === 'queued' ? <Badge variant="amber">intake</Badge> : statusBadge(f.status)
+                        )}
+                      </td>
+                    )}
+                    {visibleCols.health && (
+                      <td className="px-3 py-2 whitespace-nowrap">
+                        <Badge
+                          variant={
+                            f.healthStatus === 'healthy'
+                              ? 'emerald'
+                              : f.healthStatus === 'corrupted' || f.healthStatus === 'error'
+                                ? 'rose'
+                                : 'neutral'
+                          }
+                        >
+                          {(f.intake || f.status === 'hold') && f.healthStatus === 'queued' ? 'waiting' : f.healthStatus}
+                        </Badge>
+                      </td>
+                    )}
+                    {visibleCols.updated && (
+                      <td className="px-3 py-2 font-mono text-[11px] text-slate-400 whitespace-nowrap">
+                        {f.updatedAt ? formatRelativeTime(f.updatedAt) : '—'}
+                      </td>
+                    )}
                     <td className="px-3 py-2 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1">
                         {f.quarantinedPath ? (

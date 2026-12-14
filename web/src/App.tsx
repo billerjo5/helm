@@ -250,6 +250,8 @@ export default function App() {
   if (authStatus?.authEnabled && !authStatus.authenticated) {
     return (
       <LoginScreen
+        oidcEnabled={Boolean(authStatus.oidcEnabled)}
+        oidcProviderName={authStatus.oidcProviderName ?? 'SSO'}
         onAuthenticated={() => {
           qc.clear();
           void refetch();

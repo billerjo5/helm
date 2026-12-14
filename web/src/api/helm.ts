@@ -41,8 +41,10 @@ import type {
   MediaFile,
   NodeCapabilities,
   NodeRecord,
+  OidcConfigView,
   PagedResult,
   PathMapping,
+  UpdateOidcConfigRequest,
   PluginRecord,
   PluginRuntime,
   PluginTestResult,
@@ -491,6 +493,12 @@ export const helmApi = {
       body: JSON.stringify({ username, password }),
     }),
   authLogout: () => apiFetch<{ ok: boolean }>('/api/v1/auth/logout', { method: 'POST' }),
+  getOidcConfig: () => apiFetch<OidcConfigView>('/api/v1/auth/oidc/config'),
+  updateOidcConfig: (req: UpdateOidcConfigRequest) =>
+    apiFetch<OidcConfigView>('/api/v1/auth/oidc/config', {
+      method: 'PUT',
+      body: JSON.stringify(req),
+    }),
   authChangePassword: (currentPassword: string, newPassword: string) =>
     apiFetch<{ ok: boolean }>('/api/v1/auth/change-password', {
       method: 'POST',

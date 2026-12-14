@@ -178,10 +178,13 @@ All three fields are nonnegative integers and default to zero (disabled). Relay 
 | `GET` | `/api/v1/system/backups/{name}/download` | Download a backup `.db` file. |
 | `POST` | `/api/v1/system/backups/{name}/restore` | Live-restore a backup (auto-creates a safety snapshot first). |
 | `DELETE` | `/api/v1/system/backups/{name}` | Delete a backup file. |
-| `GET` | `/api/v1/auth/status` | Auth enabled state, `hasUsers`, and current user info. |
+| `GET` | `/api/v1/auth/status` | Auth enabled state, `hasUsers`, `oidcEnabled`, `oidcProviderName`, and current user info. |
 | `POST` | `/api/v1/auth/setup` | Initialize first admin account and enable local auth. |
 | `POST` | `/api/v1/auth/login` | Sign in with username/password (sets `HttpOnly` session cookie). |
 | `POST` | `/api/v1/auth/logout` | Sign out and invalidate current session. |
+| `GET` / `PUT` | `/api/v1/auth/oidc/config` | View (secret redacted) or update optional OIDC/SSO provider settings (admin only). |
+| `GET` | `/api/v1/auth/oidc/login` | Start PKCE S256 OpenID Connect authorization redirect. |
+| `GET` | `/api/v1/auth/oidc/callback` | Verify OIDC callback, JWKS signature, nonce, provision/link user, and issue session cookie. |
 | `POST` | `/api/v1/auth/change-password` | Update current user password. |
 | `POST` | `/api/v1/auth/mode` | Enable or disable local auth (admin only). |
 | `GET` / `POST` | `/api/v1/auth/users` | List or create users (admin only). |

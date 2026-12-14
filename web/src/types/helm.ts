@@ -768,6 +768,41 @@ export interface AuthStatusResponse {
   hasUsers: boolean;
   authenticated: boolean;
   user: UserRecord | null;
+  oidcEnabled?: boolean;
+  oidcProviderName?: string | null;
+}
+
+export interface OidcConfigView {
+  enabled: boolean;
+  providerName: string;
+  issuerUrl: string;
+  clientId: string;
+  hasClientSecret: boolean;
+  redirectUri: string;
+  scopes: string;
+  roleClaim: string;
+  adminGroups: string[];
+  operatorGroups: string[];
+  defaultRole: UserRole;
+  autoProvisionUsers: boolean;
+  syncRoleOnLogin: boolean;
+}
+
+export interface UpdateOidcConfigRequest {
+  enabled: boolean;
+  providerName: string;
+  issuerUrl: string;
+  clientId: string;
+  clientSecret?: string;
+  clearClientSecret?: boolean;
+  redirectUri: string;
+  scopes: string;
+  roleClaim: string;
+  adminGroups: string[];
+  operatorGroups: string[];
+  defaultRole: UserRole;
+  autoProvisionUsers: boolean;
+  syncRoleOnLogin: boolean;
 }
 
 export type BackupKind = 'manual' | 'scheduled' | 'pre_restore';

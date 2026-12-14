@@ -27,6 +27,14 @@ Generate scoped API keys under **System → API Keys** (`POST /api/v1/auth/api-k
   curl -H "Authorization: Bearer hlm_key_..." http://localhost:8484/api/v1/dashboard
   ```
 
+### Optional OpenID Connect (OIDC / External SSO)
+
+Helm supports optional OpenID Connect SSO alongside local break-glass authentication (configured under **System → Security → External SSO (OpenID Connect / OIDC)** or `GET/PUT /api/v1/auth/oidc/config`):
+- **Standards-Compliant Flow:** Auto-discovers `{issuerUrl}/.well-known/openid-configuration`, enforces **PKCE (`S256`)**, validates `state` against both a one-time server store and `HttpOnly` cookie, verifies asymmetric ID token signatures (`RS256`/`ES256`/`PS256`/`EdDSA`) directly against `jwks_uri` (blocking `alg: none` and symmetric downgrade attacks), and verifies `iss`, `aud`, `exp`, and `nonce`.
+- **Anti-Hijack Identity Linking:** External identities are bound strictly by `(issuer, subject)` in `oidc_identities`. Auto-provisioned SSO accounts never take over existing local password accounts (deriving a `-sso` suffix on username collision) and receive a non-loginable sentinel hash (`!oidc-only`).
+- **Group-to-Role Mapping:** Map any OIDC claim (default `groups`) to Helm `admin`, `operator`, or `defaultRole` (`viewer`/`operator`/`admin`), with optional role sync on login (respecting last-admin protection).
+- **Break-Glass Safety:** Local username/password sign-in remains available on the sign-in screen even when OIDC is enabled.
+
 ---
 
 ## Hot SQLite Backups, Scheduled Rotation & Live Restore

@@ -43,6 +43,24 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
 
   // Change password state
   const [currPass, setCurrPass] = useState('');
+
+  // OIDC / SSO state
+  const [oidcEnabled, setOidcEnabled] = useState(false);
+  const [oidcProviderName, setOidcProviderName] = useState('SSO');
+  const [oidcIssuerUrl, setOidcIssuerUrl] = useState('');
+  const [oidcClientId, setOidcClientId] = useState('');
+  const [oidcClientSecret, setOidcClientSecret] = useState('');
+  const [oidcClearSecret, setOidcClearSecret] = useState(false);
+  const [oidcRedirectUri, setOidcRedirectUri] = useState('');
+  const [oidcScopes, setOidcScopes] = useState('openid email profile');
+  const [oidcRoleClaim, setOidcRoleClaim] = useState('groups');
+  const [oidcAdminGroups, setOidcAdminGroups] = useState('');
+  const [oidcOperatorGroups, setOidcOperatorGroups] = useState('');
+  const [oidcDefaultRole, setOidcDefaultRole] = useState<UserRole>('viewer');
+  const [oidcAutoProvision, setOidcAutoProvision] = useState(true);
+  const [oidcSyncRole, setOidcSyncRole] = useState(true);
+  const [oidcDirty, setOidcDirty] = useState(false);
+  const [savingOidc, setSavingOidc] = useState(false);
   const [newPass, setNewPass] = useState('');
   const [pwBusy, setPwBusy] = useState(false);
 
@@ -225,6 +243,67 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
     queryFn: helmApi.listApiKeys,
     enabled: Boolean(authStatus?.hasUsers && isAdmin),
   });
+
+  const { data: oidcConfig } = useQuery({
+    queryKey: ['auth-oidc-config'],
+    queryFn: helmApi.getOidcConfig,
+    enabled: Boolean(authStatus?.hasUsers && isAdmin),
+  });
+
+  useEffect(() => {
+    if (!oidcConfig || oidcDirty) return;
+    setOidcEnabled(oidcConfig.enabled);
+    setOidcProviderName(oidcConfig.providerName || 'SSO');
+    setOidcIssuerUrl(oidcConfig.issuerUrl || '');
+    setOidcClientId(oidcConfig.clientId || '');
+    setOidcClientSecret('');
+    setOidcClearSecret(false);
+    setOidcRedirectUri(oidcConfig.redirectUri || '');
+    setOidcScopes(oidcConfig.scopes || 'openid email profile');
+    setOidcRoleClaim(oidcConfig.roleClaim || 'groups');
+    setOidcAdminGroups((oidcConfig.adminGroups ?? []).join(', '));
+    setOidcOperatorGroups((oidcConfig.operatorGroups ?? []).join(', '));
+    setOidcDefaultRole(oidcConfig.defaultRole ?? 'viewer');
+    setOidcAutoProvision(oidcConfig.autoProvisionUsers ?? true);
+    setOidcSyncRole(oidcConfig.syncRoleOnLogin ?? true);
+  }, [oidcConfig, oidcDirty]);
+
+  const handleSaveOidc = async () => {
+    setSavingOidc(true);
+    try {
+      const splitGroups = (raw: string) =>
+        raw
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+      const updated = await helmApi.updateOidcConfig({
+        enabled: oidcEnabled,
+        providerName: oidcProviderName.trim() || 'SSO',
+        issuerUrl: oidcIssuerUrl.trim(),
+        clientId: oidcClientId.trim(),
+        clientSecret: oidcClientSecret.trim() ? oidcClientSecret.trim() : undefined,
+        clearClientSecret: oidcClearSecret,
+        redirectUri: oidcRedirectUri.trim(),
+        scopes: oidcScopes.trim() || 'openid email profile',
+        roleClaim: oidcRoleClaim.trim() || 'groups',
+        adminGroups: splitGroups(oidcAdminGroups),
+        operatorGroups: splitGroups(oidcOperatorGroups),
+        defaultRole: oidcDefaultRole,
+        autoProvisionUsers: oidcAutoProvision,
+        syncRoleOnLogin: oidcSyncRole,
+      });
+      setOidcClientSecret('');
+      setOidcClearSecret(false);
+      setOidcDirty(false);
+      qc.setQueryData(['auth-oidc-config'], updated);
+      qc.invalidateQueries({ queryKey: ['auth-status'] });
+      notify('success', 'OIDC / SSO settings saved');
+    } catch (e) {
+      notify('error', 'Failed to save OIDC settings', e instanceof Error ? e.message : undefined);
+    } finally {
+      setSavingOidc(false);
+    }
+  };
 
   const handleBackup = async () => {
     setBackingUp(true);
@@ -724,6 +803,228 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
                       ))}
                     </div>
                   )}
+                </div>
+              )}
+
+              {/* Optional OpenID Connect (OIDC / SSO) */}
+              {isAdmin && (
+                <div className="rounded-xl border border-slate-800 bg-inset p-3.5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <ShieldCheck className="h-3.5 w-3.5 text-cyan-400" />
+                      <span className="font-semibold text-slate-200">
+                        External SSO (OpenID Connect / OIDC)
+                      </span>
+                      <Badge variant={oidcEnabled ? 'emerald' : 'neutral'}>
+                        {oidcEnabled ? 'Enabled' : 'Disabled'}
+                      </Badge>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Switch
+                        checked={oidcEnabled}
+                        onChange={(v) => {
+                          setOidcEnabled(v);
+                          setOidcDirty(true);
+                        }}
+                      />
+                      <Button
+                        variant="primary"
+                        size="xs"
+                        disabled={savingOidc}
+                        onClick={handleSaveOidc}
+                      >
+                        <Save className="h-3.5 w-3.5" />
+                        {savingOidc ? 'Saving…' : 'Save OIDC'}
+                      </Button>
+                    </div>
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    Connect Authentik, Authelia, Keycloak, Okta, or Google Workspace via PKCE S256 + JWKS
+                    verification. Local break-glass admin sign-in always remains available. Callback URL:{' '}
+                    <code className="font-mono text-slate-300">
+                      {`${window.location.origin}/api/v1/auth/oidc/callback`}
+                    </code>
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                    <div>
+                      <label className="block text-[10px] uppercase tracking-wider text-slate-500 mb-1">
+                        Provider Button Label
+                      </label>
+                      <Input
+                        value={oidcProviderName}
+                        placeholder="Authentik"
+                        onChange={(e) => {
+                          setOidcProviderName(e.target.value);
+                          setOidcDirty(true);
+                        }}
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] uppercase tracking-wider text-slate-500 mb-1">
+                        Issuer URL
+                      </label>
+                      <Input
+                        value={oidcIssuerUrl}
+                        placeholder="https://auth.example.com/application/o/helm"
+                        onChange={(e) => {
+                          setOidcIssuerUrl(e.target.value);
+                          setOidcDirty(true);
+                        }}
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] uppercase tracking-wider text-slate-500 mb-1">
+                        Client ID
+                      </label>
+                      <Input
+                        value={oidcClientId}
+                        placeholder="helm-web"
+                        onChange={(e) => {
+                          setOidcClientId(e.target.value);
+                          setOidcDirty(true);
+                        }}
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] uppercase tracking-wider text-slate-500 mb-1">
+                        Client Secret {oidcConfig?.hasClientSecret ? '(configured)' : '(optional for public PKCE)'}
+                      </label>
+                      <Input
+                        type="password"
+                        value={oidcClientSecret}
+                        placeholder={
+                          oidcConfig?.hasClientSecret
+                            ? 'Leave blank to keep existing secret'
+                            : 'Optional confidential client secret'
+                        }
+                        onChange={(e) => {
+                          setOidcClientSecret(e.target.value);
+                          if (e.target.value) setOidcClearSecret(false);
+                          setOidcDirty(true);
+                        }}
+                      />
+                      {oidcConfig?.hasClientSecret && (
+                        <label className="mt-1 inline-flex items-center gap-1.5 text-[11px] text-slate-400 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            className="accent-cyan-500"
+                            checked={oidcClearSecret}
+                            onChange={(e) => {
+                              setOidcClearSecret(e.target.checked);
+                              setOidcDirty(true);
+                            }}
+                          />
+                          Clear stored secret on save
+                        </label>
+                      )}
+                    </div>
+                    <div>
+                      <label className="block text-[10px] uppercase tracking-wider text-slate-500 mb-1">
+                        Redirect URI (optional override)
+                      </label>
+                      <Input
+                        value={oidcRedirectUri}
+                        placeholder={`${window.location.origin}/api/v1/auth/oidc/callback`}
+                        onChange={(e) => {
+                          setOidcRedirectUri(e.target.value);
+                          setOidcDirty(true);
+                        }}
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] uppercase tracking-wider text-slate-500 mb-1">
+                        Scopes
+                      </label>
+                      <Input
+                        value={oidcScopes}
+                        placeholder="openid email profile"
+                        onChange={(e) => {
+                          setOidcScopes(e.target.value);
+                          setOidcDirty(true);
+                        }}
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] uppercase tracking-wider text-slate-500 mb-1">
+                        Role / Groups Claim
+                      </label>
+                      <Input
+                        value={oidcRoleClaim}
+                        placeholder="groups"
+                        onChange={(e) => {
+                          setOidcRoleClaim(e.target.value);
+                          setOidcDirty(true);
+                        }}
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] uppercase tracking-wider text-slate-500 mb-1">
+                        Admin Groups (comma-separated)
+                      </label>
+                      <Input
+                        value={oidcAdminGroups}
+                        placeholder="helm-admins, admins"
+                        onChange={(e) => {
+                          setOidcAdminGroups(e.target.value);
+                          setOidcDirty(true);
+                        }}
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] uppercase tracking-wider text-slate-500 mb-1">
+                        Operator Groups (comma-separated)
+                      </label>
+                      <Input
+                        value={oidcOperatorGroups}
+                        placeholder="media-ops, operators"
+                        onChange={(e) => {
+                          setOidcOperatorGroups(e.target.value);
+                          setOidcDirty(true);
+                        }}
+                      />
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-4 pt-1 border-t border-slate-800/80">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] text-slate-400">Default Role:</span>
+                      <Select
+                        className="!w-32"
+                        value={oidcDefaultRole}
+                        onChange={(e) => {
+                          setOidcDefaultRole(e.target.value as UserRole);
+                          setOidcDirty(true);
+                        }}
+                      >
+                        <option value="viewer">viewer</option>
+                        <option value="operator">operator</option>
+                        <option value="admin">admin</option>
+                      </Select>
+                    </div>
+                    <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        className="accent-cyan-500"
+                        checked={oidcAutoProvision}
+                        onChange={(e) => {
+                          setOidcAutoProvision(e.target.checked);
+                          setOidcDirty(true);
+                        }}
+                      />
+                      Auto-provision new SSO users
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        className="accent-cyan-500"
+                        checked={oidcSyncRole}
+                        onChange={(e) => {
+                          setOidcSyncRole(e.target.checked);
+                          setOidcDirty(true);
+                        }}
+                      />
+                      Sync role from groups on every login
+                    </label>
+                  </div>
                 </div>
               )}
             </div>

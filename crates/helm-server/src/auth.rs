@@ -24,7 +24,7 @@ use tokio::sync::Semaphore;
 use crate::{ApiError, ApiResult, AppState};
 
 pub const SESSION_COOKIE_NAME: &str = "helm_session";
-const SESSION_TTL_DAYS: i64 = 7;
+pub(crate) const SESSION_TTL_DAYS: i64 = 7;
 const MAX_CONCURRENT_ARGON2: usize = 4;
 
 fn argon2_semaphore() -> &'static Semaphore {
@@ -195,14 +195,14 @@ pub fn extract_api_key(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-fn is_https_request(headers: &HeaderMap) -> bool {
+pub(crate) fn is_https_request(headers: &HeaderMap) -> bool {
     headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("https"))
 }
 
-fn build_session_cookie(token: &str, max_age_secs: i64, secure: bool) -> HeaderValue {
+pub(crate) fn build_session_cookie(token: &str, max_age_secs: i64, secure: bool) -> HeaderValue {
     let mut s = format!(
         "{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age_secs}"
     );
@@ -229,11 +229,15 @@ fn is_public_api_path(path: &str) -> bool {
             | "/auth/setup"
             | "/auth/login"
             | "/auth/logout"
+            | "/auth/oidc/login"
+            | "/auth/oidc/callback"
             | "/nodes/ws"
             | "/api/v1/auth/status"
             | "/api/v1/auth/setup"
             | "/api/v1/auth/login"
             | "/api/v1/auth/logout"
+            | "/api/v1/auth/oidc/login"
+            | "/api/v1/auth/oidc/callback"
             | "/api/v1/nodes/ws"
     ) || path.starts_with("/relay/jobs/")
         || path.starts_with("/api/v1/relay/jobs/")
@@ -244,6 +248,7 @@ fn is_admin_only_path(path: &str, method: &Method) -> bool {
     if p.starts_with("/auth/users")
         || p.starts_with("/auth/api-keys")
         || p == "/auth/mode"
+        || p == "/auth/oidc/config"
     {
         return true;
     }
@@ -275,9 +280,10 @@ fn scope_permits(scope: ApiKeyScope, method: &Method, path: &str) -> bool {
             if *method != Method::GET && *method != Method::HEAD {
                 return false;
             }
-            // Read-scoped keys cannot read admin-only user/api-key listings or download raw DB backups
+            // Read-scoped keys cannot read admin-only user/api-key/OIDC config listings or download raw DB backups
             !(p.starts_with("/auth/users")
                 || p.starts_with("/auth/api-keys")
+                || p == "/auth/oidc/config"
                 || p.starts_with("/system/backups"))
         }
     }
@@ -415,11 +421,21 @@ pub async fn get_auth_status(
     let has_users = state.db.count_users().await? > 0;
     let auth_enabled = state.db.is_auth_enabled().await?;
     let identity = resolve_request_identity(&state, &headers).await?;
+    let oidc_cfg = state.db.get_oidc_config().await.unwrap_or_default();
+    let oidc_enabled = oidc_cfg.enabled
+        && !oidc_cfg.issuer_url.trim().is_empty()
+        && !oidc_cfg.client_id.trim().is_empty();
     Ok(Json(AuthStatusResponse {
         auth_enabled,
         has_users,
         authenticated: !auth_enabled || identity.is_some(),
         user: identity.and_then(|i| i.user),
+        oidc_enabled,
+        oidc_provider_name: if oidc_enabled {
+            Some(oidc_cfg.provider_name)
+        } else {
+            None
+        },
     }))
 }
 

@@ -607,6 +607,184 @@ impl Database {
         Ok(raw_token)
     }
 
+    pub async fn get_oidc_config(&self) -> Result<OidcStoredConfig> {
+        let Some(val) = self.get_setting("oidc_config").await? else {
+            return Ok(OidcStoredConfig::default());
+        };
+        Ok(serde_json::from_value(val).unwrap_or_default())
+    }
+
+    pub async fn set_oidc_config(&self, cfg: &OidcStoredConfig) -> Result<()> {
+        let val = serde_json::to_value(cfg)?;
+        self.set_setting("oidc_config", &val).await
+    }
+
+    /// Resolve or auto-provision a user linked strictly by `(issuer, subject)`.
+    /// Never attaches an unlinked OIDC subject to an existing local password account.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resolve_or_provision_oidc_user(
+        &self,
+        issuer: &str,
+        subject: &str,
+        preferred_username: &str,
+        email: Option<&str>,
+        mapped_role: UserRole,
+        auto_provision: bool,
+        sync_role_on_login: bool,
+    ) -> Result<Option<UserRecord>> {
+        let now = Utc::now().to_rfc3339();
+        let mut tx = self.pool.begin().await?;
+
+        let existing_link: Option<String> = sqlx::query_scalar(
+            "SELECT user_id FROM oidc_identities WHERE issuer = ? AND subject = ?",
+        )
+        .bind(issuer)
+        .bind(subject)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if let Some(user_id) = existing_link {
+            let row = sqlx::query("SELECT * FROM users WHERE id = ?")
+                .bind(&user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if let Some(r) = row {
+                let mut user = row_to_user_with_password(&r)?.user;
+                let mut final_role = user.role;
+                if sync_role_on_login && user.role != mapped_role {
+                    let allow_change = if user.role == UserRole::Admin && mapped_role != UserRole::Admin {
+                        let admin_count: i64 =
+                            sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE role = 'admin'")
+                                .fetch_one(&mut *tx)
+                                .await?;
+                        admin_count > 1
+                    } else {
+                        true
+                    };
+                    if allow_change {
+                        final_role = mapped_role;
+                    }
+                }
+                sqlx::query(
+                    "UPDATE users SET role = ?, last_login_at = ?, updated_at = ? WHERE id = ?",
+                )
+                .bind(final_role.as_str())
+                .bind(&now)
+                .bind(&now)
+                .bind(&user_id)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE oidc_identities SET email = ?, updated_at = ? WHERE issuer = ? AND subject = ?",
+                )
+                .bind(email)
+                .bind(&now)
+                .bind(issuer)
+                .bind(subject)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                user.role = final_role;
+                user.last_login_at = Some(now.clone());
+                user.updated_at = now;
+                return Ok(Some(user));
+            }
+        }
+
+        if !auto_provision {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+
+        // Sanitize candidate username to Helm's [a-zA-Z0-9._-] charset and ensure uniqueness
+        let mut base: String = preferred_username
+            .trim()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        if base.len() < 3 {
+            base = format!("sso_{}", &Uuid::new_v4().simple().to_string()[..8]);
+        }
+        if base.len() > 48 {
+            base.truncate(48);
+        }
+
+        let mut candidate = base.clone();
+        let mut attempt = 0u32;
+        loop {
+            let taken: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE LOWER(username) = LOWER(?)")
+                    .bind(&candidate)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if taken == 0 {
+                break;
+            }
+            attempt += 1;
+            if attempt == 1 {
+                candidate = format!("{base}-sso");
+            } else if attempt <= 5 {
+                candidate = format!("{base}-sso-{attempt}");
+            } else {
+                candidate = format!(
+                    "{}-{}",
+                    &base[..base.len().min(40)],
+                    &Uuid::new_v4().simple().to_string()[..8]
+                );
+                break;
+            }
+        }
+
+        let user_id = Uuid::new_v4().to_string();
+        // Sentinel non-PHC hash ensures local Argon2 password verification always rejects this user.
+        sqlx::query(
+            r#"
+            INSERT INTO users (id, username, password_hash, role, created_at, updated_at, last_login_at)
+            VALUES (?, ?, '!oidc-only', ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&user_id)
+        .bind(&candidate)
+        .bind(mapped_role.as_str())
+        .bind(&now)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO oidc_identities (issuer, subject, user_id, email, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(issuer)
+        .bind(subject)
+        .bind(&user_id)
+        .bind(email)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+
+        Ok(Some(UserRecord {
+            id: user_id,
+            username: candidate,
+            role: mapped_role,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            last_login_at: Some(now),
+        }))
+    }
+
     /// Atomically issue a session ONLY if the user's stored `password_hash` still matches the
     /// hash verified during login, preventing a concurrent password change from being bypassed by
     /// an in-flight login attempt.

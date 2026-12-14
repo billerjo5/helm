@@ -1877,6 +1877,147 @@ pub struct AuthStatusResponse {
     pub has_users: bool,
     pub authenticated: bool,
     pub user: Option<UserRecord>,
+    #[serde(default)]
+    pub oidc_enabled: bool,
+    #[serde(default)]
+    pub oidc_provider_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OidcStoredConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_oidc_provider_name")]
+    pub provider_name: String,
+    #[serde(default)]
+    pub issuer_url: String,
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub client_secret: String,
+    #[serde(default)]
+    pub redirect_uri: String,
+    #[serde(default = "default_oidc_scopes")]
+    pub scopes: String,
+    #[serde(default = "default_oidc_role_claim")]
+    pub role_claim: String,
+    #[serde(default)]
+    pub admin_groups: Vec<String>,
+    #[serde(default)]
+    pub operator_groups: Vec<String>,
+    #[serde(default = "default_oidc_default_role")]
+    pub default_role: UserRole,
+    #[serde(default = "default_true")]
+    pub auto_provision_users: bool,
+    #[serde(default = "default_true")]
+    pub sync_role_on_login: bool,
+}
+
+fn default_oidc_provider_name() -> String {
+    "SSO".to_string()
+}
+
+fn default_oidc_scopes() -> String {
+    "openid email profile".to_string()
+}
+
+fn default_oidc_role_claim() -> String {
+    "groups".to_string()
+}
+
+fn default_oidc_default_role() -> UserRole {
+    UserRole::Viewer
+}
+
+impl Default for OidcStoredConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider_name: default_oidc_provider_name(),
+            issuer_url: String::new(),
+            client_id: String::new(),
+            client_secret: String::new(),
+            redirect_uri: String::new(),
+            scopes: default_oidc_scopes(),
+            role_claim: default_oidc_role_claim(),
+            admin_groups: Vec::new(),
+            operator_groups: Vec::new(),
+            default_role: default_oidc_default_role(),
+            auto_provision_users: true,
+            sync_role_on_login: true,
+        }
+    }
+}
+
+impl OidcStoredConfig {
+    pub fn to_view(&self) -> OidcConfigView {
+        OidcConfigView {
+            enabled: self.enabled,
+            provider_name: self.provider_name.clone(),
+            issuer_url: self.issuer_url.clone(),
+            client_id: self.client_id.clone(),
+            has_client_secret: !self.client_secret.trim().is_empty(),
+            redirect_uri: self.redirect_uri.clone(),
+            scopes: self.scopes.clone(),
+            role_claim: self.role_claim.clone(),
+            admin_groups: self.admin_groups.clone(),
+            operator_groups: self.operator_groups.clone(),
+            default_role: self.default_role,
+            auto_provision_users: self.auto_provision_users,
+            sync_role_on_login: self.sync_role_on_login,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OidcConfigView {
+    pub enabled: bool,
+    pub provider_name: String,
+    pub issuer_url: String,
+    pub client_id: String,
+    pub has_client_secret: bool,
+    pub redirect_uri: String,
+    pub scopes: String,
+    pub role_claim: String,
+    pub admin_groups: Vec<String>,
+    pub operator_groups: Vec<String>,
+    pub default_role: UserRole,
+    pub auto_provision_users: bool,
+    pub sync_role_on_login: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateOidcConfigRequest {
+    pub enabled: bool,
+    #[serde(default = "default_oidc_provider_name")]
+    pub provider_name: String,
+    #[serde(default)]
+    pub issuer_url: String,
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub client_secret: Option<String>,
+    #[serde(default)]
+    pub clear_client_secret: bool,
+    #[serde(default)]
+    pub redirect_uri: String,
+    #[serde(default = "default_oidc_scopes")]
+    pub scopes: String,
+    #[serde(default = "default_oidc_role_claim")]
+    pub role_claim: String,
+    #[serde(default)]
+    pub admin_groups: Vec<String>,
+    #[serde(default)]
+    pub operator_groups: Vec<String>,
+    #[serde(default = "default_oidc_default_role")]
+    pub default_role: UserRole,
+    #[serde(default = "default_true")]
+    pub auto_provision_users: bool,
+    #[serde(default = "default_true")]
+    pub sync_role_on_login: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]

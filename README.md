@@ -12,7 +12,7 @@ Full guides live in [`docs/`](docs/Home.md) and are mirrored to the GitHub Wiki:
 
 | Guide | Topics |
 |---|---|
-| **[Getting Started](docs/Getting-Started.md)** | Console themes, prerequisites, local build, Docker & GPU setup, systemd units, CLI flags |
+| **[Getting Started](docs/Getting-Started.md)** | Console themes, prerequisites, local build, Docker & GPU setup, systemd units, `helm ctl` management CLI |
 | **[Architecture](docs/Architecture.md)** | Rust workspace crates, SQLite WAL schema, SSE bus, scheduler, file safety |
 | **[Libraries & Staging](docs/Libraries-and-Staging.md)** | Multi-path libraries, folder watch, stable time, hardlink filtering, 7×24 schedules, health checks, staging limits and bulk review |
 | **[Flow Studio](docs/Flow-Studio.md)** | Visual DAG editor, Dry-Run Flow Simulator, all 48 built-in blocks (incl. 2-pass loudnorm, auto black-bar crop, live size guard), Variables, On Flow Error, Mid-Flow Tag Handoff, Starter Templates, Revision History, Cron Flow Automations |
@@ -20,7 +20,7 @@ Full guides live in [`docs/`](docs/Home.md) and are mirrored to the GitHub Wiki:
 | **[Audio, Subtitles & Metadata](docs/Audio-Subtitle-and-Metadata.md)** | Language/commentary/SDH/bitmap filtering, Stereo/5.1 compat tracks, title cleanup |
 | **[Distributed Nodes](docs/Distributed-Nodes.md)** | `helm node` agent (Linux/Windows), enrollment tokens, Direct vs HTTP Relay, bandwidth limits, free VRAM thresholds |
 | **[Plugins & Integrations](docs/Plugins-and-Integrations.md)** | External polyglot plugin protocol (v1), Sonarr, Radarr, Plex, Jellyfin, Discord, Slack, Webhooks |
-| **[Security & Backups](docs/Security-and-Backups.md)** | Optional Argon2id RBAC auth, scoped API keys, hot & scheduled rotating SQLite backups, live restore, per-item revision history |
+| **[Security & Backups](docs/Security-and-Backups.md)** | Optional Argon2id RBAC auth, OpenID Connect (OIDC/SSO), scoped API keys, hot & scheduled rotating SQLite backups, live restore, per-item revision history |
 | **[API Reference](docs/API-Reference.md)** | Complete `/api/v1/*` REST, SSE, and WebSocket reference |
 
 ---
@@ -33,7 +33,7 @@ Full guides live in [`docs/`](docs/Home.md) and are mirrored to the GitHub Wiki:
 - **Native Perceptual Video Quality Metrics:** Built-in **VMAF NEG**, **pure-Rust SSIMULACRA2**, **CAMBI** banding detection, and **SSIM** with shared CFR timestamp alignment, per-stream color metadata awareness, bounded-disk chunking, flow condition gating, and score cards in Job Reports & the Staging Queue.
 - **Track-Level Audio, Subtitle & Metadata Management:** ISO 639-1/639-2 language normalization, commentary/AD/SDH/bitmap subtitle filtering, idempotent Stereo & 5.1 compatibility track synthesis alongside lossless audio, forced-flag preservation, container/stream title cleanup, and a structured track inspector in the Web UI.
 - **Distributed Worker Nodes (Linux & Windows):** WebSocket control plane with enrollment tokens (`hlm_join_*`), Mapped Storage (`direct`) with POSIX ↔ Windows path translation + diagnostics, and zero-mount resumable HTTP Relay (`relay`) with per-node upload and download limits. Optional free VRAM thresholds pause new GPU work.
-- **External Plugins, Native Integrations & Optional Auth:** Polyglot JSON stdin/stdout plugins with interactive test runner, first-class Sonarr/Radarr/Plex/Jellyfin/Discord/Slack/HMAC-signed webhook connectors, and optional Argon2id multi-user RBAC + scoped API keys.
+- **External Plugins, Native Integrations, CLI & Optional Auth/OIDC:** Polyglot JSON stdin/stdout plugins with interactive test runner, first-class Sonarr/Radarr/Plex/Jellyfin/Discord/Slack/HMAC-signed webhook connectors, scriptable `helm ctl` management CLI (`status`, `libraries`, `files`, `jobs wait`, `automations`, `backups`), customizable Files table columns & Dashboard widgets, and optional Argon2id multi-user RBAC + OpenID Connect (PKCE/JWKS) SSO + scoped API keys.
 
 ---
 

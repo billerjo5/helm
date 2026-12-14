@@ -64,6 +64,22 @@ helm node \
 
 # Print host media & GPU diagnostics (add --json for machine-readable output)
 helm doctor [--json]
+
+# Scriptable management CLI against a running Helm server
+# (supports --server / HELM_SERVER_URL, --api-key / HELM_API_KEY, and --json)
+helm ctl status
+helm ctl libraries list
+helm ctl libraries scan <library-id> [--fresh]
+helm ctl files list [--library <id>] [--status queued] [--limit 50]
+helm ctl files requeue <file-id>
+helm ctl files priority <file-id> 20
+helm ctl jobs list [--status running]
+helm ctl jobs cancel <job-id>
+helm ctl jobs wait [--timeout 3600] [--poll 2] [--ignore-errors]
+helm ctl automations list
+helm ctl automations run <automation-id>
+helm ctl backups list
+helm ctl backups create
 ```
 
 ---

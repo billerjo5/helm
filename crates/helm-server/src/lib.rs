@@ -2,6 +2,7 @@ pub mod auth;
 pub mod automations;
 pub mod cron;
 pub mod nodes_ws;
+pub mod oidc;
 pub mod phase4_routes;
 pub mod scanner;
 
@@ -69,6 +70,7 @@ pub struct AppState {
     pub version: String,
     pub login_limiter: auth::LoginRateLimiter,
     pub backups: BackupCoordinator,
+    pub oidc_states: oidc::OidcStateStore,
 }
 
 async fn seed_initial_starter_templates(db: &Database) -> Result<usize> {
@@ -147,6 +149,7 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
         version,
         login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
+        oidc_states: oidc::OidcStateStore::default(),
     };
 
     spawn_automation_loops(state.clone());
@@ -371,6 +374,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/auth/setup", post(auth::setup_initial_admin))
         .route("/auth/login", post(auth::login))
         .route("/auth/logout", post(auth::logout))
+        .route(
+            "/auth/oidc/config",
+            get(oidc::get_oidc_config).put(oidc::update_oidc_config),
+        )
+        .route("/auth/oidc/login", get(oidc::oidc_login))
+        .route("/auth/oidc/callback", get(oidc::oidc_callback))
         .route("/auth/change-password", post(auth::change_password))
         .route("/auth/mode", post(auth::set_auth_mode))
         .route("/auth/users", get(auth::list_users).post(auth::create_user))
@@ -3263,6 +3272,7 @@ mod tests {
             version: "0.1.0-test".into(),
             login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
+        oidc_states: oidc::OidcStateStore::default(),
         };
 
         let app = build_router(state.clone());
@@ -4210,6 +4220,7 @@ mod tests {
             version: "0.1.0-test".into(),
             login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
+        oidc_states: oidc::OidcStateStore::default(),
         };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4487,6 +4498,7 @@ mod tests {
             version: "test".into(),
             login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
+        oidc_states: oidc::OidcStateStore::default(),
         };
         let app = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4623,6 +4635,7 @@ mod tests {
             version: "test".into(),
             login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
+        oidc_states: oidc::OidcStateStore::default(),
         };
         let app = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4824,6 +4837,7 @@ mod tests {
             version: "test".into(),
             login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
+        oidc_states: oidc::OidcStateStore::default(),
         };
         let app = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5136,6 +5150,7 @@ mod tests {
             version: "test".into(),
             login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
+        oidc_states: oidc::OidcStateStore::default(),
         };
         let app = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5736,6 +5751,7 @@ mod tests {
             version: "test".into(),
             login_limiter: auth::LoginRateLimiter::default(),
             backups: BackupCoordinator::default(),
+        oidc_states: oidc::OidcStateStore::default(),
         };
         let app = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6464,6 +6480,7 @@ mod tests {
             version: "test".into(),
             login_limiter: auth::LoginRateLimiter::default(),
             backups: BackupCoordinator::default(),
+        oidc_states: oidc::OidcStateStore::default(),
         };
         let app = build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6749,6 +6766,7 @@ mod tests {
             started_at: Instant::now(),
             login_limiter: auth::LoginRateLimiter::default(),
             backups: BackupCoordinator::default(),
+        oidc_states: oidc::OidcStateStore::default(),
         };
         let app = build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6964,6 +6982,7 @@ mod tests {
             started_at: Instant::now(),
             login_limiter: auth::LoginRateLimiter::default(),
             backups: BackupCoordinator::default(),
+        oidc_states: oidc::OidcStateStore::default(),
         };
         let app = build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7178,6 +7197,7 @@ mod tests {
             started_at: Instant::now(),
             login_limiter: auth::LoginRateLimiter::default(),
             backups: BackupCoordinator::default(),
+        oidc_states: oidc::OidcStateStore::default(),
         };
         let app = build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7326,5 +7346,385 @@ mod tests {
         assert!(csv_text.contains("Insight Lib"));
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn oidc_sso_pkce_jwks_role_mapping_and_secret_protection_end_to_end() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
+        use ring::rand::SystemRandom;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use sha2::{Digest, Sha256};
+
+        // 1. Spin up a real local mock OIDC IdP with an ephemeral Ed25519 signing keypair
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let keypair = Arc::new(Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap());
+        let pub_x = URL_SAFE_NO_PAD.encode(keypair.public_key().as_ref());
+        let kid = "test-ed25519-key-1".to_string();
+
+        #[derive(Clone)]
+        struct MockIdpState {
+            issuer: String,
+            pub_x: String,
+            kid: String,
+            keypair: Arc<Ed25519KeyPair>,
+            expected_nonce: Arc<tokio::sync::Mutex<String>>,
+            expected_challenge: Arc<tokio::sync::Mutex<String>>,
+            expected_secret: String,
+        }
+
+        let idp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let idp_addr = idp_listener.local_addr().unwrap();
+        let idp_base = format!("http://{idp_addr}");
+
+        let idp_state = MockIdpState {
+            issuer: idp_base.clone(),
+            pub_x,
+            kid,
+            keypair,
+            expected_nonce: Arc::new(tokio::sync::Mutex::new(String::new())),
+            expected_challenge: Arc::new(tokio::sync::Mutex::new(String::new())),
+            expected_secret: "super-secret-client-42".into(),
+        };
+
+        let idp_router = Router::new()
+            .route(
+                "/.well-known/openid-configuration",
+                get(|State(st): State<MockIdpState>| async move {
+                    Json(json!({
+                        "issuer": st.issuer,
+                        "authorization_endpoint": format!("{}/authorize", st.issuer),
+                        "token_endpoint": format!("{}/token", st.issuer),
+                        "jwks_uri": format!("{}/jwks.json", st.issuer),
+                    }))
+                }),
+            )
+            .route(
+                "/jwks.json",
+                get(|State(st): State<MockIdpState>| async move {
+                    Json(json!({
+                        "keys": [{
+                            "kty": "OKP",
+                            "crv": "Ed25519",
+                            "kid": st.kid,
+                            "alg": "EdDSA",
+                            "use": "sig",
+                            "x": st.pub_x,
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/token",
+                post(
+                    |State(st): State<MockIdpState>, body: String| async move {
+                        let params: HashMap<String, String> =
+                            url::form_urlencoded::parse(body.as_bytes())
+                                .into_owned()
+                                .collect();
+                        assert_eq!(params.get("code").map(String::as_str), Some("mock-code-123"));
+                        assert_eq!(
+                            params.get("client_secret").map(String::as_str),
+                            Some(st.expected_secret.as_str())
+                        );
+                        let verifier = params.get("code_verifier").expect("pkce code_verifier");
+                        let computed = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+                        let expected_ch = st.expected_challenge.lock().await.clone();
+                        assert_eq!(computed, expected_ch, "PKCE S256 challenge must match");
+
+                        let nonce = st.expected_nonce.lock().await.clone();
+                        let exp = (Utc::now() + chrono::Duration::minutes(10)).timestamp();
+                        let header_b64 = URL_SAFE_NO_PAD.encode(
+                            serde_json::to_vec(&json!({
+                                "alg": "EdDSA",
+                                "typ": "JWT",
+                                "kid": st.kid,
+                            }))
+                            .unwrap(),
+                        );
+                        let payload_b64 = URL_SAFE_NO_PAD.encode(
+                            serde_json::to_vec(&json!({
+                                "iss": st.issuer,
+                                "aud": "helm-test-client",
+                                "sub": "idp-subject-999",
+                                "nonce": nonce,
+                                "exp": exp,
+                                // Intentionally collide with local 'admin' username to verify anti-hijack
+                                "preferred_username": "admin",
+                                "email": "ops@example.test",
+                                "groups": ["media-operators"],
+                            }))
+                            .unwrap(),
+                        );
+                        let signing_input = format!("{header_b64}.{payload_b64}");
+                        let sig = st.keypair.sign(signing_input.as_bytes());
+                        let sig_b64 = URL_SAFE_NO_PAD.encode(sig.as_ref());
+                        let id_token = format!("{signing_input}.{sig_b64}");
+                        Json(json!({
+                            "access_token": "mock-access",
+                            "token_type": "Bearer",
+                            "id_token": id_token,
+                        }))
+                    },
+                ),
+            )
+            .with_state(idp_state.clone());
+
+        let idp_task = tokio::spawn(async move {
+            axum::serve(idp_listener, idp_router).await.unwrap();
+        });
+
+        // 2. Spin up Helm server
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Database::connect(&tmp.path().join("helm.db")).await.unwrap();
+        let (events_tx, _) = broadcast::channel(64);
+        let workers = WorkerManager::new(
+            db.clone(),
+            events_tx.clone(),
+            tmp.path().to_path_buf(),
+            "test".into(),
+        )
+        .await
+        .unwrap();
+        let watchers = FolderWatchManager::new(
+            db.clone(),
+            events_tx.clone(),
+            Arc::new(|| {}),
+            workers.clone(),
+        );
+        let state = AppState {
+            db: db.clone(),
+            workers,
+            watchers,
+            events: events_tx,
+            data_dir: tmp.path().to_path_buf(),
+            web_dir: None,
+            started_at: Instant::now(),
+            version: "test".into(),
+            login_limiter: auth::LoginRateLimiter::default(),
+            backups: BackupCoordinator::default(),
+            oidc_states: oidc::OidcStateStore::default(),
+        };
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        // Setup local break-glass admin account
+        let setup_resp = client
+            .post(format!("{base}/api/v1/auth/setup"))
+            .json(&json!({ "username": "admin", "password": "LocalAdminPassword123!" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(setup_resp.status(), StatusCode::OK);
+        let admin_cookie = setup_resp
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find_map(|s| s.split(';').next().map(str::to_string))
+            .expect("admin session cookie");
+
+        // Unauthenticated GET /auth/oidc/config must be blocked (401)
+        let unauth_cfg = client
+            .get(format!("{base}/api/v1/auth/oidc/config"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_cfg.status(), StatusCode::UNAUTHORIZED);
+
+        // Admin configures OIDC
+        let cfg_resp = client
+            .put(format!("{base}/api/v1/auth/oidc/config"))
+            .header(header::COOKIE, &admin_cookie)
+            .json(&json!({
+                "enabled": true,
+                "providerName": "Authentik",
+                "issuerUrl": idp_base,
+                "clientId": "helm-test-client",
+                "clientSecret": "super-secret-client-42",
+                "redirectUri": format!("{base}/api/v1/auth/oidc/callback"),
+                "scopes": "openid email profile",
+                "roleClaim": "groups",
+                "adminGroups": ["helm-admins"],
+                "operatorGroups": ["media-operators"],
+                "defaultRole": "viewer",
+                "autoProvisionUsers": true,
+                "syncRoleOnLogin": true,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cfg_resp.status(), StatusCode::OK);
+        let cfg_view: OidcConfigView = cfg_resp.json().await.unwrap();
+        assert!(cfg_view.enabled);
+        assert!(cfg_view.has_client_secret);
+        assert_eq!(cfg_view.provider_name, "Authentik");
+
+        // Public /auth/status advertises OIDC without revealing secrets
+        let status_pub: AuthStatusResponse = client
+            .get(format!("{base}/api/v1/auth/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(status_pub.oidc_enabled);
+        assert_eq!(status_pub.oidc_provider_name.as_deref(), Some("Authentik"));
+
+        // Start OIDC login flow -> capture redirect query & state cookie
+        let login_resp = client
+            .get(format!("{base}/api/v1/auth/oidc/login"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login_resp.status(), StatusCode::FOUND);
+        let loc = login_resp
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let auth_url = url::Url::parse(loc).unwrap();
+        let qmap: HashMap<String, String> = auth_url.query_pairs().into_owned().collect();
+        let state_tok = qmap.get("state").cloned().expect("state param");
+        let nonce_tok = qmap.get("nonce").cloned().expect("nonce param");
+        let challenge_tok = qmap
+            .get("code_challenge")
+            .cloned()
+            .expect("code_challenge param");
+        assert_eq!(
+            qmap.get("code_challenge_method").map(String::as_str),
+            Some("S256")
+        );
+        *idp_state.expected_nonce.lock().await = nonce_tok;
+        *idp_state.expected_challenge.lock().await = challenge_tok;
+
+        let state_cookie = login_resp
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find_map(|s| s.split(';').next().map(str::to_string))
+            .expect("helm_oidc_state cookie");
+
+        // Mismatched state cookie must be rejected cleanly with oidc_error and no session cookie
+        let bad_cb = client
+            .get(format!(
+                "{base}/api/v1/auth/oidc/callback?code=mock-code-123&state={state_tok}"
+            ))
+            .header(header::COOKIE, "helm_oidc_state=wrong-state")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_cb.status(), StatusCode::FOUND);
+        assert!(bad_cb
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("oidc_error="));
+
+        // Valid callback verifies EdDSA signature, PKCE, nonce, and auto-provisions without hijacking local 'admin'
+        let ok_cb = client
+            .get(format!(
+                "{base}/api/v1/auth/oidc/callback?code=mock-code-123&state={state_tok}"
+            ))
+            .header(header::COOKIE, &state_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_cb.status(), StatusCode::FOUND);
+        assert_eq!(
+            ok_cb.headers().get(header::LOCATION).unwrap().to_str().unwrap(),
+            "/"
+        );
+        let sso_session_cookie = ok_cb
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find(|s| s.starts_with("helm_session="))
+            .and_then(|s| s.split(';').next().map(str::to_string))
+            .expect("helm_session cookie from OIDC callback");
+
+        let sso_status: AuthStatusResponse = client
+            .get(format!("{base}/api/v1/auth/status"))
+            .header(header::COOKIE, &sso_session_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(sso_status.authenticated);
+        let sso_user = sso_status.user.expect("authenticated SSO user");
+        assert_eq!(
+            sso_user.username, "admin-sso",
+            "SSO user must not hijack existing local 'admin' account"
+        );
+        assert_eq!(sso_user.role, UserRole::Operator);
+
+        // Operator SSO user cannot read admin-only OIDC config (403)
+        let op_cfg = client
+            .get(format!("{base}/api/v1/auth/oidc/config"))
+            .header(header::COOKIE, &sso_session_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(op_cfg.status(), StatusCode::FORBIDDEN);
+
+        // SSO-only user cannot log in with local password
+        let pw_attempt = client
+            .post(format!("{base}/api/v1/auth/login"))
+            .json(&json!({ "username": "admin-sso", "password": "!oidc-only" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pw_attempt.status(), StatusCode::UNAUTHORIZED);
+
+        // Changing issuerUrl without a new clientSecret must clear the stored secret
+        let changed_resp: OidcConfigView = client
+            .put(format!("{base}/api/v1/auth/oidc/config"))
+            .header(header::COOKIE, &admin_cookie)
+            .json(&json!({
+                "enabled": false,
+                "providerName": "Other",
+                "issuerUrl": "https://other-idp.example.invalid",
+                "clientId": "helm-test-client",
+                "redirectUri": "",
+                "scopes": "openid email profile",
+                "roleClaim": "groups",
+                "adminGroups": [],
+                "operatorGroups": [],
+                "defaultRole": "viewer",
+                "autoProvisionUsers": true,
+                "syncRoleOnLogin": true,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            !changed_resp.has_client_secret,
+            "Changing issuerUrl must clear previous clientSecret"
+        );
+
+        server_task.abort();
+        idp_task.abort();
     }
 }
