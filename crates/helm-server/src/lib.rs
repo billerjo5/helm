@@ -1189,10 +1189,12 @@ async fn apply_validated_library_update(
         .as_ref()
         .unwrap_or(&existing.transcode_profile);
     if existing.transcode_profile.bilingual_episode != next_profile.bilingual_episode
-        && (state.workers.is_library_active(id).await || state.db.has_staged_files(id).await?)
+        && (state.workers.is_library_active(id).await
+            || state.db.has_active_flow_handoffs(id).await?
+            || state.db.has_staged_files(id).await?)
     {
         return Err(ApiError::conflict(
-            "Finish active jobs and review staged files before switching bilingual episode mode",
+            "Finish active jobs, Flow handoffs and staged reviews before switching bilingual episode mode",
         ));
     }
     next_profile
@@ -7109,7 +7111,7 @@ mod tests {
             .unwrap();
         assert_eq!(lib.variables.get("owner").map(String::as_str), Some("lib-override"));
 
-        db.upsert_scanned_file(helm_db::UpsertScannedFile {
+        let (file, _) = db.upsert_scanned_file(helm_db::UpsertScannedFile {
             library_id: lib.id.clone(),
             abs_path: clip_path.to_string_lossy().into_owned(),
             relative_path: "sample.mkv".into(),
@@ -7201,47 +7203,99 @@ mod tests {
 
         // 6. Trigger via API -> creates a running AutomationRun; triggering again immediately while
         //    running must record a `skipped_overlap` run instead of overlapping!
-        let run1: serde_json::Value = client
-            .post(format!("{base}/api/v1/automations/{}/run", auto.id))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(run1["run"]["status"], "running");
-        assert_eq!(run1["run"]["totalFiles"], 1);
-
-        let run2: serde_json::Value = client
-            .post(format!("{base}/api/v1/automations/{}/run", auto.id))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(run2["run"]["status"], "skipped_overlap");
-
-        // 7. Start workers and wait for the dispatched automation item to complete on embedded node
-        workers.start_background_loops();
-        workers.notify_work();
-        let mut finished_ok = false;
-        for _ in 0..40 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            let runs: Vec<AutomationRunRecord> = client
-                .get(format!("{base}/api/v1/automations/{}/runs", auto.id))
+        let run_url = format!("{base}/api/v1/automations/{}/run", auto.id);
+        let trigger = async || {
+            client
+                .post(&run_url)
                 .send()
                 .await
                 .unwrap()
-                .json()
+                .error_for_status()
+                .unwrap()
+                .json::<serde_json::Value>()
                 .await
-                .unwrap();
-            if runs.iter().any(|r| r.id == run1["run"]["id"].as_str().unwrap() && r.status == "ok" && r.skipped_files == 1) {
-                finished_ok = true;
-                break;
-            }
+                .unwrap()
+        };
+        let run1 = trigger().await;
+        assert_eq!(run1["run"]["status"], "running");
+        assert_eq!(run1["run"]["totalFiles"], 1);
+
+        let run2 = trigger().await;
+        assert_eq!(run2["run"]["status"], "skipped_overlap");
+
+        // The automation carries its own Flow. Switch the paused library after enqueue
+        // and before dispatch, then trigger the same automation again in bilingual mode.
+        let library_url = format!("{base}/api/v1/libraries/{}", lib.id);
+        client
+            .patch(&library_url)
+            .json(&json!({
+                "transcodeProfile": TranscodeProfile::bilingual_episode(),
+                "stagingMode": true,
+                "stagingAutoExpireHours": 0
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let wait_for_run = async |run: &serde_json::Value| {
+            let id = run["run"]["id"].as_str().unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let runs: Vec<AutomationRunRecord> = client
+                        .get(format!("{base}/api/v1/automations/{}/runs", auto.id))
+                        .send()
+                        .await
+                        .unwrap()
+                        .json()
+                        .await
+                        .unwrap();
+                    if let Some(run) = runs
+                        .into_iter()
+                        .find(|r| r.id == id && r.finished_at.is_some())
+                    {
+                        break run;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .unwrap()
+        };
+        workers.start_background_loops();
+        workers.notify_work();
+        let first = wait_for_run(&run1).await;
+        let second = wait_for_run(&trigger().await).await;
+        for result in [first, second] {
+            assert_eq!(result.status, "error");
+            assert_eq!(result.failed_files, 1);
         }
-        assert!(finished_ok, "run_flow automation item should execute on embedded node and finalize automation_runs");
+        assert!(db
+            .list_jobs(1, None, Some(&file.id))
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            db.get_file(&file.id).await.unwrap().unwrap().status,
+            FileStatus::Queued
+        );
+        assert_eq!(
+            std::fs::read(&clip_path).unwrap(),
+            b"not-even-encoded-skipped-by-var"
+        );
+
+        // Restore the original profile. Normal Flow automations must still work.
+        client
+            .patch(&library_url)
+            .json(&json!({ "transcodeProfile": lib.transcode_profile }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let allowed = wait_for_run(&trigger().await).await;
+        assert_eq!(allowed.status, "ok");
+        assert_eq!(allowed.skipped_files, 1);
 
         server_task.abort();
     }
@@ -7426,6 +7480,20 @@ mod tests {
             saw_handoff_reason,
             "expected both mid-flow handoff waiting reason and gpu_health waiting reason"
         );
+
+        // Waiting handoffs have a pinned Flow even after the file returns to queued.
+        let switch = client
+            .patch(format!("{base}/api/v1/libraries/{}", lib.id))
+            .json(&json!({
+                "flowId": null,
+                "transcodeProfile": TranscodeProfile::bilingual_episode(),
+                "stagingMode": true,
+                "stagingAutoExpireHours": 0
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(switch.status(), StatusCode::CONFLICT);
 
         // 5. Add 'finalizer' tag to embedded node -> waiting handoff resumes, preserves leg1='done',
         //    and finishes cleanly (FileStatus::Skipped)!

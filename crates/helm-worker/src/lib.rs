@@ -1329,13 +1329,7 @@ impl WorkerManager {
                             saw_unclaimed_item = true;
                             break;
                         }
-                        if !item.allowed_node_ids.is_empty()
-                            && !item.allowed_node_ids.iter().any(|id| id == &node.id)
-                        {
-                            saw_unclaimed_item = true;
-                            continue;
-                        }
-                        let Some(lib) = all_libs_map.get(&item.library_id).cloned() else {
+                        let Some(lib) = all_libs_map.get(&item.library_id) else {
                             let _ = self
                                 .db
                                 .complete_automation_run_item(
@@ -1347,6 +1341,27 @@ impl WorkerManager {
                                 .await;
                             continue;
                         };
+                        // Automations supply their own Flow, even for libraries without
+                        // one assigned. Use the live policy under state_lock before
+                        // routing or claiming work queued under an earlier profile.
+                        if lib.transcode_profile.bilingual_episode {
+                            self.db
+                                .complete_automation_run_item(
+                                    &item.id,
+                                    "failed",
+                                    None,
+                                    Some("Flow automations cannot override manual bilingual episode review"),
+                                )
+                                .await?;
+                            continue;
+                        }
+                        if !item.allowed_node_ids.is_empty()
+                            && !item.allowed_node_ids.iter().any(|id| id == &node.id)
+                        {
+                            saw_unclaimed_item = true;
+                            continue;
+                        }
+                        let lib = lib.clone();
                         if !node.allowed_library_ids.is_empty()
                             && !node.allowed_library_ids.iter().any(|id| id == &lib.id)
                         {

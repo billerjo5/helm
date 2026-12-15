@@ -1,6 +1,6 @@
 # Bilingual episodes
 
-Use **Libraries → Quick Profile → Apply Quick Preset → Bilingual episode** to stage MKV outputs for manual review. Clear any assigned Flow first. Applying this preset enables staging and disables auto-expiry. Finish active jobs and review staged files before switching into or out of the preset. Choose a different preset to edit encoder settings.
+Use **Libraries → Quick Profile → Apply Quick Preset → Bilingual episode** to stage MKV outputs for manual review. Clear any assigned Flow first. Applying this preset enables staging and disables auto-expiry. Finish active jobs and pending Flow handoffs and review staged files before switching into or out of the preset. While the preset is active, the scheduler rejects Flow automation items for this library, including items queued before the switch. Choose a different preset to edit encoder settings.
 
 Start with copies. In a library, **Approve** can replace the source or publish to the configured output directory. **Reject** discards the staged candidate. To roll back a trial, pause processing, reject the trial outputs, restore the previous library settings and check the source hashes before resuming.
 

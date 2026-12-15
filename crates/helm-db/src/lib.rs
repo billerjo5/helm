@@ -2854,6 +2854,15 @@ impl Database {
         })
     }
 
+    pub async fn has_active_flow_handoffs(&self, library_id: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM flow_handoffs WHERE library_id = ? AND status IN ('waiting', 'running'))",
+        )
+        .bind(library_id)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     pub async fn list_waiting_flow_handoffs(&self, limit: i64) -> Result<Vec<FlowHandoffRecord>> {
         self.list_waiting_flow_handoffs_page(None, limit).await
     }
