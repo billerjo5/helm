@@ -899,6 +899,7 @@ dependencies = [
 name = "helm-server"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "argon2",
  "axum",
@@ -918,6 +919,7 @@ dependencies = [
  "notify",
  "reqwest",
  "ring",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

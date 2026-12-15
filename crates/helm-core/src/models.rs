@@ -1525,6 +1525,13 @@ pub struct JobLogSearchMatch {
 pub struct JobLogSearchResponse {
     pub query: String,
     pub scanned_jobs: usize,
+    /// Only true when the remaining search range was exhausted without read failures.
+    #[serde(default)]
+    pub complete: bool,
+    #[serde(default)]
+    pub incomplete_jobs: usize,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
     pub results: Vec<JobLogSearchMatch>,
 }
 

@@ -180,6 +180,9 @@ export interface JobLogSearchMatch {
 export interface JobLogSearchResponse {
   query: string;
   scannedJobs: number;
+  complete: boolean;
+  incompleteJobs: number;
+  nextCursor: string | null;
   results: JobLogSearchMatch[];
 }
 

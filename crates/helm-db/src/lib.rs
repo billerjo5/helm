@@ -68,6 +68,16 @@ pub struct FileQuery {
     pub offset: i64,
 }
 
+/// Search in bounded batches without decoding full job metrics for non-matches.
+pub struct LogCandidate {
+    pub id: String,
+    pub started_at: String,
+    pub file_name: String,
+    pub error_summary: Option<String>,
+    pub command_preview: Option<String>,
+    pub has_report: bool,
+}
+
 enum SqlBind {
     Text(String),
     Int(i64),
@@ -2556,39 +2566,61 @@ impl Database {
         status: Option<&str>,
         library_id: Option<&str>,
         job_type: Option<&str>,
+        before: Option<&(String, String)>,
         limit: i64,
-    ) -> Result<Vec<Job>> {
-        let limit = limit.clamp(1, 500);
-        let mut clauses = vec!["1=1".to_string()];
-        let mut binds: Vec<String> = Vec::new();
-        if let Some(st) = status {
-            if !st.is_empty() && st != "all" {
-                clauses.push("status = ?".to_string());
-                binds.push(st.to_string());
-            }
-        }
-        if let Some(lid) = library_id {
-            if !lid.is_empty() && lid != "all" {
-                clauses.push("library_id = ?".to_string());
-                binds.push(lid.to_string());
-            }
-        }
-        if let Some(jt) = job_type {
-            if !jt.is_empty() && jt != "all" {
-                clauses.push("job_type = ?".to_string());
-                binds.push(jt.to_string());
-            }
-        }
-        let sql = format!(
-            "SELECT * FROM jobs WHERE {} ORDER BY started_at DESC LIMIT ?",
-            clauses.join(" AND ")
+    ) -> Result<Vec<LogCandidate>> {
+        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT id, started_at, file_name, error_summary, command_preview,
+                    report_path IS NOT NULL AS has_report FROM jobs WHERE 1=1",
         );
-        let mut q = sqlx::query(&sql);
-        for b in &binds {
-            q = q.bind(b);
+        for (clause, value) in [
+            (" AND status = ", status),
+            (" AND library_id = ", library_id),
+            (" AND job_type = ", job_type),
+        ] {
+            if let Some(value) = value.filter(|v| !v.is_empty() && *v != "all") {
+                query.push(clause).push_bind(value);
+            }
         }
-        let rows = q.bind(limit).fetch_all(&self.pool).await?;
-        Ok(rows.iter().map(row_to_job).collect())
+        if let Some((started_at, id)) = before {
+            query
+                .push(" AND (started_at, id) < (")
+                .push_bind(started_at)
+                .push(", ")
+                .push_bind(id)
+                .push(")");
+        }
+        query
+            .push(" ORDER BY started_at DESC, id DESC LIMIT ")
+            .push_bind(limit.clamp(1, 256));
+        let rows = query.build().fetch_all(&self.pool).await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| LogCandidate {
+                id: row.get("id"),
+                started_at: row.get("started_at"),
+                file_name: row.get("file_name"),
+                error_summary: row.get("error_summary"),
+                command_preview: row.get("command_preview"),
+                has_report: row.get("has_report"),
+            })
+            .collect())
+    }
+
+    /// Recheck retention in one snapshot after scanning. The caller passes at
+    /// most one result page, so this stays below SQLite's bind parameter limit.
+    pub async fn retained_search_jobs(&self, ids: &[String]) -> Result<HashMap<String, Job>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new("SELECT * FROM jobs WHERE id IN (");
+        let mut list = query.separated(", ");
+        for id in ids {
+            list.push_bind(id);
+        }
+        query.push(")");
+        let rows = query.build().fetch_all(&self.pool).await?;
+        Ok(rows.iter().map(|r| (r.get("id"), row_to_job(r))).collect())
     }
 
     pub async fn get_job(&self, id: &str) -> Result<Option<Job>> {

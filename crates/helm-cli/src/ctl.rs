@@ -129,6 +129,23 @@ pub enum JobsCmd {
         #[arg(long, default_value_t = 50)]
         limit: u32,
     },
+    /// Search retained filenames, errors, commands and log lines
+    Search {
+        /// Literal text, ASCII case insensitive
+        query: String,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        library: Option<String>,
+        #[arg(long)]
+        job_type: Option<String>,
+        /// Maximum matching jobs per page
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..=200))]
+        limit: u32,
+        /// Continue the same query with a previous response's nextCursor
+        #[arg(long, allow_hyphen_values = true)]
+        cursor: Option<String>,
+    },
     /// Cancel a running or queued job by ID
     Cancel { id: String },
     /// Block until all queued/running jobs and queued/processing files complete
@@ -215,6 +232,10 @@ impl HelmCtlClient {
     ) -> Result<Value> {
         let url = self.endpoint(segments, query)?;
         let mut req = self.http.request(method, url.clone());
+        if segments == ["api", "v1", "jobs", "search-logs"] {
+            // The server can finish a large individual report before paging.
+            req = req.timeout(Duration::from_secs(300));
+        }
         if let Some(key) = &self.api_key {
             req = req.header("X-API-Key", key);
         }
@@ -492,6 +513,71 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
             }
         },
         CtlAction::Jobs { cmd } => match cmd {
+            JobsCmd::Search {
+                query,
+                status,
+                library,
+                job_type,
+                limit,
+                cursor,
+            } => {
+                let mut params = vec![("q", query), ("limit", limit.to_string())];
+                for (key, value) in [
+                    ("status", status),
+                    ("libraryId", library),
+                    ("jobType", job_type),
+                    ("cursor", cursor),
+                ] {
+                    if let Some(value) = value {
+                        params.push((key, value));
+                    }
+                }
+                let json = client
+                    .request_json(
+                        reqwest::Method::GET,
+                        &["api", "v1", "jobs", "search-logs"],
+                        &params,
+                        None,
+                    )
+                    .await?;
+                let page: helm_core::JobLogSearchResponse = serde_json::from_value(json.clone())?;
+                let mut lines = vec![format!(
+                    "{} matching jobs out of {} searched on this page",
+                    page.results.len(),
+                    page.scanned_jobs
+                )];
+                for hit in page.results {
+                    lines.push(format!(
+                        "{}  {}  ({} matches)",
+                        hit.job.id,
+                        hit.job.file_name.escape_debug(),
+                        hit.total_matches_in_job
+                    ));
+                    for snippet in hit.matched_lines {
+                        let label = if snippet.line_number > 0 {
+                            format!("L{}  ", snippet.line_number)
+                        } else {
+                            String::new()
+                        };
+                        lines.push(format!("  {label}{}", snippet.text.escape_debug()));
+                    }
+                }
+                if page.incomplete_jobs > 0 {
+                    lines.push(format!(
+                        "Incomplete search. Could not fully read {} reports.",
+                        page.incomplete_jobs
+                    ));
+                } else if !page.complete && page.next_cursor.is_none() {
+                    lines.push("Search coverage is unknown on this server.".into());
+                }
+                if let Some(next) = page.next_cursor {
+                    lines.push(format!("More jobs remain. Repeat with --cursor {next}"));
+                }
+                Ok(CtlOutput {
+                    json,
+                    human: lines.join("\n"),
+                })
+            }
             JobsCmd::List { status, limit } => {
                 let mut query = vec![("limit", limit.clamp(1, 500).to_string())];
                 if let Some(s) = status {
@@ -864,6 +950,39 @@ mod tests {
         })
         .await;
         assert!(unauth.is_err(), "unauthenticated ctl call must fail when auth is enabled");
+
+        let search = |api_key| CtlArgs {
+            server: base.clone(),
+            api_key,
+            json: true,
+            action: CtlAction::Jobs {
+                cmd: JobsCmd::Search {
+                    query: "encode error & detail".into(),
+                    status: None,
+                    library: None,
+                    job_type: None,
+                    limit: 1,
+                    cursor: None,
+                },
+            },
+        };
+        let err = execute_ctl(search(None)).await.err().unwrap();
+        assert!(err.to_string().contains("401"));
+        let read_key = db
+            .create_api_key(
+                CreateApiKeyRequest {
+                    name: "reports".into(),
+                    scope: ApiKeyScope::Read,
+                    expires_in_days: None,
+                },
+                Some(&admin.id),
+            )
+            .await
+            .unwrap();
+        let out = execute_ctl(search(Some(read_key.api_key))).await.unwrap();
+        assert_eq!(out.json["complete"], true);
+        assert_eq!(out.json["query"], "encode error & detail");
+        assert!(out.human.contains("0 matching jobs"));
 
         // With Admin API key -> status, libraries, backups create/list, jobs wait all succeed
         let status = execute_ctl(CtlArgs {

@@ -92,10 +92,23 @@ Read `affected` and `results` even on HTTP 200. Each distinct ID returns `fileId
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/api/v1/jobs` | List recent jobs (`limit`, `status`, `fileId`). |
-| `GET` | `/api/v1/jobs/search-logs` | Search across archived job logs and error summaries (`q`, `status`, `libraryId`, `jobType`, `limit`). |
+| `GET` | `/api/v1/jobs/search-logs` | Search retained filenames, error summaries, command previews and log lines (`q`, `status`, `libraryId`, `jobType`, `limit`, `cursor`). |
 | `GET` | `/api/v1/jobs/{id}` | Get a single job record including `qualityMetrics` and `commandPreview`. |
 | `GET` | `/api/v1/jobs/{id}/log` | Read persisted job log output. |
 | `POST` | `/api/v1/jobs/{id}/cancel` | Cancel a running embedded or remote job immediately. |
+
+### Searching retained reports
+
+Use `GET /api/v1/jobs/search-logs?q=encoder&status=failed&limit=50`. A read-scoped API key is sufficient when authentication is enabled. The query is a single line of literal text, 1–256 UTF-8 bytes after trimming. ASCII letters match regardless of case. Job types are `transcode` and `health_check`.
+
+Each page contains at most `limit` matching jobs (default 50, range 1–200) ordered by start time and ID, newest first. Each matching metadata field and each matching log line counts once. Results include up to five excerpts per job. Line zero identifies a metadata excerpt. Logs are scanned in chunks up to their length when opened. Run the search again to see later writes.
+
+- `scannedJobs` counts jobs examined on this page, including jobs without matches.
+- If `nextCursor` is present, repeat the request with the same query and filters and add `cursor=<nextCursor>`. A page can end at the result limit or after about 15 seconds between reports, even with zero matches. The server finishes the current report before paging.
+- `incompleteJobs` counts expected reports the server could not fully read on this page. Available matches are still returned. A job with no associated report is searched through its metadata alone.
+- `complete` is true when this page reached the end without read failures. For a full search, follow every cursor and check `incompleteJobs` on every page. Four concurrent searches are allowed. Additional requests receive HTTP 429.
+
+The Reports page cancels the active request when you clear the search or change filters. The server checks cancellation between file reads. Deleted jobs are excluded even if their files remain on disk.
 
 ## Flows, Simulator & Automations
 

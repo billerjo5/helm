@@ -4,6 +4,7 @@ pub mod cron;
 pub mod nodes_ws;
 pub mod oidc;
 pub mod phase4_routes;
+mod report_search;
 pub mod scanner;
 
 use std::collections::{HashMap, HashSet};
@@ -263,7 +264,7 @@ pub fn build_router(state: AppState) -> Router {
             post(restore_quarantined_file_handler),
         )
         .route("/jobs", get(list_jobs))
-        .route("/jobs/search-logs", get(search_job_logs))
+        .route("/jobs/search-logs", get(report_search::search_job_logs))
         .route("/jobs/{id}", get(get_job))
         .route("/jobs/{id}/log", get(get_job_log))
         .route("/jobs/{id}/cancel", post(cancel_job))
@@ -1934,120 +1935,6 @@ async fn list_jobs(
     Ok(Json(jobs))
 }
 
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-struct SearchJobLogsParams {
-    q: Option<String>,
-    status: Option<String>,
-    library_id: Option<String>,
-    job_type: Option<String>,
-    #[serde(default = "default_log_search_limit")]
-    limit: usize,
-}
-
-fn default_log_search_limit() -> usize {
-    50
-}
-
-async fn search_job_logs(
-    State(state): State<AppState>,
-    Query(params): Query<SearchJobLogsParams>,
-) -> ApiResult<JobLogSearchResponse> {
-    let query_str = params.q.unwrap_or_default().trim().to_string();
-    if query_str.is_empty() {
-        return Err(ApiError::bad_request("Query parameter 'q' is required"));
-    }
-    if query_str.len() > 256 {
-        return Err(ApiError::bad_request("Query parameter 'q' must be 256 characters or fewer"));
-    }
-    let max_results = params.limit.clamp(1, 200);
-    let jobs = state
-        .db
-        .list_jobs_for_log_search(
-            params.status.as_deref(),
-            params.library_id.as_deref(),
-            params.job_type.as_deref(),
-            500,
-        )
-        .await?;
-    let reports_dir = state.workers.reports_dir();
-    let query_lower = query_str.to_ascii_lowercase();
-
-    let (results, scanned_jobs) =
-        tokio::task::spawn_blocking(move || -> (Vec<JobLogSearchMatch>, usize) {
-            use std::io::{BufRead, Read};
-
-            const MAX_LOG_BYTES_PER_JOB: u64 = 2 * 1024 * 1024;
-            const MAX_SNIPPETS_PER_JOB: usize = 5;
-
-            let canon_dir = std::fs::canonicalize(&reports_dir).ok();
-            let mut matches = Vec::new();
-            let mut examined = 0usize;
-
-            for job in jobs {
-                if matches.len() >= max_results {
-                    break;
-                }
-                examined += 1;
-                let mut matched_lines: Vec<JobLogMatchedLine> = Vec::new();
-                let mut total_matches = 0usize;
-
-                // Check error_summary & command_preview first as line 0 fallback if log file is absent or empty
-                if let Some(err) = job.error_summary.as_deref() {
-                    if err.to_ascii_lowercase().contains(&query_lower) {
-                        total_matches += 1;
-                        if matched_lines.len() < MAX_SNIPPETS_PER_JOB {
-                            matched_lines.push(JobLogMatchedLine {
-                                line_number: 0,
-                                text: format!("[error] {}", err.chars().take(240).collect::<String>()),
-                            });
-                        }
-                    }
-                }
-
-                if let (Some(cdir), Ok(parsed_uuid)) = (canon_dir.as_ref(), Uuid::parse_str(&job.id)) {
-                    let candidate = reports_dir.join(format!("{parsed_uuid}.log"));
-                    if let Ok(canon_file) = std::fs::canonicalize(&candidate) {
-                        if canon_file.starts_with(cdir) {
-                            if let Ok(file) = std::fs::File::open(&canon_file) {
-                                let reader = std::io::BufReader::new(file.take(MAX_LOG_BYTES_PER_JOB));
-                                for (idx, line_res) in reader.lines().enumerate() {
-                                    let Ok(line) = line_res else { break };
-                                    if line.to_ascii_lowercase().contains(&query_lower) {
-                                        total_matches += 1;
-                                        if matched_lines.len() < MAX_SNIPPETS_PER_JOB {
-                                            matched_lines.push(JobLogMatchedLine {
-                                                line_number: idx + 1,
-                                                text: line.chars().take(280).collect(),
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if total_matches > 0 {
-                    matches.push(JobLogSearchMatch {
-                        job,
-                        matched_lines,
-                        total_matches_in_job: total_matches,
-                    });
-                }
-            }
-            (matches, examined)
-        })
-        .await
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    Ok(Json(JobLogSearchResponse {
-        query: query_str,
-        scanned_jobs,
-        results,
-    }))
-}
-
 async fn get_job(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -2069,23 +1956,31 @@ async fn get_job_log(
         .map_err(|_| ApiError::bad_request("Invalid job ID format; expected UUID"))?;
     let canonical_id = parsed_id.to_string();
 
-    state
+    let job = state
         .db
         .get_job(&canonical_id)
         .await?
         .ok_or_else(|| ApiError::not_found("Job not found"))?;
 
     let reports_dir = state.workers.reports_dir();
-    let candidate = state.workers.report_path(&canonical_id);
-
-    let content = match (fs::canonicalize(&reports_dir).await, fs::canonicalize(&candidate).await) {
-        (Ok(canon_dir), Ok(canon_file)) if canon_file.starts_with(&canon_dir) => {
-            fs::read_to_string(&canon_file).await.unwrap_or_default()
+    let content = tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut text = Vec::new();
+        if job.report_path.is_some() {
+            if let Ok(file) = report_search::open_report(&reports_dir, &canonical_id) {
+                let len = file.metadata()?.len();
+                file.take(len).read_to_end(&mut text)?;
+            }
         }
-        _ => String::new(),
-    };
+        Ok::<_, std::io::Error>(
+            String::from_utf8(text)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+        )
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
 
-    Ok(Json(json!({ "jobId": canonical_id, "log": content })))
+    Ok(Json(json!({ "jobId": parsed_id, "log": content })))
 }
 
 async fn cancel_job(
@@ -6973,6 +6868,127 @@ mod tests {
         assert_eq!(search_res.results.len(), 1);
         assert_eq!(search_res.results[0].job.id, j1_id);
         assert_eq!(search_res.results[0].matched_lines[0].line_number, 2);
+
+        assert!(search_res.complete);
+
+        // Tied timestamps force paging to use the job ID as a stable tie-breaker.
+        let search_url = format!("{base}/api/v1/jobs/search-logs");
+        for n in 1..=501 {
+            let id = Uuid::from_u128(n).to_string();
+            let mut archived = mk_job(&id, &f_jpn_51, JobStatus::Completed, None);
+            archived.started_at = "2020-01-01T00:00:00Z".into();
+            archived.file_name = "archived.mkv".into();
+            let path = workers.report_path(&archived.id);
+            archived.report_path = Some(path.to_string_lossy().into_owned());
+            if n == 1 {
+                let mut log = b"FirstMarker\n".to_vec();
+                log.resize(3 * 1024 * 1024, b'x');
+                log.extend_from_slice(b"EndMarker");
+                std::fs::write(path, log).unwrap();
+                archived.command_preview = Some("example --command-marker".into());
+            } else {
+                std::fs::write(path, "unrelated").unwrap();
+            }
+            db.insert_job(&archived).await.unwrap();
+        }
+        for term in ["firstmarker", "endmarker", "command-marker"] {
+            let page: JobLogSearchResponse = client
+                .get(&search_url)
+                .query(&[
+                    ("q", term),
+                    ("libraryId", lib.id.as_str()),
+                    ("jobType", "transcode"),
+                    ("status", "completed"),
+                ])
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(page.scanned_jobs, 502);
+            assert!(page.complete);
+            assert_eq!(page.results.len(), 1);
+            assert_eq!(page.results[0].job.id, Uuid::from_u128(1).to_string());
+            assert!(page.results[0].matched_lines[0]
+                .text
+                .to_ascii_lowercase()
+                .contains(term));
+        }
+
+        let mut cursor = String::new();
+        let mut ids = Vec::new();
+        loop {
+            let page: JobLogSearchResponse = client
+                .get(&search_url)
+                .query(&[
+                    ("q", "archived.mkv"),
+                    ("limit", "100"),
+                    ("cursor", cursor.as_str()),
+                ])
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            ids.extend(page.results.into_iter().map(|hit| hit.job.id));
+            assert!(ids.len() <= 501);
+            let Some(next) = page.next_cursor else {
+                assert!(page.complete);
+                break;
+            };
+            assert!(!page.complete);
+            assert_ne!(cursor, next);
+            cursor = next;
+        }
+        let expected: Vec<_> = (1..=501)
+            .rev()
+            .map(|n| Uuid::from_u128(n).to_string())
+            .collect();
+        assert_eq!(ids, expected);
+        assert_eq!(
+            client
+                .get(&search_url)
+                .query(&[("q", "x"), ("cursor", "bad")])
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        std::fs::remove_file(workers.report_path(&j2_id)).unwrap();
+        let partial: JobLogSearchResponse = client
+            .get(&search_url)
+            .query(&[("q", "absent")])
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!partial.complete && partial.results.is_empty() && partial.next_cursor.is_none());
+        assert_eq!(partial.incomplete_jobs, 1);
+
+        // Removing a file cascades its jobs. Even if a report still exists on
+        // disk it must never become searchable again via directory enumeration.
+        assert!(db.delete_file(&f_jpn_51.id).await.unwrap());
+        assert!(workers.report_path(&expected[500]).exists());
+        let deleted: JobLogSearchResponse = client
+            .get(&search_url)
+            .query(&[("q", "EndMarker")])
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(deleted.complete && deleted.results.is_empty());
 
         server_task.abort();
     }

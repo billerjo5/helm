@@ -76,6 +76,8 @@ helm ctl files list [--library <id>] [--status queued] [--limit 50]
 helm ctl files requeue <file-id>
 helm ctl files priority <file-id> 20
 helm ctl jobs list [--status running]
+helm ctl jobs search "encoder" [--status failed] [--library <id>] [--job-type transcode] [--limit 50] [--cursor <token>]
+helm ctl --json jobs search "out of memory" --status failed
 helm ctl jobs cancel <job-id>
 helm ctl jobs wait [--timeout 3600] [--poll 2] [--ignore-errors]
 helm ctl automations list
@@ -83,6 +85,8 @@ helm ctl automations run <automation-id>
 helm ctl backups list
 helm ctl backups create
 ```
+
+For [report searches](API-Reference.md#searching-retained-reports), repeat the same command with the returned `--cursor` to search older jobs. Check every page for unreadable reports before concluding that there were no matches.
 
 ---
 
