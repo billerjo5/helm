@@ -806,7 +806,7 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
                     "removeImageSubs",
                     "Remove image/bitmap subs (PGS / VobSub / DVB)",
                     false,
-                    Some("Prevents burn-in video transcoding on web/streaming clients."),
+                    Some("Enable this to discard bitmap subtitles for MP4. Choose MKV to keep them."),
                 ),
                 switch_field("removeSdh", "Remove SDH / Hearing-Impaired subs", false, None),
                 switch_field("removeCommentary", "Remove commentary subs", false, None),
@@ -833,7 +833,7 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
                         opt("srt", "Convert Text Subs to SRT (SubRip)"),
                         opt("mov_text", "Convert Text Subs to mov_text (MP4)"),
                     ],
-                    Some("MP4 targets automatically use mov_text and drop incompatible bitmap subs."),
+                    Some("MP4 uses mov_text for text subtitles. If bitmap subtitles remain, encoding stops. Enable Remove image/bitmap subs or choose MKV."),
                 ),
             ],
             outputs: vec![port("out", "Next", "cyan")],
@@ -3480,7 +3480,7 @@ fn flow_output_verification_spec_inner(
     let mut max_tol = 5.0_f64;
     let mut allows_replace = false;
     let mut allows_stage = false;
-    let mut return_checks = crate::return_checks::ReturnChecks::default();
+    let mut return_checks = crate::return_checks::ReturnChecks::new(graph);
 
     if depth > MAX_SUBFLOW_DEPTH {
         return (
@@ -3536,7 +3536,6 @@ fn flow_output_verification_spec_inner(
             continue;
         };
 
-        return_checks.include(node);
         match node.block_type.as_str() {
             "ffmpeg_begin" => {
                 ff_container = node
@@ -3616,7 +3615,7 @@ fn flow_output_verification_spec_inner(
                         if let Some(child_spec) = child_spec_opt {
                             allowed_containers.extend(child_spec.allowed_containers);
                             max_tol = max_tol.max(child_spec.duration_tolerance_pct);
-                            return_checks.extend(child_spec.return_checks);
+                            return_checks.add_child(fid, child_spec.return_checks);
                             if propagate {
                                 allows_replace |= child_spec.allows_replace;
                                 allows_stage |= child_spec.allows_stage;

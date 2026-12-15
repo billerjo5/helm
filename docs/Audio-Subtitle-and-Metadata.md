@@ -41,7 +41,7 @@ Place any combination of these blocks between `ffmpeg_begin` and `ffmpeg_execute
 | `keepForced` | `true` | Keeps Forced / Signs & Songs tracks. |
 | `reorderByLanguage` | `true` | Orders by `keepLanguages` priority with Forced tracks first, then normal, then SDH/commentary. |
 | `defaultMode` | `"clear_all"` | `preserve`, `clear_all`, `first_forced`, or `first`. **Always preserves the `forced` disposition flag** even when clearing `default`. |
-| `convertTextTo` | `"copy"` | `copy`, `srt` (`subrip`), or `mov_text`. When target container is `mp4`, Helm automatically uses `mov_text` and drops incompatible bitmap subtitles with a log note. |
+| `convertTextTo` | `"copy"` | `copy`, `srt` (`subrip`), or `mov_text`. MP4 uses `mov_text` for text subtitles. If any bitmap subtitles remain after filtering, Helm stops before encoding. Enable **Remove image/bitmap subs** (`removeImageSubs`) to discard them or choose MKV to keep them. |
 
 ### 3. `ffmpeg_metadata` — Clean Titles & Metadata
 | Option | Default | Behavior |

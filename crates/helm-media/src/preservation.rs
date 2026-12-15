@@ -164,7 +164,7 @@ impl<'a> OutputPlan<'a> {
             let kept = resolve_track_mapping(&inventory, tracks, "mkv", false);
             ensure!(
                 !kept.subtitle_outputs.iter().any(|s| s.is_image_based),
-                "Cannot preserve bitmap subtitles in MP4. Choose MKV or explicitly filter those tracks."
+                "Cannot preserve bitmap subtitles in MP4. Enable Remove image/bitmap subs or choose MKV."
             );
         }
         Ok(Self {
@@ -311,16 +311,7 @@ impl<'a> OutputPlan<'a> {
             if mkv && !meta.is_some_and(|m| m.normalize_audio_titles || m.strip_audio_titles) {
                 ensure!(src.source_title == dst.title, "Audio {i}: title changed");
             }
-            let (codec, channels) = match (src.synthesized_compat, p.audio_mode.as_str()) {
-                (Some(mode), _) => (mode.codec(), src.source_channels),
-                (_, "aac_stereo") => ("aac", 2),
-                (_, "aac_51") if self.tracks.is_active() => {
-                    ("aac", src.source_channels.clamp(1, 6))
-                }
-                (_, "aac_51") => ("aac", 6),
-                (_, "opus") => ("opus", src.source_channels),
-                _ => (src.source_codec.as_str(), src.source_channels),
-            };
+            let (codec, channels) = src.encoded_format(&p.audio_mode, self.tracks.is_active());
             ensure!(
                 dst.codec == codec && (channels == 0 || dst.channels == channels),
                 "Audio {i}: expected {codec} with {channels} channels, found {} with {}",
@@ -660,7 +651,15 @@ mod tests {
             .err()
             .unwrap()
             .to_string()
-            .contains("bitmap"));
+            .contains("Remove image/bitmap subs"));
+        let remove_bitmaps = TrackProcessingPlan {
+            subtitles: Some(crate::SubtitleTrackFilterConfig {
+                remove_image_subs: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(OutputPlan::new(&src, &p, &remove_bitmaps).is_ok());
         p.strip_subtitles = true;
         assert!(OutputPlan::new(&src, &p, &tracks).is_ok());
     }

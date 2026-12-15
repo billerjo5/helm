@@ -1184,7 +1184,7 @@ fn evaluate_variable_condition(actual: Option<&str>, op: &str, expected: &str) -
     }
 }
 
-fn cfg_str<'a>(node: &'a FlowNode, key: &str, default: &'a str) -> &'a str {
+pub(crate) fn cfg_str<'a>(node: &'a FlowNode, key: &str, default: &'a str) -> &'a str {
     node.config
         .get(key)
         .and_then(|v| v.as_str())
@@ -1198,7 +1198,7 @@ fn cfg_f64(node: &FlowNode, key: &str, default: f64) -> f64 {
         .unwrap_or(default)
 }
 
-fn cfg_bool(node: &FlowNode, key: &str, default: bool) -> bool {
+pub(crate) fn cfg_bool(node: &FlowNode, key: &str, default: bool) -> bool {
     node.config
         .get(key)
         .and_then(|v| v.as_bool())
@@ -1887,7 +1887,7 @@ pub(crate) fn parse_subtitle_track_filter_node(node: &FlowNode) -> Result<Subtit
     })
 }
 
-fn parse_metadata_cleanup_node(node: &FlowNode) -> MetadataCleanupConfig {
+pub(crate) fn parse_metadata_cleanup_node(node: &FlowNode) -> MetadataCleanupConfig {
     MetadataCleanupConfig {
         strip_container_title: cfg_bool(node, "stripContainerTitle", true),
         strip_all_container_meta: cfg_bool(node, "stripAllContainerMeta", false),

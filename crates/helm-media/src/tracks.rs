@@ -125,7 +125,7 @@ pub fn is_image_subtitle_codec(codec: &str) -> bool {
     )
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VideoTrackInfo {
     pub index: usize,
@@ -138,7 +138,7 @@ pub struct VideoTrackInfo {
     pub title: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioTrackInfo {
     pub index: usize,
@@ -165,7 +165,7 @@ impl AudioTrackInfo {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubtitleTrackInfo {
     pub index: usize,
@@ -192,7 +192,7 @@ impl SubtitleTrackInfo {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrackInventory {
     pub video: Vec<VideoTrackInfo>,
@@ -548,6 +548,20 @@ pub struct PlannedAudioOutput {
     pub synthesized_compat: Option<CompatTrackMode>,
 }
 
+impl PlannedAudioOutput {
+    /// Codec and channels used by verification and by subsequent filters in a Flow.
+    pub fn encoded_format(&self, audio_mode: &str, track_plan_active: bool) -> (&str, i64) {
+        match (self.synthesized_compat, audio_mode) {
+            (Some(mode), _) => (mode.codec(), self.source_channels),
+            (_, "aac_stereo") => ("aac", 2),
+            (_, "aac_51") if track_plan_active => ("aac", self.source_channels.clamp(1, 6)),
+            (_, "aac_51") => ("aac", 6),
+            (_, "opus") => ("opus", self.source_channels),
+            _ => (self.source_codec.as_str(), self.source_channels),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PlannedSubtitleOutput {
     pub source_stream_index: usize,
@@ -885,7 +899,7 @@ pub fn resolve_track_mapping(
                 if (scfg.remove_image_subs || is_mp4) && s.is_image_based {
                     if is_mp4 && !scfg.remove_image_subs {
                         resolved.notes.push(format!(
-                            "Dropping bitmap subtitle stream 0:{} ({}) incompatible with MP4 mov_text",
+                            "Bitmap subtitle stream 0:{} ({}) blocks MP4 output. Enable Remove image/bitmap subs or choose MKV",
                             s.index, s.codec
                         ));
                     }
