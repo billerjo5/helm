@@ -846,8 +846,12 @@ impl WorkerManager {
         let _state_guard = self.state_lock.lock().await;
 
         // Bound the time spent deferring a large backlog under the scheduler lock.
-        let mut deferred = 0;
         let started = Instant::now();
+        let mut deferred = 0;
+        let mut deferral_limit_reached = || {
+            deferred += 1;
+            deferred >= 16 || started.elapsed() >= Duration::from_millis(500)
+        };
         let libraries = self.db.list_libraries().await?;
         let mut capacity = capacity::Capacity::build(&self.db, &libraries, &samples).await?;
         let all_libs_map: HashMap<String, Library> = libraries
@@ -1295,7 +1299,7 @@ impl WorkerManager {
                 let mut cursor: Option<(String, i64, String)> = None;
                 let mut saw_unclaimed_item = false;
                 let mut exhausted = false;
-                loop {
+                'automation_pages: loop {
                     let has_any_slot = running_cpu < node.worker_limits.transcode_cpu
                         || (running_gpu < node.worker_limits.transcode_gpu
                             && node.worker_limits.gpu_dispatch_allowed(&node.metrics));
@@ -1353,6 +1357,14 @@ impl WorkerManager {
                                     Some("Flow automations cannot override manual bilingual episode review"),
                                 )
                                 .await?;
+                            if deferral_limit_reached() {
+                                // Stop automation paging across all nodes for this tick.
+                                // Let ordinary queues run, then reacquire the scheduler
+                                // lock with a fresh library snapshot for the next slice.
+                                has_queued_auto_items = false;
+                                self.notify_work();
+                                break 'automation_pages;
+                            }
                             continue;
                         }
                         if !item.allowed_node_ids.is_empty()
@@ -1586,8 +1598,7 @@ impl WorkerManager {
                 };
                 if let Some(lib) = active_libs.get(&file.library_id).cloned() {
                     if !self.intake_ready(&file, &lib, JobType::HealthCheck).await? {
-                        deferred += 1;
-                        if deferred >= 16 || started.elapsed() >= Duration::from_millis(500) {
+                        if deferral_limit_reached() {
                             return Ok(());
                         }
                         continue;
@@ -1636,8 +1647,7 @@ impl WorkerManager {
                 };
                 if let Some(lib) = active_libs.get(&file.library_id).cloned() {
                     if !self.intake_ready(&file, &lib, JobType::HealthCheck).await? {
-                        deferred += 1;
-                        if deferred >= 16 || started.elapsed() >= Duration::from_millis(500) {
+                        if deferral_limit_reached() {
                             return Ok(());
                         }
                         continue;
@@ -1729,8 +1739,7 @@ impl WorkerManager {
                 };
                 if let Some(lib) = active_libs.get(&file.library_id).cloned() {
                     if !self.intake_ready(&file, &lib, JobType::Transcode).await? {
-                        deferred += 1;
-                        if deferred >= 16 || started.elapsed() >= Duration::from_millis(500) {
+                        if deferral_limit_reached() {
                             return Ok(());
                         }
                         continue;
@@ -1789,8 +1798,7 @@ impl WorkerManager {
                 };
                 if let Some(lib) = active_libs.get(&file.library_id).cloned() {
                     if !self.intake_ready(&file, &lib, JobType::Transcode).await? {
-                        deferred += 1;
-                        if deferred >= 16 || started.elapsed() >= Duration::from_millis(500) {
+                        if deferral_limit_reached() {
                             return Ok(());
                         }
                         continue;
@@ -5966,6 +5974,125 @@ pub fn is_within_schedule(schedule: &[bool]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rejected_flow_batch_yields_to_other_libraries_between_ticks() -> Result<()> {
+        use serde_json::{from_value, json};
+
+        let dir = tempfile::tempdir()?;
+        let db = Database::connect(&dir.path().join("db")).await?;
+        let workers = WorkerManager::new(
+            db.clone(),
+            broadcast::channel(32).0,
+            dir.path().to_owned(),
+            "test".into(),
+        )
+        .await?;
+        let flow = db
+            .create_flow(from_value(json!({
+                "name": "Skip",
+                "graph": {
+                    "nodes": [
+                        {"id":"in","blockType":"input_file","label":"Input","position":{"x":0,"y":0}},
+                        {"id":"skip","blockType":"stop_skip","label":"Skip","position":{"x":1,"y":0}}
+                    ],
+                    "edges": [{"id":"out","source":"in","target":"skip","sourceHandle":"out"}]
+                }
+            }))?)
+            .await?;
+        let blocked = db
+            .create_library(from_value(json!({
+                "name":"Manual", "sourcePaths":[dir.path().join("manual")],
+                "cacheDir":dir.path().join("cache"), "paused":true, "stagingMode":true,
+                "transcodeProfile":TranscodeProfile::bilingual_episode()
+            }))?)
+            .await?;
+        let normal = db
+            .create_library(from_value(json!({
+                "name":"Normal", "sourcePaths":[dir.path().join("normal")],
+                "cacheDir":dir.path().join("cache"), "flowId":flow.id, "healthCheckMode":"off"
+            }))?)
+            .await?;
+        let automation = db
+            .create_automation(from_value(json!({
+                "name":"Scheduled", "triggerType":"manual", "actionType":"run_flow",
+                "targetLibraryIds":[blocked.id], "flowId":flow.id
+            }))?)
+            .await?;
+
+        let mut files = Vec::new();
+        for i in 0..34 {
+            let lib = if i == 33 { &normal } else { &blocked };
+            let name = format!("{i}.mkv");
+            let path = Path::new(&lib.source_paths[0]).join(&name);
+            fs::create_dir_all(path.parent().unwrap()).await?;
+            fs::write(&path, b"sample").await?;
+            let (size_bytes, mtime_ms) = snapshot_source_identity(&path).await?;
+            let (file, _) = db
+                .upsert_scanned_file(helm_db::UpsertScannedFile {
+                    library_id: lib.id.clone(),
+                    abs_path: path.to_string_lossy().into_owned(),
+                    relative_path: name.clone(),
+                    file_name: name,
+                    extension: "mkv".into(),
+                    size_bytes,
+                    mtime_ms,
+                    initial_status: FileStatus::Queued,
+                    initial_health_status: HealthStatus::Healthy,
+                    container: Some("matroska".into()),
+                    video_codec: Some("h264".into()),
+                    video_width: None,
+                    video_height: None,
+                    video_bit_depth: None,
+                    hdr_format: None,
+                    audio_codecs: vec![],
+                    subtitle_codecs: vec![],
+                    duration_secs: None,
+                    bitrate_bps: None,
+                    probe_json: None,
+                })
+                .await?;
+            files.push(file);
+        }
+        let normal_file = files.pop().unwrap();
+        db.create_automation_run_with_items(
+            &automation.id,
+            "manual",
+            "test",
+            &flow.id,
+            &[blocked.id],
+            &[],
+            "queued",
+            &files,
+        )
+        .await?;
+
+        // Drive the scheduler directly so the number of rejected items is observable
+        // without relying on wall-clock delays or racing the background loop.
+        workers.dispatch_tick().await?;
+        let mut pending = db.list_queued_automation_run_items(100).await?.len();
+        assert!(
+            (17..33).contains(&pending),
+            "pending after one tick: {pending}"
+        );
+        assert_eq!(
+            db.list_jobs(10, None, Some(&normal_file.id)).await?.len(),
+            1
+        );
+        drop(tokio::time::timeout(Duration::from_secs(1), workers.lock_state()).await?);
+        while pending > 0 {
+            tokio::time::timeout(Duration::from_secs(1), workers.wake.notified()).await?;
+            workers.dispatch_tick().await?;
+            let remaining = db.list_queued_automation_run_items(100).await?.len();
+            assert!(remaining < pending && pending - remaining <= 16);
+            pending = remaining;
+        }
+        let runs = db.list_automation_runs(Some(&automation.id), 1).await?;
+        assert_eq!(runs[0].status, "error");
+        assert_eq!(runs[0].failed_files, 33);
+        assert_eq!(db.list_jobs(100, None, None).await?.len(), 1);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn successful_direct_edit_records_edit_and_completes_file() -> Result<()> {
