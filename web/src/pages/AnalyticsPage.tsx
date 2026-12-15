@@ -205,7 +205,7 @@ export function AnalyticsPage() {
       </div>
 
       {tab === 'analytics' ? (
-        !data || data.totalFiles === 0 ? (
+        !data || (data.totalFiles === 0 && !data.historySeries?.length && data.legacyEstimateBytes == null) ? (
           <Panel>
             <EmptyState
               icon={<BarChart3 className="h-6 w-6" />}
@@ -223,45 +223,57 @@ export function AnalyticsPage() {
                 icon={<BarChart3 className="h-4 w-4" />}
               />
               <StatCard
-                label="Current Footprint"
+                label="Indexed Footprint"
                 value={formatBytes(data.totalSizeBytes)}
                 accent="slate"
                 icon={<HardDrive className="h-4 w-4" />}
               />
               <StatCard
-                label="Cumulative Space Saved"
+                label={`Net Savings (${range.toUpperCase()})`}
                 value={formatBytes(data.spaceSavedBytes)}
-                accent="emerald"
+                sub={`${formatBytes(data.reclaimedBytes)} reclaimed · ${formatBytes(data.growthBytes)} growth`}
+                accent={data.spaceSavedBytes < 0 ? 'amber' : 'emerald'}
                 icon={<Sparkles className="h-4 w-4" />}
               />
               <StatCard
                 label={`Success Rate (${range.toUpperCase()})`}
-                value={`${(data.overallSuccessRatePct ?? 100).toFixed(1)}%`}
+                value={data.jobsInRange ? `${(data.overallSuccessRatePct ?? 100).toFixed(1)}%` : '—'}
                 sub={`${data.jobsInRange ?? 0} finished job(s)`}
                 accent={(data.overallSuccessRatePct ?? 100) >= 90 ? 'emerald' : 'amber'}
                 icon={<CheckCircle2 className="h-4 w-4" />}
               />
             </div>
 
+            <div className="text-xs leading-5 text-slate-400">
+              Net savings include published files and recorded adjustments. Extra copies count as growth.
+              {' '}Estimated compression from retained jobs, including staged trials, is{' '}
+              <span className="text-slate-200">{formatBytes(data.attemptedSavingsBytes)}</span>.
+              {data.legacyEstimateBytes != null && (
+                <div>
+                  The inventory estimate before storage tracking began was{' '}
+                  {formatBytes(data.legacyEstimateBytes)}. It is excluded from net savings.
+                </div>
+              )}
+            </div>
+
             {/* Historical Time-Series Charts */}
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
               <Panel>
                 <PanelHeader
-                  title="Saved Space Over Time"
-                  subtitle={`Cumulative MiB saved (${range.toUpperCase()})`}
+                  title="Net Savings Over Time"
+                  subtitle={`Cumulative net MiB (${range.toUpperCase()})`}
                 />
                 <div className="p-4 h-64">
                   {(data.historySeries?.length ?? 0) === 0 ? (
                     <div className="h-full flex items-center justify-center text-xs text-slate-500">
-                      No completed jobs in this time range yet.
+                      No storage changes or jobs in this time range.
                     </div>
                   ) : (
                     <ResponsiveContainer width="100%" height="100%">
                       <AreaChart
                         data={(data.historySeries ?? []).map((pt) => ({
                           date: pt.date,
-                          savedMiB: Math.round((pt.cumulativeSavedBytes / (1024 * 1024)) * 10) / 10,
-                          dailyMiB: Math.round((pt.spaceSavedBytes / (1024 * 1024)) * 10) / 10,
+                          savedMiB: Number((pt.cumulativeSavedBytes / (1024 * 1024)).toPrecision(5)),
                         }))}
                         margin={{ top: 8, right: 12, left: -8, bottom: 4 }}
                       >
@@ -278,9 +290,11 @@ export function AnalyticsPage() {
                           }}
                         />
                         <Area
-                          type="monotone"
+                          type="stepAfter"
+                          baseValue={0}
+                          dot={{ r: 2 }}
                           dataKey="savedMiB"
-                          name="Cumulative Saved (MiB)"
+                          name="Net savings (MiB)"
                           stroke="#34d399"
                           fill="#34d39933"
                           strokeWidth={2}
@@ -347,7 +361,7 @@ export function AnalyticsPage() {
                           <th className="py-2 pr-3">Completed</th>
                           <th className="py-2 pr-3">Failed</th>
                           <th className="py-2 pr-3">Success</th>
-                          <th className="py-2">Saved</th>
+                          <th className="py-2">Net saved</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-800/60">
@@ -357,7 +371,7 @@ export function AnalyticsPage() {
                             <td className="py-2 pr-3 font-mono text-emerald-300">{n.completedJobs}</td>
                             <td className="py-2 pr-3 font-mono text-rose-300">{n.failedJobs}</td>
                             <td className="py-2 pr-3 font-mono text-slate-200">
-                              {n.successRatePct.toFixed(1)}%
+                              {n.completedJobs + n.failedJobs ? `${n.successRatePct.toFixed(1)}%` : '—'}
                             </td>
                             <td className="py-2 font-mono text-cyan-300">
                               {formatBytes(n.spaceSavedBytes)}
@@ -372,8 +386,8 @@ export function AnalyticsPage() {
 
               <Panel>
                 <PanelHeader
-                  title="Space Saved by Library"
-                  subtitle="Original vs current footprint per library"
+                  title="Net Savings by Library"
+                  subtitle={`Current inventory and net savings (${range.toUpperCase()})`}
                   icon={<HardDrive className="h-4 w-4 text-emerald-400" />}
                 />
                 <div className="p-4 overflow-x-auto">
@@ -386,7 +400,7 @@ export function AnalyticsPage() {
                           <th className="py-2 pr-3">Library</th>
                           <th className="py-2 pr-3">Files</th>
                           <th className="py-2 pr-3">Current</th>
-                          <th className="py-2">Saved</th>
+                          <th className="py-2">Net saved</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-800/60">
@@ -397,7 +411,7 @@ export function AnalyticsPage() {
                             <td className="py-2 pr-3 font-mono text-slate-300">
                               {formatBytes(l.currentSizeBytes)}
                             </td>
-                            <td className="py-2 font-mono text-emerald-300">
+                            <td className="py-2 font-mono text-cyan-300">
                               {formatBytes(l.spaceSavedBytes)}
                             </td>
                           </tr>

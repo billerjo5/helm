@@ -1316,7 +1316,7 @@ pub struct BucketCount {
     pub size_bytes: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LibrarySavingsStat {
     pub library_id: String,
@@ -1327,7 +1327,7 @@ pub struct LibrarySavingsStat {
     pub space_saved_bytes: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeThroughputStat {
     pub node_id: String,
@@ -1340,7 +1340,7 @@ pub struct NodeThroughputStat {
     pub space_saved_bytes: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnalyticsHistoryPoint {
     pub date: String,
@@ -1360,6 +1360,14 @@ pub struct AnalyticsSummary {
     pub total_files: i64,
     pub total_size_bytes: i64,
     pub space_saved_bytes: i64,
+    #[serde(default)]
+    pub reclaimed_bytes: i64,
+    #[serde(default)]
+    pub growth_bytes: i64,
+    #[serde(default)]
+    pub attempted_savings_bytes: i64,
+    #[serde(default)]
+    pub legacy_estimate_bytes: Option<i64>,
     #[serde(default)]
     pub range: String,
     #[serde(default)]

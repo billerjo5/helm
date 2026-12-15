@@ -211,10 +211,10 @@ export function DashboardPage({
           onClick={() => onNavigate('files')}
         />
         <StatCard
-          label="Space Saved"
+          label="Lifetime Net Savings"
           value={formatBytes(summary?.spaceSavedBytes ?? 0)}
-          sub={`${summary?.completed ?? 0} completed`}
-          accent="emerald"
+          sub="Since storage tracking began"
+          accent={(summary?.spaceSavedBytes ?? 0) < 0 ? 'amber' : 'emerald'}
           icon={<CheckCircle2 className="h-4 w-4" />}
           onClick={() => onNavigate('analytics')}
         />

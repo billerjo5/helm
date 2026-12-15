@@ -264,6 +264,7 @@ impl WorkerManager {
     pub(super) async fn stage_cache_output(
         &self,
         file_id: &str,
+        job_id: Option<&str>,
         cache_path: &Path,
         expected_size_bytes: i64,
         source_size_bytes: i64,
@@ -285,6 +286,7 @@ impl WorkerManager {
                 source_size_bytes,
                 source_mtime_ms,
                 &fp.sha256,
+                job_id,
             )
             .await
         {
@@ -425,7 +427,14 @@ mod tests {
         write_tagged_mp4(&cache_path, std::str::from_utf8(ORIGINAL_TITLE).unwrap());
         let cache_size = std::fs::metadata(&cache_path).unwrap().len() as i64;
         workers
-            .stage_cache_output(&file.id, &cache_path, cache_size, src_size, src_mtime_ms)
+            .stage_cache_output(
+                &file.id,
+                Some("fixture-job"),
+                &cache_path,
+                cache_size,
+                src_size,
+                src_mtime_ms,
+            )
             .await
             .unwrap();
 
@@ -636,6 +645,12 @@ mod tests {
             let approved = workers.apply_staging_verdict(&file.id, true).await.unwrap();
             assert_eq!(approved.status, FileStatus::Completed);
             assert_eq!(std::fs::read(&src_path).unwrap(), expected_bytes);
+            let storage = db.storage_report(None, None, None, None).await.unwrap();
+            assert_eq!(storage.changes, 1);
+            assert_eq!(
+                storage.space_saved_bytes,
+                file.size_bytes - expected_bytes.len() as i64
+            );
             assert_eq!(
                 db.get_file_staged_output_sha256(&file.id).await.unwrap(),
                 None
@@ -655,6 +670,12 @@ mod tests {
             let processed = workers.process_expired_staged_files().await.unwrap();
             assert_eq!(processed, 1);
             assert_eq!(std::fs::read(&src_path).unwrap(), expected_bytes);
+            let storage = db.storage_report(None, None, None, None).await.unwrap();
+            assert_eq!(storage.changes, 1);
+            assert_eq!(
+                storage.space_saved_bytes,
+                file.size_bytes - expected_bytes.len() as i64
+            );
             let after = db.get_file(&file.id).await.unwrap().unwrap();
             assert_eq!(after.status, FileStatus::Completed);
             assert_eq!(

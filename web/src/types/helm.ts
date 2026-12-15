@@ -390,6 +390,10 @@ export interface AnalyticsSummary {
   totalFiles: number;
   totalSizeBytes: number;
   spaceSavedBytes: number;
+  reclaimedBytes: number;
+  growthBytes: number;
+  attemptedSavingsBytes: number;
+  legacyEstimateBytes?: number | null;
   range?: string;
   byLibrary?: LibrarySavingsStat[];
   nodeThroughput?: NodeThroughputStat[];

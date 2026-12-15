@@ -68,6 +68,8 @@ helm doctor [--json]
 # Scriptable management CLI against a running Helm server
 # (supports --server / HELM_SERVER_URL, --api-key / HELM_API_KEY, and --json)
 helm ctl status
+helm ctl stats space-saved [--range 7d|30d|90d|all] [--library <id>] [--node <id>] [--worker-type cpu|gpu] [--full]
+helm ctl --json stats space-saved --range 30d --full
 helm ctl libraries list
 helm ctl libraries scan <library-id> [--fresh]
 helm ctl files list [--library <id>] [--status queued] [--limit 50]

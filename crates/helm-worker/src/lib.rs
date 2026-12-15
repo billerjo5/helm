@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use anyhow::{anyhow, Result};
 use chrono::{Datelike, Duration as ChronoDuration, Timelike, Utc};
 use helm_core::*;
-use helm_db::{generate_secret_token, hash_secret_token, Database};
+use helm_db::{generate_secret_token, hash_secret_token, Database, PublicationKind};
 use helm_flow::{
     collect_sub_flow_snapshots, dispatch_integration, execute_flow_with_context,
     flow_node_has_required_tools_for_node, flow_output_verification_spec_with_subflows,
@@ -25,7 +25,7 @@ use helm_flow::{
 use helm_media::{
     OutputPlan, TrackProcessingPlan, compute_destination_path, delete_quarantined_file,
     detect_capabilities, is_confirmed_health_corruption, is_health_check_cancelled,
-    plan_quarantine, plan_restore, probe_file, profile_uses_gpu, replace_file_safely_checked,
+    plan_quarantine, plan_restore, probe_file, profile_uses_gpu, publish_file_checked,
     run_health_check_with_hwaccel, run_transcode, select_hwaccel_for_health_decode,
     verify_output_file, QuarantineMove,
 };
@@ -2447,7 +2447,8 @@ impl WorkerManager {
                         let _ = self.db.set_job_quality_metrics(job_id, qm).await;
                     }
                     let out_size = if let Some(mut_info) = in_place_mutation.as_ref() {
-                        self.reconcile_in_place_mutation(file, mut_info, &ltx).await;
+                        self.reconcile_in_place_mutation(file, mut_info, job_id, source_size, &ltx)
+                            .await;
                         mut_info.size_bytes
                     } else {
                         source_size
@@ -2535,7 +2536,8 @@ impl WorkerManager {
                         let _ = self.db.set_job_quality_metrics(job_id, qm).await;
                     }
                     if let Some(mut_info) = in_place_mutation.as_ref() {
-                        self.reconcile_in_place_mutation(file, mut_info, &ltx).await;
+                        self.reconcile_in_place_mutation(file, mut_info, job_id, source_size, &ltx)
+                            .await;
                     }
                     fire_webhooks(&post_webhooks, &ltx, file, "failed", source_size, None).await;
                     self.fire_integrations(&post_integrations, &ltx, file, "failed", source_size, None)
@@ -2570,6 +2572,7 @@ impl WorkerManager {
                     }
                     self.stage_cache_output(
                         &file.id,
+                        Some(job_id),
                         &cache_file,
                         size_bytes,
                         source_size,
@@ -2624,6 +2627,7 @@ impl WorkerManager {
                     if let Err(err) = self
                         .commit_cache_file(
                             file,
+                            Some(job_id),
                             lib,
                             &cache_file,
                             &target_container,
@@ -2716,6 +2720,14 @@ impl WorkerManager {
                             final_probe.duration_secs,
                             final_probe.bitrate_bps,
                             Some(&final_probe.raw_json),
+                            (final_size == size_bytes && final_mtime == mtime_ms).then_some(
+                                helm_db::Publication {
+                                    kind: PublicationKind::Edit,
+                                    job_id: Some(job_id),
+                                    removed_bytes: source_size,
+                                    written_bytes: final_size,
+                                },
+                            ),
                         )
                         .await?;
                     let _ = ltx.send(
@@ -2822,6 +2834,7 @@ impl WorkerManager {
             ));
             self.stage_cache_output(
                 &file.id,
+                Some(job_id),
                 &cache_output,
                 verified.size_bytes,
                 source_size,
@@ -2834,6 +2847,7 @@ impl WorkerManager {
         if let Err(err) = self
             .commit_cache_file(
                 file,
+                Some(job_id),
                 lib,
                 &cache_output,
                 &profile.target_container,
@@ -3090,6 +3104,7 @@ impl WorkerManager {
 
         self.commit_cache_file(
             &file,
+            None,
             &lib,
             &cache_path,
             &staged_container,
@@ -3564,6 +3579,7 @@ impl WorkerManager {
     async fn commit_cache_file(
         &self,
         file: &MediaFile,
+        job_id: Option<&str>,
         lib: &Library,
         cache_output: &Path,
         target_container: &str,
@@ -3654,7 +3670,7 @@ impl WorkerManager {
             ));
         }
 
-        let final_path = replace_file_safely_checked(
+        let published = publish_file_checked(
             orig_path,
             cache_output,
             &dest_path,
@@ -3665,11 +3681,27 @@ impl WorkerManager {
         )
         .await?;
 
+        let final_path = published.path;
+        let publication = helm_db::Publication {
+            kind: if output_dir_opt.is_some() {
+                PublicationKind::Output
+            } else {
+                PublicationKind::Replacement
+            },
+            job_id,
+            removed_bytes: published.removed_bytes,
+            written_bytes: published.written_bytes,
+        };
+
         if output_dir_opt.is_some() {
             // Keep source file indexed identity intact and link output_path so rescans do not
             // delete the completed record or re-enqueue the original source.
             self.db
-                .mark_file_output_written(&file.id, &final_path.to_string_lossy())
+                .mark_file_output_written(
+                    &file.id,
+                    &final_path.to_string_lossy(),
+                    Some(publication),
+                )
                 .await?;
             return Ok(());
         }
@@ -3722,6 +3754,7 @@ impl WorkerManager {
                 probe.duration_secs,
                 probe.bitrate_bps,
                 Some(&probe.raw_json),
+                Some(publication),
             )
             .await?;
 
@@ -3732,6 +3765,8 @@ impl WorkerManager {
         &self,
         file: &MediaFile,
         mutation: &helm_flow::InPlaceSourceMutation,
+        job_id: &str,
+        source_size: i64,
         ltx: &mpsc::UnboundedSender<String>,
     ) {
         let orig_path = Path::new(&file.abs_path);
@@ -3791,6 +3826,13 @@ impl WorkerManager {
                     probe.duration_secs,
                     probe.bitrate_bps,
                     Some(&probe.raw_json),
+                    (new_size == mutation.size_bytes && new_mtime == mutation.mtime_ms)
+                        .then_some(helm_db::Publication {
+                            kind: PublicationKind::Edit,
+                            job_id: Some(job_id),
+                            removed_bytes: source_size,
+                            written_bytes: new_size,
+                        }),
                 )
                 .await
             {
@@ -5555,6 +5597,7 @@ impl WorkerManager {
             ));
             self.stage_cache_output(
                 &file.id,
+                Some(job_id),
                 &cache_output,
                 verified.size_bytes,
                 source_size,
@@ -5574,6 +5617,7 @@ impl WorkerManager {
         if let Err(err) = self
             .commit_cache_file(
                 file,
+                Some(job_id),
                 lib,
                 &cache_output,
                 &canonical_container,
@@ -5907,6 +5951,117 @@ pub fn is_within_schedule(schedule: &[bool]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn successful_direct_edit_records_edit_and_completes_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Database::connect(&dir.path().join("db")).await?;
+        let workers = WorkerManager::new(
+            db.clone(),
+            broadcast::channel(32).0,
+            dir.path().to_owned(),
+            "test".into(),
+        )
+        .await?;
+        let caps = workers.capabilities().await;
+        if caps.mkvpropedit_version.is_none() {
+            return Ok(());
+        }
+        let media = dir.path().join("media");
+        fs::create_dir(&media).await?;
+        let path = media.join("clip.mkv");
+        let status = tokio::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=size=32x32:duration=0.5",
+                "-c:v",
+                "mpeg4",
+                "-metadata",
+                "title=Remove this title",
+            ])
+            .arg(&path)
+            .status()
+            .await?;
+        assert!(status.success());
+        let flow = db.create_flow(serde_json::from_value(serde_json::json!({
+            "name": "Direct edit",
+            "graph": {
+                "nodes": [
+                    {"id":"a","blockType":"input_file","label":"Input","position":{"x":0,"y":0}},
+                    {"id":"b","blockType":"mkvpropedit_edit","label":"Edit","position":{"x":100,"y":0},
+                     "config":{"editMode":"in_place_source","segmentTitleMode":"delete"}}
+                ],
+                "edges": [{"id":"e","source":"a","target":"b","sourceHandle":"out"}]
+            }
+        }))?).await?;
+        let lib = db
+            .create_library(serde_json::from_value(serde_json::json!({
+                "name": "Direct edit", "sourcePaths": [media], "cacheDir": dir.path().join("cache"),
+                "stagingMode": false, "flowId": flow.id
+            }))?)
+            .await?;
+        let (size_bytes, mtime_ms) = snapshot_source_identity(&path).await?;
+        let probe = probe_file(&path).await?;
+        let (file, _) = db
+            .upsert_scanned_file(helm_db::UpsertScannedFile {
+                library_id: lib.id.clone(),
+                abs_path: path.to_string_lossy().into_owned(),
+                relative_path: "clip.mkv".into(),
+                file_name: "clip.mkv".into(),
+                extension: "mkv".into(),
+                size_bytes,
+                mtime_ms,
+                initial_status: FileStatus::Queued,
+                initial_health_status: HealthStatus::Healthy,
+                container: probe.container,
+                video_codec: probe.video_codec,
+                video_width: probe.video_width,
+                video_height: probe.video_height,
+                video_bit_depth: probe.video_bit_depth,
+                hdr_format: probe.hdr_format,
+                audio_codecs: probe.audio_codecs,
+                subtitle_codecs: probe.subtitle_codecs,
+                duration_secs: probe.duration_secs,
+                bitrate_bps: probe.bitrate_bps,
+                probe_json: Some(probe.raw_json),
+            })
+            .await?;
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (status, _, _) = workers
+            .run_transcode_pipeline(
+                "direct-edit",
+                &file,
+                &lib,
+                Some(&flow),
+                &HashMap::new(),
+                &lib.transcode_profile,
+                &caps,
+                &[],
+                None,
+                None,
+                mpsc::unbounded_channel().0,
+                mpsc::unbounded_channel().0,
+                cancel_rx,
+            )
+            .await?;
+        assert_eq!(status, JobStatus::Completed);
+        assert_eq!(
+            db.get_file(&file.id).await?.unwrap().status,
+            FileStatus::Completed
+        );
+        let report = db.storage_report(None, None, None, None).await?;
+        assert_eq!(report.changes, 1);
+        assert_eq!(report.history[0].kind, "edit");
+        assert_eq!(
+            report.space_saved_bytes,
+            size_bytes - fs::metadata(path).await?.len() as i64
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn returned_quick_and_flow_outputs_must_include_the_source_font() {
