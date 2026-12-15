@@ -1032,12 +1032,16 @@ mod tests {
             .unwrap();
         let cache = dir.path().join("output.mp4");
         std::fs::copy(&path, &cache).unwrap();
+        let cache_fp = helm_worker::staged_identity::compute_staged_fingerprint(&cache)
+            .await
+            .unwrap();
         db.set_file_staged(
             &f.id,
             cache.to_str().unwrap(),
             f.size_bytes,
             f.size_bytes,
             f.mtime_ms,
+            &cache_fp.sha256,
         )
         .await
         .unwrap();

@@ -51,6 +51,15 @@ Files track `healthStatus` independently from transcode `status`: `unscanned`, `
 
 ---
 
+## Output checks
+
+In **Libraries → Output checks**, choose how Helm handles attachments and duration for Quick Profile and Flow jobs.
+
+- Leave **Remove embedded attachments** off to preserve subtitle fonts. Helm compares the name, MIME type, title and SHA-256 payload of each attachment and checks the chapter count. For files with fonts, use FFmpeg or MKVToolNix with MKV output. Use MKVToolNix for embedded cover art. An incompatible conversion stops before encoding. Enable removal only if losing all attachments is acceptable. The API field is `transcodeProfile.stripAttachments`, which defaults to `false`.
+- Set **Maximum duration difference** to `1` to accept up to one second of change in either direction, including on short clips. Missing duration metadata fails this check. The API field `transcodeProfile.durationToleranceSecs` accepts 0 through 3600 seconds. A blank field or `null` keeps the percentage check on inputs longer than five seconds.
+- FFmpeg copies additional video angles and applies video filters to the primary stream. Helm checks the planned audio and subtitle order, languages and codecs, plus MKV default and forced flags. Use the profile and Flow controls for track selection and chapter removal. Custom FFmpeg arguments that override the track plan, such as `-sn`, `-c:a` or `-map_chapters`, stop the job before encoding. Existing `-map 0:t? -c:t copy` font mappings remain supported.
+- Remote workers check each operation. The server probes returned media again and checks it against the source and the permitted Flow selections. Look in the job report for the mismatched track or attachment.
+
 ## Staging capacity
 
 Set limits in **Libraries → Staging capacity**. Both default to zero. In **Queues & Files → Staged**, check the number of staged and running files, the free space and any pause reason. The Dashboard also shows blocked caches.
@@ -67,15 +76,18 @@ Select up to 200 outputs in **Queues & Files → Staged**. Choose **Approve**, *
 
 Review pending outputs before changing source, output or cache paths, deleting a library, or requeuing or removing a staged file.
 
+**Upgrading with pending reviews** — Outputs staged before Helm recorded SHA-256 fingerprints cannot be approved. Approve them before upgrading, or reject them and requeue the source after upgrading. Auto-approval also requires a fingerprint.
+
 When **Staging Mode** is enabled (or a Flow terminates at **Hold in Staging Queue**):
 
-1. Helm verifies the encoded file in `cache_dir` and records the original source's `(size_bytes, mtime_ms)` identity plus any measured **Perceptual Quality Metrics**.
+1. Helm verifies the encoded file in `cache_dir` and records a SHA-256 fingerprint of the staged bytes, the original source's `(size_bytes, mtime_ms)` identity plus any measured **Perceptual Quality Metrics**.
 2. The file appears under **Files → Staged** showing:
    - Original size → Staged size delta
    - Color-coded `VMAF`, `SSIM2`, `CAMBI`, and `SSIM` badges (when measured)
    - Full File Inspector breakdown (Quality Metrics card, Audio & Subtitle Track inventory, Job History, raw `ffprobe` JSON)
 3. **Approve**
    - Re-checks that the source file has not been modified since encoding started.
+   - Probes the stage and checks its SHA-256 again on the destination filesystem before publication. A modified or swapped file fails even when its byte count is unchanged. Staging and approval each read the entire output once for hashing.
    - Atomically replaces the original file (handling container changes like `.mp4` → `.mkv` cleanly and deleting the old file only after the new file is safely synced in place), or writes into `output_dir`.
    - Clears `staged_cache_path` and `staged_quality_metrics_json` and updates the indexed metadata from the new file's `ffprobe` summary.
 4. **Reject**

@@ -538,6 +538,23 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
             outputs: vec![port("match", "Match", "emerald"), port("other", "No Match", "amber")],
         },
         BlockDefinition {
+            block_type: "compare_output_duration".into(),
+            name: "Compare Output Duration".into(),
+            category: "condition".into(),
+            description: "Compare working duration with the original. Both percentage limits are inclusive. Earlier output safety checks still apply.".into(),
+            has_input: true,
+            inputs: vec![
+                number_field("minDurationPct", "Minimum duration (% of original)", 95.0, None),
+                number_field("maxDurationPct", "Maximum duration (% of original)", 105.0, None),
+            ],
+            outputs: vec![
+                port("short", "Too short", "rose"),
+                port("pass", "Within range", "emerald"),
+                port("long", "Too long", "amber"),
+                port("unknown", "Missing duration", "rose"),
+            ],
+        },
+        BlockDefinition {
             block_type: "compare_output_size".into(),
             name: "Compare New vs Original Size".into(),
             category: "condition".into(),
@@ -3430,6 +3447,8 @@ pub struct FlowOutputVerificationSpec {
     pub duration_tolerance_pct: f64,
     pub allows_replace: bool,
     pub allows_stage: bool,
+    /// A remote node can only omit content when the dispatched graph permits it.
+    pub return_checks: crate::return_checks::ReturnChecks,
 }
 
 /// Extract all output containers, permitted terminal actions, and the maximum duration tolerance
@@ -3461,6 +3480,7 @@ fn flow_output_verification_spec_inner(
     let mut max_tol = 5.0_f64;
     let mut allows_replace = false;
     let mut allows_stage = false;
+    let mut return_checks = crate::return_checks::ReturnChecks::default();
 
     if depth > MAX_SUBFLOW_DEPTH {
         return (
@@ -3469,6 +3489,7 @@ fn flow_output_verification_spec_inner(
                 duration_tolerance_pct: max_tol,
                 allows_replace,
                 allows_stage,
+                return_checks,
             },
             false,
         );
@@ -3483,6 +3504,7 @@ fn flow_output_verification_spec_inner(
                 duration_tolerance_pct: max_tol,
                 allows_replace,
                 allows_stage,
+                return_checks,
             },
             false,
         );
@@ -3514,6 +3536,7 @@ fn flow_output_verification_spec_inner(
             continue;
         };
 
+        return_checks.include(node);
         match node.block_type.as_str() {
             "ffmpeg_begin" => {
                 ff_container = node
@@ -3593,6 +3616,7 @@ fn flow_output_verification_spec_inner(
                         if let Some(child_spec) = child_spec_opt {
                             allowed_containers.extend(child_spec.allowed_containers);
                             max_tol = max_tol.max(child_spec.duration_tolerance_pct);
+                            return_checks.extend(child_spec.return_checks);
                             if propagate {
                                 allows_replace |= child_spec.allows_replace;
                                 allows_stage |= child_spec.allows_stage;
@@ -3618,6 +3642,7 @@ fn flow_output_verification_spec_inner(
             duration_tolerance_pct: max_tol,
             allows_replace,
             allows_stage,
+            return_checks,
         },
         hit_cycle,
     )

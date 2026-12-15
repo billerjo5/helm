@@ -2,6 +2,7 @@ pub mod agent;
 pub mod bandwidth;
 pub mod capacity;
 pub mod intake;
+pub mod staged_identity;
 pub mod telemetry;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -22,9 +23,9 @@ use helm_flow::{
     FlowOutputVerificationSpec, FlowRuntimeContext, PendingIntegration, PendingWebhook,
 };
 use helm_media::{
-    build_transcode_command, compute_destination_path, delete_quarantined_file,
+    OutputPlan, TrackProcessingPlan, compute_destination_path, delete_quarantined_file,
     detect_capabilities, is_confirmed_health_corruption, is_health_check_cancelled,
-    plan_quarantine, plan_restore, probe_file, profile_uses_gpu, replace_file_safely,
+    plan_quarantine, plan_restore, probe_file, profile_uses_gpu, replace_file_safely_checked,
     run_health_check_with_hwaccel, run_transcode, select_hwaccel_for_health_decode,
     verify_output_file, QuarantineMove,
 };
@@ -2567,15 +2568,14 @@ impl WorkerManager {
                             "File or library record was removed while flow was running; discarding output"
                         ));
                     }
-                    self.db
-                        .set_file_staged(
-                            &file.id,
-                            &cache_file.to_string_lossy(),
-                            size_bytes,
-                            source_size,
-                            source_mtime_ms,
-                        )
-                        .await?;
+                    self.stage_cache_output(
+                        &file.id,
+                        &cache_file,
+                        size_bytes,
+                        source_size,
+                        source_mtime_ms,
+                    )
+                    .await?;
                     if quality_metrics.is_some() {
                         let _ = self
                             .db
@@ -2631,6 +2631,7 @@ impl WorkerManager {
                             &probe,
                             source_size,
                             source_mtime_ms,
+                            None,
                         )
                         .await
                     {
@@ -2759,7 +2760,10 @@ impl WorkerManager {
         let ext = if ext.is_empty() { "mkv" } else { ext };
         let cache_output = cache_dir.join(format!("helm-{job_id}.{ext}"));
 
-        let built = build_transcode_command(Path::new(&file.abs_path), &cache_output, profile, caps)?;
+        let source_probe = probe_file(Path::new(&file.abs_path)).await?;
+        let tracks = TrackProcessingPlan::default();
+        let plan = OutputPlan::new(&source_probe, profile, &tracks)?;
+        let (built, _) = plan.command(Path::new(&file.abs_path), &cache_output, caps)?;
         self.db
             .update_job_progress(
                 job_id,
@@ -2788,14 +2792,7 @@ impl WorkerManager {
         }
 
         let _ = ltx.send("[helm] Verifying encoded output with ffprobe...".to_string());
-        let verified = match verify_output_file(
-            &cache_output,
-            source_size,
-            file.duration_secs,
-            profile,
-        )
-        .await
-        {
+        let verified = match plan.verify(&cache_output, source_size).await {
             Ok(v) => v,
             Err(err) => {
                 let _ = fs::remove_file(&cache_output).await;
@@ -2823,15 +2820,14 @@ impl WorkerManager {
                 "[helm] Staging mode enabled — holding output at {} for approval",
                 cache_output.display()
             ));
-            self.db
-                .set_file_staged(
-                    &file.id,
-                    &cache_output.to_string_lossy(),
-                    verified.size_bytes,
-                    source_size,
-                    source_mtime_ms,
-                )
-                .await?;
+            self.stage_cache_output(
+                &file.id,
+                &cache_output,
+                verified.size_bytes,
+                source_size,
+                source_mtime_ms,
+            )
+            .await?;
             return Ok((JobStatus::Staged, Some(verified.size_bytes), None));
         }
 
@@ -2845,6 +2841,7 @@ impl WorkerManager {
                 &verified.probe,
                 source_size,
                 source_mtime_ms,
+                None,
             )
             .await
         {
@@ -3075,19 +3072,13 @@ impl WorkerManager {
         }
 
         // Only the read-only preflight is cancellable. Never interrupt a commit.
-        let (stamp, probe) = tokio::time::timeout(Duration::from_secs(30), async {
-            let stamp = intake::SourceStamp::read(&cache_path, false).await?;
-            if file.staged_size_bytes != Some(stamp.size) {
-                return Err(anyhow!("Cached output size changed since staging"));
-            }
-            let probe = probe_file(&cache_path).await?;
-            if stamp != intake::SourceStamp::read(&cache_path, false).await? {
-                return Err(anyhow!("Cached output changed during review"));
-            }
-            Ok((stamp, probe))
-        })
-        .await
-        .map_err(|_| anyhow!("Staged output check timed out"))??;
+        let expected_sha256 = self.db.get_file_staged_output_sha256(&file.id).await?;
+        let (identity, probe, check) = staged_identity::verify_staged_output_for_approval(
+            &cache_path,
+            file.staged_size_bytes,
+            expected_sha256.as_deref(),
+        )
+        .await?;
         let expected_size = file.staged_source_size_bytes.unwrap_or(file.size_bytes);
         let expected_mtime = file.staged_source_mtime_ms.unwrap_or(file.mtime_ms);
         let staged_container = cache_path
@@ -3102,10 +3093,11 @@ impl WorkerManager {
             &lib,
             &cache_path,
             &staged_container,
-            stamp.size,
+            identity.size_bytes,
             &probe,
             expected_size,
             expected_mtime,
+            Some(check),
         )
         .await?;
 
@@ -3579,8 +3571,25 @@ impl WorkerManager {
         probe: &helm_media::MediaProbeSummary,
         expected_source_size: i64,
         expected_source_mtime_ms: i64,
+        publication_check: Option<helm_media::PublicationCheck>,
     ) -> Result<()> {
         let orig_path = Path::new(&file.abs_path);
+
+        // A large staged file can take minutes to hash. Recheck the source after
+        // hashing as well, including changes in inode and link status on Unix.
+        let publication_check: Option<helm_media::PublicationCheck> = if let Some(check) = publication_check {
+            let original = orig_path.to_owned();
+            let before = staged_identity::read_file_identity(&original).await?;
+            Some(Box::new(move |tmp| {
+                check(tmp)?;
+                if staged_identity::read_file_identity_blocking(&original)? != before {
+                    return Err(anyhow!("Original source changed during staged approval"));
+                }
+                Ok(())
+            }))
+        } else {
+            None
+        };
 
         // Verify original source file was NOT modified or replaced since encoding started
         let (curr_size, curr_mtime_ms) = snapshot_source_identity(orig_path).await.map_err(|_| {
@@ -3645,13 +3654,14 @@ impl WorkerManager {
             ));
         }
 
-        let final_path = replace_file_safely(
+        let final_path = replace_file_safely_checked(
             orig_path,
             cache_output,
             &dest_path,
             remove_old,
             owned_previous_output,
             remove_prev_output,
+            publication_check,
         )
         .await?;
 
@@ -5092,11 +5102,13 @@ impl WorkerManager {
                         let vp = TranscodeProfile {
                             target_container: canonical_container.clone(),
                             duration_tolerance_pct: tol,
+                            duration_tolerance_secs: lib.transcode_profile.duration_tolerance_secs,
+                            strip_attachments: lib.transcode_profile.strip_attachments,
                             reject_if_larger: false,
                             ..Default::default()
                         };
                         if let Err(err) =
-                            verify_output_file(&isolated_path, source_size, file.duration_secs, &vp)
+                            verify_returned_media(&isolated_path, source_size, Path::new(&file.abs_path), &vp, flow_verify_spec.as_ref())
                                 .await
                         {
                             let _ = fs::remove_file(&isolated_path).await;
@@ -5428,6 +5440,8 @@ impl WorkerManager {
                 let vp = TranscodeProfile {
                     target_container: norm_target.clone(),
                     duration_tolerance_pct: spec.duration_tolerance_pct,
+                    duration_tolerance_secs: lib.transcode_profile.duration_tolerance_secs,
+                    strip_attachments: lib.transcode_profile.strip_attachments,
                     reject_if_larger: false,
                     ..Default::default()
                 };
@@ -5505,11 +5519,8 @@ impl WorkerManager {
             cache_output.display()
         ));
 
-        let verified = match verify_output_file(
-            &cache_output,
-            source_size,
-            file.duration_secs,
-            &verify_profile,
+        let verified = match verify_returned_media(
+            &cache_output, source_size, Path::new(&file.abs_path), &verify_profile, flow_verify_spec,
         )
         .await
         {
@@ -5542,15 +5553,14 @@ impl WorkerManager {
                 "[helm:server] Holding verified remote output at {} in Staging Queue",
                 cache_output.display()
             ));
-            self.db
-                .set_file_staged(
-                    &file.id,
-                    &cache_output.to_string_lossy(),
-                    verified.size_bytes,
-                    source_size,
-                    source_mtime_ms,
-                )
-                .await?;
+            self.stage_cache_output(
+                &file.id,
+                &cache_output,
+                verified.size_bytes,
+                source_size,
+                source_mtime_ms,
+            )
+            .await?;
             if sanitized_metrics.is_some() {
                 let _ = self
                     .db
@@ -5571,6 +5581,7 @@ impl WorkerManager {
                 &verified.probe,
                 source_size,
                 source_mtime_ms,
+                None,
             )
             .await
         {
@@ -5590,6 +5601,26 @@ impl WorkerManager {
         .await;
         Ok((JobStatus::Completed, Some(verified.size_bytes)))
     }
+}
+
+/// The worker verifies its exact per-step mapping. Independently check the returned file
+/// against the server's source and immutable dispatch policy, including relay handoffs.
+async fn verify_returned_media(
+    path: &Path,
+    size: i64,
+    source_path: &Path,
+    profile: &TranscodeProfile,
+    flow: Option<&FlowOutputVerificationSpec>,
+) -> Result<helm_media::VerifiedOutput> {
+    let source = probe_file(source_path).await?;
+    let Some(spec) = flow else {
+        let tracks = TrackProcessingPlan::default();
+        return OutputPlan::new(&source, profile, &tracks)?.verify(path, size).await;
+    };
+
+    let verified = verify_output_file(path, size, source.duration_secs, profile).await?;
+    spec.return_checks.verify(&source, &verified.probe, &profile.target_container, profile.strip_attachments)?;
+    Ok(verified)
 }
 
 fn sanitize_strict_container(raw: &str) -> Result<String> {
@@ -5876,6 +5907,48 @@ pub fn is_within_schedule(schedule: &[bool]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn returned_quick_and_flow_outputs_must_include_the_source_font() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.mkv");
+        let returned = dir.path().join("returned.mkv");
+        std::fs::write(dir.path().join("font.ttf"), b"sample font").unwrap();
+        for with_font in [true, false] {
+            let mut cmd = tokio::process::Command::new("ffmpeg");
+            cmd.current_dir(dir.path()).args([
+                "-v", "error", "-f", "lavfi", "-i", "color=size=32x32:duration=0.5", "-c:v", "mpeg4",
+            ]);
+            if with_font {
+                cmd.args(["-attach", "font.ttf", "-metadata:s:t", "mimetype=application/x-truetype-font"]);
+            }
+            let path = if with_font { &source } else { &returned };
+            assert!(cmd.arg(path).status().await.unwrap().success());
+        }
+        let bytes = std::fs::read(&source).unwrap();
+        let profile = TranscodeProfile {
+            target_codec: "copy".into(),
+            reject_if_larger: false,
+            duration_tolerance_secs: Some(1.0),
+            ..Default::default()
+        };
+        let spec = helm_flow::flow_output_verification_spec(&FlowGraph { nodes: vec![], edges: vec![] });
+        for flow in [None, Some(&spec)] {
+            let err = verify_returned_media(&returned, bytes.len() as i64, &source, &profile, flow)
+                .await.unwrap_err();
+            assert!(err.to_string().contains("font.ttf"), "{err}");
+            verify_returned_media(&source, bytes.len() as i64, &source, &profile, flow).await.unwrap();
+            let mp4 = TranscodeProfile {
+                target_container: "mp4".into(),
+                strip_attachments: true,
+                ..profile.clone()
+            };
+            let err = verify_returned_media(&returned, bytes.len() as i64, &source, &mp4, flow)
+                .await.unwrap_err();
+            assert!(err.to_string().contains("Container mismatch"), "{err}");
+        }
+        assert_eq!(std::fs::read(source).unwrap(), bytes);
+    }
 
     #[test]
     fn sanitize_strict_container_blocks_traversal_and_separators() {

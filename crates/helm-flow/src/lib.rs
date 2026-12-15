@@ -3,6 +3,7 @@ pub mod engine;
 pub mod integrations;
 pub mod plugin_registry;
 pub mod plugins;
+pub mod return_checks;
 pub mod templates;
 
 pub use catalog::*;

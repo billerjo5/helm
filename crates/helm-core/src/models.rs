@@ -278,9 +278,13 @@ pub struct TranscodeProfile {
     pub preset: String,
     pub audio_mode: String,
     pub strip_subtitles: bool,
+    #[serde(default)]
+    pub strip_attachments: bool,
     pub skip_if_already_target_codec: bool,
     pub reject_if_larger: bool,
     pub duration_tolerance_pct: f64,
+    #[serde(default)]
+    pub duration_tolerance_secs: Option<f64>,
     pub extra_args: Vec<String>,
     pub handbrake_preset: Option<String>,
     pub mkv_keep_languages: Vec<String>,
@@ -350,6 +354,13 @@ impl TranscodeProfile {
         {
             return Err("durationTolerancePct must be a finite number between 0 and 100.".to_string());
         }
+        if let Some(secs) = self.duration_tolerance_secs {
+            if !(0.0..=3600.0).contains(&secs) {
+                return Err(
+                    "durationToleranceSecs must be a finite number between 0 and 3600.".to_string(),
+                );
+            }
+        }
         if self.engine == MediaEngine::Mkvtoolnix && container != "mkv" {
             return Err("MKVToolNix only produces Matroska (.mkv) outputs; set targetContainer to \"mkv\".".to_string());
         }
@@ -372,9 +383,11 @@ impl Default for TranscodeProfile {
             preset: "medium".to_string(),
             audio_mode: "copy".to_string(),
             strip_subtitles: false,
+            strip_attachments: false,
             skip_if_already_target_codec: true,
             reject_if_larger: true,
             duration_tolerance_pct: 5.0,
+            duration_tolerance_secs: None,
             extra_args: Vec::new(),
             handbrake_preset: Some("Fast 1080p30".to_string()),
             mkv_keep_languages: Vec::new(),
@@ -2393,5 +2406,53 @@ mod tests {
         assert!(hevc_high.validate().is_ok());
         hevc_high.quality = 52;
         assert!(hevc_high.validate().is_err());
+    }
+
+    #[test]
+    fn transcode_profile_media_preservation_serde_and_validation() {
+        let mut legacy_json = serde_json::to_value(TranscodeProfile::default()).unwrap();
+        let fields = legacy_json.as_object_mut().unwrap();
+        fields.remove("stripAttachments");
+        fields.remove("durationToleranceSecs");
+        let legacy: TranscodeProfile = serde_json::from_value(legacy_json).unwrap();
+        assert!(!legacy.strip_attachments);
+        assert_eq!(legacy.duration_tolerance_secs, None);
+        assert!(legacy.validate().is_ok());
+
+        // CamelCase serialization & deserialization round-trip
+        let mut custom = TranscodeProfile::default();
+        custom.strip_attachments = true;
+        custom.duration_tolerance_secs = Some(1.5);
+        let serialized = serde_json::to_value(&custom).unwrap();
+        assert_eq!(serialized.get("stripAttachments"), Some(&serde_json::json!(true)));
+        assert_eq!(serialized.get("durationToleranceSecs"), Some(&serde_json::json!(1.5)));
+        let roundtrip: TranscodeProfile = serde_json::from_value(serialized).unwrap();
+        assert!(roundtrip.strip_attachments);
+        assert_eq!(roundtrip.duration_tolerance_secs, Some(1.5));
+
+        // Explicit null durationToleranceSecs deserializes to None
+        let mut null_json = serde_json::to_value(&custom).unwrap();
+        null_json["durationToleranceSecs"] = serde_json::Value::Null;
+        let parsed_null: TranscodeProfile = serde_json::from_value(null_json).unwrap();
+        assert_eq!(parsed_null.duration_tolerance_secs, None);
+
+        // Validation boundaries for duration_tolerance_secs (finite 0..=3600)
+        for valid in [None, Some(0.0), Some(1.0), Some(3600.0)] {
+            let mut p = TranscodeProfile::default();
+            p.duration_tolerance_secs = valid;
+            assert!(p.validate().is_ok(), "expected {:?} to be valid", valid);
+        }
+        for invalid in [
+            Some(-0.001),
+            Some(-1.0),
+            Some(3600.001),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+        ] {
+            let mut p = TranscodeProfile::default();
+            p.duration_tolerance_secs = invalid;
+            assert!(p.validate().is_err(), "expected {:?} to fail validation", invalid);
+        }
     }
 }

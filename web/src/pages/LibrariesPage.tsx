@@ -2,6 +2,7 @@ import { ScheduleGrid } from '../components/ScheduleGrid';
 import { useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  AlertTriangle,
   Check,
   Copy,
   Download,
@@ -55,9 +56,11 @@ const DEFAULT_PROFILE: TranscodeProfile = {
   preset: 'medium',
   audioMode: 'copy',
   stripSubtitles: false,
+  stripAttachments: false,
   skipIfAlreadyTargetCodec: true,
   rejectIfLarger: true,
   durationTolerancePct: 5,
+  durationToleranceSecs: null,
   extraArgs: [],
   handbrakePreset: 'Fast 1080p30',
   mkvKeepLanguages: [],
@@ -282,6 +285,11 @@ export function LibrariesPage() {
     }
     if (draft.autoQuarantineCorrupted && !draft.quarantineDir.trim()) {
       notify('error', 'Set a Quarantine Directory before enabling Auto-Quarantine');
+      return;
+    }
+    const tolerance = draft.transcodeProfile.durationToleranceSecs;
+    if (tolerance != null && (!Number.isFinite(tolerance) || tolerance < 0 || tolerance > 3600)) {
+      notify('error', 'Enter a duration tolerance from 0 to 3600 seconds or leave it blank.');
       return;
     }
     setSaving(true);
@@ -1036,7 +1044,7 @@ export function LibrariesPage() {
                     </div>
                     <div className="text-[11px] text-slate-400">
                       {draft.flowId
-                        ? 'Overridden by the assigned Flow Studio graph above.'
+                        ? 'The assigned Flow controls encoding. Output checks still apply.'
                         : 'Direct FFmpeg, HandBrakeCLI, or MKVToolNix settings when no Flow is assigned.'}
                     </div>
                   </div>
@@ -1047,7 +1055,7 @@ export function LibrariesPage() {
                       onChange={(e) => {
                         const preset = profilePresets.find((p) => p.id === e.target.value);
                         if (preset) {
-                          setProfile({ ...preset.profile });
+                          setProfile({ ...DEFAULT_PROFILE, ...preset.profile });
                           notify('success', 'Applied profile preset', preset.name);
                         }
                       }}
@@ -1222,6 +1230,56 @@ export function LibrariesPage() {
                     onChange={(v) => setProfile({ stripSubtitles: v })}
                     label="Strip subtitle tracks"
                   />
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-slate-800 bg-inset p-4 space-y-4">
+                <div>
+                  <div className="text-xs font-semibold text-slate-100">Output checks</div>
+                  <p className="text-[11px] text-slate-400">
+                    Applies to both Quick Profile and Flow jobs before staging or replacement.
+                  </p>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div className="space-y-2">
+                    <Switch
+                      checked={draft.transcodeProfile.stripAttachments}
+                      onChange={(v) => setProfile({ stripAttachments: v })}
+                      label="Remove embedded attachments"
+                    />
+                    {draft.transcodeProfile.stripAttachments ? (
+                      <p className="flex items-start gap-2 text-[11px] text-amber-200">
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                        Outputs will lose embedded fonts and cover art. Styled subtitles may look different.
+                      </p>
+                    ) : (
+                      <p className="text-[11px] text-slate-400">
+                        Helm keeps embedded fonts by default and stops if the output cannot preserve them.
+                        Use MKVToolNix to keep embedded cover art.
+                      </p>
+                    )}
+                  </div>
+                  <div className="space-y-2">
+                    <label htmlFor="duration-tolerance" className="block text-[11px] text-slate-300">
+                      Maximum duration difference (seconds)
+                    </label>
+                    <Input
+                      id="duration-tolerance"
+                      type="number"
+                      min={0}
+                      max={3600}
+                      step="any"
+                      placeholder="Use percentage tolerance"
+                      value={draft.transcodeProfile.durationToleranceSecs ?? ''}
+                      onChange={({ target }) => setProfile({
+                        durationToleranceSecs: target.value === '' ? null : target.valueAsNumber,
+                      })}
+                    />
+                    <p className="text-[11px] text-slate-400">
+                      Set a limit for every clip, including short ones. Leave blank to use percentage
+                      checks on clips longer than five seconds.
+                    </p>
+                  </div>
                 </div>
               </div>
 
@@ -1438,7 +1496,7 @@ export function LibrariesPage() {
                   ) {
                     return;
                   }
-                  setProfile({ ...res.profile });
+                  setProfile({ ...DEFAULT_PROFILE, ...res.profile });
                   setProfileImportOpen(false);
                   notify(
                     'success',

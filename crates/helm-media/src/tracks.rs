@@ -174,6 +174,9 @@ pub struct SubtitleTrackInfo {
     pub language: Option<String>,
     pub title: Option<String>,
     pub is_default: bool,
+    /// The actual disposition, independent of title-based selection heuristics.
+    #[serde(default)]
+    pub forced_disposition: bool,
     pub is_forced: bool,
     pub is_sdh: bool,
     pub is_commentary: bool,
@@ -207,7 +210,7 @@ fn disp_flag(stream: &Value, key: &str) -> bool {
         == 1
 }
 
-fn stream_tag(stream: &Value, key: &str) -> Option<String> {
+pub(crate) fn stream_tag(stream: &Value, key: &str) -> Option<String> {
     let tags = stream.get("tags")?.as_object()?;
     for (k, v) in tags {
         if k.eq_ignore_ascii_case(key) {
@@ -360,6 +363,7 @@ pub fn parse_track_inventory(raw_json: &Value) -> TrackInventory {
                     language,
                     title,
                     is_default: disp_flag(s, "default"),
+                    forced_disposition: disp_flag(s, "forced"),
                     is_forced,
                     is_sdh,
                     is_commentary,
@@ -558,6 +562,7 @@ pub struct PlannedSubtitleOutput {
 #[derive(Debug, Clone, Default)]
 pub struct ResolvedTrackMapping {
     pub primary_video_stream_index: Option<usize>,
+    pub additional_video_stream_indices: Vec<usize>,
     pub audio_outputs: Vec<PlannedAudioOutput>,
     pub subtitle_outputs: Vec<PlannedSubtitleOutput>,
     pub notes: Vec<String>,
@@ -689,12 +694,9 @@ pub fn resolve_track_mapping(
     let mut resolved = ResolvedTrackMapping::default();
 
     // Pick first non-attached video stream so cover art is never selected as primary video.
-    resolved.primary_video_stream_index = inv
-        .video
-        .iter()
-        .find(|v| !v.attached_pic)
-        .or_else(|| inv.video.first())
-        .map(|v| v.index);
+    let mut videos = inv.video.iter().filter(|v| !v.attached_pic).map(|v| v.index);
+    resolved.primary_video_stream_index = videos.next();
+    resolved.additional_video_stream_indices = videos.collect();
 
     // ── Audio planning ────────────────────────────────────────────────────────
     if let Some(acfg) = &plan.audio {
@@ -1039,7 +1041,11 @@ pub fn append_track_and_metadata_ffmpeg_args(
     if let Some(v_idx) = resolved.primary_video_stream_index {
         args.extend(["-map".to_string(), format!("0:{v_idx}")]);
     } else {
-        args.extend(["-map".to_string(), "0:v:0".to_string()]);
+        args.extend(["-map".to_string(), "0:V".to_string()]);
+    }
+
+    for index in &resolved.additional_video_stream_indices {
+        args.extend(["-map".into(), format!("0:{index}")]);
     }
 
     // 2. Audio mappings

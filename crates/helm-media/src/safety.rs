@@ -103,6 +103,77 @@ fn container_matches_target(detected: Option<&str>, target_container: &str) -> b
     }
 }
 
+pub fn verify_duration_tolerance(
+    original_duration_secs: Option<f64>,
+    output_duration_secs: Option<f64>,
+    profile: &TranscodeProfile,
+) -> Result<()> {
+    if let Some(max_diff_secs) = profile.duration_tolerance_secs {
+        if !max_diff_secs.is_finite() || !(0.0..=3600.0).contains(&max_diff_secs) {
+            return Err(anyhow!(
+                "Invalid absolute duration tolerance ({:?}); expected a finite value between 0 and 3600 seconds",
+                max_diff_secs
+            ));
+        }
+        let orig_dur = original_duration_secs.ok_or_else(|| {
+            anyhow!(
+                "Strict duration check failed: original duration metadata is missing (absolute tolerance {:.3}s)",
+                max_diff_secs
+            )
+        })?;
+        let new_dur = output_duration_secs.ok_or_else(|| {
+            anyhow!(
+                "Strict duration check failed: output duration metadata is missing (absolute tolerance {:.3}s)",
+                max_diff_secs
+            )
+        })?;
+        if !orig_dur.is_finite() || orig_dur < 0.0 {
+            return Err(anyhow!(
+                "Strict duration check failed: original duration is invalid ({:?})",
+                orig_dur
+            ));
+        }
+        if !new_dur.is_finite() || new_dur < 0.0 {
+            return Err(anyhow!(
+                "Strict duration check failed: output duration is invalid ({:?})",
+                new_dur
+            ));
+        }
+        // ffprobe reports microseconds. Subtracting binary seconds first can turn an
+        // exact 1s boundary (e.g. 1.003 → 2.003) into a false rejection.
+        let micros = |secs: f64| (secs * 1_000_000.0).round();
+        let diff_secs = (micros(new_dur) - micros(orig_dur)).abs() / 1_000_000.0;
+        if !diff_secs.is_finite() || diff_secs > max_diff_secs {
+            return Err(anyhow!(
+                "Duration mismatch after encode: original {:.3}s vs output {:.3}s ({:.3}s > {:.3}s absolute tolerance)",
+                orig_dur,
+                new_dur,
+                diff_secs,
+                max_diff_secs
+            ));
+        }
+        return Ok(());
+    }
+
+    if let (Some(orig_dur), Some(new_dur)) = (original_duration_secs, output_duration_secs) {
+        if orig_dur.is_finite() && new_dur.is_finite() && orig_dur > 5.0 {
+            let diff_pct = ((new_dur - orig_dur).abs() / orig_dur) * 100.0;
+            let tol = profile.duration_tolerance_pct.max(1.0);
+            if diff_pct > tol {
+                return Err(anyhow!(
+                    "Duration mismatch after encode: original {:.1}s vs output {:.1}s ({:.1}% > {:.1}% tolerance)",
+                    orig_dur,
+                    new_dur,
+                    diff_pct,
+                    tol
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Verify an encoded cache output before replacing or staging the original file.
 pub async fn verify_output_file(
     output_path: &Path,
@@ -134,21 +205,7 @@ pub async fn verify_output_file(
         ));
     }
 
-    if let (Some(orig_dur), Some(new_dur)) = (original_duration_secs, probe.duration_secs) {
-        if orig_dur > 5.0 {
-            let diff_pct = ((new_dur - orig_dur).abs() / orig_dur) * 100.0;
-            let tol = profile.duration_tolerance_pct.max(1.0);
-            if diff_pct > tol {
-                return Err(anyhow!(
-                    "Duration mismatch after encode: original {:.1}s vs output {:.1}s ({:.1}% > {:.1}% tolerance)",
-                    orig_dur,
-                    new_dur,
-                    diff_pct,
-                    tol
-                ));
-            }
-        }
-    }
+    verify_duration_tolerance(original_duration_secs, probe.duration_secs, profile)?;
 
     if profile.reject_if_larger && original_size_bytes > 0 && size_bytes >= original_size_bytes {
         return Err(anyhow!(
@@ -233,6 +290,25 @@ pub async fn replace_file_safely(
     owned_previous_output: Option<&Path>,
     remove_previous_output_if_different: bool,
 ) -> Result<PathBuf> {
+    replace_file_safely_checked(
+        original_path, cache_file, destination_path, remove_original_if_different,
+        owned_previous_output, remove_previous_output_if_different, None,
+    ).await
+}
+
+/// Runs on the blocking pool against the destination-side temporary file, after
+/// transfer and before publication. On failure the original and stage remain intact.
+pub type PublicationCheck = Box<dyn FnOnce(&Path) -> Result<()> + Send>;
+
+pub async fn replace_file_safely_checked(
+    original_path: &Path,
+    cache_file: &Path,
+    destination_path: &Path,
+    remove_original_if_different: bool,
+    owned_previous_output: Option<&Path>,
+    remove_previous_output_if_different: bool,
+    check: Option<PublicationCheck>,
+) -> Result<PathBuf> {
     let dest_dir = destination_path
         .parent()
         .ok_or_else(|| anyhow!("destination path has no parent"))?;
@@ -256,27 +332,35 @@ pub async fn replace_file_safely(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("output");
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_dest = dest_dir.join(format!(".{dest_name}.{}.{nonce}.helm.tmp", std::process::id()));
+    let tmp_dest = dest_dir.join(format!(".{dest_name}.{}.helm.tmp", uuid::Uuid::new_v4()));
 
-    // Fast path: rename cache directly to tmp_dest on same filesystem; otherwise copy.
-    if fs::rename(cache_file, &tmp_dest).await.is_err() {
-        fs::copy(cache_file, &tmp_dest)
-            .await
-            .with_context(|| format!("copy cache {} -> {}", cache_file.display(), tmp_dest.display()))?;
+    // Keep a reviewable stage available until the final check passes. A hard link
+    // pins the inode even if the cache pathname is subsequently replaced.
+    let transferred = if check.is_some() {
+        fs::hard_link(cache_file, &tmp_dest).await
+    } else {
+        fs::rename(cache_file, &tmp_dest).await
+    };
+    if transferred.is_err() {
+        if let Err(err) = fs::copy(cache_file, &tmp_dest).await {
+            let _ = fs::remove_file(&tmp_dest).await;
+            return Err(err).with_context(|| format!("copy cache {} -> {}", cache_file.display(), tmp_dest.display()));
+        }
     }
 
-    // Fsync temp file contents on destination filesystem
     let sync_path = tmp_dest.clone();
-    tokio::task::spawn_blocking(move || -> Result<()> {
-        let f = std::fs::OpenOptions::new().read(true).open(&sync_path)?;
+    let prepared = tokio::task::spawn_blocking(move || -> Result<()> {
+        let f = std::fs::File::open(&sync_path)?;
         f.sync_all()?;
+        if let Some(check) = check {
+            check(&sync_path)?;
+        }
         Ok(())
-    })
-    .await??;
+    }).await?;
+    if let Err(err) = prepared {
+        let _ = fs::remove_file(&tmp_dest).await;
+        return Err(err);
+    }
 
     // Commit temp file into final destination.
     // For non-owned new targets, use atomic non-overwriting hard_link on Unix so pre-existing or
@@ -1176,5 +1260,114 @@ mod tests {
         delete_quarantined_file(&q2, &q_dir).await.unwrap();
         assert!(!q2.exists());
         delete_quarantined_file(&q2, &q_dir).await.unwrap();
+    }
+
+    #[test]
+    fn absolute_duration_tolerance_enforces_exact_one_second_limit_on_short_and_long_inputs() {
+        let mut strict = TranscodeProfile::default();
+        strict.duration_tolerance_pct = 50.0; // Must be overridden by absolute mode
+        strict.duration_tolerance_secs = Some(1.0);
+
+        // Short input (<= 5s, where percent mode skips duration checks)
+        assert!(verify_duration_tolerance(Some(1.003), Some(2.003), &strict).is_ok());
+        assert!(verify_duration_tolerance(Some(1.003), Some(2.003001), &strict).is_err());
+        let short_orig = 3.0;
+        assert!(verify_duration_tolerance(Some(short_orig), Some(2.0), &strict).is_ok());
+        assert!(verify_duration_tolerance(Some(short_orig), Some(4.0), &strict).is_ok());
+        assert!(verify_duration_tolerance(Some(short_orig), Some(1.999), &strict).is_err());
+        assert!(verify_duration_tolerance(Some(short_orig), Some(4.001), &strict).is_err());
+
+        // Long input (2h, where 50% would allow 3600s)
+        let long_orig = 7200.0;
+        assert!(verify_duration_tolerance(Some(long_orig), Some(7199.0), &strict).is_ok());
+        assert!(verify_duration_tolerance(Some(long_orig), Some(7201.0), &strict).is_ok());
+        assert!(verify_duration_tolerance(Some(long_orig), Some(7198.999), &strict).is_err());
+        assert!(verify_duration_tolerance(Some(long_orig), Some(7201.001), &strict).is_err());
+
+        // Overrides a tighter percentage limit as well (1% of 20s = 0.2s, but 1.0s absolute allows ±0.8s)
+        let mut strict_over_tight_pct = TranscodeProfile::default();
+        strict_over_tight_pct.duration_tolerance_pct = 1.0;
+        strict_over_tight_pct.duration_tolerance_secs = Some(1.0);
+        assert!(verify_duration_tolerance(Some(20.0), Some(20.8), &strict_over_tight_pct).is_ok());
+        assert!(verify_duration_tolerance(Some(20.0), Some(19.2), &strict_over_tight_pct).is_ok());
+        assert!(verify_duration_tolerance(Some(20.0), Some(21.01), &strict_over_tight_pct).is_err());
+        assert!(verify_duration_tolerance(Some(20.0), Some(18.99), &strict_over_tight_pct).is_err());
+
+        // Strict mode fails closed on missing, non-finite, or negative durations
+        assert!(verify_duration_tolerance(None, Some(10.0), &strict).is_err());
+        assert!(verify_duration_tolerance(Some(10.0), None, &strict).is_err());
+        assert!(verify_duration_tolerance(None, None, &strict).is_err());
+        assert!(verify_duration_tolerance(Some(f64::NAN), Some(10.0), &strict).is_err());
+        assert!(verify_duration_tolerance(Some(10.0), Some(f64::NAN), &strict).is_err());
+        assert!(verify_duration_tolerance(Some(f64::INFINITY), Some(f64::INFINITY), &strict).is_err());
+        assert!(verify_duration_tolerance(Some(10.0), Some(f64::NEG_INFINITY), &strict).is_err());
+        assert!(verify_duration_tolerance(Some(-1.0), Some(0.0), &strict).is_err());
+        assert!(verify_duration_tolerance(Some(0.0), Some(-1.0), &strict).is_err());
+
+        // Invalid tolerance values fail closed
+        for bad_tol in [f64::NAN, -0.1, f64::INFINITY, 3600.1] {
+            let mut bad = strict.clone();
+            bad.duration_tolerance_secs = Some(bad_tol);
+            assert!(verify_duration_tolerance(Some(10.0), Some(10.0), &bad).is_err());
+        }
+
+        // Percent fallback when duration_tolerance_secs is None preserves existing behavior
+        let pct_only = TranscodeProfile {
+            duration_tolerance_pct: 5.0,
+            duration_tolerance_secs: None,
+            ..Default::default()
+        };
+        assert!(verify_duration_tolerance(Some(3.0), Some(1.0), &pct_only).is_ok());
+        assert!(verify_duration_tolerance(None, Some(10.0), &pct_only).is_ok());
+        assert!(verify_duration_tolerance(Some(100.0), Some(104.9), &pct_only).is_ok());
+        assert!(verify_duration_tolerance(Some(100.0), Some(105.1), &pct_only).is_err());
+    }
+
+    #[tokio::test]
+    async fn verify_output_file_enforces_strict_absolute_duration_on_short_clip() {
+        let tmp = TempDir::new().unwrap();
+        let clip = tmp.path().join("short.mkv");
+
+        let gen = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=2:size=160x120:rate=24",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+            ])
+            .arg(&clip)
+            .output()
+            .await
+            .unwrap();
+        assert!(gen.status.success(), "ffmpeg short testsrc failed");
+
+        let probed = probe_file(&clip).await.unwrap();
+        let actual_dur = probed.duration_secs.expect("short clip should have duration");
+        assert!(actual_dur <= 5.0, "expected short clip <= 5s, got {actual_dur}");
+
+        let profile = TranscodeProfile {
+            target_container: "mkv".into(),
+            reject_if_larger: false,
+            duration_tolerance_pct: 50.0,
+            duration_tolerance_secs: Some(1.0),
+            ..Default::default()
+        };
+
+        // Exact ±1.0s passes
+        assert!(verify_output_file(&clip, 0, Some(actual_dur - 1.0), &profile).await.is_ok());
+        assert!(verify_output_file(&clip, 0, Some(actual_dur + 1.0), &profile).await.is_ok());
+        // Beyond ±1.0s on either side fails even though clip is <= 5s
+        assert!(verify_output_file(&clip, 0, Some(actual_dur - 1.01), &profile).await.is_err());
+        assert!(verify_output_file(&clip, 0, Some(actual_dur + 1.01), &profile).await.is_err());
+        // Missing or non-finite original duration fails closed
+        assert!(verify_output_file(&clip, 0, None, &profile).await.is_err());
+        assert!(verify_output_file(&clip, 0, Some(f64::NAN), &profile).await.is_err());
     }
 }

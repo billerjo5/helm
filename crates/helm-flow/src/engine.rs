@@ -17,7 +17,7 @@ use helm_media::{
     measure_video_quality, normalize_subtitle_codec, parse_language_list, parse_track_inventory,
     probe_file, resolve_ffmpeg_video_encoder, resolve_track_mapping, run_health_check,
     run_mkvpropedit, run_transcode, run_transcode_with_guard, verify_output_file,
-    AudioTrackFilterConfig, CompatPlacement, CompatTrackMode, CropRect, LiveSizeGuard,
+    OutputPlan, AudioTrackFilterConfig, CompatPlacement, CompatTrackMode, CropRect, LiveSizeGuard,
     LoudnormMeasurement, LoudnormParams, MediaProbeSummary, MetadataCleanupConfig,
     MkvPropEditOptions, QualityMeasureOptions, RunProgress, SamplingMode, SubtitleDefaultMode,
     SubtitleTrackFilterConfig, TrackInventory, TrackProcessingPlan, VideoMetadataDetails,
@@ -778,9 +778,11 @@ impl FfmpegBuilderState {
             preset: self.preset.clone(),
             audio_mode: effective_audio_mode,
             strip_subtitles: self.strip_subtitles,
+            strip_attachments: false,
             skip_if_already_target_codec: false,
             reject_if_larger: false, // Handled explicitly by compare_output_size block in flows
             duration_tolerance_pct: duration_tol_pct,
+            duration_tolerance_secs: None,
             extra_args: extra,
             handbrake_preset: None,
             mkv_keep_languages: vec![],
@@ -852,6 +854,16 @@ impl WorkingState {
         self.latest_probe = Some(probe);
         // Any subsequent encode/remux invalidates previously measured quality metrics.
         self.quality_metrics = None;
+    }
+
+    async fn live_probe(&mut self) -> Result<&MediaProbeSummary> {
+        if self.latest_probe.is_none() {
+            let probe = probe_file(&self.path).await?;
+            self.audio_codecs = probe.audio_codecs.clone();
+            self.current_probe_json = Some(probe.raw_json.clone());
+            self.latest_probe = Some(probe);
+        }
+        Ok(self.latest_probe.as_ref().expect("live probe populated"))
     }
 
     fn video_metadata(&self) -> VideoMetadataDetails {
@@ -1654,6 +1666,20 @@ fn evaluate_condition(node: &FlowNode, file: &MediaFile, st: &WorkingState) -> R
                 format!("Regex /{pat}/ against '{target}' -> {matched}"),
             ))
         }
+        "compare_output_duration" => {
+            let min = cfg_f64(node, "minDurationPct", 95.0);
+            let max = cfg_f64(node, "maxDurationPct", 105.0);
+            if !min.is_finite() || !max.is_finite() || min < 0.0 || max < min {
+                return Err(anyhow!("Duration limits must be finite and 0 ≤ minimum ≤ maximum"));
+            }
+            let valid = |d: &f64| d.is_finite() && *d > 0.0;
+            let Some((original, current)) = file.duration_secs.filter(valid).zip(st.duration_secs.filter(valid)) else {
+                return Ok(("unknown", "Original or working duration is unavailable".into()));
+            };
+            let pct = (current * 1_000_000.0).round() * 100.0 / (original * 1_000_000.0).round();
+            let port = if pct < min { "short" } else if pct > max { "long" } else { "pass" };
+            Ok((port, format!("Duration {current:.3}s is {pct:.3}% of {original:.3}s (allowed {min}%–{max}%)")))
+        }
         "compare_output_size" => {
             let max_pct = cfg_f64(node, "maxSizePct", 99.0);
             let min_pct = cfg_f64(node, "minSizePct", 5.0);
@@ -1814,7 +1840,7 @@ fn next_node_id<'a>(
     edges_by_src.get(&(node_id, port)).copied()
 }
 
-fn parse_audio_track_filter_node(node: &FlowNode) -> Result<AudioTrackFilterConfig> {
+pub(crate) fn parse_audio_track_filter_node(node: &FlowNode) -> Result<AudioTrackFilterConfig> {
     let add_compat_track =
         CompatTrackMode::from_str_strict(cfg_str(node, "addCompatTrack", "none"))
             .map_err(|e| anyhow!(e))?;
@@ -1839,7 +1865,7 @@ fn parse_audio_track_filter_node(node: &FlowNode) -> Result<AudioTrackFilterConf
     })
 }
 
-fn parse_subtitle_track_filter_node(node: &FlowNode) -> Result<SubtitleTrackFilterConfig> {
+pub(crate) fn parse_subtitle_track_filter_node(node: &FlowNode) -> Result<SubtitleTrackFilterConfig> {
     let default_mode =
         SubtitleDefaultMode::from_str_strict(cfg_str(node, "defaultMode", "clear_all"))
             .map_err(|e| anyhow!(e))?;
@@ -1884,9 +1910,11 @@ fn build_handbrake_profile(node: &FlowNode) -> TranscodeProfile {
         preset: String::new(),
         audio_mode: cfg_str(node, "audioMode", "copy").to_string(),
         strip_subtitles: cfg_bool(node, "stripSubtitles", false),
+        strip_attachments: false,
         skip_if_already_target_codec: false,
         reject_if_larger: false,
         duration_tolerance_pct: 5.0,
+        duration_tolerance_secs: None,
         extra_args: vec![],
         handbrake_preset: Some(cfg_str(node, "preset", "Fast 1080p30").to_string()),
         mkv_keep_languages: vec![],
@@ -1909,9 +1937,11 @@ fn build_mkv_profile(node: &FlowNode) -> TranscodeProfile {
         preset: String::new(),
         audio_mode: "copy".to_string(),
         strip_subtitles: cfg_bool(node, "stripSubtitles", false),
+        strip_attachments: false,
         skip_if_already_target_codec: false,
         reject_if_larger: false,
         duration_tolerance_pct: 5.0,
+        duration_tolerance_secs: None,
         extra_args: vec![],
         handbrake_preset: None,
         mkv_keep_languages: langs,
@@ -1959,6 +1989,9 @@ impl SimUncertainty {
             "check_file_size" if self.size => Some(format!(
                 "Node '{}' checks file size using a simulated estimate; actual output size is only known after real execution.",
                 node.label
+            )),
+            "compare_output_duration" if self.size => Some(format!(
+                "Node '{}' uses the pre-encode duration until the working file is probed.", node.label
             )),
             "compare_output_size" if self.size => Some(format!(
                 "Node '{}' compares output size using a simulated estimate; actual size savings are only known after real execution.",
@@ -2593,6 +2626,7 @@ fn simulate_graph_inner(
             | "check_file_size"
             | "check_bitrate"
             | "check_path_regex"
+            | "compare_output_duration"
             | "compare_output_size" => {
                 let uncertain = if let Some(warn) = uncertainty.warning_for(node) {
                     ctx.warnings.push(warn);
@@ -3879,6 +3913,19 @@ pub async fn execute_flow_with_context(
         },
     };
 
+    // Per-step checks cannot detect a small duration drift that accumulates over a chain.
+    // Keep this check before cleanup so rejected outputs never survive as winning artifacts.
+    let result = result.and_then(|outcome| {
+        if lib.transcode_profile.duration_tolerance_secs.is_some() {
+            if let FlowExecutionOutcome::Replace { probe, .. } | FlowExecutionOutcome::Stage { probe, .. } = &outcome {
+                helm_media::verify_duration_tolerance(
+                    file.duration_secs, probe.duration_secs, &lib.transcode_profile,
+                )?;
+            }
+        }
+        Ok(outcome)
+    });
+
     // Clean up ALL intermediate cache files, keeping only the winning final cache_file (if any)
     let keep_path: Option<&Path> = match &result {
         Ok(FlowExecutionOutcome::Replace { cache_file, .. })
@@ -4539,6 +4586,7 @@ fn execute_graph_inner<'a>(
                 | "check_file_size"
                 | "check_bitrate"
                 | "check_path_regex"
+                | "compare_output_duration"
                 | "compare_output_size"
                 | "check_quality_metric" => {
                     let needs_probe_refresh = if state.st.latest_probe.is_none() {
@@ -4751,37 +4799,20 @@ fn execute_graph_inner<'a>(
                             }
                         }
                     }
-                    if (exec_ff.hdr_options.is_some()
-                        || exec_ff.track_plan.is_active()
-                        || exec_ff.loudnorm.is_some())
-                        && state.st.latest_probe.is_none()
-                    {
-                        if let Ok(live_probe) = probe_file(&state.st.path).await {
-                            state.st.audio_codecs = live_probe.audio_codecs.clone();
-                            state.st.current_probe_json = Some(live_probe.raw_json.clone());
-                            state.st.latest_probe = Some(live_probe);
-                        }
-                    }
-                    let track_inv_for_exec = state
-                        .st
-                        .latest_probe
-                        .as_ref()
-                        .map(|p| parse_track_inventory(&p.raw_json));
-                    let actual_audio_stream_count = track_inv_for_exec
-                        .as_ref()
-                        .map(|inv| inv.audio.len())
-                        .unwrap_or_else(|| state.st.audio_codecs.len());
+                    let input_probe = state.st.live_probe().await?.clone();
+                    let track_inv_for_exec = parse_track_inventory(&input_probe.raw_json);
+                    let actual_audio_stream_count = track_inv_for_exec.audio.len();
                     populate_loudnorm_measurements(
                         &mut exec_ff,
                         &state.st.path,
                         actual_audio_stream_count,
-                        track_inv_for_exec.as_ref(),
+                        Some(&track_inv_for_exec),
                         &ltx,
                         cancel_rx.clone(),
                     )
                     .await?;
                     let src_meta = state.st.video_metadata();
-                    let prof = match exec_ff.to_profile_with_context(
+                    let mut prof = match exec_ff.to_profile_with_context(
                         state.st.video_height,
                         state.st.video_codec.as_deref(),
                         state.st.video_bit_depth,
@@ -4808,34 +4839,23 @@ fn execute_graph_inner<'a>(
                     ));
                     state.created_cache_files.push(out_path.clone());
 
-                    let built = if exec_ff.track_plan.is_active() {
-                        prof.validate().map_err(|msg| anyhow!(msg))?;
-                        // Always probe live working file if latest_probe isn't populated yet so
-                        // explicit stream indices match the exact file on disk.
-                        let live_probe = if let Some(p) = &state.st.latest_probe {
-                            p.clone()
-                        } else {
-                            let p = probe_file(&state.st.path).await?;
-                            state.st.current_probe_json = Some(p.raw_json.clone());
-                            state.st.latest_probe = Some(p.clone());
-                            p
-                        };
-                        let inv = parse_track_inventory(&live_probe.raw_json);
-                        let (cmd, notes) = build_ffmpeg_command_with_tracks(
-                            &state.st.path,
-                            &out_path,
-                            &prof,
-                            caps,
-                            Some(&inv),
-                            Some(&exec_ff.track_plan),
-                        );
-                        for note in notes {
-                            let _ = ltx.send(format!("[helm:tracks] {note}"));
+                    prof.strip_attachments = lib.transcode_profile.strip_attachments;
+                    prof.duration_tolerance_secs = lib.transcode_profile.duration_tolerance_secs;
+                    let plan = match OutputPlan::new(&input_probe, &prof, &exec_ff.track_plan) {
+                        Ok(plan) => plan,
+                        Err(err) => {
+                            let _ = ltx.send(format!("[helm:flow] Output preflight failed: {err}"));
+                            if let Some(next) = next_node_id(&edges_by_src, nid, "error") {
+                                current_id = Some(next);
+                                continue;
+                            }
+                            return Err(err);
                         }
-                        cmd
-                    } else {
-                        build_transcode_command(&state.st.path, &out_path, &prof, caps)?
                     };
+                    let (built, notes) = plan.command(&state.st.path, &out_path, caps)?;
+                    for note in notes {
+                        let _ = ltx.send(format!("[helm:tracks] {note}"));
+                    }
                     state.st.last_command = Some(built.preview.clone());
                     let size_guard = exec_ff.live_size_guard.map(|g| LiveSizeGuard {
                         output_path: out_path.clone(),
@@ -4855,14 +4875,7 @@ fn execute_graph_inner<'a>(
                     .await;
 
                     match run_res {
-                        Ok(_) => match verify_output_file(
-                            &out_path,
-                            state.st.size_bytes,
-                            state.st.duration_secs,
-                            &prof,
-                        )
-                        .await
-                        {
+                        Ok(_) => match plan.verify(&out_path, state.st.size_bytes).await {
                             Ok(v) => {
                                 state.st.apply_verified(out_path, ext, v.size_bytes, v.probe);
                                 state.flow_variables.remove("qualityMetrics");
@@ -4974,29 +4987,18 @@ fn execute_graph_inner<'a>(
                             return Err(err);
                         }
                     };
-                    let track_inv_opt = if ff.track_plan.is_active() || ff.loudnorm.is_some() {
-                        let live_probe = if let Some(p) = &state.st.latest_probe {
-                            p.clone()
-                        } else {
-                            let p = probe_file(&state.st.path).await?;
-                            state.st.audio_codecs = p.audio_codecs.clone();
-                            state.st.current_probe_json = Some(p.raw_json.clone());
-                            state.st.latest_probe = Some(p.clone());
-                            p
-                        };
-                        Some(parse_track_inventory(&live_probe.raw_json))
+                    let input_probe = if state.st.path == ref_path {
+                        &ref_probe
                     } else {
-                        None
-                    };
-                    let actual_stepdown_audio_streams = track_inv_opt
-                        .as_ref()
-                        .map(|inv| inv.audio.len())
-                        .unwrap_or_else(|| state.st.audio_codecs.len());
+                        state.st.live_probe().await?
+                    }.clone();
+                    let track_inv = parse_track_inventory(&input_probe.raw_json);
+                    let actual_stepdown_audio_streams = track_inv.audio.len();
                     populate_loudnorm_measurements(
                         &mut ff,
                         &state.st.path,
                         actual_stepdown_audio_streams,
-                        track_inv_opt.as_ref(),
+                        Some(&track_inv),
                         &ltx,
                         cancel_rx.clone(),
                     )
@@ -5047,7 +5049,7 @@ fn execute_graph_inner<'a>(
 
                         let mut attempt_ff = ff.clone();
                         attempt_ff.quality = q;
-                        let prof = match attempt_ff.to_profile_with_context(
+                        let mut prof = match attempt_ff.to_profile_with_context(
                             base_input_height,
                             base_input_video_codec.as_deref(),
                             base_input_bit_depth,
@@ -5069,34 +5071,19 @@ fn execute_graph_inner<'a>(
                         ));
                         state.created_cache_files.push(out_path.clone());
 
-                        let built = if attempt_ff.track_plan.is_active() {
-                            if let Err(msg) = prof.validate() {
-                                fatal_error = Some(anyhow!(msg));
+                        prof.strip_attachments = lib.transcode_profile.strip_attachments;
+                        prof.duration_tolerance_secs = lib.transcode_profile.duration_tolerance_secs;
+                        let plan = match OutputPlan::new(&input_probe, &prof, &attempt_ff.track_plan) {
+                            Ok(plan) => plan,
+                            Err(err) => {
+                                fatal_error = Some(err);
                                 break;
                             }
-                            let (cmd, notes) = build_ffmpeg_command_with_tracks(
-                                &base_input_path,
-                                &out_path,
-                                &prof,
-                                caps,
-                                track_inv_opt.as_ref(),
-                                Some(&attempt_ff.track_plan),
-                            );
-                            if attempt_num == 1 {
-                                for note in notes {
-                                    let _ = ltx.send(format!("[helm:tracks] {note}"));
-                                }
-                            }
-                            cmd
-                        } else {
-                            match build_transcode_command(&base_input_path, &out_path, &prof, caps) {
-                                Ok(c) => c,
-                                Err(err) => {
-                                    fatal_error = Some(err);
-                                    break;
-                                }
-                            }
                         };
+                        let (built, notes) = plan.command(&base_input_path, &out_path, caps)?;
+                        for note in notes {
+                            let _ = ltx.send(format!("[helm:tracks] {note}"));
+                        }
                         let cmd_preview = built.preview.clone();
                         state.st.last_command = Some(cmd_preview.clone());
 
@@ -5118,14 +5105,7 @@ fn execute_graph_inner<'a>(
                         .await;
 
                         let verified = match run_res {
-                            Ok(_) => match verify_output_file(
-                                &out_path,
-                                base_input_size,
-                                base_input_duration,
-                                &prof,
-                            )
-                            .await
-                            {
+                            Ok(_) => match plan.verify(&out_path, base_input_size).await {
                                 Ok(v) => v,
                                 Err(err) => {
                                     let _ = fs::remove_file(&out_path).await;
@@ -5374,7 +5354,22 @@ fn execute_graph_inner<'a>(
                     ));
                     state.created_cache_files.push(out_path.clone());
 
-                    let built = build_transcode_command(&state.st.path, &out_path, &prof, caps)?;
+                    prof.strip_attachments = lib.transcode_profile.strip_attachments;
+                    prof.duration_tolerance_secs = lib.transcode_profile.duration_tolerance_secs;
+                    let input_probe = state.st.live_probe().await?.clone();
+                    let tracks = TrackProcessingPlan::default();
+                    let plan = match OutputPlan::new(&input_probe, &prof, &tracks) {
+                        Ok(plan) => plan,
+                        Err(err) => {
+                            let _ = ltx.send(format!("[helm:flow] Output preflight failed: {err}"));
+                            if let Some(next) = next_node_id(&edges_by_src, nid, "error") {
+                                current_id = Some(next);
+                                continue;
+                            }
+                            return Err(err);
+                        }
+                    };
+                    let (built, _) = plan.command(&state.st.path, &out_path, caps)?;
                     state.st.last_command = Some(built.preview.clone());
                     let run_res = run_transcode(
                         &built,
@@ -5387,14 +5382,7 @@ fn execute_graph_inner<'a>(
                     .await;
 
                     match run_res {
-                        Ok(_) => match verify_output_file(
-                            &out_path,
-                            state.st.size_bytes,
-                            state.st.duration_secs,
-                            &prof,
-                        )
-                        .await
-                        {
+                        Ok(_) => match plan.verify(&out_path, state.st.size_bytes).await {
                             Ok(v) => {
                                 state.st.apply_verified(out_path, ext, v.size_bytes, v.probe);
                                 state.flow_variables.remove("qualityMetrics");
@@ -5434,14 +5422,29 @@ fn execute_graph_inner<'a>(
                         }
                         return Err(err);
                     }
-                    let prof = build_mkv_profile(node);
+                    let mut prof = build_mkv_profile(node);
                     let out_path = cache_dir.join(format!(
                         "helm-{job_id}-s{steps}-{}.mkv",
                         Uuid::new_v4().simple()
                     ));
                     state.created_cache_files.push(out_path.clone());
 
-                    let built = build_transcode_command(&state.st.path, &out_path, &prof, caps)?;
+                    prof.strip_attachments = lib.transcode_profile.strip_attachments;
+                    prof.duration_tolerance_secs = lib.transcode_profile.duration_tolerance_secs;
+                    let input_probe = state.st.live_probe().await?.clone();
+                    let tracks = TrackProcessingPlan::default();
+                    let plan = match OutputPlan::new(&input_probe, &prof, &tracks) {
+                        Ok(plan) => plan,
+                        Err(err) => {
+                            let _ = ltx.send(format!("[helm:flow] Output preflight failed: {err}"));
+                            if let Some(next) = next_node_id(&edges_by_src, nid, "error") {
+                                current_id = Some(next);
+                                continue;
+                            }
+                            return Err(err);
+                        }
+                    };
+                    let (built, _) = plan.command(&state.st.path, &out_path, caps)?;
                     state.st.last_command = Some(built.preview.clone());
                     let run_res = run_transcode(
                         &built,
@@ -5454,14 +5457,7 @@ fn execute_graph_inner<'a>(
                     .await;
 
                     match run_res {
-                        Ok(_) => match verify_output_file(
-                            &out_path,
-                            state.st.size_bytes,
-                            state.st.duration_secs,
-                            &prof,
-                        )
-                        .await
-                        {
+                        Ok(_) => match plan.verify(&out_path, state.st.size_bytes).await {
                             Ok(v) => {
                                 state.st.apply_verified(out_path, "mkv", v.size_bytes, v.probe);
                                 state.flow_variables.remove("qualityMetrics");
@@ -6029,14 +6025,21 @@ fn execute_graph_inner<'a>(
                                     let mut verify_prof = lib.transcode_profile.clone();
                                     verify_prof.target_container = ext.clone();
                                     verify_prof.reject_if_larger = false;
-                                    match verify_output_file(
+                                    let before = state.st.live_probe().await?.clone();
+                                    let checked = verify_output_file(
                                         &pb,
                                         state.st.size_bytes,
-                                        state.st.duration_secs,
+                                        before.duration_secs,
                                         &verify_prof,
                                     )
                                     .await
-                                    {
+                                    .and_then(|v| {
+                                        helm_media::verify_preservation(
+                                            &before, &v.probe, verify_prof.strip_attachments, false,
+                                        )?;
+                                        Ok(v)
+                                    });
+                                    match checked {
                                         Ok(verified) => {
                                             state.st.apply_verified(
                                                 pb,
@@ -7386,6 +7389,25 @@ mod tests {
             }
             other => panic!("Expected Stage outcome from track cleanup template, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn duration_ratio_branches_on_original_and_includes_both_limits() {
+        let mut file = sample_file("h264", "/test.mkv");
+        file.duration_secs = Some(100.0);
+        let mut state = WorkingState::from_media_file(&file, file.size_bytes);
+        let node = mk_node("ratio", "compare_output_duration", json!({}));
+        for (duration, branch) in [
+            (90.0, "short"), (95.0, "pass"), (100.0, "pass"),
+            (105.0, "pass"), (110.0, "long"), (0.0, "unknown"),
+        ] {
+            state.duration_secs = Some(duration);
+            assert_eq!(evaluate_condition(&node, &file, &state).unwrap().0, branch);
+        }
+        state.duration_secs = None;
+        assert_eq!(evaluate_condition(&node, &file, &state).unwrap().0, "unknown");
+        let reversed = mk_node("bad", "compare_output_duration", json!({"minDurationPct":110.0}));
+        assert!(evaluate_condition(&reversed, &file, &state).is_err());
     }
 
     fn mk_node(id: &str, block_type: &str, cfg: serde_json::Value) -> FlowNode {

@@ -66,6 +66,7 @@ Click **Simulate** in Flow Studio and pick any scanned file from any library. He
 | `check_file_size` | Check File Size | `true`, `false` | Compares working file size in MB (`gt`, `lt`). |
 | `check_bitrate` | Check Bitrate | `true`, `false` | Compares total media bitrate in kbps (`gt`, `lt`). |
 | `check_path_regex` | Check Path / Filename Regex | `match`, `other` | Evaluates a Rust regex against relative path or filename. |
+| `compare_output_duration` | Compare Output Duration | `short`, `pass`, `long`, `unknown` | Compares the working duration to the original. The inclusive range defaults to 95–105% (`minDurationPct`, `maxDurationPct`). Missing or zero durations take `unknown`. Earlier output checks still apply. |
 | `compare_output_size` | Compare New vs Original Size | `pass`, `fail` | Enforces `minSizePct`–`maxSizePct` of original size (guards against bloated or truncated encodes). |
 | `check_quality_metric` | Check Quality Metric | `pass`, `fail` | Evaluates `vmaf_neg`, `ssimulacra2`, `ssim`, or `cambi` (`mean`, `p5`, `min`, `p95`, `max`) against a threshold. |
 

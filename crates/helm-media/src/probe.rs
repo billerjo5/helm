@@ -44,6 +44,9 @@ pub async fn probe_file(path: &Path) -> Result<MediaProbeSummary> {
             "-show_format",
             "-show_streams",
             "-show_chapters",
+            // Attachment payloads are codec extradata. Hash them without embedding the bytes.
+            "-show_data_hash",
+            "sha256",
         ])
         .arg(path)
         .output()
@@ -70,6 +73,32 @@ pub async fn probe_file(path: &Path) -> Result<MediaProbeSummary> {
 
     let mut raw_json: serde_json::Value = serde_json::from_slice(&output.stdout)
         .with_context(|| format!("invalid ffprobe json for {}", path.display()))?;
+
+    // FFmpeg represents cover art as a single video packet rather than codec
+    // extradata. Limit this additional probe to the attached pictures at the head.
+    // Scanning remains possible if unavailable. Preservation will require a hash.
+    if let Some(streams) = raw_json["streams"].as_array_mut() {
+        let covers = streams.iter().filter(|s| s["disposition"]["attached_pic"] == 1).count();
+        if covers > 0 {
+            if let Ok(out) = Command::new("ffprobe")
+                .kill_on_drop(true)
+                .args(["-v", "error", "-select_streams", "v", "-read_intervals",
+                    &format!("%+#{covers}"), "-show_packets", "-show_entries",
+                    "packet=stream_index,data_hash", "-show_data_hash", "sha256", "-of", "json"])
+                .arg(path).output().await
+            {
+                if let Ok(data) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                    for packet in data["packets"].as_array().into_iter().flatten() {
+                        if let Some(s) = streams.iter_mut().find(|s| {
+                            s["disposition"]["attached_pic"] == 1 && s["index"] == packet["stream_index"]
+                        }) {
+                            s["helm_cover_hash"] = packet["data_hash"].clone();
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // HEVC/AV1 HDR10+ (ST 2094-40) and some Dolby Vision RPUs are exposed by FFmpeg as
     // decoded-frame side data rather than stream-level side data. For potentially HDR /
