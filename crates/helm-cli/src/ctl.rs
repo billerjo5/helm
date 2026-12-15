@@ -31,6 +31,11 @@ pub struct CtlArgs {
 pub enum CtlAction {
     /// Show server health, queue metrics, node status, and waiting reasons
     Status,
+    /// Inspect committed storage history
+    Stats {
+        #[command(subcommand)]
+        cmd: StatsCmd,
+    },
     /// Inspect or scan libraries
     Libraries {
         #[command(subcommand)]
@@ -55,6 +60,26 @@ pub enum CtlAction {
     Backups {
         #[command(subcommand)]
         cmd: BackupsCmd,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum StatsCmd {
+    /// Show signed net savings and gross growth in bytes
+    SpaceSaved {
+        #[arg(long, default_value = "all", value_parser = ["7d", "30d", "90d", "all"])]
+        range: String,
+        /// Library ID
+        #[arg(long)]
+        library: Option<String>,
+        /// Producing node ID
+        #[arg(long)]
+        node: Option<String>,
+        #[arg(long, value_parser = ["cpu", "gpu"])]
+        worker_type: Option<String>,
+        /// Include daily totals by library, node and publication kind
+        #[arg(long)]
+        full: bool,
     },
 }
 
@@ -236,6 +261,61 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
     let client = HelmCtlClient::new(&args.server, args.api_key)?;
 
     match args.action {
+        CtlAction::Stats {
+            cmd:
+                StatsCmd::SpaceSaved {
+                    range,
+                    library,
+                    node,
+                    worker_type,
+                    full,
+                },
+        } => {
+            let mut query = vec![("range", range)];
+            for (key, value) in [
+                ("libraryId", library),
+                ("nodeId", node),
+                ("workerType", worker_type),
+            ] {
+                if let Some(value) = value {
+                    query.push((key, value));
+                }
+            }
+            let mut res = client
+                .request_json(
+                    reqwest::Method::GET,
+                    &["api", "v1", "stats", "space-saved"],
+                    &query,
+                    None,
+                )
+                .await?;
+            let mut lines = vec![format!(
+                "Net saved {} B · Reclaimed {} B · Growth {} B · {} changes",
+                res["spaceSavedBytes"], res["reclaimedBytes"], res["growthBytes"], res["changes"]
+            )];
+            if full {
+                lines.push("Date        Library   Node   Kind   Net bytes".into());
+                for row in res["history"]
+                    .as_array()
+                    .context("Missing storage history")?
+                {
+                    lines.push(format!(
+                        "{}  {}  {}  {}  {}",
+                        row["date"].as_str().unwrap_or("-"),
+                        row["libraryId"].as_str().unwrap_or("-"),
+                        row["nodeId"].as_str().unwrap_or("-"),
+                        row["kind"].as_str().unwrap_or("-"),
+                        row["spaceSavedBytes"]
+                    ));
+                }
+            } else if let Some(obj) = res.as_object_mut() {
+                obj.remove("history");
+            }
+            Ok(CtlOutput {
+                json: res,
+                human: lines.join("\n"),
+            })
+        }
         CtlAction::Status => {
             let health = client
                 .request_json(reqwest::Method::GET, &["health"], &[], None)

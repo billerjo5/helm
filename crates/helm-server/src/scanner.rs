@@ -1042,6 +1042,7 @@ mod tests {
             f.size_bytes,
             f.mtime_ms,
             &cache_fp.sha256,
+            None,
         )
         .await
         .unwrap();

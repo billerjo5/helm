@@ -25,7 +25,7 @@ use helm_flow::{
 use helm_media::{
     OutputPlan, TrackProcessingPlan, compute_destination_path, delete_quarantined_file,
     detect_capabilities, is_confirmed_health_corruption, is_health_check_cancelled,
-    plan_quarantine, plan_restore, probe_file, profile_uses_gpu, replace_file_safely_checked,
+    plan_quarantine, plan_restore, probe_file, profile_uses_gpu, publish_file_checked,
     run_health_check_with_hwaccel, run_transcode, select_hwaccel_for_health_decode,
     verify_output_file, QuarantineMove,
 };
@@ -2447,7 +2447,8 @@ impl WorkerManager {
                         let _ = self.db.set_job_quality_metrics(job_id, qm).await;
                     }
                     let out_size = if let Some(mut_info) = in_place_mutation.as_ref() {
-                        self.reconcile_in_place_mutation(file, mut_info, &ltx).await;
+                        self.reconcile_in_place_mutation(file, mut_info, job_id, source_size, &ltx)
+                            .await;
                         mut_info.size_bytes
                     } else {
                         source_size
@@ -2535,7 +2536,8 @@ impl WorkerManager {
                         let _ = self.db.set_job_quality_metrics(job_id, qm).await;
                     }
                     if let Some(mut_info) = in_place_mutation.as_ref() {
-                        self.reconcile_in_place_mutation(file, mut_info, &ltx).await;
+                        self.reconcile_in_place_mutation(file, mut_info, job_id, source_size, &ltx)
+                            .await;
                     }
                     fire_webhooks(&post_webhooks, &ltx, file, "failed", source_size, None).await;
                     self.fire_integrations(&post_integrations, &ltx, file, "failed", source_size, None)
@@ -2570,6 +2572,7 @@ impl WorkerManager {
                     }
                     self.stage_cache_output(
                         &file.id,
+                        Some(job_id),
                         &cache_file,
                         size_bytes,
                         source_size,
@@ -2624,6 +2627,7 @@ impl WorkerManager {
                     if let Err(err) = self
                         .commit_cache_file(
                             file,
+                            Some(job_id),
                             lib,
                             &cache_file,
                             &target_container,
@@ -2716,6 +2720,13 @@ impl WorkerManager {
                             final_probe.duration_secs,
                             final_probe.bitrate_bps,
                             Some(&final_probe.raw_json),
+                            (final_size == size_bytes && final_mtime == mtime_ms).then_some(
+                                helm_db::Publication {
+                                    job_id: Some(job_id),
+                                    removed_bytes: source_size,
+                                    written_bytes: final_size,
+                                },
+                            ),
                         )
                         .await?;
                     let _ = ltx.send(
@@ -2822,6 +2833,7 @@ impl WorkerManager {
             ));
             self.stage_cache_output(
                 &file.id,
+                Some(job_id),
                 &cache_output,
                 verified.size_bytes,
                 source_size,
@@ -2834,6 +2846,7 @@ impl WorkerManager {
         if let Err(err) = self
             .commit_cache_file(
                 file,
+                Some(job_id),
                 lib,
                 &cache_output,
                 &profile.target_container,
@@ -3090,6 +3103,7 @@ impl WorkerManager {
 
         self.commit_cache_file(
             &file,
+            None,
             &lib,
             &cache_path,
             &staged_container,
@@ -3564,6 +3578,7 @@ impl WorkerManager {
     async fn commit_cache_file(
         &self,
         file: &MediaFile,
+        job_id: Option<&str>,
         lib: &Library,
         cache_output: &Path,
         target_container: &str,
@@ -3654,7 +3669,7 @@ impl WorkerManager {
             ));
         }
 
-        let final_path = replace_file_safely_checked(
+        let published = publish_file_checked(
             orig_path,
             cache_output,
             &dest_path,
@@ -3665,11 +3680,22 @@ impl WorkerManager {
         )
         .await?;
 
+        let final_path = published.path;
+        let publication = helm_db::Publication {
+            job_id,
+            removed_bytes: published.removed_bytes,
+            written_bytes: published.written_bytes,
+        };
+
         if output_dir_opt.is_some() {
             // Keep source file indexed identity intact and link output_path so rescans do not
             // delete the completed record or re-enqueue the original source.
             self.db
-                .mark_file_output_written(&file.id, &final_path.to_string_lossy())
+                .mark_file_output_written(
+                    &file.id,
+                    &final_path.to_string_lossy(),
+                    Some(publication),
+                )
                 .await?;
             return Ok(());
         }
@@ -3722,6 +3748,7 @@ impl WorkerManager {
                 probe.duration_secs,
                 probe.bitrate_bps,
                 Some(&probe.raw_json),
+                Some(publication),
             )
             .await?;
 
@@ -3732,6 +3759,8 @@ impl WorkerManager {
         &self,
         file: &MediaFile,
         mutation: &helm_flow::InPlaceSourceMutation,
+        job_id: &str,
+        source_size: i64,
         ltx: &mpsc::UnboundedSender<String>,
     ) {
         let orig_path = Path::new(&file.abs_path);
@@ -3791,6 +3820,12 @@ impl WorkerManager {
                     probe.duration_secs,
                     probe.bitrate_bps,
                     Some(&probe.raw_json),
+                    (new_size == mutation.size_bytes && new_mtime == mutation.mtime_ms)
+                        .then_some(helm_db::Publication {
+                            job_id: Some(job_id),
+                            removed_bytes: source_size,
+                            written_bytes: new_size,
+                        }),
                 )
                 .await
             {
@@ -5555,6 +5590,7 @@ impl WorkerManager {
             ));
             self.stage_cache_output(
                 &file.id,
+                Some(job_id),
                 &cache_output,
                 verified.size_bytes,
                 source_size,
@@ -5574,6 +5610,7 @@ impl WorkerManager {
         if let Err(err) = self
             .commit_cache_file(
                 file,
+                Some(job_id),
                 lib,
                 &cache_output,
                 &canonical_container,

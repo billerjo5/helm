@@ -12,12 +12,25 @@ When local authentication is enabled, authenticate using either a session cookie
 |---|---|---|
 | `GET` | `/health` | Unauthenticated server health check (`ok`, `version`, `uptimeSecs`, `authEnabled`, `serverScheduleSlot`, `serverTimezone`, and `dataDir` when permitted). |
 | `GET` | `/api/v1/events` | Server-Sent Events (SSE) stream of live `LiveEvent` updates. |
-| `GET` | `/api/v1/dashboard` | Summary counters, space saved, online nodes, and active jobs. |
+| `GET` | `/api/v1/dashboard` | Summary counters, lifetime net savings since tracking began, online nodes, and active jobs. |
 | `GET` | `/api/v1/analytics` | Media distributions plus historical analytics (`?range=7d\|30d\|90d\|all&libraryId=...`), per-node throughput & success rates, per-library savings, and daily saved-space series. |
 | `GET` | `/api/v1/analytics/export.csv` | Download historical throughput, node stats, and library savings as CSV (`?range=...&libraryId=...`). |
+| `GET` | `/api/v1/stats/space-saved` | Committed totals and daily history by library, producing node and change kind. Optional filters include `range` (7d, 30d, 90d or all, default all), `libraryId`, `nodeId`, and `workerType` (cpu or gpu). |
+| `POST` | `/api/v1/stats/space-saved` | Record an external storage change. Requires admin privileges when authentication is enabled. |
 | `GET` | `/api/v1/duplicates` | Read-only duplicate media report separating same-inode hardlinks (0 extra bytes) from exact SHA-256 duplicates and media-property matches (`?libraryId=...`). |
 | `POST` | `/api/v1/duplicates/scan` | Compute sampled (default) or full SHA-256 fingerprints & inode keys without modifying any media files (`{ libraryId?, mode?: "sampled" \| "full" }`). |
 | `GET` | `/api/v1/fs/list?path=...` | Server filesystem directory browser for library path pickers. |
+
+### Reading storage history
+
+`spaceSavedBytes` is signed. Each published change contributes the logical length of files removed or overwritten minus the length written. A 20 MB reduction and 15 MB increase give 5 MB net savings. The totals also show both amounts separately as `reclaimedBytes` and `growthBytes`. A separate output initially adds its entire size. Replacing it counts only the difference from its previous size. This measures changes to media files and excludes temporary caches, filesystem allocation, compression, and snapshots.
+
+Changes count on their UTC publication date, including delayed approvals. Reporting survives deletion of jobs, files, and libraries. Analytics defaults to a rolling 30 days and the cumulative series starts at zero for each selected window. Current inventory is independent of that window. Two estimates are separate from committed savings.
+
+- `attemptedSavingsBytes` sums input minus output for retained completed and staged transcodes in the window. This can include rejected trials.
+- `legacyEstimateBytes` is the original minus current indexed size at upgrade, or null without an older inventory. Old reports cannot reliably prove which outputs were published.
+
+To record an independent change, send a JSON body such as `{"eventId":"archive-42","libraryId":"<id>","removedBytes":20000000,"writtenBytes":15000000}`. Use a unique event ID of 1–128 bytes and nonnegative counts up to 1 PiB each. An identical retry returns the same result. Reusing the ID with different values returns HTTP 409. Adjustments affect the library and overall history from receipt time. They have no producing node or worker and never modify media files.
 
 ## Libraries
 

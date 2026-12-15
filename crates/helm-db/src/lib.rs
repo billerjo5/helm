@@ -4,6 +4,8 @@ use std::path::Path;
 use std::str::FromStr;
 
 mod phase4;
+mod storage;
+pub use storage::*;
 
 use anyhow::{Context, Result};
 use chrono::{Duration as ChronoDuration, Utc};
@@ -1846,6 +1848,7 @@ impl Database {
         source_size_bytes: i64,
         source_mtime_ms: i64,
         staged_output_sha256: &str,
+        job_id: Option<&str>,
     ) -> Result<()> {
         let normalized_sha256 = normalize_staged_sha256(staged_output_sha256)?;
         let now = Utc::now().to_rfc3339();
@@ -1858,6 +1861,9 @@ impl Database {
                 staged_source_size_bytes = ?,
                 staged_source_mtime_ms = ?,
                 staged_output_sha256 = ?,
+                staged_event_id = COALESCE('job:' || ?, 'stage:' || hex(randomblob(16))),
+                staged_node_id = (SELECT node_id FROM jobs WHERE id = ?),
+                staged_worker_type = (SELECT worker_slot FROM jobs WHERE id = ?),
                 staged_at = ?,
                 staged_quality_metrics_json = NULL,
                 last_error = NULL,
@@ -1870,6 +1876,9 @@ impl Database {
         .bind(source_size_bytes)
         .bind(source_mtime_ms)
         .bind(&normalized_sha256)
+        .bind(job_id)
+        .bind(job_id)
+        .bind(job_id)
         .bind(&now)
         .bind(&now)
         .bind(id)
@@ -1935,10 +1944,18 @@ impl Database {
         duration_secs: Option<f64>,
         bitrate_bps: Option<i64>,
         probe_json: Option<&serde_json::Value>,
+        publication: Option<Publication<'_>>,
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         let (audio_languages, max_audio_channels, has_closed_captions) =
             extract_track_metadata_from_probe(probe_json);
+        let mut tx = self.pool.begin().await?;
+        if let Some(change) = publication {
+            if !change.record(&mut tx, id, "replacement", &now).await? {
+                // Retried completion. Never overwrite newer file metadata.
+                return Ok(());
+            }
+        }
         sqlx::query(
             r#"
             UPDATE media_files SET
@@ -1948,6 +1965,7 @@ impl Database {
                 staged_cache_path = NULL, staged_size_bytes = NULL,
                 staged_source_size_bytes = NULL, staged_source_mtime_ms = NULL,
                 staged_output_sha256 = NULL,
+                staged_event_id = NULL, staged_node_id = NULL, staged_worker_type = NULL,
                 staged_at = NULL,
                 staged_quality_metrics_json = NULL,
                 output_path = NULL,
@@ -1986,8 +2004,9 @@ impl Database {
         .bind(probe_json.map(|v| v.to_string()))
         .bind(&now)
         .bind(id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -2010,10 +2029,18 @@ impl Database {
         duration_secs: Option<f64>,
         bitrate_bps: Option<i64>,
         probe_json: Option<&serde_json::Value>,
+        publication: Option<Publication<'_>>,
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         let (audio_languages, max_audio_channels, has_closed_captions) =
             extract_track_metadata_from_probe(probe_json);
+        let mut tx = self.pool.begin().await?;
+        if let Some(change) = publication {
+            if !change.record(&mut tx, id, "edit", &now).await? {
+                // Retried completion. Never overwrite newer file metadata.
+                return Ok(());
+            }
+        }
         sqlx::query(
             r#"
             UPDATE media_files SET
@@ -2046,16 +2073,29 @@ impl Database {
         .bind(probe_json.map(|v| v.to_string()))
         .bind(&now)
         .bind(id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
     /// Mark a file completed when written to a separate `output_dir` while keeping the source
     /// file's indexed identity (`abs_path`, `size_bytes`, `mtime_ms`) intact so rescans do not
     /// delete the completed record or re-enqueue the original source.
-    pub async fn mark_file_output_written(&self, id: &str, output_path: &str) -> Result<()> {
+    pub async fn mark_file_output_written(
+        &self,
+        id: &str,
+        output_path: &str,
+        publication: Option<Publication<'_>>,
+    ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
+        let mut tx = self.pool.begin().await?;
+        if let Some(change) = publication {
+            if !change.record(&mut tx, id, "output", &now).await? {
+                // Retried completion. Never overwrite newer file metadata.
+                return Ok(());
+            }
+        }
         sqlx::query(
             r#"
             UPDATE media_files SET
@@ -2066,6 +2106,7 @@ impl Database {
                 staged_source_size_bytes = NULL,
                 staged_source_mtime_ms = NULL,
                 staged_output_sha256 = NULL,
+                staged_event_id = NULL, staged_node_id = NULL, staged_worker_type = NULL,
                 staged_quality_metrics_json = NULL,
                 last_error = NULL,
                 updated_at = ?
@@ -2075,8 +2116,9 @@ impl Database {
         .bind(output_path)
         .bind(&now)
         .bind(id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -2092,7 +2134,8 @@ impl Database {
                 status = ?, last_error = COALESCE(?, last_error),
                 staged_cache_path = CASE WHEN ? THEN NULL ELSE staged_cache_path END,
                 staged_size_bytes = NULL, staged_source_size_bytes = NULL,
-                staged_source_mtime_ms = NULL, staged_output_sha256 = NULL, staged_at = NULL,
+                staged_source_mtime_ms = NULL, staged_output_sha256 = NULL,
+                staged_event_id = NULL, staged_node_id = NULL, staged_worker_type = NULL, staged_at = NULL,
                 staged_quality_metrics_json = NULL, updated_at = ?
             WHERE id = ? AND status = 'staged'"#,
         )
@@ -2195,7 +2238,8 @@ impl Database {
             // Leave staged_cache_path for the cleanup sweep if interrupted after commit.
             (false, true) => r#"status = 'hold', health_status = 'corrupted',
                 quarantined_at = ?1, updated_at = ?1, staged_size_bytes = NULL, staged_source_size_bytes = NULL,
-                staged_source_mtime_ms = NULL, staged_output_sha256 = NULL, staged_at = NULL, staged_quality_metrics_json = NULL"#,
+                staged_source_mtime_ms = NULL, staged_output_sha256 = NULL,
+                staged_event_id = NULL, staged_node_id = NULL, staged_worker_type = NULL, staged_at = NULL, staged_quality_metrics_json = NULL"#,
             (true, true) => r#"quarantined_path = NULL, quarantined_at = NULL,
                 quarantine_reason = NULL, status = 'hold', health_status = 'unscanned',
                 last_error = NULL, updated_at = ?1"#,
@@ -4333,7 +4377,11 @@ impl Database {
 
         let total_size_bytes: i64 = row.get("total_size_bytes");
         let original_size_bytes: i64 = row.get("original_size_bytes");
-        let space_saved_bytes = (original_size_bytes - total_size_bytes).max(0);
+        let space_saved_bytes = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(removed_bytes - written_bytes), 0) FROM storage_changes",
+        )
+        .fetch_one(&self.pool)
+        .await?;
 
         let lib_row = sqlx::query(
             "SELECT COUNT(*) as total, COALESCE(SUM(CASE WHEN paused = 1 THEN 1 ELSE 0 END), 0) as paused FROM libraries",
@@ -4390,12 +4438,7 @@ impl Database {
             "all" => "all",
             _ => "30d",
         };
-        let cutoff_iso: Option<String> = match normalized_range {
-            "7d" => Some((Utc::now() - ChronoDuration::days(7)).to_rfc3339()),
-            "30d" => Some((Utc::now() - ChronoDuration::days(30)).to_rfc3339()),
-            "90d" => Some((Utc::now() - ChronoDuration::days(90)).to_rfc3339()),
-            _ => None,
-        };
+        let cutoff_iso = storage_cutoff(normalized_range);
         let lib_filter = library_id.map(str::trim).filter(|s| !s.is_empty());
         let file_where = if lib_filter.is_some() {
             " WHERE library_id = ?"
@@ -4448,7 +4491,7 @@ impl Database {
             .await?;
 
         let totals_sql = format!(
-            "SELECT COUNT(*) as total_files, COALESCE(SUM(size_bytes), 0) as total_size_bytes, COALESCE(SUM(original_size_bytes), 0) as original_size_bytes FROM media_files{file_where}"
+            "SELECT COUNT(*) as total_files, COALESCE(SUM(size_bytes), 0) as total_size_bytes FROM media_files{file_where}"
         );
         let mut tq = sqlx::query(&totals_sql);
         if let Some(lid) = lib_filter {
@@ -4456,169 +4499,143 @@ impl Database {
         }
         let totals = tq.fetch_one(&self.pool).await?;
         let total_size_bytes: i64 = totals.get("total_size_bytes");
-        let original_size_bytes: i64 = totals.get("original_size_bytes");
+        let legacy_estimate_bytes = sqlx::query_scalar(
+            "SELECT SUM(estimated_bytes) FROM storage_legacy_estimates WHERE ?1 IS NULL OR library_id = ?1",
+        )
+        .bind(lib_filter)
+        .fetch_one(&self.pool)
+        .await?;
 
-        // Per-library space savings
-        let lib_rows = if let Some(lid) = lib_filter {
-            sqlx::query(
-                r#"
-                SELECT l.id as library_id, l.name as library_name,
-                       COUNT(m.id) as file_count,
-                       COALESCE(SUM(m.size_bytes), 0) as current_size_bytes,
-                       COALESCE(SUM(m.original_size_bytes), 0) as original_size_bytes
-                FROM libraries l
-                LEFT JOIN media_files m ON m.library_id = l.id
-                WHERE l.id = ?
-                GROUP BY l.id, l.name
-                ORDER BY (COALESCE(SUM(m.original_size_bytes), 0) - COALESCE(SUM(m.size_bytes), 0)) DESC
-                "#,
-            )
-            .bind(lid)
-            .fetch_all(&self.pool)
-            .await?
-        } else {
-            sqlx::query(
-                r#"
-                SELECT l.id as library_id, l.name as library_name,
-                       COUNT(m.id) as file_count,
-                       COALESCE(SUM(m.size_bytes), 0) as current_size_bytes,
-                       COALESCE(SUM(m.original_size_bytes), 0) as original_size_bytes
-                FROM libraries l
-                LEFT JOIN media_files m ON m.library_id = l.id
-                GROUP BY l.id, l.name
-                ORDER BY (COALESCE(SUM(m.original_size_bytes), 0) - COALESCE(SUM(m.size_bytes), 0)) DESC
-                "#,
-            )
-            .fetch_all(&self.pool)
-            .await?
-        };
-        let by_library: Vec<LibrarySavingsStat> = lib_rows
-            .into_iter()
-            .map(|r| {
-                let cur: i64 = r.get("current_size_bytes");
-                let orig: i64 = r.get("original_size_bytes");
-                LibrarySavingsStat {
-                    library_id: r.get("library_id"),
-                    library_name: r.get("library_name"),
-                    file_count: r.get("file_count"),
-                    current_size_bytes: cur,
-                    original_size_bytes: orig,
-                    space_saved_bytes: (orig - cur).max(0),
-                }
-            })
-            .collect();
+        let mut libraries = BTreeMap::new();
+        for row in sqlx::query(
+            "SELECT l.id, l.name, COUNT(m.id) AS count,
+                    COALESCE(SUM(m.size_bytes), 0) AS current_size,
+                    COALESCE(SUM(m.original_size_bytes), 0) AS original_size
+             FROM libraries l LEFT JOIN media_files m ON m.library_id = l.id
+             WHERE ?1 IS NULL OR l.id = ?1 GROUP BY l.id",
+        )
+        .bind(lib_filter)
+        .fetch_all(&self.pool)
+        .await?
+        {
+            let stat = LibrarySavingsStat {
+                library_id: row.get("id"),
+                library_name: row.get("name"),
+                file_count: row.get("count"),
+                current_size_bytes: row.get("current_size"),
+                original_size_bytes: row.get("original_size"),
+                space_saved_bytes: 0,
+            };
+            libraries.insert(stat.library_id.clone(), stat);
+        }
 
-        // Build job WHERE clause for time range + optional library
-        let mut job_clauses: Vec<&'static str> = vec!["j.status IN ('completed', 'staged', 'failed', 'cancelled')"];
-        if cutoff_iso.is_some() {
-            job_clauses.push("COALESCE(j.finished_at, j.started_at) >= ?");
+        // A job can finish long before its output is approved, or never be
+        // approved. Aggregate attempts and publications on their own clocks.
+        let mut nodes = BTreeMap::new();
+        let mut days = BTreeMap::new();
+        let mut attempted_savings_bytes = 0i64;
+        for row in sqlx::query(
+            "SELECT substr(COALESCE(j.finished_at, j.started_at), 1, 10) AS day,
+                    j.node_id, COALESCE(n.name, j.node_id) AS node_name,
+                    COUNT(*) AS total,
+                    SUM(j.status IN ('completed', 'staged')) AS completed,
+                    SUM(j.status = 'failed') AS failed,
+                    SUM(j.status = 'cancelled') AS cancelled,
+                    SUM(CASE WHEN j.job_type = 'transcode' AND j.status IN ('completed', 'staged')
+                             AND j.output_size_bytes IS NOT NULL
+                             THEN j.input_size_bytes - j.output_size_bytes ELSE 0 END) AS attempted
+             FROM jobs j LEFT JOIN nodes n ON n.id = j.node_id
+             WHERE j.status IN ('completed', 'staged', 'failed', 'cancelled')
+               AND (?1 IS NULL OR COALESCE(j.finished_at, j.started_at) >= ?1)
+               AND (?2 IS NULL OR j.library_id = ?2)
+             GROUP BY day, j.node_id",
+        )
+        .bind(cutoff_iso.as_deref())
+        .bind(lib_filter)
+        .fetch_all(&self.pool)
+        .await?
+        {
+            let node_id: String = row.get("node_id");
+            let node = nodes
+                .entry(node_id.clone())
+                .or_insert_with(|| NodeThroughputStat {
+                    node_id,
+                    node_name: row.get("node_name"),
+                    ..Default::default()
+                });
+            let date: String = row.get("day");
+            let day = days
+                .entry(date.clone())
+                .or_insert_with(|| AnalyticsHistoryPoint {
+                    date,
+                    ..Default::default()
+                });
+            let completed: i64 = row.get("completed");
+            let failed: i64 = row.get("failed");
+            node.total_jobs += row.get::<i64, _>("total");
+            node.completed_jobs += completed;
+            node.failed_jobs += failed;
+            node.cancelled_jobs += row.get::<i64, _>("cancelled");
+            day.completed_jobs += completed;
+            day.failed_jobs += failed;
+            attempted_savings_bytes += row.get::<i64, _>("attempted");
         }
-        if lib_filter.is_some() {
-            job_clauses.push("j.library_id = ?");
-        }
-        let job_where = format!("WHERE {}", job_clauses.join(" AND "));
 
-        // Per-node throughput & success rate
-        let node_sql = format!(
-            r#"
-            SELECT
-                j.node_id as node_id,
-                COALESCE(n.name, j.node_id) as node_name,
-                COUNT(*) as total_jobs,
-                COALESCE(SUM(CASE WHEN j.status IN ('completed', 'staged') THEN 1 ELSE 0 END), 0) as completed_jobs,
-                COALESCE(SUM(CASE WHEN j.status = 'failed' THEN 1 ELSE 0 END), 0) as failed_jobs,
-                COALESCE(SUM(CASE WHEN j.status = 'cancelled' THEN 1 ELSE 0 END), 0) as cancelled_jobs,
-                COALESCE(SUM(CASE
-                    WHEN j.job_type = 'transcode' AND j.status IN ('completed', 'staged')
-                         AND j.output_size_bytes IS NOT NULL AND j.input_size_bytes > j.output_size_bytes
-                    THEN (j.input_size_bytes - j.output_size_bytes)
-                    ELSE 0
-                END), 0) as space_saved_bytes
-            FROM jobs j
-            LEFT JOIN nodes n ON n.id = j.node_id
-            {job_where}
-            GROUP BY j.node_id, node_name
-            ORDER BY total_jobs DESC
-            "#
-        );
-        let mut nq = sqlx::query(&node_sql);
-        if let Some(ref c) = cutoff_iso {
-            nq = nq.bind(c);
+        let storage = self
+            .storage_report(cutoff_iso.as_deref(), lib_filter, None, None)
+            .await?;
+        for bucket in storage.history {
+            let date = bucket.date;
+            days.entry(date.clone())
+                .or_insert_with(|| AnalyticsHistoryPoint {
+                    date,
+                    ..Default::default()
+                })
+                .space_saved_bytes += bucket.space_saved_bytes;
+            // Report retention and deletion must not hide a publication.
+            let library_id = bucket.library_id;
+            libraries
+                .entry(library_id.clone())
+                .or_insert_with(|| LibrarySavingsStat {
+                    library_name: format!("Removed library ({library_id})"),
+                    library_id,
+                    ..Default::default()
+                })
+                .space_saved_bytes += bucket.space_saved_bytes;
+            if let Some(node_id) = bucket.node_id {
+                nodes
+                    .entry(node_id.clone())
+                    .or_insert_with(|| NodeThroughputStat {
+                        node_name: bucket.node_name.unwrap_or_else(|| node_id.clone()),
+                        node_id,
+                        ..Default::default()
+                    })
+                    .space_saved_bytes += bucket.space_saved_bytes;
+            }
         }
-        if let Some(lid) = lib_filter {
-            nq = nq.bind(lid);
-        }
-        let node_rows = nq.fetch_all(&self.pool).await?;
-        let mut jobs_in_range = 0i64;
-        let mut completed_in_range = 0i64;
-        let node_throughput: Vec<NodeThroughputStat> = node_rows
-            .into_iter()
-            .map(|r| {
-                let total: i64 = r.get("total_jobs");
-                let completed: i64 = r.get("completed_jobs");
-                let failed: i64 = r.get("failed_jobs");
-                let cancelled: i64 = r.get("cancelled_jobs");
-                jobs_in_range += total;
-                completed_in_range += completed;
-                let denom = (completed + failed).max(1) as f64;
-                let success_rate_pct = if completed + failed == 0 {
-                    100.0
-                } else {
-                    ((completed as f64) * 100.0 / denom * 10.0).round() / 10.0
-                };
-                NodeThroughputStat {
-                    node_id: r.get("node_id"),
-                    node_name: r.get("node_name"),
-                    total_jobs: total,
-                    completed_jobs: completed,
-                    failed_jobs: failed,
-                    cancelled_jobs: cancelled,
-                    success_rate_pct,
-                    space_saved_bytes: r.get("space_saved_bytes"),
-                }
-            })
-            .collect();
 
-        // Daily historical time-series
-        let hist_sql = format!(
-            r#"
-            SELECT
-                substr(COALESCE(j.finished_at, j.started_at), 1, 10) as day,
-                COALESCE(SUM(CASE WHEN j.status IN ('completed', 'staged') THEN 1 ELSE 0 END), 0) as completed_jobs,
-                COALESCE(SUM(CASE WHEN j.status = 'failed' THEN 1 ELSE 0 END), 0) as failed_jobs,
-                COALESCE(SUM(CASE
-                    WHEN j.job_type = 'transcode' AND j.status IN ('completed', 'staged')
-                         AND j.output_size_bytes IS NOT NULL AND j.input_size_bytes > j.output_size_bytes
-                    THEN (j.input_size_bytes - j.output_size_bytes)
-                    ELSE 0
-                END), 0) as space_saved_bytes
-            FROM jobs j
-            {job_where}
-            GROUP BY day
-            ORDER BY day ASC
-            "#
-        );
-        let mut hq = sqlx::query(&hist_sql);
-        if let Some(ref c) = cutoff_iso {
-            hq = hq.bind(c);
+        let mut by_library: Vec<_> = libraries.into_values().collect();
+        by_library.sort_by_key(|l| Reverse(l.space_saved_bytes));
+        let mut node_throughput: Vec<_> = nodes.into_values().collect();
+        node_throughput.sort_by_key(|n| Reverse(n.total_jobs));
+        let mut jobs_in_range = 0;
+        let mut completed_in_range = 0;
+        for n in &mut node_throughput {
+            jobs_in_range += n.total_jobs;
+            completed_in_range += n.completed_jobs;
+            let decided = n.completed_jobs + n.failed_jobs;
+            if decided > 0 {
+                n.success_rate_pct =
+                    (n.completed_jobs as f64 * 1000.0 / decided as f64).round() / 10.0;
+            }
         }
-        if let Some(lid) = lib_filter {
-            hq = hq.bind(lid);
-        }
-        let hist_rows = hq.fetch_all(&self.pool).await?;
-        let mut running_saved = 0i64;
-        let history_series: Vec<AnalyticsHistoryPoint> = hist_rows
-            .into_iter()
-            .map(|r| {
-                let saved: i64 = r.get("space_saved_bytes");
-                running_saved += saved;
-                AnalyticsHistoryPoint {
-                    date: r.get("day"),
-                    completed_jobs: r.get("completed_jobs"),
-                    failed_jobs: r.get("failed_jobs"),
-                    space_saved_bytes: saved,
-                    cumulative_saved_bytes: running_saved,
-                }
+        let mut running = 0;
+        let history_series = days
+            .into_values()
+            .map(|mut day| {
+                running += day.space_saved_bytes;
+                day.cumulative_saved_bytes = running;
+                day
             })
             .collect();
 
@@ -4639,7 +4656,11 @@ impl Database {
             by_status,
             total_files: totals.get("total_files"),
             total_size_bytes,
-            space_saved_bytes: (original_size_bytes - total_size_bytes).max(0),
+            space_saved_bytes: storage.space_saved_bytes,
+            reclaimed_bytes: storage.reclaimed_bytes,
+            growth_bytes: storage.growth_bytes,
+            attempted_savings_bytes,
+            legacy_estimate_bytes,
             range: normalized_range.to_string(),
             by_library,
             node_throughput,
@@ -6985,6 +7006,7 @@ mod tests {
             Some(300.9),
             Some(1000),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -7180,7 +7202,15 @@ mod tests {
 
         // Invalid or empty fingerprints must be rejected.
         assert!(db
-            .set_file_staged(&file.id, "/cache/staged/out.mkv", 1024, 2048, 1_700_000_000_000, "")
+            .set_file_staged(
+                &file.id,
+                "/cache/staged/out.mkv",
+                1024,
+                2048,
+                1_700_000_000_000,
+                "",
+                None
+            )
             .await
             .is_err());
         assert!(db
@@ -7190,7 +7220,8 @@ mod tests {
                 1024,
                 2048,
                 1_700_000_000_000,
-                "not-a-sha256"
+                "not-a-sha256",
+                None,
             )
             .await
             .is_err());
@@ -7204,6 +7235,7 @@ mod tests {
             2048,
             1_700_000_000_000,
             &upper_sha,
+            None,
         )
         .await
         .unwrap();
@@ -7227,6 +7259,7 @@ mod tests {
             2048,
             1_700_000_000_000,
             &sha2,
+            None,
         )
         .await
         .unwrap();
@@ -7249,6 +7282,7 @@ mod tests {
             Some(10.0),
             Some(900),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -7262,10 +7296,11 @@ mod tests {
             2048,
             1_700_000_000_000,
             &sha2,
+            None,
         )
         .await
         .unwrap();
-        db.mark_file_output_written(&file.id, "/out/clip.mkv")
+        db.mark_file_output_written(&file.id, "/out/clip.mkv", None)
             .await
             .unwrap();
         assert_eq!(db.get_file_staged_output_sha256(&file.id).await.unwrap(), None);
@@ -7278,6 +7313,7 @@ mod tests {
             2048,
             1_700_000_000_000,
             &sha2,
+            None,
         )
         .await
         .unwrap();
@@ -7306,6 +7342,7 @@ mod tests {
             2048,
             1_700_000_000_000,
             &sha2,
+            None,
         )
         .await
         .unwrap();

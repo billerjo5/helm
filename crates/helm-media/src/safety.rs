@@ -309,6 +309,50 @@ pub async fn replace_file_safely_checked(
     remove_previous_output_if_different: bool,
     check: Option<PublicationCheck>,
 ) -> Result<PathBuf> {
+    Ok(publish_file_checked(
+        original_path,
+        cache_file,
+        destination_path,
+        remove_original_if_different,
+        owned_previous_output,
+        remove_previous_output_if_different,
+        check,
+    )
+    .await?
+    .path)
+}
+
+pub struct PublishedFile {
+    pub path: PathBuf,
+    pub removed_bytes: i64,
+    pub written_bytes: i64,
+}
+
+// Count logical file lengths, not allocated filesystem blocks. Only credit a
+// superseded path if the rename or unlink actually succeeded.
+async fn remove_superseded_file(path: &Path) -> i64 {
+    let Ok(metadata) = fs::symlink_metadata(path).await else {
+        return 0;
+    };
+    if !metadata.is_file() || fs::remove_file(path).await.is_err() {
+        return 0;
+    }
+    if let Some(parent) = path.parent() {
+        let dir = parent.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || sync_parent_dir(&dir)).await;
+    }
+    metadata.len() as i64
+}
+
+pub async fn publish_file_checked(
+    original_path: &Path,
+    cache_file: &Path,
+    destination_path: &Path,
+    remove_original_if_different: bool,
+    owned_previous_output: Option<&Path>,
+    remove_previous_output_if_different: bool,
+    check: Option<PublicationCheck>,
+) -> Result<PublishedFile> {
     let dest_dir = destination_path
         .parent()
         .ok_or_else(|| anyhow!("destination path has no parent"))?;
@@ -349,18 +393,34 @@ pub async fn replace_file_safely_checked(
     }
 
     let sync_path = tmp_dest.clone();
-    let prepared = tokio::task::spawn_blocking(move || -> Result<()> {
+    let target = destination_path.to_path_buf();
+    let prepared = tokio::task::spawn_blocking(move || -> Result<(i64, i64)> {
         let f = std::fs::File::open(&sync_path)?;
         f.sync_all()?;
+        let written = i64::try_from(f.metadata()?.len())?;
+        let replaced = if is_owned_target {
+            match std::fs::symlink_metadata(&target) {
+                Ok(m) if m.is_file() => i64::try_from(m.len())?,
+                Ok(_) => 0,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            0
+        };
+        // Keep the staged content and original identity check last.
         if let Some(check) = check {
             check(&sync_path)?;
         }
-        Ok(())
+        Ok((written, replaced))
     }).await?;
-    if let Err(err) = prepared {
-        let _ = fs::remove_file(&tmp_dest).await;
-        return Err(err);
-    }
+    let (written_bytes, mut removed_bytes) = match prepared {
+        Ok(sizes) => sizes,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_dest).await;
+            return Err(err);
+        }
+    };
 
     // Commit temp file into final destination.
     // For non-owned new targets, use atomic non-overwriting hard_link on Unix so pre-existing or
@@ -419,30 +479,15 @@ pub async fn replace_file_safely_checked(
     tokio::task::spawn_blocking(move || sync_parent_dir(&dir_to_sync)).await??;
 
     // If extension changed in-place (e.g. .mp4 -> .mkv), remove old file only AFTER new entry is durable
-    if remove_original_if_different
-        && original_path != destination_path
-        && fs::metadata(original_path).await.is_ok()
-    {
-        let _ = fs::remove_file(original_path).await;
-        if let Some(orig_dir) = original_path.parent() {
-            let orig_dir_owned = orig_dir.to_path_buf();
-            let _ = tokio::task::spawn_blocking(move || sync_parent_dir(&orig_dir_owned)).await;
-        }
+    if remove_original_if_different && original_path != destination_path {
+        removed_bytes += remove_superseded_file(original_path).await;
     }
 
-    // Only remove an older output_path when the caller verified no other library/file owns it.
-    if remove_previous_output_if_different {
-        if let Some(prev_out) = owned_previous_output {
-            if prev_out != destination_path
-                && prev_out != original_path
-                && fs::metadata(prev_out).await.is_ok()
-            {
-                let _ = fs::remove_file(prev_out).await;
-                if let Some(prev_dir) = prev_out.parent() {
-                    let prev_dir_owned = prev_dir.to_path_buf();
-                    let _ = tokio::task::spawn_blocking(move || sync_parent_dir(&prev_dir_owned)).await;
-                }
-            }
+    // Only remove a previous output when no other library owns it.
+    if let Some(prev) = owned_previous_output {
+        if remove_previous_output_if_different && prev != destination_path && prev != original_path
+        {
+            removed_bytes += remove_superseded_file(prev).await;
         }
     }
 
@@ -451,7 +496,11 @@ pub async fn replace_file_safely_checked(
         let _ = fs::remove_file(cache_file).await;
     }
 
-    Ok(destination_path.to_path_buf())
+    Ok(PublishedFile {
+        path: destination_path.to_path_buf(),
+        removed_bytes,
+        written_bytes,
+    })
 }
 
 // Pin the parent during the operation. On Linux, walk from / with O_NOFOLLOW on
@@ -943,6 +992,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn publication_credits_only_superseded_paths() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("clip.mp4");
+        let old_output = tmp.path().join("previous.mkv");
+        let dest = tmp.path().join("clip.mkv");
+        let cache = tmp.path().join("cache.mkv");
+        std::fs::write(&src, [1; 30]).unwrap();
+        std::fs::write(&old_output, [2; 10]).unwrap();
+        std::fs::write(&cache, [3; 25]).unwrap();
+
+        let result = publish_file_checked(&src, &cache, &dest, true, Some(&old_output), true, None)
+            .await
+            .unwrap();
+        assert_eq!((result.removed_bytes, result.written_bytes), (40, 25));
+        assert!(!src.exists() && !old_output.exists());
+        assert!(dest.exists());
+
+        // No deletion credit for a previous output that cannot be removed as a file.
+        std::fs::create_dir(&old_output).unwrap();
+        std::fs::write(&cache, [4; 30]).unwrap();
+        let result =
+            publish_file_checked(&dest, &cache, &dest, true, Some(&old_output), true, None)
+                .await
+                .unwrap();
+        assert_eq!((result.removed_bytes, result.written_bytes), (25, 30));
+        assert!(old_output.is_dir());
+    }
+
+    #[tokio::test]
     async fn allows_guarded_rerun_replacing_owned_previous_output() {
         let tmp = TempDir::new().unwrap();
         let src = tmp.path().join("src").join("Movie.mp4");
@@ -955,10 +1033,12 @@ mod tests {
         std::fs::write(&out, b"previous helm output").unwrap();
         std::fs::write(&cache, b"updated helm output").unwrap();
 
-        let final_path = replace_file_safely(&src, &cache, &out, false, Some(&out), false)
+        let result = publish_file_checked(&src, &cache, &out, false, Some(&out), false, None)
             .await
             .unwrap();
-        assert_eq!(final_path, out);
+        assert_eq!(result.path, out);
+        assert_eq!(result.removed_bytes, b"previous helm output".len() as i64);
+        assert_eq!(result.written_bytes, b"updated helm output".len() as i64);
         assert_eq!(std::fs::read(&out).unwrap(), b"updated helm output");
         assert!(src.exists(), "source must remain untouched in output_dir mode");
     }
@@ -978,10 +1058,12 @@ mod tests {
         std::fs::write(&prev_out, b"downstream source mkv").unwrap();
         std::fs::write(&cache, b"new output mkv").unwrap();
 
-        let final_path = replace_file_safely(&src, &cache, &new_out, false, Some(&prev_out), false)
+        let result = publish_file_checked(&src, &cache, &new_out, false, Some(&prev_out), false, None)
             .await
             .unwrap();
-        assert_eq!(final_path, new_out);
+        assert_eq!(result.path, new_out);
+        assert_eq!(result.removed_bytes, 0);
+        assert_eq!(result.written_bytes, b"new output mkv".len() as i64);
         assert!(
             prev_out.exists(),
             "previous output must stay untouched when remove_previous_output_if_different is false"

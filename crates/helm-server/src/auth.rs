@@ -257,6 +257,9 @@ fn is_admin_only_path(path: &str, method: &Method) -> bool {
     if p == "/system/backup" || p == "/system/backups" || p.starts_with("/system/backups/") {
         return true;
     }
+    if p == "/stats/space-saved" && *method == Method::POST {
+        return true;
+    }
     if (p == "/system/settings" || p == "/system/variables") && *method != Method::GET {
         return true;
     }

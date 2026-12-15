@@ -224,6 +224,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/events", get(sse_events))
         .route("/dashboard", get(get_dashboard))
         .route("/analytics", get(get_analytics))
+        .route(
+            "/stats/space-saved",
+            get(storage_history).post(add_storage_change),
+        )
         .route("/analytics/export.csv", get(export_analytics_csv))
         .route("/duplicates", get(get_duplicates))
         .route("/duplicates/scan", post(scan_duplicates))
@@ -540,6 +544,87 @@ async fn get_analytics(
     ))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StorageQuery {
+    range: Option<String>,
+    library_id: Option<String>,
+    node_id: Option<String>,
+    worker_type: Option<String>,
+}
+
+async fn storage_history(
+    State(state): State<AppState>,
+    Query(q): Query<StorageQuery>,
+) -> ApiResult<helm_db::StorageReport> {
+    let range = q.range.as_deref().unwrap_or("all");
+    if !matches!(range, "7d" | "30d" | "90d" | "all") {
+        return Err(ApiError::bad_request("Expected range 7d, 30d, 90d or all"));
+    }
+    if !matches!(q.worker_type.as_deref(), None | Some("cpu" | "gpu")) {
+        return Err(ApiError::bad_request("Expected workerType cpu or gpu"));
+    }
+    Ok(Json(
+        state
+            .db
+            .storage_report(
+                helm_db::storage_cutoff(range).as_deref(),
+                q.library_id.as_deref(),
+                q.node_id.as_deref(),
+                q.worker_type.as_deref(),
+            )
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StorageAdjustment {
+    event_id: String,
+    library_id: String,
+    removed_bytes: i64,
+    written_bytes: i64,
+}
+
+async fn add_storage_change(
+    State(state): State<AppState>,
+    Json(change): Json<StorageAdjustment>,
+) -> ApiResult<serde_json::Value> {
+    let id = change.event_id.trim();
+    if id.is_empty() || id.len() > 128 {
+        return Err(ApiError::bad_request("Expected eventId of 1 to 128 bytes"));
+    }
+    // Bound individual entries, including their contribution to SQLite SUM.
+    if [change.removed_bytes, change.written_bytes]
+        .iter()
+        .any(|n| !(0..=1_i64 << 50).contains(n))
+    {
+        return Err(ApiError::bad_request(
+            "Expected byte counts between zero and 1 PiB",
+        ));
+    }
+    if state.db.get_library(&change.library_id).await?.is_none() {
+        return Err(ApiError::not_found("Unknown library"));
+    }
+    if !state
+        .db
+        .record_storage_adjustment(
+            id,
+            &change.library_id,
+            change.removed_bytes,
+            change.written_bytes,
+        )
+        .await?
+    {
+        return Err(ApiError::conflict(
+            "eventId already used for a different storage change",
+        ));
+    }
+    Ok(Json(
+        json!({ "eventId": id, "spaceSavedBytes": change.removed_bytes - change.written_bytes }),
+    ))
+}
+
 fn csv_escape(field: &str) -> String {
     // Neutralize spreadsheet formula injection (Excel / Calc / Sheets) including leading whitespace/control chars
     let trimmed_start = field.trim_start_matches([' ', '\t', '\r', '\n']);
@@ -608,6 +693,20 @@ async fn export_analytics_csv(
             l.space_saved_bytes
         ));
     }
+
+    csv.push_str("\n# Storage totals\n");
+    csv.push_str("reclaimed_bytes,growth_bytes,net_saved_bytes,attempted_savings_bytes,legacy_estimate_bytes_all_time\n");
+    csv.push_str(&format!(
+        "{},{},{},{},{}\n",
+        summary.reclaimed_bytes,
+        summary.growth_bytes,
+        summary.space_saved_bytes,
+        summary.attempted_savings_bytes,
+        summary
+            .legacy_estimate_bytes
+            .map(|v| v.to_string())
+            .unwrap_or_default()
+    ));
 
     let filename = format!("helm-analytics-{}.csv", summary.range);
     let mut resp = Response::new(axum::body::Body::from(csv));
@@ -4431,8 +4530,15 @@ mod tests {
             .unwrap();
         assert_eq!(read_users_denied.status(), StatusCode::FORBIDDEN);
 
-        // Write/operator scope must be blocked from backup creation/listing/download and
-        // credential-bearing integration mutations
+        // Operators cannot adjust storage totals, manage backups or retarget integrations.
+        let adjustment_denied = client
+            .post(format!("{base}/api/v1/stats/space-saved"))
+            .header("X-Api-Key", &write_key_res.api_key)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(adjustment_denied.status(), StatusCode::FORBIDDEN);
         let write_backup_denied = client
             .post(format!("{base}/api/v1/system/backup"))
             .header("X-Api-Key", &write_key_res.api_key)
@@ -5399,6 +5505,7 @@ mod tests {
             10,
             1000,
             &staged_a_fp.sha256,
+            None,
         )
         .await
         .unwrap();
@@ -5441,6 +5548,7 @@ mod tests {
             10,
             1000,
             &"0".repeat(64),
+            None,
         )
         .await
         .unwrap();
@@ -5475,6 +5583,7 @@ mod tests {
             10,
             1000,
             &staged_new_fp.sha256,
+            None,
         )
         .await
         .unwrap();
@@ -5609,6 +5718,7 @@ mod tests {
             999_999, // mismatched source size
             1000,
             &staged_b_fp.sha256,
+            None,
         )
         .await
         .unwrap();
@@ -6392,6 +6502,7 @@ mod tests {
             3,
             1000,
             &staged_out_fp.sha256,
+            None,
         )
         .await
         .unwrap();
@@ -7467,9 +7578,47 @@ mod tests {
         assert_eq!(analytics.jobs_in_range, 2);
         assert!((analytics.overall_success_rate_pct - 50.0).abs() < 0.1);
         assert_eq!(analytics.node_throughput.len(), 1);
-        assert_eq!(analytics.node_throughput[0].space_saved_bytes, 60_000);
+        assert_eq!(analytics.attempted_savings_bytes, 60_000);
+        assert_eq!(analytics.node_throughput[0].space_saved_bytes, 0);
         assert_eq!(analytics.history_series.len(), 1);
-        assert_eq!(analytics.history_series[0].cumulative_saved_bytes, 60_000);
+        assert_eq!(analytics.history_series[0].cumulative_saved_bytes, 0);
+
+        let endpoint = format!("{base}/api/v1/stats/space-saved");
+        let mut adjustment = json!({
+            "eventId": "external-1", "libraryId": lib.id,
+            "removedBytes": 100, "writtenBytes": 120
+        });
+        for _ in 0..2 {
+            let res = client
+                .post(&endpoint)
+                .json(&adjustment)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+        }
+        for (size, status) in [(121, StatusCode::CONFLICT), (-1, StatusCode::BAD_REQUEST)] {
+            adjustment["writtenBytes"] = json!(size);
+            let res = client
+                .post(&endpoint)
+                .json(&adjustment)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), status);
+        }
+        let report: serde_json::Value = client
+            .get(&endpoint)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(report["changes"], 1);
+        assert_eq!(report["growthBytes"], 20);
+        assert_eq!(report["spaceSavedBytes"], -20);
+        assert_eq!(report["history"][0]["kind"], "adjustment");
 
         let csv_resp = client
             .get(format!("{base}/api/v1/analytics/export.csv?range=7d"))
@@ -7479,7 +7628,7 @@ mod tests {
         assert_eq!(csv_resp.status(), StatusCode::OK);
         let csv_text = csv_resp.text().await.unwrap();
         assert!(csv_text.contains("# Daily Throughput & Space Saved"));
-        assert!(csv_text.contains("60000"));
+        assert!(csv_text.contains("0,20,-20,60000,"));
         assert!(csv_text.contains("Insight Lib"));
 
         server_task.abort();
