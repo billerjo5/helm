@@ -1062,6 +1062,13 @@ async fn create_library(
         req.output_dir.as_deref(),
         req.quarantine_dir.as_deref(),
     )?;
+    req.transcode_profile
+        .validate_library_policy(
+            req.staging_mode,
+            req.staging_auto_expire_hours,
+            req.flow_id.as_deref(),
+        )
+        .map_err(ApiError::bad_request)?;
     if let Err(msg) = req.transcode_profile.validate() {
         return Err(ApiError::bad_request(msg));
     }
@@ -1177,6 +1184,25 @@ async fn apply_validated_library_update(
             ));
         }
     }
+    let next_profile = req
+        .transcode_profile
+        .as_ref()
+        .unwrap_or(&existing.transcode_profile);
+    if existing.transcode_profile.bilingual_episode != next_profile.bilingual_episode
+        && (state.workers.is_library_active(id).await || state.db.has_staged_files(id).await?)
+    {
+        return Err(ApiError::conflict(
+            "Finish active jobs and review staged files before switching bilingual episode mode",
+        ));
+    }
+    next_profile
+        .validate_library_policy(
+            req.staging_mode.unwrap_or(existing.staging_mode),
+            req.staging_auto_expire_hours
+                .unwrap_or(existing.staging_auto_expire_hours),
+            req.flow_id.as_ref().unwrap_or(&existing.flow_id).as_deref(),
+        )
+        .map_err(ApiError::bad_request)?;
     if let Some(profile) = &req.transcode_profile {
         if let Err(msg) = profile.validate() {
             return Err(ApiError::bad_request(msg));
@@ -5150,7 +5176,7 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(presets.len(), 4);
+        assert_eq!(presets.len(), 5);
 
         let val_ok: ValidateProfileResponse = client
             .post(format!("{base}/api/v1/profiles/validate"))
@@ -5405,6 +5431,17 @@ mod tests {
         )
         .await
         .unwrap();
+        // A preset transition must wait for review of outstanding candidates.
+        let switched = client
+            .patch(format!("{base}/api/v1/libraries/{}", lib.id))
+            .json(&json!({
+                "transcodeProfile": TranscodeProfile::bilingual_episode(),
+                "stagingAutoExpireHours": 0
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(switched.status(), StatusCode::CONFLICT);
         // Backdate staged_at by 2 hours so it exceeds the 1-hour expiry threshold
         let two_hours_ago = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
         db.set_file_staged_at(&file_a.id, &two_hours_ago)
