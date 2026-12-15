@@ -823,12 +823,14 @@ dependencies = [
  "helm-server",
  "helm-worker",
  "reqwest",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "url",
+ "uuid",
 ]
 
 [[package]]

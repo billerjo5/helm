@@ -17,6 +17,7 @@ export type QueueOrder =
   | 'modified_newest';
 
 export interface TranscodeProfile {
+  bilingualEpisode?: boolean;
   enabled: boolean;
   engine: MediaEngine;
   targetCodec: string;

@@ -453,6 +453,13 @@ pub fn find_registry_plugin(slug: &str) -> Option<RegistryPluginEntry> {
 pub fn curated_profile_presets() -> Vec<CuratedProfilePreset> {
     vec![
         CuratedProfilePreset {
+            id: "bilingual-episode".into(),
+            name: "Bilingual episode (JA/EN, manual review)".into(),
+            category: "archival".into(),
+            description: "10-bit HEVC MKV, Japanese and English AAC, English subtitles, chapters and attachments. Requires manual staging.".into(),
+            profile: TranscodeProfile::bilingual_episode(),
+        },
+        CuratedProfilePreset {
             id: "hevc-balanced-4k".into(),
             name: "HEVC Balanced (Auto HW Accel, CQ 24)".into(),
             category: "general".into(),
@@ -472,6 +479,7 @@ pub fn curated_profile_presets() -> Vec<CuratedProfilePreset> {
                 reject_if_larger: true,
                 duration_tolerance_pct: 2.0,
                 duration_tolerance_secs: None,
+                bilingual_episode: false,
                 extra_args: vec![],
                 handbrake_preset: None,
                 mkv_keep_languages: vec![],
@@ -497,6 +505,7 @@ pub fn curated_profile_presets() -> Vec<CuratedProfilePreset> {
                 reject_if_larger: true,
                 duration_tolerance_pct: 2.0,
                 duration_tolerance_secs: None,
+                bilingual_episode: false,
                 extra_args: vec![],
                 handbrake_preset: None,
                 mkv_keep_languages: vec![],
@@ -522,6 +531,7 @@ pub fn curated_profile_presets() -> Vec<CuratedProfilePreset> {
                 reject_if_larger: true,
                 duration_tolerance_pct: 2.0,
                 duration_tolerance_secs: None,
+                bilingual_episode: false,
                 extra_args: vec![],
                 handbrake_preset: None,
                 mkv_keep_languages: vec![],
@@ -547,6 +557,7 @@ pub fn curated_profile_presets() -> Vec<CuratedProfilePreset> {
                 reject_if_larger: false,
                 duration_tolerance_pct: 2.0,
                 duration_tolerance_secs: None,
+                bilingual_episode: false,
                 extra_args: vec![],
                 handbrake_preset: None,
                 mkv_keep_languages: vec![],
@@ -582,7 +593,7 @@ mod tests {
         }
 
         let presets = curated_profile_presets();
-        assert_eq!(presets.len(), 4);
+        assert_eq!(presets.len(), 5);
         let mut ids = HashSet::new();
         for p in &presets {
             assert!(ids.insert(p.id.clone()), "duplicate preset {}", p.id);

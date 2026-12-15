@@ -783,6 +783,7 @@ impl FfmpegBuilderState {
             reject_if_larger: false, // Handled explicitly by compare_output_size block in flows
             duration_tolerance_pct: duration_tol_pct,
             duration_tolerance_secs: None,
+            bilingual_episode: false,
             extra_args: extra,
             handbrake_preset: None,
             mkv_keep_languages: vec![],
@@ -1914,6 +1915,7 @@ fn build_handbrake_profile(node: &FlowNode) -> TranscodeProfile {
         reject_if_larger: false,
         duration_tolerance_pct: 5.0,
         duration_tolerance_secs: None,
+        bilingual_episode: false,
         extra_args: vec![],
         handbrake_preset: Some(cfg_str(node, "preset", "Fast 1080p30").to_string()),
         mkv_keep_languages: vec![],
@@ -1941,6 +1943,7 @@ fn build_mkv_profile(node: &FlowNode) -> TranscodeProfile {
         reject_if_larger: false,
         duration_tolerance_pct: 5.0,
         duration_tolerance_secs: None,
+        bilingual_episode: false,
         extra_args: vec![],
         handbrake_preset: None,
         mkv_keep_languages: langs,

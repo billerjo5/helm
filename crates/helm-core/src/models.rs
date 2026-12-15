@@ -266,9 +266,11 @@ impl StorageMode {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TranscodeProfile {
+    #[serde(default)]
+    pub bilingual_episode: bool,
     pub enabled: bool,
     pub engine: MediaEngine,
     pub target_codec: String,
@@ -291,6 +293,32 @@ pub struct TranscodeProfile {
 }
 
 impl TranscodeProfile {
+    pub fn bilingual_episode() -> Self {
+        Self {
+            bilingual_episode: true,
+            hw_accel: HwAccelPreference::Cpu,
+            quality: 14,
+            audio_mode: "aac_192".into(),
+            skip_if_already_target_codec: false,
+            reject_if_larger: false,
+            duration_tolerance_secs: Some(1.0),
+            handbrake_preset: None,
+            ..Self::default()
+        }
+    }
+
+    pub fn validate_library_policy(
+        &self,
+        staging: bool,
+        expiry: u32,
+        flow: Option<&str>,
+    ) -> Result<(), String> {
+        if self.bilingual_episode && (!staging || expiry != 0 || flow.is_some()) {
+            return Err("Bilingual episodes require manual staging, no auto-expiry and no assigned Flow.".into());
+        }
+        Ok(())
+    }
+
     pub fn normalize(&mut self) {
         self.target_codec = match self.target_codec.trim().to_ascii_lowercase().as_str() {
             "h265" | "x265" => "hevc".to_string(),
@@ -307,6 +335,14 @@ impl TranscodeProfile {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if self.bilingual_episode {
+            let mut preset = Self::bilingual_episode();
+            preset.enabled = self.enabled;
+            if self != &preset {
+                return Err("Bilingual episode settings are fixed. Reapply the preset.".into());
+            }
+            return Ok(());
+        }
         let codec = self.target_codec.trim().to_ascii_lowercase();
         if !matches!(
             codec.as_str(),
@@ -388,6 +424,7 @@ impl Default for TranscodeProfile {
             reject_if_larger: true,
             duration_tolerance_pct: 5.0,
             duration_tolerance_secs: None,
+            bilingual_episode: false,
             extra_args: Vec::new(),
             handbrake_preset: Some("Fast 1080p30".to_string()),
             mkv_keep_languages: Vec::new(),
@@ -2391,6 +2428,18 @@ mod tests {
         let set: UpdateLibraryRequest =
             serde_json::from_str(r#"{"outputDir":"/out"}"#).unwrap();
         assert_eq!(set.output_dir, Some(Some("/out".to_string())));
+    }
+
+    #[test]
+    fn bilingual_policy_is_fixed_and_requires_manual_review() {
+        let mut preset = TranscodeProfile::bilingual_episode();
+        assert!(preset.validate().is_ok());
+        assert!(preset.validate_library_policy(true, 0, None).is_ok());
+        assert!(preset.validate_library_policy(false, 0, None).is_err());
+        assert!(preset.validate_library_policy(true, 1, None).is_err());
+        assert!(preset.validate_library_policy(true, 0, Some("flow")).is_err());
+        preset.quality = 23;
+        assert!(preset.validate().is_err());
     }
 
     #[test]

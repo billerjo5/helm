@@ -1,4 +1,5 @@
 pub mod capabilities;
+mod episode;
 pub mod mkvpropedit;
 pub mod preservation;
 pub mod probe;
