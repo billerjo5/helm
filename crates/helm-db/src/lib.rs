@@ -1951,7 +1951,7 @@ impl Database {
             extract_track_metadata_from_probe(probe_json);
         let mut tx = self.pool.begin().await?;
         if let Some(change) = publication {
-            if !change.record(&mut tx, id, "replacement", &now).await? {
+            if !change.record(&mut tx, id, &now).await? {
                 // Retried completion. Never overwrite newer file metadata.
                 return Ok(());
             }
@@ -2036,7 +2036,7 @@ impl Database {
             extract_track_metadata_from_probe(probe_json);
         let mut tx = self.pool.begin().await?;
         if let Some(change) = publication {
-            if !change.record(&mut tx, id, "edit", &now).await? {
+            if !change.record(&mut tx, id, &now).await? {
                 // Retried completion. Never overwrite newer file metadata.
                 return Ok(());
             }
@@ -2091,7 +2091,7 @@ impl Database {
         let now = Utc::now().to_rfc3339();
         let mut tx = self.pool.begin().await?;
         if let Some(change) = publication {
-            if !change.record(&mut tx, id, "output", &now).await? {
+            if !change.record(&mut tx, id, &now).await? {
                 // Retried completion. Never overwrite newer file metadata.
                 return Ok(());
             }

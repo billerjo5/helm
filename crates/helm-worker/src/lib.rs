@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use anyhow::{anyhow, Result};
 use chrono::{Datelike, Duration as ChronoDuration, Timelike, Utc};
 use helm_core::*;
-use helm_db::{generate_secret_token, hash_secret_token, Database};
+use helm_db::{generate_secret_token, hash_secret_token, Database, PublicationKind};
 use helm_flow::{
     collect_sub_flow_snapshots, dispatch_integration, execute_flow_with_context,
     flow_node_has_required_tools_for_node, flow_output_verification_spec_with_subflows,
@@ -2722,6 +2722,7 @@ impl WorkerManager {
                             Some(&final_probe.raw_json),
                             (final_size == size_bytes && final_mtime == mtime_ms).then_some(
                                 helm_db::Publication {
+                                    kind: PublicationKind::Edit,
                                     job_id: Some(job_id),
                                     removed_bytes: source_size,
                                     written_bytes: final_size,
@@ -3682,6 +3683,11 @@ impl WorkerManager {
 
         let final_path = published.path;
         let publication = helm_db::Publication {
+            kind: if output_dir_opt.is_some() {
+                PublicationKind::Output
+            } else {
+                PublicationKind::Replacement
+            },
             job_id,
             removed_bytes: published.removed_bytes,
             written_bytes: published.written_bytes,
@@ -3822,6 +3828,7 @@ impl WorkerManager {
                     Some(&probe.raw_json),
                     (new_size == mutation.size_bytes && new_mtime == mutation.mtime_ms)
                         .then_some(helm_db::Publication {
+                            kind: PublicationKind::Edit,
                             job_id: Some(job_id),
                             removed_bytes: source_size,
                             written_bytes: new_size,
@@ -5944,6 +5951,117 @@ pub fn is_within_schedule(schedule: &[bool]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn successful_direct_edit_records_edit_and_completes_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Database::connect(&dir.path().join("db")).await?;
+        let workers = WorkerManager::new(
+            db.clone(),
+            broadcast::channel(32).0,
+            dir.path().to_owned(),
+            "test".into(),
+        )
+        .await?;
+        let caps = workers.capabilities().await;
+        if caps.mkvpropedit_version.is_none() {
+            return Ok(());
+        }
+        let media = dir.path().join("media");
+        fs::create_dir(&media).await?;
+        let path = media.join("clip.mkv");
+        let status = tokio::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=size=32x32:duration=0.5",
+                "-c:v",
+                "mpeg4",
+                "-metadata",
+                "title=Remove this title",
+            ])
+            .arg(&path)
+            .status()
+            .await?;
+        assert!(status.success());
+        let flow = db.create_flow(serde_json::from_value(serde_json::json!({
+            "name": "Direct edit",
+            "graph": {
+                "nodes": [
+                    {"id":"a","blockType":"input_file","label":"Input","position":{"x":0,"y":0}},
+                    {"id":"b","blockType":"mkvpropedit_edit","label":"Edit","position":{"x":100,"y":0},
+                     "config":{"editMode":"in_place_source","segmentTitleMode":"delete"}}
+                ],
+                "edges": [{"id":"e","source":"a","target":"b","sourceHandle":"out"}]
+            }
+        }))?).await?;
+        let lib = db
+            .create_library(serde_json::from_value(serde_json::json!({
+                "name": "Direct edit", "sourcePaths": [media], "cacheDir": dir.path().join("cache"),
+                "stagingMode": false, "flowId": flow.id
+            }))?)
+            .await?;
+        let (size_bytes, mtime_ms) = snapshot_source_identity(&path).await?;
+        let probe = probe_file(&path).await?;
+        let (file, _) = db
+            .upsert_scanned_file(helm_db::UpsertScannedFile {
+                library_id: lib.id.clone(),
+                abs_path: path.to_string_lossy().into_owned(),
+                relative_path: "clip.mkv".into(),
+                file_name: "clip.mkv".into(),
+                extension: "mkv".into(),
+                size_bytes,
+                mtime_ms,
+                initial_status: FileStatus::Queued,
+                initial_health_status: HealthStatus::Healthy,
+                container: probe.container,
+                video_codec: probe.video_codec,
+                video_width: probe.video_width,
+                video_height: probe.video_height,
+                video_bit_depth: probe.video_bit_depth,
+                hdr_format: probe.hdr_format,
+                audio_codecs: probe.audio_codecs,
+                subtitle_codecs: probe.subtitle_codecs,
+                duration_secs: probe.duration_secs,
+                bitrate_bps: probe.bitrate_bps,
+                probe_json: Some(probe.raw_json),
+            })
+            .await?;
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (status, _, _) = workers
+            .run_transcode_pipeline(
+                "direct-edit",
+                &file,
+                &lib,
+                Some(&flow),
+                &HashMap::new(),
+                &lib.transcode_profile,
+                &caps,
+                &[],
+                None,
+                None,
+                mpsc::unbounded_channel().0,
+                mpsc::unbounded_channel().0,
+                cancel_rx,
+            )
+            .await?;
+        assert_eq!(status, JobStatus::Completed);
+        assert_eq!(
+            db.get_file(&file.id).await?.unwrap().status,
+            FileStatus::Completed
+        );
+        let report = db.storage_report(None, None, None, None).await?;
+        assert_eq!(report.changes, 1);
+        assert_eq!(report.history[0].kind, "edit");
+        assert_eq!(
+            report.space_saved_bytes,
+            size_bytes - fs::metadata(path).await?.len() as i64
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn returned_quick_and_flow_outputs_must_include_the_source_font() {

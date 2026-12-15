@@ -24,7 +24,7 @@ use axum::{Json, Router};
 use chrono::Utc;
 use futures_util::stream::Stream;
 use helm_core::*;
-use helm_db::{Database, FileQuery};
+use helm_db::{AdjustmentOutcome, Database, FileQuery};
 use helm_flow::{
     builtin_blocks, curated_profile_presets, find_registry_plugin, referenced_plugin_slugs,
     referenced_sub_flow_ids, remap_sub_flow_ids, simulate_flow_with_variables,
@@ -603,10 +603,7 @@ async fn add_storage_change(
             "Expected byte counts between zero and 1 PiB",
         ));
     }
-    if state.db.get_library(&change.library_id).await?.is_none() {
-        return Err(ApiError::not_found("Unknown library"));
-    }
-    if !state
+    match state
         .db
         .record_storage_adjustment(
             id,
@@ -616,9 +613,13 @@ async fn add_storage_change(
         )
         .await?
     {
-        return Err(ApiError::conflict(
-            "eventId already used for a different storage change",
-        ));
+        AdjustmentOutcome::Accepted => {}
+        AdjustmentOutcome::UnknownLibrary => return Err(ApiError::not_found("Unknown library")),
+        AdjustmentOutcome::Conflict => {
+            return Err(ApiError::conflict(
+                "eventId already used for a different storage change",
+            ));
+        }
     }
     Ok(Json(
         json!({ "eventId": id, "spaceSavedBytes": change.removed_bytes - change.written_bytes }),
@@ -7630,6 +7631,32 @@ mod tests {
         assert!(csv_text.contains("# Daily Throughput & Space Saved"));
         assert!(csv_text.contains("0,20,-20,60000,"));
         assert!(csv_text.contains("Insight Lib"));
+
+        // A retained event remains retryable after cleanup. New events still need a library.
+        assert!(db.delete_library(&lib.id).await.unwrap());
+        for (key, written, expected) in [
+            ("external-1", 120, StatusCode::OK),
+            ("external-1", 121, StatusCode::CONFLICT),
+            ("external-2", 120, StatusCode::NOT_FOUND),
+        ] {
+            adjustment["eventId"] = json!(key);
+            adjustment["writtenBytes"] = json!(written);
+            let res = client
+                .post(&endpoint)
+                .json(&adjustment)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), expected);
+            if expected == StatusCode::OK {
+                assert_eq!(
+                    res.json::<serde_json::Value>().await.unwrap(),
+                    json!({"eventId": "external-1", "spaceSavedBytes": -20})
+                );
+            }
+        }
+        let retained = db.storage_report(None, None, None, None).await.unwrap();
+        assert_eq!((retained.changes, retained.space_saved_bytes), (1, -20));
 
         server_task.abort();
     }

@@ -30,7 +30,7 @@ Changes count on their UTC publication date, including delayed approvals. Report
 - `attemptedSavingsBytes` sums input minus output for retained completed and staged transcodes in the window. This can include rejected trials.
 - `legacyEstimateBytes` is the original minus current indexed size at upgrade, or null without an older inventory. Old reports cannot reliably prove which outputs were published.
 
-To record an independent change, send a JSON body such as `{"eventId":"archive-42","libraryId":"<id>","removedBytes":20000000,"writtenBytes":15000000}`. Use a unique event ID of 1–128 bytes and nonnegative counts up to 1 PiB each. An identical retry returns the same result. Reusing the ID with different values returns HTTP 409. Adjustments affect the library and overall history from receipt time. They have no producing node or worker and never modify media files.
+To record an independent change, send a JSON body such as `{"eventId":"archive-42","libraryId":"<id>","removedBytes":20000000,"writtenBytes":15000000}`. Use a unique event ID of 1–128 bytes and nonnegative counts up to 1 PiB each. A new event requires an existing library. An identical retry returns the same result even after the library is deleted. Reusing the ID with different values returns HTTP 409. Adjustments affect the library and overall history from receipt time. They have no producing node or worker and never modify media files.
 
 ## Libraries
 

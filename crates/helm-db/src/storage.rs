@@ -2,9 +2,33 @@
 use super::*;
 use serde::Serialize;
 
+/// The operation on disk is independent of how the worker finalizes file status.
+pub enum PublicationKind {
+    Edit,
+    Replacement,
+    Output,
+}
+
+impl PublicationKind {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Edit => "edit",
+            Self::Replacement => "replacement",
+            Self::Output => "output",
+        }
+    }
+}
+
+pub enum AdjustmentOutcome {
+    Accepted,
+    Conflict,
+    UnknownLibrary,
+}
+
 /// A missing job ID means approval of an existing stage. Its producing job may
 /// have expired, so use the attribution stored alongside the staged fingerprint.
 pub struct Publication<'a> {
+    pub kind: PublicationKind,
     pub job_id: Option<&'a str>,
     pub removed_bytes: i64,
     pub written_bytes: i64,
@@ -15,7 +39,6 @@ impl Publication<'_> {
         self,
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         file_id: &str,
-        kind: &str,
         now: &str,
     ) -> Result<bool> {
         let result = sqlx::query(
@@ -32,7 +55,7 @@ impl Publication<'_> {
         )
         .bind(self.job_id)
         .bind(now)
-        .bind(kind)
+        .bind(self.kind.as_str())
         .bind(self.removed_bytes)
         .bind(self.written_bytes)
         .bind(file_id)
@@ -92,12 +115,15 @@ impl Database {
         library_id: &str,
         removed: i64,
         written: i64,
-    ) -> Result<bool> {
+    ) -> Result<AdjustmentOutcome> {
         let key = format!("adjustment:{event_id}");
         let mut tx = self.pool.begin().await?;
+        // Gate insertion on a live library in the same statement. A saved event
+        // survives library deletion and still determines replay vs. conflict.
         sqlx::query(
             "INSERT INTO storage_changes (event_id,published_at,library_id,kind,removed_bytes,written_bytes)
-             VALUES (?,?,?,'adjustment',?,?) ON CONFLICT(event_id) DO NOTHING",
+             SELECT ?1, ?2, id, 'adjustment', ?4, ?5 FROM libraries WHERE id = ?3
+             ON CONFLICT(event_id) DO NOTHING",
         )
         .bind(&key)
         .bind(Utc::now().to_rfc3339())
@@ -106,7 +132,7 @@ impl Database {
         .bind(written)
         .execute(&mut *tx)
         .await?;
-        let matches = sqlx::query_scalar(
+        let matches: Option<bool> = sqlx::query_scalar(
             "SELECT library_id = ? AND removed_bytes = ? AND written_bytes = ?
              FROM storage_changes WHERE event_id = ?",
         )
@@ -114,10 +140,14 @@ impl Database {
         .bind(removed)
         .bind(written)
         .bind(key)
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(matches)
+        Ok(match matches {
+            Some(true) => AdjustmentOutcome::Accepted,
+            Some(false) => AdjustmentOutcome::Conflict,
+            None => AdjustmentOutcome::UnknownLibrary,
+        })
     }
 
     pub async fn storage_report(
@@ -232,6 +262,7 @@ mod tests {
             None,
             None,
             Some(Publication {
+                kind: PublicationKind::Replacement,
                 job_id: None,
                 removed_bytes: 50_000_000,
                 written_bytes: 30_000_000,
@@ -241,6 +272,7 @@ mod tests {
         let filtered = db
             .storage_report(None, Some(&lib.id), Some("remote"), Some("gpu"))
             .await?;
+        assert_eq!(filtered.history[0].kind, "replacement");
         assert_eq!(filtered.space_saved_bytes, 20_000_000);
         assert_eq!(
             db.storage_report(None, None, Some("remote"), Some("cpu"))
@@ -258,6 +290,7 @@ mod tests {
 
         let growth = || {
             Some(Publication {
+                kind: PublicationKind::Output,
                 job_id: Some("second"),
                 removed_bytes: 0,
                 written_bytes: 15_000_000,
