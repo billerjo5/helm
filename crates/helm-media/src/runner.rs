@@ -227,16 +227,26 @@ pub fn build_ffmpeg_command_with_tracks(
             &profile.target_container,
         );
     } else {
-        // Default: map primary video + all audio (+ optional subtitles) cleanly
+        // Map all real video streams. Uppercase V excludes attached pictures.
         args.extend([
             "-map".to_string(),
-            "0:v:0".to_string(),
+            "0:V".to_string(),
             "-map".to_string(),
             "0:a?".to_string(),
         ]);
         if !profile.strip_subtitles {
             args.extend(["-map".to_string(), "0:s?".to_string()]);
         }
+    }
+
+    // Respect existing explicit font maps. A second -map would duplicate each attachment.
+    if profile.target_container.eq_ignore_ascii_case("mkv") && !profile.strip_attachments {
+        if !profile.extra_args.windows(2).any(|pair| {
+            pair[0] == "-map" && matches!(pair[1].as_str(), "0:t" | "0:t?")
+        }) {
+            args.extend(["-map".into(), "0:t?".into()]);
+        }
+        args.extend(["-c:t".into(), "copy".into()]);
     }
 
     // Pre-scan extra_args so VAAPI merges software -vf chains and 10-bit p010 upload cleanly
@@ -384,6 +394,44 @@ pub fn build_ffmpeg_command_with_tracks(
         args.extend(["-movflags".to_string(), "+faststart".to_string()]);
     }
 
+    if let Some(inv) = inventory {
+        // Encode the primary video only. Never silently drop an alternate angle.
+        let mut videos = inv.video.iter().filter(|v| !v.attached_pic);
+        let primary = videos.next();
+        if videos.clone().next().is_some() {
+            // Filters cannot be applied to stream-copied alternate angles.
+            for arg in args.iter_mut().chain(&mut filtered_extra) {
+                if matches!(arg.as_str(), "-vf" | "-filter:v") {
+                    *arg = "-filter:v:0".into();
+                }
+            }
+        }
+        for (i, _) in videos.enumerate() {
+            args.extend([format!("-c:v:{}", i + 1), "copy".into()]);
+        }
+
+        // With no explicit disposition FFmpeg may promote the first track to default.
+        // A relative flag leaves commentary, forced and accessibility flags untouched.
+        if profile.target_container.eq_ignore_ascii_case("mkv") {
+            let mut preserve_default = |kind: &str, first_is_default| {
+                let flag = if first_is_default { "+default" } else { "-default" };
+                args.extend([format!("-disposition:{kind}:0"), flag.into()]);
+            };
+            if let Some(video) = primary {
+                preserve_default("v", video.is_default);
+            }
+            if !track_plan.is_some_and(|p| p.audio.is_some()) {
+                if let Some(audio) = inv.audio.first() {
+                    preserve_default("a", audio.is_default);
+                }
+            }
+            if !profile.strip_subtitles && !track_plan.is_some_and(|p| p.subtitles.is_some()) {
+                if let Some(sub) = inv.subtitles.first() {
+                    preserve_default("s", sub.is_default);
+                }
+            }
+        }
+    }
     args.extend(filtered_extra);
 
     args.push(output.to_string_lossy().to_string());
@@ -514,6 +562,9 @@ pub fn build_mkvmerge_command(
 
     let mut args = vec!["-o".to_string(), output.to_string_lossy().to_string()];
 
+    if profile.strip_attachments {
+        args.push("--no-attachments".into());
+    }
     if profile.strip_subtitles {
         args.push("--no-subtitles".to_string());
     }

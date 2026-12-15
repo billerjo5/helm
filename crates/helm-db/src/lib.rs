@@ -27,6 +27,15 @@ pub fn generate_secret_token(prefix: &str) -> String {
     )
 }
 
+fn normalize_staged_sha256(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    anyhow::ensure!(
+        trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Invalid staged output SHA-256 fingerprint"
+    );
+    Ok(trimmed.to_ascii_lowercase())
+}
+
 #[derive(Clone)]
 pub struct Database {
     pool: SqlitePool,
@@ -1836,7 +1845,9 @@ impl Database {
         staged_size: i64,
         source_size_bytes: i64,
         source_mtime_ms: i64,
+        staged_output_sha256: &str,
     ) -> Result<()> {
+        let normalized_sha256 = normalize_staged_sha256(staged_output_sha256)?;
         let now = Utc::now().to_rfc3339();
         sqlx::query(
             r#"
@@ -1846,6 +1857,7 @@ impl Database {
                 staged_size_bytes = ?,
                 staged_source_size_bytes = ?,
                 staged_source_mtime_ms = ?,
+                staged_output_sha256 = ?,
                 staged_at = ?,
                 staged_quality_metrics_json = NULL,
                 last_error = NULL,
@@ -1857,12 +1869,23 @@ impl Database {
         .bind(staged_size)
         .bind(source_size_bytes)
         .bind(source_mtime_ms)
+        .bind(&normalized_sha256)
         .bind(&now)
         .bind(&now)
         .bind(id)
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    pub async fn get_file_staged_output_sha256(&self, id: &str) -> Result<Option<String>> {
+        let row: Option<(Option<String>,)> = sqlx::query_as(
+            "SELECT staged_output_sha256 FROM media_files WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.and_then(|(sha,)| sha))
     }
 
     pub async fn set_file_staged_at(&self, id: &str, staged_at: &str) -> Result<()> {
@@ -1924,6 +1947,7 @@ impl Database {
                 status = 'completed',
                 staged_cache_path = NULL, staged_size_bytes = NULL,
                 staged_source_size_bytes = NULL, staged_source_mtime_ms = NULL,
+                staged_output_sha256 = NULL,
                 staged_at = NULL,
                 staged_quality_metrics_json = NULL,
                 output_path = NULL,
@@ -2041,6 +2065,7 @@ impl Database {
                 staged_size_bytes = NULL,
                 staged_source_size_bytes = NULL,
                 staged_source_mtime_ms = NULL,
+                staged_output_sha256 = NULL,
                 staged_quality_metrics_json = NULL,
                 last_error = NULL,
                 updated_at = ?
@@ -2067,7 +2092,7 @@ impl Database {
                 status = ?, last_error = COALESCE(?, last_error),
                 staged_cache_path = CASE WHEN ? THEN NULL ELSE staged_cache_path END,
                 staged_size_bytes = NULL, staged_source_size_bytes = NULL,
-                staged_source_mtime_ms = NULL, staged_at = NULL,
+                staged_source_mtime_ms = NULL, staged_output_sha256 = NULL, staged_at = NULL,
                 staged_quality_metrics_json = NULL, updated_at = ?
             WHERE id = ? AND status = 'staged'"#,
         )
@@ -2170,7 +2195,7 @@ impl Database {
             // Leave staged_cache_path for the cleanup sweep if interrupted after commit.
             (false, true) => r#"status = 'hold', health_status = 'corrupted',
                 quarantined_at = ?1, updated_at = ?1, staged_size_bytes = NULL, staged_source_size_bytes = NULL,
-                staged_source_mtime_ms = NULL, staged_at = NULL, staged_quality_metrics_json = NULL"#,
+                staged_source_mtime_ms = NULL, staged_output_sha256 = NULL, staged_at = NULL, staged_quality_metrics_json = NULL"#,
             (true, true) => r#"quarantined_path = NULL, quarantined_at = NULL,
                 quarantine_reason = NULL, status = 'hold', health_status = 'unscanned',
                 last_error = NULL, updated_at = ?1"#,
@@ -7108,5 +7133,184 @@ mod tests {
             found.error_message.as_deref(),
             Some("recoverable upstream error")
         );
+    }
+
+    #[tokio::test]
+    async fn staged_output_sha256_persists_validates_and_clears_across_transitions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Database::connect(&tmp.path().join("db")).await.unwrap();
+        let lib = db
+            .create_library(
+                serde_json::from_value(serde_json::json!({
+                    "name": "StagedIdentity",
+                    "sourcePaths": ["/media/staged"],
+                    "cacheDir": "/cache/staged",
+                    "quarantineDir": "/quarantine/staged",
+                    "stagingMode": true
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (file, _) = db
+            .upsert_scanned_file(UpsertScannedFile {
+                library_id: lib.id.clone(),
+                abs_path: "/media/staged/clip.mkv".into(),
+                relative_path: "clip.mkv".into(),
+                file_name: "clip.mkv".into(),
+                extension: "mkv".into(),
+                size_bytes: 2048,
+                mtime_ms: 1_700_000_000_000,
+                initial_status: FileStatus::Queued,
+                initial_health_status: HealthStatus::Healthy,
+                container: Some("matroska".into()),
+                video_codec: Some("h264".into()),
+                video_width: Some(1920),
+                video_height: Some(1080),
+                video_bit_depth: Some(8),
+                hdr_format: None,
+                audio_codecs: vec!["aac".into()],
+                subtitle_codecs: vec![],
+                duration_secs: Some(10.0),
+                bitrate_bps: Some(1000),
+                probe_json: None,
+            })
+            .await
+            .unwrap();
+
+        // Invalid or empty fingerprints must be rejected.
+        assert!(db
+            .set_file_staged(&file.id, "/cache/staged/out.mkv", 1024, 2048, 1_700_000_000_000, "")
+            .await
+            .is_err());
+        assert!(db
+            .set_file_staged(
+                &file.id,
+                "/cache/staged/out.mkv",
+                1024,
+                2048,
+                1_700_000_000_000,
+                "not-a-sha256"
+            )
+            .await
+            .is_err());
+
+        let upper_sha = "A".repeat(64);
+        let lower_sha = "a".repeat(64);
+        db.set_file_staged(
+            &file.id,
+            "/cache/staged/out.mkv",
+            1024,
+            2048,
+            1_700_000_000_000,
+            &upper_sha,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.get_file_staged_output_sha256(&file.id).await.unwrap().as_deref(),
+            Some(lower_sha.as_str())
+        );
+
+        // Clearing via clear_file_staged must clear staged_output_sha256.
+        db.clear_file_staged(&file.id, FileStatus::Skipped, None, true)
+            .await
+            .unwrap();
+        assert_eq!(db.get_file_staged_output_sha256(&file.id).await.unwrap(), None);
+
+        // Re-stage and verify mark_file_replaced clears staged_output_sha256.
+        let sha2 = "b".repeat(64);
+        db.set_file_staged(
+            &file.id,
+            "/cache/staged/out2.mkv",
+            1024,
+            2048,
+            1_700_000_000_000,
+            &sha2,
+        )
+        .await
+        .unwrap();
+        db.mark_file_replaced(
+            &file.id,
+            "/media/staged/clip.mkv",
+            "clip.mkv",
+            "clip.mkv",
+            "mkv",
+            1024,
+            1_700_000_001_000,
+            Some("matroska"),
+            Some("hevc"),
+            Some(1920),
+            Some(1080),
+            Some(8),
+            None,
+            &["aac".into()],
+            &[],
+            Some(10.0),
+            Some(900),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(db.get_file_staged_output_sha256(&file.id).await.unwrap(), None);
+
+        // Re-stage and verify mark_file_output_written clears staged_output_sha256.
+        db.set_file_staged(
+            &file.id,
+            "/cache/staged/out3.mkv",
+            1024,
+            2048,
+            1_700_000_000_000,
+            &sha2,
+        )
+        .await
+        .unwrap();
+        db.mark_file_output_written(&file.id, "/out/clip.mkv")
+            .await
+            .unwrap();
+        assert_eq!(db.get_file_staged_output_sha256(&file.id).await.unwrap(), None);
+
+        // Re-stage and verify finish_quarantine_move clears staged_output_sha256.
+        db.set_file_staged(
+            &file.id,
+            "/cache/staged/out4.mkv",
+            1024,
+            2048,
+            1_700_000_000_000,
+            &sha2,
+        )
+        .await
+        .unwrap();
+        let started = db
+            .begin_quarantine_move(
+                &file.id,
+                "/quarantine/staged/clip.mkv",
+                Some("corrupt"),
+                false,
+                "{}",
+            )
+            .await
+            .unwrap();
+        assert!(started);
+        db.mark_move_published(&file.id, "{}").await.unwrap();
+        db.finish_quarantine_move(&file.id, "{}", false, true)
+            .await
+            .unwrap();
+        assert_eq!(db.get_file_staged_output_sha256(&file.id).await.unwrap(), None);
+
+        // Simulate an entry staged before migration.
+        db.set_file_staged(
+            &file.id,
+            "/cache/staged/out5.mkv",
+            1024,
+            2048,
+            1_700_000_000_000,
+            &sha2,
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE media_files SET staged_output_sha256 = NULL WHERE id = ?")
+            .bind(&file.id).execute(db.pool()).await.unwrap();
+        assert_eq!(db.get_file_staged_output_sha256(&file.id).await.unwrap(), None);
     }
 }

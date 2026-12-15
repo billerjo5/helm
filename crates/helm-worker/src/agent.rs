@@ -10,9 +10,9 @@ use helm_core::*;
 use helm_db::hash_secret_token;
 use helm_flow::{execute_flow_with_context, FlowExecutionOutcome, FlowRuntimeContext};
 use helm_media::{
-    build_transcode_command, detect_capabilities, is_confirmed_health_corruption,
+    OutputPlan, TrackProcessingPlan, detect_capabilities, is_confirmed_health_corruption,
     is_health_check_cancelled, run_health_check_with_hwaccel, run_transcode,
-    select_hwaccel_for_health_decode, verify_output_file,
+    select_hwaccel_for_health_decode, probe_file,
 };
 use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, RANGE};
 use serde::{Deserialize, Serialize};
@@ -1226,7 +1226,10 @@ async fn execute_local_media_work(
     let ext = if ext.is_empty() { "mkv" } else { ext };
     let cache_output = local_cache.join(format!("helm-{job_id}.{ext}"));
 
-    let built = build_transcode_command(local_src, &cache_output, profile, caps)?;
+    let source_probe = probe_file(local_src).await?;
+    let tracks = TrackProcessingPlan::default();
+    let plan = OutputPlan::new(&source_probe, profile, &tracks)?;
+    let (built, _) = plan.command(local_src, &cache_output, caps)?;
     let _ = ws_tx.send(NodeToServerMsg::JobProgress {
         job_id: job_id.clone(),
         file_id: file.id.clone(),
@@ -1252,14 +1255,7 @@ async fn execute_local_media_work(
         return Err(err);
     }
 
-    let verified = match verify_output_file(
-        &cache_output,
-        assignment.source_size_bytes,
-        file.duration_secs,
-        profile,
-    )
-    .await
-    {
+    let verified = match plan.verify(&cache_output, assignment.source_size_bytes).await {
         Ok(v) => v,
         Err(err) => {
             let _ = fs::remove_file(&cache_output).await;

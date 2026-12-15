@@ -26,9 +26,11 @@ export interface TranscodeProfile {
   preset: string;
   audioMode: string;
   stripSubtitles: boolean;
+  stripAttachments: boolean;
   skipIfAlreadyTargetCodec: boolean;
   rejectIfLarger: boolean;
   durationTolerancePct: number;
+  durationToleranceSecs: number | null;
   extraArgs: string[];
   handbrakePreset: string | null;
   mkvKeepLanguages: string[];

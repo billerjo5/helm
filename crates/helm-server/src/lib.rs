@@ -5389,12 +5389,16 @@ mod tests {
             })
             .await
             .unwrap();
+        let staged_a_fp = helm_worker::staged_identity::compute_staged_fingerprint(&staged_cache_a)
+            .await
+            .unwrap();
         db.set_file_staged(
             &file_a.id,
             &staged_cache_a.to_string_lossy(),
             9,
             10,
             1000,
+            &staged_a_fp.sha256,
         )
         .await
         .unwrap();
@@ -5430,8 +5434,16 @@ mod tests {
 
         // A directory in place of a cache file forces an unlink error even as root.
         std::fs::create_dir(&staged_cache_a).unwrap();
-        db.set_file_staged(&file_a.id, &staged_cache_a.to_string_lossy(), 9, 10, 1000)
-            .await.unwrap();
+        db.set_file_staged(
+            &file_a.id,
+            &staged_cache_a.to_string_lossy(),
+            9,
+            10,
+            1000,
+            &"0".repeat(64),
+        )
+        .await
+        .unwrap();
         assert_eq!(workers.process_expired_staged_files().await.unwrap(), 0);
         let rejected = workers.apply_staging_verdict(&file_a.id, false).await.unwrap();
         assert!(rejected.staged_cache_path.is_some());
@@ -5453,9 +5465,19 @@ mod tests {
             .error_for_status()
             .unwrap();
         std::fs::write(&staged_cache_a, b"new-output").unwrap();
-        db.set_file_staged(&file_a.id, &staged_cache_a.to_string_lossy(), 10, 10, 1000)
+        let staged_new_fp = helm_worker::staged_identity::compute_staged_fingerprint(&staged_cache_a)
             .await
             .unwrap();
+        db.set_file_staged(
+            &file_a.id,
+            &staged_cache_a.to_string_lossy(),
+            10,
+            10,
+            1000,
+            &staged_new_fp.sha256,
+        )
+        .await
+        .unwrap();
         let capacity = workers.staging_capacity().await.unwrap();
         assert_eq!(capacity[0].max_staged_files, 1);
         assert_eq!(capacity[0].min_cache_free_mib, 1);
@@ -5577,12 +5599,16 @@ mod tests {
             .unwrap();
         let staged_cache_b = cache_dir.join("staged_b.mkv");
         std::fs::write(&staged_cache_b, b"not-a-valid-mkv").unwrap();
+        let staged_b_fp = helm_worker::staged_identity::compute_staged_fingerprint(&staged_cache_b)
+            .await
+            .unwrap();
         db.set_file_staged(
             &file_a.id,
             &staged_cache_b.to_string_lossy(),
             15,
             999_999, // mismatched source size
             1000,
+            &staged_b_fp.sha256,
         )
         .await
         .unwrap();
@@ -6356,9 +6382,19 @@ mod tests {
             })
             .await
             .unwrap();
-        db.set_file_staged(&f_a.id, &staged_out.to_string_lossy(), 3, 3, 1000)
+        let staged_out_fp = helm_worker::staged_identity::compute_staged_fingerprint(&staged_out)
             .await
             .unwrap();
+        db.set_file_staged(
+            &f_a.id,
+            &staged_out.to_string_lossy(),
+            3,
+            3,
+            1000,
+            &staged_out_fp.sha256,
+        )
+        .await
+        .unwrap();
         let blocked_lib_restore = client
             .post(format!("{base}/api/v1/libraries/{}/revisions/2/restore", lib_a.id))
             .send()

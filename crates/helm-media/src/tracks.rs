@@ -125,7 +125,7 @@ pub fn is_image_subtitle_codec(codec: &str) -> bool {
     )
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VideoTrackInfo {
     pub index: usize,
@@ -138,7 +138,7 @@ pub struct VideoTrackInfo {
     pub title: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioTrackInfo {
     pub index: usize,
@@ -151,6 +151,11 @@ pub struct AudioTrackInfo {
     pub title: Option<String>,
     pub is_default: bool,
     pub is_original: bool,
+    // Keep the actual bits separate from classifications inferred from titles.
+    #[serde(default)]
+    pub comment_disposition: bool,
+    #[serde(default)]
+    pub visual_impaired_disposition: bool,
     pub is_commentary: bool,
     pub is_descriptive: bool,
     pub is_hearing_impaired: bool,
@@ -165,7 +170,7 @@ impl AudioTrackInfo {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubtitleTrackInfo {
     pub index: usize,
@@ -174,6 +179,13 @@ pub struct SubtitleTrackInfo {
     pub language: Option<String>,
     pub title: Option<String>,
     pub is_default: bool,
+    /// The actual disposition, independent of title-based selection heuristics.
+    #[serde(default)]
+    pub forced_disposition: bool,
+    #[serde(default)]
+    pub comment_disposition: bool,
+    #[serde(default)]
+    pub hearing_impaired_disposition: bool,
     pub is_forced: bool,
     pub is_sdh: bool,
     pub is_commentary: bool,
@@ -189,7 +201,7 @@ impl SubtitleTrackInfo {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrackInventory {
     pub video: Vec<VideoTrackInfo>,
@@ -207,7 +219,7 @@ fn disp_flag(stream: &Value, key: &str) -> bool {
         == 1
 }
 
-fn stream_tag(stream: &Value, key: &str) -> Option<String> {
+pub(crate) fn stream_tag(stream: &Value, key: &str) -> Option<String> {
     let tags = stream.get("tags")?.as_object()?;
     for (k, v) in tags {
         if k.eq_ignore_ascii_case(key) {
@@ -341,6 +353,8 @@ pub fn parse_track_inventory(raw_json: &Value) -> TrackInventory {
                     title,
                     is_default: disp_flag(s, "default"),
                     is_original: disp_flag(s, "original"),
+                    comment_disposition: disp_flag(s, "comment"),
+                    visual_impaired_disposition: disp_flag(s, "visual_impaired"),
                     is_commentary,
                     is_descriptive,
                     is_hearing_impaired,
@@ -360,6 +374,9 @@ pub fn parse_track_inventory(raw_json: &Value) -> TrackInventory {
                     language,
                     title,
                     is_default: disp_flag(s, "default"),
+                    forced_disposition: disp_flag(s, "forced"),
+                    comment_disposition: disp_flag(s, "comment"),
+                    hearing_impaired_disposition: disp_flag(s, "hearing_impaired"),
                     is_forced,
                     is_sdh,
                     is_commentary,
@@ -544,6 +561,46 @@ pub struct PlannedAudioOutput {
     pub synthesized_compat: Option<CompatTrackMode>,
 }
 
+impl PlannedAudioOutput {
+    fn normalized_title(&self, audio_mode: &str) -> String {
+        let lang_code = self
+            .source_language
+            .as_deref()
+            .map(normalize_language_code)
+            .unwrap_or_else(|| "und".to_string());
+        let (eff_codec, eff_ch) = match audio_mode {
+            "aac_stereo" => ("AAC".to_string(), 2),
+            "aac_51" => ("AAC".to_string(), self.source_channels.clamp(1, 6)),
+            "opus" => ("Opus".to_string(), self.source_channels),
+            _ => (codec_display_name(&self.source_codec), self.source_channels),
+        };
+        let mut clean_title = format!(
+            "{} {} ({})",
+            language_display_name(&lang_code),
+            channel_label(eff_ch),
+            eff_codec
+        );
+        if self.is_commentary {
+            clean_title.push_str(" - Commentary");
+        } else if self.is_descriptive {
+            clean_title.push_str(" - Audio Description");
+        }
+        clean_title
+    }
+
+    /// Codec and channels used by verification and by subsequent filters in a Flow.
+    pub fn encoded_format(&self, audio_mode: &str, track_plan_active: bool) -> (&str, i64) {
+        match (self.synthesized_compat, audio_mode) {
+            (Some(mode), _) => (mode.codec(), self.source_channels),
+            (_, "aac_stereo") => ("aac", 2),
+            (_, "aac_51") if track_plan_active => ("aac", self.source_channels.clamp(1, 6)),
+            (_, "aac_51") => ("aac", 6),
+            (_, "opus") => ("opus", self.source_channels),
+            _ => (self.source_codec.as_str(), self.source_channels),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PlannedSubtitleOutput {
     pub source_stream_index: usize,
@@ -558,6 +615,7 @@ pub struct PlannedSubtitleOutput {
 #[derive(Debug, Clone, Default)]
 pub struct ResolvedTrackMapping {
     pub primary_video_stream_index: Option<usize>,
+    pub additional_video_stream_indices: Vec<usize>,
     pub audio_outputs: Vec<PlannedAudioOutput>,
     pub subtitle_outputs: Vec<PlannedSubtitleOutput>,
     pub notes: Vec<String>,
@@ -689,12 +747,9 @@ pub fn resolve_track_mapping(
     let mut resolved = ResolvedTrackMapping::default();
 
     // Pick first non-attached video stream so cover art is never selected as primary video.
-    resolved.primary_video_stream_index = inv
-        .video
-        .iter()
-        .find(|v| !v.attached_pic)
-        .or_else(|| inv.video.first())
-        .map(|v| v.index);
+    let mut videos = inv.video.iter().filter(|v| !v.attached_pic).map(|v| v.index);
+    resolved.primary_video_stream_index = videos.next();
+    resolved.additional_video_stream_indices = videos.collect();
 
     // ── Audio planning ────────────────────────────────────────────────────────
     if let Some(acfg) = &plan.audio {
@@ -883,7 +938,7 @@ pub fn resolve_track_mapping(
                 if (scfg.remove_image_subs || is_mp4) && s.is_image_based {
                     if is_mp4 && !scfg.remove_image_subs {
                         resolved.notes.push(format!(
-                            "Dropping bitmap subtitle stream 0:{} ({}) incompatible with MP4 mov_text",
+                            "Bitmap subtitle stream 0:{} ({}) blocks MP4 output. Enable Remove image/bitmap subs or choose MKV",
                             s.index, s.codec
                         ));
                     }
@@ -981,6 +1036,75 @@ pub fn resolve_track_mapping(
     resolved
 }
 
+impl ResolvedTrackMapping {
+    /// Model the tracks the next encode will probe. Cleanup can remove a title-only
+    /// classification, whereas an explicit disposition survives title removal.
+    pub fn output_inventory(
+        &self,
+        input: &TrackInventory,
+        plan: &TrackProcessingPlan,
+        audio_mode: &str,
+    ) -> TrackInventory {
+        let metadata = plan.metadata.as_ref();
+        let mut out = TrackInventory::default();
+        for (i, src) in self.audio_outputs.iter().enumerate() {
+            let original = input.audio.iter().find(|a| a.index == src.source_stream_index)
+                .expect("resolved audio stream belongs to the input");
+            let (codec, channels) = src.encoded_format(audio_mode, plan.is_active());
+            let title = if src.synthesized_compat.is_some() {
+                src.source_title.clone()
+            } else if metadata.is_some_and(|m| m.normalize_audio_titles) {
+                Some(src.normalized_title(audio_mode))
+            } else if metadata.is_some_and(|m| m.strip_audio_titles) {
+                None
+            } else {
+                src.source_title.clone()
+            };
+            let (comment, descriptive) = if plan.audio.is_some() {
+                (src.is_commentary, src.is_descriptive)
+            } else {
+                (original.comment_disposition, original.visual_impaired_disposition)
+            };
+            out.audio.push(AudioTrackInfo {
+                index: i,
+                audio_ordinal: i,
+                codec: codec.into(),
+                channels,
+                language: src.source_language.clone(),
+                is_default: src.is_default,
+                is_original: src.is_original,
+                comment_disposition: comment,
+                visual_impaired_disposition: descriptive,
+                is_commentary: comment || title_has_commentary(title.as_deref()),
+                is_descriptive: descriptive || title_has_descriptive(title.as_deref()),
+                is_hearing_impaired: src.is_hearing_impaired,
+                title,
+                ..Default::default()
+            });
+        }
+        for (i, src) in self.subtitle_outputs.iter().enumerate() {
+            let mut sub = input.subtitles.iter().find(|s| s.index == src.source_stream_index)
+                .expect("resolved subtitle stream belongs to the input").clone();
+            sub.index = out.audio.len() + i;
+            sub.sub_ordinal = i;
+            sub.is_default = src.is_default;
+            if plan.subtitles.is_some() {
+                sub.forced_disposition = src.is_forced;
+                sub.comment_disposition = src.is_commentary;
+                sub.hearing_impaired_disposition = src.is_sdh;
+            }
+            if metadata.is_some_and(|m| m.strip_subtitle_titles) {
+                sub.title = None;
+            }
+            sub.is_forced = sub.forced_disposition || title_has_forced(sub.title.as_deref());
+            sub.is_commentary = sub.comment_disposition || title_has_commentary(sub.title.as_deref());
+            sub.is_sdh = sub.hearing_impaired_disposition || title_has_sdh(sub.title.as_deref());
+            out.subtitles.push(sub);
+        }
+        out
+    }
+}
+
 fn compose_audio_disposition(a: &PlannedAudioOutput) -> String {
     let mut flags: Vec<&'static str> = Vec::new();
     if a.is_default {
@@ -1039,7 +1163,11 @@ pub fn append_track_and_metadata_ffmpeg_args(
     if let Some(v_idx) = resolved.primary_video_stream_index {
         args.extend(["-map".to_string(), format!("0:{v_idx}")]);
     } else {
-        args.extend(["-map".to_string(), "0:v:0".to_string()]);
+        args.extend(["-map".to_string(), "0:V".to_string()]);
+    }
+
+    for index in &resolved.additional_video_stream_indices {
+        args.extend(["-map".into(), format!("0:{index}")]);
     }
 
     // 2. Audio mappings
@@ -1128,28 +1256,7 @@ pub fn append_track_and_metadata_ffmpeg_args(
                 }
             }
             if norm_titles {
-                let lang_code = a
-                    .source_language
-                    .as_deref()
-                    .map(normalize_language_code)
-                    .unwrap_or_else(|| "und".to_string());
-                let (eff_codec, eff_ch) = match audio_mode {
-                    "aac_stereo" => ("AAC".to_string(), 2),
-                    "aac_51" => ("AAC".to_string(), a.source_channels.clamp(1, 6)),
-                    "opus" => ("Opus".to_string(), a.source_channels),
-                    _ => (codec_display_name(&a.source_codec), a.source_channels),
-                };
-                let mut clean_title = format!(
-                    "{} {} ({})",
-                    language_display_name(&lang_code),
-                    channel_label(eff_ch),
-                    eff_codec
-                );
-                if a.is_commentary {
-                    clean_title.push_str(" - Commentary");
-                } else if a.is_descriptive {
-                    clean_title.push_str(" - Audio Description");
-                }
+                let clean_title = a.normalized_title(audio_mode);
                 args.extend([
                     format!("-metadata:s:a:{out_idx}"),
                     format!("title={clean_title}"),
