@@ -2,24 +2,56 @@
 //! The worker validates the exact executed path. The server has the dispatched
 //! graph, but cannot know which condition branches the worker took.
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use anyhow::{ensure, Result};
 use helm_core::{FlowGraph, FlowNode};
 use helm_media::{
-    parse_language_list, parse_track_inventory, resolve_track_mapping, AudioTrackInfo,
-    MediaProbeSummary, TrackInventory, TrackProcessingPlan,
+    parse_language_list, parse_track_inventory, resolve_track_mapping, MediaProbeSummary,
+    TrackInventory, TrackProcessingPlan,
 };
 
 use crate::engine::{
-    cfg_bool, cfg_str, parse_audio_track_filter_node, parse_metadata_cleanup_node,
-    parse_subtitle_track_filter_node,
+    cfg_bool, cfg_str, loudnorm_fallback, parse_audio_track_filter_node,
+    parse_metadata_cleanup_node, parse_subtitle_track_filter_node,
 };
 
 #[derive(Debug, Clone)]
 pub struct ReturnChecks {
     graph: Arc<FlowGraph>,
     children: HashMap<String, Arc<Self>>,
+}
+
+// Missing edges are meaningful: an unconnected condition output completes
+// the graph, while an unhandled operation error fails it. Use the same ports
+// as Flow validation so multi-output conditions need no separate allowlist.
+static PORTS: LazyLock<HashMap<String, Vec<String>>> = LazyLock::new(|| {
+    crate::builtin_blocks()
+        .into_iter()
+        .map(|block| {
+            (
+                block.block_type,
+                block.outputs.into_iter().map(|port| port.id).collect(),
+            )
+        })
+        .collect()
+});
+
+#[derive(Default)]
+struct Outcomes {
+    completed: HashSet<Layout>,
+    skipped: bool,
+    failed: bool,
+}
+
+fn fails_when_unconnected(kind: &str, port: &str) -> bool {
+    matches!(
+        (kind, port),
+        (_, "error")
+            | ("health_check", "corrupted")
+            | ("external_plugin", "fail")
+            | ("retry_sub_flow", "exhausted")
+    )
 }
 
 // Only the most recent setting of each kind since ffmpeg_begin applies.
@@ -29,7 +61,8 @@ struct Builder<'a> {
     audio: Option<&'a str>,
     subtitles: Option<&'a str>,
     metadata: Option<&'a str>,
-    audio_mode: &'a str,
+    audio_mode: Option<&'a str>,
+    loudnorm: Option<&'static str>,
     strip_subtitles: bool,
 }
 
@@ -39,46 +72,14 @@ struct Layout {
     chapters_removed: bool,
     edited_headers: bool,
     modified: bool,
+    pending_commit: bool,
 }
 
 impl Layout {
     fn encoded(&self, plan: &TrackProcessingPlan, mode: &str, strip_subtitles: bool) -> Self {
         // A container choice alone never authorizes implicit bitmap removal.
         let mapping = resolve_track_mapping(&self.tracks, plan, "mkv", strip_subtitles);
-        let mut tracks = TrackInventory::default();
-        for (i, src) in mapping.audio_outputs.iter().enumerate() {
-            let (codec, channels) = src.encoded_format(mode, plan.is_active());
-            tracks.audio.push(AudioTrackInfo {
-                index: i,
-                audio_ordinal: i,
-                codec: codec.into(),
-                channels,
-                language: src.source_language.clone(),
-                title: src.source_title.clone(),
-                is_default: src.is_default,
-                is_original: src.is_original,
-                is_commentary: src.is_commentary,
-                is_descriptive: src.is_descriptive,
-                is_hearing_impaired: src.is_hearing_impaired,
-                ..Default::default()
-            });
-        }
-        for (i, src) in mapping.subtitle_outputs.iter().enumerate() {
-            let mut sub = self
-                .tracks
-                .subtitles
-                .iter()
-                .find(|s| s.index == src.source_stream_index)
-                .expect("mapping references the inventory it was resolved from")
-                .clone();
-            sub.index = tracks.audio.len() + i;
-            sub.sub_ordinal = i;
-            sub.is_default = src.is_default;
-            if plan.subtitles.is_some() {
-                sub.forced_disposition = src.is_forced;
-            }
-            tracks.subtitles.push(sub);
-        }
+        let tracks = mapping.output_inventory(&self.tracks, plan, mode);
         Self {
             tracks: Arc::new(tracks),
             chapters_removed: self.chapters_removed
@@ -148,33 +149,45 @@ impl ReturnChecks {
         initial: &Layout,
         root: bool,
         budget: &mut usize,
-    ) -> Result<HashSet<Layout>> {
+    ) -> Result<Outcomes> {
         let nodes: HashMap<_, _> = self
             .graph
             .nodes
             .iter()
             .map(|n| (n.id.as_str(), n))
             .collect();
-        let mut edges: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
-        for edge in &self.graph.edges {
-            edges
-                .entry(&edge.source)
-                .or_default()
-                .push((&edge.source_handle, &edge.target));
-        }
-        if self.graph.nodes.is_empty() {
-            return Ok(HashSet::from([initial.clone()]));
-        }
-        let mut work = Vec::new();
-        for node in &self.graph.nodes {
-            if node.block_type == "input_file" || (root && node.block_type == "on_flow_error") {
-                work.push((node.id.as_str(), Builder::default(), initial.clone()));
-            }
-        }
+        let edges: HashMap<_, _> = self
+            .graph
+            .edges
+            .iter()
+            .map(|edge| {
+                (
+                    (edge.source.as_str(), edge.source_handle.as_str()),
+                    edge.target.as_str(),
+                )
+            })
+            .collect();
+        let mut results = Outcomes::default();
+        let Some(entry) = self
+            .graph
+            .nodes
+            .iter()
+            .find(|n| n.block_type == "input_file")
+        else {
+            results.completed.insert(initial.clone());
+            return Ok(results);
+        };
+        let handler = self
+            .graph
+            .nodes
+            .iter()
+            .find(|n| n.block_type == "on_flow_error");
+        let mut start = initial.clone();
+        start.pending_commit = false;
+        let mut work = vec![(entry.id.as_str(), Builder::default(), start, false)];
         let mut seen = HashSet::new();
-        let mut results = HashSet::new();
-        while let Some((id, mut builder, layout)) = work.pop() {
-            if !seen.insert((id, builder, layout.clone())) {
+        while let Some((id, mut builder, layout, recovering)) = work.pop() {
+            if !seen.insert((id, builder, layout.clone(), recovering)) {
                 continue;
             }
             ensure!(
@@ -185,12 +198,18 @@ impl ReturnChecks {
             let Some(&node) = nodes.get(id) else { continue };
             let kind = node.block_type.as_str();
             let mut next = vec![layout.clone()];
+            let mut skipped = true;
+            let mut failed = true;
             match kind {
                 "ffmpeg_begin" => builder = Builder::default(),
                 "ffmpeg_audio_tracks" => builder.audio = Some(id),
                 "ffmpeg_subtitle_tracks" => builder.subtitles = Some(id),
                 "ffmpeg_metadata" => builder.metadata = Some(id),
-                "ffmpeg_audio" => builder.audio_mode = cfg_str(node, "audioMode", "copy"),
+                "ffmpeg_audio" => builder.audio_mode = Some(cfg_str(node, "audioMode", "copy")),
+                "ffmpeg_loudnorm" => {
+                    builder.loudnorm =
+                        (!layout.tracks.audio.is_empty()).then(|| loudnorm_fallback(node));
+                }
                 "ffmpeg_subtitles" => {
                     builder.strip_subtitles = cfg_bool(node, "stripSubtitles", false)
                 }
@@ -208,7 +227,12 @@ impl ReturnChecks {
                             .metadata
                             .map(|key| parse_metadata_cleanup_node(nodes[key])),
                     };
-                    next[0] = layout.encoded(&plan, builder.audio_mode, builder.strip_subtitles);
+                    let mode = builder
+                        .audio_mode
+                        .filter(|m| !m.eq_ignore_ascii_case("copy"))
+                        .or(builder.loudnorm)
+                        .unwrap_or("copy");
+                    next[0] = layout.encoded(&plan, mode, builder.strip_subtitles);
                 }
                 "handbrake_encode" => {
                     next[0] = layout.encoded(
@@ -224,59 +248,92 @@ impl ReturnChecks {
                 }
                 "sub_flow" | "retry_sub_flow" => {
                     next.clear();
+                    skipped = false;
                     if let Some(child) = self.children.get(cfg_str(node, "flowId", "").trim()) {
                         let reset = kind == "sub_flow"
                             && cfg_str(node, "inputSource", "working") == "original";
                         let input = if reset { original } else { &layout };
-                        for child_layout in child.layouts(original, input, false, budget)? {
-                            next.push(if reset && !child_layout.modified {
-                                layout.clone()
-                            } else {
-                                child_layout
-                            });
+                        let outcomes = child.layouts(original, input, false, budget)?;
+                        let retry_skip =
+                            kind == "retry_sub_flow" && cfg_bool(node, "retryOnSkip", false);
+                        skipped = outcomes.skipped && !retry_skip;
+                        failed = outcomes.failed || (outcomes.skipped && retry_skip);
+                        for mut output in outcomes.completed {
+                            let commit = layout.pending_commit
+                                || (output.pending_commit
+                                    && cfg_bool(node, "propagateCommit", false));
+                            if reset && !output.modified {
+                                output = layout.clone();
+                            }
+                            output.pending_commit = commit;
+                            next.push(output);
                         }
                     }
                 }
                 "require_node_tag" if root => {
-                    results.insert(layout.clone());
+                    results.completed.insert(layout.clone());
                 }
-                "stop_skip" | "fail_flow" => continue,
+                "replace_original" | "stage_for_approval" => next[0].pending_commit = true,
+                "stop_skip" => {
+                    if layout.pending_commit {
+                        results.completed.insert(layout);
+                    } else {
+                        results.skipped = true;
+                    }
+                    continue;
+                }
                 _ => {}
             }
-            let outgoing = edges.get(id).map(Vec::as_slice).unwrap_or_default();
-            // A successful child may finish on an unconnected success port even
-            // when it has a connected error handler.
-            let success_port = match kind {
-                "ffmpeg_execute" | "handbrake_encode" | "mkvtoolnix_remux" | "mkvpropedit_edit" => {
-                    "success"
+
+            let ports = PORTS
+                .get(kind)
+                .ok_or_else(|| anyhow::anyhow!("Unknown Flow block '{kind}'"))?;
+            let mut unhandled = kind == "fail_flow";
+            for port in ports {
+                let port = port.as_str();
+                let failure = fails_when_unconnected(kind, port);
+                if (failure && !failed) || (port == "skipped" && !skipped) {
+                    continue;
                 }
-                "ffmpeg_quality_stepdown" | "retry_sub_flow" => "pass",
-                "sub_flow" => "done",
-                _ => "out",
-            };
-            let child_exit = !root
-                && !outgoing.iter().any(|(port, _)| *port == success_port)
-                && (outgoing.is_empty() || success_port != "out");
-            let propagated = matches!(kind, "sub_flow" | "retry_sub_flow")
-                && cfg_bool(node, "propagateCommit", false);
-            if child_exit || propagated || matches!(kind, "stage_for_approval" | "replace_original")
-            {
-                results.extend(next.iter().cloned());
-            }
-            for &(port, target) in outgoing {
-                // Failed encodes and skipped sub-flows retain their input. A step-down
-                // can exhaust without producing any usable candidate, even with keepBest.
-                if matches!(port, "error" | "skipped" | "exhausted" | "fail") {
-                    work.push((target, builder, layout.clone()));
-                    if !(port == "exhausted"
-                        && kind == "ffmpeg_quality_stepdown"
+                let target = edges.get(&(id, port)).copied();
+                if failure && target.is_none() {
+                    unhandled = true;
+                    continue;
+                }
+                let mut route = |candidate: &Layout| {
+                    if let Some(target) = target {
+                        work.push((target, builder, candidate.clone(), recovering));
+                    } else if !root || candidate.pending_commit {
+                        results.completed.insert(candidate.clone());
+                    }
+                };
+                if failure || matches!(port, "skipped" | "exhausted") {
+                    route(&layout);
+                    // A step-down may have no usable candidate even with keepBest.
+                    if !(kind == "ffmpeg_quality_stepdown"
+                        && port == "exhausted"
                         && cfg_bool(node, "keepBestOnExhaust", false))
                     {
                         continue;
                     }
                 }
                 for candidate in &next {
-                    work.push((target, builder, candidate.clone()));
+                    route(candidate);
+                }
+            }
+            if unhandled {
+                // execute_flow_with_context invokes the root handler once. The
+                // failed operation never installed its candidate working file.
+                if let Some(handler) = handler.filter(|_| root && !recovering) {
+                    let mut input = if cfg_bool(handler, "resetWorkingFile", true) {
+                        original.clone()
+                    } else {
+                        layout
+                    };
+                    input.pending_commit = false;
+                    work.push((handler.id.as_str(), Builder::default(), input, true));
+                } else {
+                    results.failed = true;
                 }
             }
         }
@@ -303,6 +360,7 @@ impl ReturnChecks {
             edited_headers: false,
             chapters_removed: false,
             modified: false,
+            pending_commit: false,
         };
         let actual = parse_track_inventory(&output.raw_json);
         let mkv = container.eq_ignore_ascii_case("mkv");
@@ -311,6 +369,7 @@ impl ReturnChecks {
         let mut budget = 16_384;
         let candidates = self.layouts(&initial, &initial, true, &mut budget)?;
         let matches = candidates
+            .completed
             .iter()
             .any(|c| (!has_chapters || c.chapters_removed == removed) && c.matches(&actual, mkv));
         ensure!(matches,
@@ -361,6 +420,135 @@ mod tests {
             raw_json: json!({"streams":streams}),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn title_cleanup_reclassifies_tracks_but_preserves_actual_dispositions() {
+        let input = probe(json!([
+            {"index":0,"codec_type":"audio","tags":{"language":"eng","title":"Commentary"}},
+            {"index":1,"codec_type":"audio","tags":{"language":"eng"},"disposition":{"comment":1}},
+            {"index":2,"codec_type":"audio","tags":{"language":"jpn"}},
+            {"index":3,"codec_type":"subtitle","tags":{"language":"eng","title":"SDH"}},
+            {"index":4,"codec_type":"subtitle","tags":{"language":"eng"},"disposition":{"hearing_impaired":1}},
+            {"index":5,"codec_type":"subtitle","tags":{"language":"jpn"}}
+        ]));
+        let flow = graph(&[
+            ("input_file", json!({})),
+            (
+                "ffmpeg_metadata",
+                json!({"stripAudioTitles":true,"stripSubtitleTitles":true}),
+            ),
+            ("ffmpeg_execute", json!({})),
+            ("ffmpeg_begin", json!({})),
+            (
+                "ffmpeg_audio_tracks",
+                json!({"keepLanguages":"","removeCommentary":true,"setDefaultFirst":false}),
+            ),
+            (
+                "ffmpeg_subtitle_tracks",
+                json!({"keepLanguages":"","removeSdh":true}),
+            ),
+            ("ffmpeg_execute", json!({})),
+            ("stage_for_approval", json!({})),
+        ]);
+        let expected = probe(json!([
+            {"codec_type":"audio","tags":{"language":"eng"}},
+            {"codec_type":"audio","tags":{"language":"jpn"}},
+            {"codec_type":"subtitle","tags":{"language":"eng"}},
+            {"codec_type":"subtitle","tags":{"language":"jpn"}}
+        ]));
+        let checks = ReturnChecks::new(&flow);
+        checks.verify(&input, &expected, "mkv", false).unwrap();
+        assert!(checks.verify(&input, &input, "mkv", false).is_err());
+    }
+
+    #[test]
+    fn loudnorm_changes_the_codec_seen_by_later_filters() {
+        let input =
+            probe(json!([{"codec_type":"audio","codec_name":"ac3","tags":{"language":"eng"}}]));
+        let mut flow = graph(&[
+            ("input_file", json!({})),
+            ("ffmpeg_loudnorm", json!({"fallbackAudioMode":"opus"})),
+            ("ffmpeg_execute", json!({})),
+            ("ffmpeg_begin", json!({})),
+            (
+                "ffmpeg_audio_tracks",
+                json!({"removeCodecs":"opus","fallbackKeepOriginal":false,"setDefaultFirst":false}),
+            ),
+            ("ffmpeg_execute", json!({})),
+            ("stage_for_approval", json!({})),
+        ]);
+        let empty = probe(json!([]));
+        ReturnChecks::new(&flow)
+            .verify(&input, &empty, "mkv", false)
+            .unwrap();
+        flow.nodes[1].config.clear();
+        assert!(ReturnChecks::new(&flow)
+            .verify(&input, &empty, "mkv", false)
+            .is_err());
+    }
+
+    #[test]
+    fn unconnected_condition_output_completes_the_child_with_its_working_file() {
+        let input = probe(json!([
+            {"codec_type":"audio","tags":{"language":"eng"}},
+            {"codec_type":"audio","tags":{"language":"jpn"}}
+        ]));
+        let mut child = graph(&[
+            ("input_file", json!({})),
+            (
+                "ffmpeg_audio_tracks",
+                json!({"keepLanguages":"eng","setDefaultFirst":false}),
+            ),
+            ("ffmpeg_execute", json!({})),
+            ("check_variable", json!({"key":"skip"})),
+            ("stop_skip", json!({})),
+        ]);
+        child.edges[3].source_handle = "true".into();
+        let parent = graph(&[
+            ("input_file", json!({})),
+            ("sub_flow", json!({"flowId":"child"})),
+            ("stage_for_approval", json!({})),
+        ]);
+        let mut checks = ReturnChecks::new(&parent);
+        checks.add_child("child", ReturnChecks::new(&child));
+        let english = probe(json!([input.raw_json["streams"][0]]));
+        checks.verify(&input, &english, "mkv", false).unwrap();
+        let mut other = child.edges[3].clone();
+        other.id = "other".into();
+        other.source_handle = "false".into();
+        child.edges.push(other);
+        checks.add_child("child", ReturnChecks::new(&child));
+        assert!(checks.verify(&input, &english, "mkv", false).is_err());
+    }
+
+    #[test]
+    fn recovery_restarts_with_the_selected_file_and_a_fresh_builder() {
+        let input = probe(json!([
+            {"codec_type":"audio","tags":{"language":"eng"}},
+            {"codec_type":"audio","tags":{"language":"jpn"}}
+        ]));
+        let mut flow = graph(&[
+            ("input_file", json!({})),
+            (
+                "ffmpeg_audio_tracks",
+                json!({"keepLanguages":"eng","setDefaultFirst":false}),
+            ),
+            ("ffmpeg_execute", json!({})),
+            ("fail_flow", json!({})),
+            ("on_flow_error", json!({"resetWorkingFile":false})),
+            ("ffmpeg_execute", json!({})),
+            ("stage_for_approval", json!({})),
+        ]);
+        flow.edges.remove(3);
+        let english = probe(json!([input.raw_json["streams"][0]]));
+        ReturnChecks::new(&flow)
+            .verify(&input, &english, "mkv", false)
+            .unwrap();
+        flow.nodes[4].config.clear();
+        let checks = ReturnChecks::new(&flow);
+        checks.verify(&input, &input, "mkv", false).unwrap();
+        assert!(checks.verify(&input, &english, "mkv", false).is_err());
     }
 
     #[test]

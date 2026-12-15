@@ -1215,16 +1215,15 @@ fn parse_ffmpeg_hdr_options_node(node: &FlowNode) -> FfmpegHdrOptions {
     }
 }
 
+pub(crate) fn loudnorm_fallback(node: &FlowNode) -> &'static str {
+    match cfg_str(node, "fallbackAudioMode", "aac_51").trim().to_ascii_lowercase().as_str() {
+        "aac_stereo" => "aac_stereo",
+        "opus" => "opus",
+        _ => "aac_51",
+    }
+}
+
 fn parse_ffmpeg_loudnorm_node(node: &FlowNode, has_audio: bool) -> FfmpegLoudnormState {
-    let fallback = match cfg_str(node, "fallbackAudioMode", "aac_51")
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "aac_stereo" => "aac_stereo".to_string(),
-        "opus" => "opus".to_string(),
-        _ => "aac_51".to_string(),
-    };
     FfmpegLoudnormState {
         params: LoudnormParams {
             target_i: cfg_f64(node, "targetI", -16.0).clamp(-70.0, -5.0),
@@ -1232,7 +1231,7 @@ fn parse_ffmpeg_loudnorm_node(node: &FlowNode, has_audio: bool) -> FfmpegLoudnor
             target_lra: cfg_f64(node, "targetLra", 11.0).clamp(1.0, 20.0),
             dual_pass: cfg_bool(node, "dualPass", true),
         },
-        fallback_audio_mode: fallback,
+        fallback_audio_mode: loudnorm_fallback(node).into(),
         per_stream_measured: Vec::new(),
         has_audio,
     }
