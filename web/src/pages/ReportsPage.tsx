@@ -12,6 +12,8 @@ export function ReportsPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void
   const [status, setStatus] = useState('all');
   const [logQueryInput, setLogQueryInput] = useState('');
   const [submittedLogQuery, setSubmittedLogQuery] = useState('');
+  const [pages, setPages] = useState<{ cursor: string; incomplete: number }[]>([]);
+  const cursor = pages.at(-1)?.cursor;
 
   const { data: jobs = [], isFetching } = useQuery({
     queryKey: ['jobs', { status }],
@@ -24,17 +26,27 @@ export function ReportsPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void
     data: searchResp,
     isFetching: searchingLogs,
     error: searchError,
+    refetch: repeatSearch,
   } = useQuery({
-    queryKey: ['jobs', 'log-search', { q: submittedLogQuery, status }],
-    queryFn: () =>
+    // A running job's live updates must not restart an archive scan.
+    queryKey: ['report-search', { q: submittedLogQuery, status, cursor }],
+    queryFn: ({ signal }) =>
       helmApi.searchJobLogs({
         q: submittedLogQuery,
         status,
         limit: 100,
+        cursor,
+        signal,
       }),
     enabled: Boolean(submittedLogQuery),
     retry: false,
+    gcTime: 0,
+    refetchOnWindowFocus: false,
   });
+
+  const incomplete = pages.reduce((sum, p) => sum + p.incomplete, 0)
+    + (searchResp?.incompleteJobs ?? 0);
+  const next = searchResp?.nextCursor;
 
   const handleCancel = async (job: Job) => {
     try {
@@ -47,10 +59,15 @@ export function ReportsPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void
 
   const handleSubmitLogSearch = (e: React.FormEvent) => {
     e.preventDefault();
-    setSubmittedLogQuery(logQueryInput.trim());
+    const text = logQueryInput.trim();
+    if (!text) return;
+    if (text === submittedLogQuery && !cursor) void repeatSearch();
+    setPages([]);
+    setSubmittedLogQuery(text);
   };
 
   const clearLogSearch = () => {
+    setPages([]);
     setLogQueryInput('');
     setSubmittedLogQuery('');
   };
@@ -61,8 +78,7 @@ export function ReportsPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void
         <div>
           <h2 className="text-sm font-semibold text-slate-100">Jobs &amp; Execution Reports</h2>
           <p className="text-xs text-slate-400">
-            Inspect job reports or search across archived logs for FFmpeg errors, exit codes, and
-            command lines.
+            Search retained filenames, errors, command previews and log lines.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -71,6 +87,7 @@ export function ReportsPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void
               <Search className="h-3.5 w-3.5 text-slate-500 absolute left-2.5 top-2.5" />
               <Input
                 className="!pl-8"
+                aria-label="Search retained reports"
                 maxLength={256}
                 placeholder="Search archived logs (e.g. nvenc, error)…"
                 value={logQueryInput}
@@ -82,11 +99,18 @@ export function ReportsPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void
             </Button>
             {submittedLogQuery && (
               <Button variant="ghost" size="xs" type="button" onClick={clearLogSearch}>
-                <X className="h-3.5 w-3.5" /> Clear
+                <X className="h-3.5 w-3.5" /> {searchingLogs ? 'Cancel search' : 'Clear'}
               </Button>
             )}
           </form>
-          <Select className="!w-40" value={status} onChange={(e) => setStatus(e.target.value)}>
+          <Select
+            className="!w-40"
+            value={status}
+            onChange={(e) => {
+              setStatus(e.target.value);
+              setPages([]);
+            }}
+          >
             <option value="all">Status: All</option>
             <option value="running">Running</option>
             <option value="completed">Completed</option>
@@ -102,12 +126,11 @@ export function ReportsPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void
           <div className="flex items-center justify-between border-b border-slate-800 bg-inset px-4 py-2.5 text-xs">
             <div className="text-slate-300">
               Log search for{' '}
-              <span className="font-mono text-cyan-300">&ldquo;{submittedLogQuery}&rdquo;</span>
-              {searchResp && (
-                <span className="text-slate-400 ml-2">
-                  ({searchResp.results.length} matching job
-                  {searchResp.results.length === 1 ? '' : 's'} across {searchResp.scannedJobs}{' '}
-                  recent jobs)
+              <span className="break-all font-mono text-cyan-300">&ldquo;{submittedLogQuery}&rdquo;</span>
+              {searchResp && !searchingLogs && (
+                <span className="text-slate-400 ml-2" role="status">
+                  {searchResp.results.length} of {searchResp.scannedJobs} jobs matched on this page
+                  {next && ' · More jobs remain'}
                 </span>
               )}
             </div>
@@ -115,19 +138,33 @@ export function ReportsPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void
               Back to all jobs
             </Button>
           </div>
+          {!searchingLogs && searchResp && (incomplete > 0 || (!searchResp.complete && !next)) && (
+            <p role="alert" className="border-b border-amber-500/20 bg-amber-500/5 px-4 py-2 text-xs text-amber-300">
+              {incomplete > 0
+                ? `Incomplete search. Could not fully read ${incomplete} ${incomplete === 1 ? 'report' : 'reports'}. Some matches may be missing.`
+                : 'This server could not confirm full search coverage.'}
+            </p>
+          )}
           {searchingLogs ? (
             <div className="py-10 text-center text-xs font-mono text-slate-400">
               Searching archived job logs…
             </div>
           ) : searchError ? (
             <div className="p-6 text-center text-xs text-rose-300">
-              Log search failed: {searchError instanceof Error ? searchError.message : 'Request error'}
+              {searchError instanceof Error ? searchError.message : 'Report search failed.'}
+              <Button variant="ghost" size="xs" onClick={() => void repeatSearch()}>
+                Retry this page
+              </Button>
             </div>
           ) : !searchResp || searchResp.results.length === 0 ? (
             <EmptyState
               icon={<Search className="h-5 w-5" />}
-              title="No matching log entries"
-              description={`No matches found for "${submittedLogQuery}" across recent job logs.`}
+              title={searchResp?.complete && !cursor ? 'No matching reports' : 'No matches on this page'}
+              description={next
+                ? 'More jobs remain. Continue searching older reports below.'
+                : !searchResp?.complete || incomplete > 0
+                  ? 'Only the available report content was searched.'
+                  : 'Reached the end of the retained reports for this filter.'}
             />
           ) : (
             <div className="divide-y divide-slate-800/70">
@@ -165,7 +202,7 @@ export function ReportsPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void
                     {matchedLines.map((ml, idx) => (
                       <div key={idx} className="flex gap-2 text-slate-300">
                         <span className="text-slate-500 shrink-0 w-10 text-right">
-                          {ml.lineNumber > 0 ? `L${ml.lineNumber}` : 'ERR'}
+                          {ml.lineNumber > 0 ? `L${ml.lineNumber}` : 'Info'}
                         </span>
                         <span className="break-all">{ml.text}</span>
                       </div>
@@ -173,6 +210,25 @@ export function ReportsPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void
                   </div>
                 </div>
               ))}
+            </div>
+          )}
+          {!searchingLogs && (cursor || next) && (
+            <div className="flex items-center justify-between gap-2 border-t border-slate-800 bg-inset px-4 py-3 text-xs text-slate-400">
+              <span>Page {pages.length + 1} · {next ? 'More jobs remain' : 'End of retained jobs'}</span>
+              <div className="flex gap-2">
+                {cursor && (
+                  <Button variant="ghost" size="xs" onClick={() => setPages(pages.slice(0, -1))}>
+                    Previous page
+                  </Button>
+                )}
+                {next && (
+                  <Button variant="secondary" size="xs" onClick={() => setPages([
+                    ...pages, { cursor: next, incomplete: searchResp?.incompleteJobs ?? 0 },
+                  ])}>
+                    Search older jobs
+                  </Button>
+                )}
+              </div>
             </div>
           )}
         </Panel>

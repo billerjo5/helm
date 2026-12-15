@@ -275,6 +275,8 @@ export const helmApi = {
     libraryId?: string;
     jobType?: string;
     limit?: number;
+    cursor?: string;
+    signal?: AbortSignal;
   }) => {
     const qs = new URLSearchParams();
     qs.set('q', params.q);
@@ -282,7 +284,11 @@ export const helmApi = {
     if (params.libraryId && params.libraryId !== 'all') qs.set('libraryId', params.libraryId);
     if (params.jobType && params.jobType !== 'all') qs.set('jobType', params.jobType);
     if (params.limit) qs.set('limit', String(params.limit));
-    return apiFetch<JobLogSearchResponse>(`/api/v1/jobs/search-logs?${qs.toString()}`);
+    if (params.cursor) qs.set('cursor', params.cursor);
+    return apiFetch<JobLogSearchResponse>(`/api/v1/jobs/search-logs?${qs.toString()}`, {
+      signal: params.signal,
+      cache: 'no-store',
+    });
   },
   cancelJob: (id: string) =>
     apiFetch<{ cancelled: boolean }>(`/api/v1/jobs/${encodeURIComponent(id)}/cancel`, {
