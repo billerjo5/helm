@@ -160,3 +160,11 @@ API clients can preview with `POST /api/v1/libraries/{id}/copy-settings` and thi
 ```
 
 Repeat the request with the returned `previewToken` added to the body to apply the changes. Available groups are `filters`, `scanner`, `processing`, `health`, `staging`, `queue`, `schedule` and `variables`. The processing group includes the assigned Flow. The staging group includes auto-expiry and automatic quarantine settings.
+
+## Maintain a library
+
+**Scan New** handles changed files. **Fresh Scan** re-probes existing files and keeps prior decisions for unchanged media. **Clear Index & Rescan** rebuilds idle decisions and priorities. **Fresh Scan All** applies that rebuild across libraries. Cancelling stops remaining probes and skips the final cleanup if it has yet to start. Updates that have already committed remain in the index.
+
+Requeue controls cover all pages. Active files, staged outputs and quarantine records are protected. **Clear Library Records** removes idle index entries while preserving source files and configuration. Statistics resets change the analytics baseline and preserve the job and storage histories.
+
+**Upload Media** streams to an existing folder in a configured source. Uploads require a supported extension, readable audio or video, and a destination filesystem that supports hard links for publication without overwriting existing files. The default file size limit is 16 GiB. Set `HELM_MAX_UPLOAD_BYTES` to change the limit in bytes. Cancel pending files in the queue or inspect a failed file to see its error.

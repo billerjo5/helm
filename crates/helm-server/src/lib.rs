@@ -5,6 +5,7 @@ pub mod nodes_ws;
 pub mod oidc;
 pub mod phase4_routes;
 mod library_config;
+pub mod library_maintenance;
 mod report_search;
 pub mod scanner;
 
@@ -400,6 +401,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/auth/api-keys/{id}", delete(auth::delete_api_key))
         .route("/fs/list", get(list_directory))
+        .merge(library_maintenance::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::auth_middleware,
@@ -1291,6 +1293,7 @@ async fn delete_library(
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<serde_json::Value> {
     {
+        let _scan = state.watchers.library_lock(&id).await.lock_owned().await;
         let _guard = state.workers.lock_state().await;
         if state.workers.is_library_active(&id).await {
             return Err(ApiError::conflict(
@@ -3019,7 +3022,7 @@ async fn put_settings(
         body.insert("queue_order".to_string(), json!(parsed.as_str()));
         notify_workers = true;
     }
-    if body.contains_key("backup_schedule_state") || body.contains_key("starter_templates_seeded") {
+    if body.contains_key("library_stats_baselines") || body.contains_key("backup_schedule_state") || body.contains_key("starter_templates_seeded") {
         return Err(ApiError::bad_request(
             "Internal system state settings are managed automatically by Helm",
         ));

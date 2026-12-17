@@ -3,8 +3,10 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 use std::str::FromStr;
 
+mod library_maintenance;
 mod phase4;
 mod storage;
+pub use library_maintenance::*;
 pub use storage::*;
 
 use anyhow::{Context, Result};
@@ -4573,13 +4575,7 @@ impl Database {
         }
         let totals = tq.fetch_one(&self.pool).await?;
         let total_size_bytes: i64 = totals.get("total_size_bytes");
-        let legacy_estimate_bytes = sqlx::query_scalar(
-            "SELECT SUM(estimated_bytes) FROM storage_legacy_estimates WHERE ?1 IS NULL OR library_id = ?1",
-        )
-        .bind(lib_filter)
-        .fetch_one(&self.pool)
-        .await?;
-
+        let baselines = self.load_stats_baselines().await?;
         let mut libraries = BTreeMap::new();
         for row in sqlx::query(
             "SELECT l.id, l.name, COUNT(m.id) AS count,
@@ -4603,90 +4599,134 @@ impl Database {
             libraries.insert(stat.library_id.clone(), stat);
         }
 
-        // A job can finish long before its output is approved, or never be
-        // approved. Aggregate attempts and publications on their own clocks.
-        let mut nodes = BTreeMap::new();
-        let mut days = BTreeMap::new();
-        let mut attempted_savings_bytes = 0i64;
-        for row in sqlx::query(
-            "SELECT substr(COALESCE(j.finished_at, j.started_at), 1, 10) AS day,
-                    j.node_id, COALESCE(n.name, j.node_id) AS node_name,
-                    COUNT(*) AS total,
-                    SUM(j.status IN ('completed', 'staged')) AS completed,
-                    SUM(j.status = 'failed') AS failed,
-                    SUM(j.status = 'cancelled') AS cancelled,
-                    SUM(CASE WHEN j.job_type = 'transcode' AND j.status IN ('completed', 'staged')
-                             AND j.output_size_bytes IS NOT NULL
-                             THEN j.input_size_bytes - j.output_size_bytes ELSE 0 END) AS attempted
-             FROM jobs j LEFT JOIN nodes n ON n.id = j.node_id
-             WHERE j.status IN ('completed', 'staged', 'failed', 'cancelled')
-               AND (?1 IS NULL OR COALESCE(j.finished_at, j.started_at) >= ?1)
-               AND (?2 IS NULL OR j.library_id = ?2)
-             GROUP BY day, j.node_id",
-        )
-        .bind(cutoff_iso.as_deref())
-        .bind(lib_filter)
-        .fetch_all(&self.pool)
-        .await?
-        {
-            let node_id: String = row.get("node_id");
-            let node = nodes
-                .entry(node_id.clone())
-                .or_insert_with(|| NodeThroughputStat {
-                    node_id,
-                    node_name: row.get("node_name"),
-                    ..Default::default()
-                });
-            let date: String = row.get("day");
-            let day = days
-                .entry(date.clone())
-                .or_insert_with(|| AnalyticsHistoryPoint {
-                    date,
-                    ..Default::default()
-                });
-            let completed: i64 = row.get("completed");
-            let failed: i64 = row.get("failed");
-            node.total_jobs += row.get::<i64, _>("total");
-            node.completed_jobs += completed;
-            node.failed_jobs += failed;
-            node.cancelled_jobs += row.get::<i64, _>("cancelled");
-            day.completed_jobs += completed;
-            day.failed_jobs += failed;
-            attempted_savings_bytes += row.get::<i64, _>("attempted");
-        }
-
-        let storage = self
-            .storage_report(cutoff_iso.as_deref(), lib_filter, None, None)
+        let (
+            legacy_estimate_bytes,
+            nodes,
+            days,
+            attempted_savings_bytes,
+            reclaimed_bytes,
+            growth_bytes,
+            space_saved_bytes,
+        ) = if !baselines.is_empty() {
+            let agg = self
+                .aggregate_analytics_with_baselines(
+                    cutoff_iso.as_deref(),
+                    lib_filter,
+                    &baselines,
+                    &mut libraries,
+                )
+                .await?;
+            (
+                agg.legacy_estimate_bytes,
+                agg.nodes,
+                agg.days,
+                agg.attempted_savings_bytes,
+                agg.reclaimed_bytes,
+                agg.growth_bytes,
+                agg.space_saved_bytes,
+            )
+        } else {
+            let legacy_estimate_bytes = sqlx::query_scalar(
+                "SELECT SUM(estimated_bytes) FROM storage_legacy_estimates WHERE ?1 IS NULL OR library_id = ?1",
+            )
+            .bind(lib_filter)
+            .fetch_one(&self.pool)
             .await?;
-        for bucket in storage.history {
-            let date = bucket.date;
-            days.entry(date.clone())
-                .or_insert_with(|| AnalyticsHistoryPoint {
-                    date,
-                    ..Default::default()
-                })
-                .space_saved_bytes += bucket.space_saved_bytes;
-            // Report retention and deletion must not hide a publication.
-            let library_id = bucket.library_id;
-            libraries
-                .entry(library_id.clone())
-                .or_insert_with(|| LibrarySavingsStat {
-                    library_name: format!("Removed library ({library_id})"),
-                    library_id,
-                    ..Default::default()
-                })
-                .space_saved_bytes += bucket.space_saved_bytes;
-            if let Some(node_id) = bucket.node_id {
-                nodes
+
+            // A job can finish long before its output is approved, or never be
+            // approved. Aggregate attempts and publications on their own clocks.
+            let mut nodes = BTreeMap::new();
+            let mut days = BTreeMap::new();
+            let mut attempted_savings_bytes = 0i64;
+            for row in sqlx::query(
+                "SELECT substr(COALESCE(j.finished_at, j.started_at), 1, 10) AS day,
+                        j.node_id, COALESCE(n.name, j.node_id) AS node_name,
+                        COUNT(*) AS total,
+                        SUM(j.status IN ('completed', 'staged')) AS completed,
+                        SUM(j.status = 'failed') AS failed,
+                        SUM(j.status = 'cancelled') AS cancelled,
+                        SUM(CASE WHEN j.job_type = 'transcode' AND j.status IN ('completed', 'staged')
+                                 AND j.output_size_bytes IS NOT NULL
+                                 THEN j.input_size_bytes - j.output_size_bytes ELSE 0 END) AS attempted
+                 FROM jobs j LEFT JOIN nodes n ON n.id = j.node_id
+                 WHERE j.status IN ('completed', 'staged', 'failed', 'cancelled')
+                   AND (?1 IS NULL OR COALESCE(j.finished_at, j.started_at) >= ?1)
+                   AND (?2 IS NULL OR j.library_id = ?2)
+                 GROUP BY day, j.node_id",
+            )
+            .bind(cutoff_iso.as_deref())
+            .bind(lib_filter)
+            .fetch_all(&self.pool)
+            .await?
+            {
+                let node_id: String = row.get("node_id");
+                let node = nodes
                     .entry(node_id.clone())
                     .or_insert_with(|| NodeThroughputStat {
-                        node_name: bucket.node_name.unwrap_or_else(|| node_id.clone()),
                         node_id,
+                        node_name: row.get("node_name"),
+                        ..Default::default()
+                    });
+                let date: String = row.get("day");
+                let day = days
+                    .entry(date.clone())
+                    .or_insert_with(|| AnalyticsHistoryPoint {
+                        date,
+                        ..Default::default()
+                    });
+                let completed: i64 = row.get("completed");
+                let failed: i64 = row.get("failed");
+                node.total_jobs += row.get::<i64, _>("total");
+                node.completed_jobs += completed;
+                node.failed_jobs += failed;
+                node.cancelled_jobs += row.get::<i64, _>("cancelled");
+                day.completed_jobs += completed;
+                day.failed_jobs += failed;
+                attempted_savings_bytes += row.get::<i64, _>("attempted");
+            }
+
+            let storage = self
+                .storage_report(cutoff_iso.as_deref(), lib_filter, None, None)
+                .await?;
+            for bucket in storage.history {
+                let date = bucket.date;
+                days.entry(date.clone())
+                    .or_insert_with(|| AnalyticsHistoryPoint {
+                        date,
                         ..Default::default()
                     })
                     .space_saved_bytes += bucket.space_saved_bytes;
+                // Report retention and deletion must not hide a publication.
+                let library_id = bucket.library_id;
+                libraries
+                    .entry(library_id.clone())
+                    .or_insert_with(|| LibrarySavingsStat {
+                        library_name: format!("Removed library ({library_id})"),
+                        library_id,
+                        ..Default::default()
+                    })
+                    .space_saved_bytes += bucket.space_saved_bytes;
+                if let Some(node_id) = bucket.node_id {
+                    nodes
+                        .entry(node_id.clone())
+                        .or_insert_with(|| NodeThroughputStat {
+                            node_name: bucket.node_name.unwrap_or_else(|| node_id.clone()),
+                            node_id,
+                            ..Default::default()
+                        })
+                        .space_saved_bytes += bucket.space_saved_bytes;
+                }
             }
-        }
+            (
+                legacy_estimate_bytes,
+                nodes,
+                days,
+                attempted_savings_bytes,
+                storage.reclaimed_bytes,
+                storage.growth_bytes,
+                storage.space_saved_bytes,
+            )
+        };
 
         let mut by_library: Vec<_> = libraries.into_values().collect();
         by_library.sort_by_key(|l| Reverse(l.space_saved_bytes));
@@ -4730,9 +4770,9 @@ impl Database {
             by_status,
             total_files: totals.get("total_files"),
             total_size_bytes,
-            space_saved_bytes: storage.space_saved_bytes,
-            reclaimed_bytes: storage.reclaimed_bytes,
-            growth_bytes: storage.growth_bytes,
+            space_saved_bytes,
+            reclaimed_bytes,
+            growth_bytes,
             attempted_savings_bytes,
             legacy_estimate_bytes,
             range: normalized_range.to_string(),

@@ -42,6 +42,11 @@ import {
   Textarea,
 } from '../components/ui';
 import { DirectoryPickerModal } from '../components/DirectoryPickerModal';
+import {
+  LibrariesGlobalToolbar,
+  LibraryMaintenancePanel,
+  SourcePathWarnings,
+} from '../components/LibraryMaintenance';
 import { RevisionHistoryModal } from '../components/RevisionHistoryModal';
 import { useToast } from '../components/Toast';
 
@@ -435,6 +440,7 @@ export function LibrariesPage() {
             </Button>
           }
         />
+        <LibrariesGlobalToolbar libraries={libraries} scanStates={scanStates} canWrite={canWrite} />
         <div className="p-3 space-y-2">
           <ConfigurationTools key={selectedLib?.id ?? 'empty'} library={selectedLib} libraries={libraries} />
           {libraries.length === 0 ? (
@@ -551,6 +557,13 @@ export function LibrariesPage() {
             />
 
             <div className="p-4 space-y-6">
+              {selectedLib && (
+                <LibraryMaintenancePanel
+                  library={selectedLib}
+                  scanState={scanStates[selectedLib.id]}
+                  canWrite={canWrite}
+                />
+              )}
               {/* Basics & Paths */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div>
@@ -777,6 +790,7 @@ export function LibrariesPage() {
                     )}
                   </div>
                 ))}
+                <SourcePathWarnings paths={draft.sourcePaths} />
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
