@@ -1,3 +1,5 @@
+mod local_media;
+
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
@@ -42,6 +44,7 @@ pub enum CtlAction {
         cmd: LibrariesCmd,
     },
     /// List, requeue, or adjust queue priority of scanned files
+    #[command(alias = "file")]
     Files {
         #[command(subcommand)]
         cmd: FilesCmd,
@@ -99,6 +102,14 @@ pub enum LibrariesCmd {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum FilesCmd {
+    /// Probe an unindexed file on this machine
+    Probe { path: std::path::PathBuf },
+    /// Refresh Matroska statistics in a new local copy. Never overwrite either file.
+    RefreshTracks {
+        path: std::path::PathBuf,
+        #[arg(long)]
+        output: std::path::PathBuf,
+    },
     /// List scanned media files
     List {
         #[arg(long)]
@@ -442,6 +453,8 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
             }
         },
         CtlAction::Files { cmd } => match cmd {
+            FilesCmd::Probe { path } => local_media::inspect(path, None).await,
+            FilesCmd::RefreshTracks { path, output } => local_media::inspect(path, Some(output)).await,
             FilesCmd::List {
                 library,
                 status,
