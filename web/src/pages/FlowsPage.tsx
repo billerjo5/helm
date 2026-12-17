@@ -103,17 +103,26 @@ function summarizeFlowHighlights(
   if (types.has('ffmpeg_quality_stepdown') || types.has('retry_sub_flow')) {
     tags.push({ label: 'Step-Down Loop', variant: 'amber' });
   }
-  if (types.has('sub_flow') || types.has('retry_sub_flow')) {
+  if (types.has('repeat_until_stable')) {
+    tags.push({ label: 'Compliance Cycle', variant: 'amber' });
+  }
+  if (types.has('sub_flow') || types.has('retry_sub_flow') || types.has('repeat_until_stable')) {
     tags.push({ label: 'Sub-Flow', variant: 'violet' });
   }
   if (
     types.has('ffmpeg_audio_tracks') ||
     types.has('ffmpeg_subtitle_tracks') ||
+    types.has('ffmpeg_ensure_audio') ||
+    types.has('ffmpeg_remove_streams') ||
+    types.has('ffmpeg_reorder_streams') ||
     types.has('ffmpeg_metadata') ||
     types.has('check_audio_tracks') ||
     types.has('check_subtitle_codec')
   ) {
     tags.push({ label: 'Track Cleanup', variant: 'emerald' });
+  }
+  if (types.has('extract_subtitles') || types.has('import_subtitles')) {
+    tags.push({ label: 'Sidecar Subs', variant: 'cyan' });
   }
   if (types.has('external_plugin')) {
     tags.push({ label: 'Plugin', variant: 'violet' });

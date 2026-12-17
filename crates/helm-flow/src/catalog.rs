@@ -240,29 +240,123 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
                 port("exhausted", "Exhausted / Failed", "rose"),
             ],
         },
+        BlockDefinition {
+            block_type: "repeat_until_stable".into(),
+            name: "Repeat Sub-Flow Until Compliant".into(),
+            category: "control".into(),
+            description: "Repeatedly run a Sub-Flow on the evolving working file until it completes with no change or skips, up to a finite cycle cap.".into(),
+            has_input: true,
+            inputs: vec![
+                flow_select_field(
+                    "flowId",
+                    "Target Sub-Flow",
+                    Some("Sub-Flow ruleset rechecked each cycle until compliant or maxCycles is reached."),
+                ),
+                number_field(
+                    "maxCycles",
+                    "Max Cycles (1–10)",
+                    4.0,
+                    Some("Finite upper bound on compliance cycles."),
+                ),
+                switch_field(
+                    "stopOnSkip",
+                    "Converge when Sub-Flow hits Stop / Skip",
+                    true,
+                    Some("Treat Stop / Skip inside a cycle as compliant and exit via Converged."),
+                ),
+                switch_field(
+                    "stopOnNoChange",
+                    "Converge when cycle makes no file change",
+                    true,
+                    Some("Exit via Converged when a full cycle completes without modifying the working file."),
+                ),
+                switch_field(
+                    "stopAfterFirstChange",
+                    "Stop immediately after first modifying cycle",
+                    false,
+                    Some("Break out of the cycle loop as soon as one cycle produces a modified working file."),
+                ),
+                switch_field(
+                    "propagateCommit",
+                    "Propagate Replace / Stage action to parent",
+                    false,
+                    None,
+                ),
+            ],
+            outputs: vec![
+                port("converged", "Compliant / Converged", "emerald"),
+                port("max_cycles", "Max Cycles Reached", "amber"),
+                port("error", "Error", "rose"),
+            ],
+        },
+        BlockDefinition {
+            block_type: "reset_working_file".into(),
+            name: "Reset Working File to Original".into(),
+            category: "control".into(),
+            description: "Restore the working file reference back to the original library source on a normal path so a second leg can start from the original hash.".into(),
+            has_input: true,
+            inputs: vec![],
+            outputs: vec![port("out", "Next", "cyan")],
+        },
+        BlockDefinition {
+            block_type: "check_processing_state".into(),
+            name: "Check Processing State".into(),
+            category: "control".into(),
+            description: "Branch depending on whether the working file has already been modified in this flow or an earlier compliance cycle.".into(),
+            has_input: true,
+            inputs: vec![],
+            outputs: vec![
+                port("processed", "Already Processed", "emerald"),
+                port("unprocessed", "Not Yet Processed", "amber"),
+            ],
+        },
         // ── Conditions ──────────────────────────────────────────────────────
         BlockDefinition {
             block_type: "check_video_codec".into(),
             name: "Check Video Codec".into(),
             category: "condition".into(),
-            description: "Branch based on whether the current working file's video codec matches any listed codec.".into(),
+            description: "Branch based on whether the current working file's video stream(s) match any listed codec.".into(),
             has_input: true,
-            inputs: vec![text_field(
-                "codecs",
-                "Codecs (comma-separated)",
-                "hevc, av1",
-                "hevc, h264, av1, vp9, mpeg2video",
-                Some("Aliases like h265/hevc and h264/avc are normalized automatically."),
-            )],
+            inputs: vec![
+                text_field(
+                    "codecs",
+                    "Codecs (comma-separated)",
+                    "hevc, av1",
+                    "hevc, h264, av1, vp9, mpeg2video",
+                    Some("Aliases like h265/hevc and h264/avc are normalized automatically."),
+                ),
+                select_field(
+                    "streamScope",
+                    "Video Stream Scope",
+                    "any",
+                    vec![
+                        opt("any", "Any Video Stream"),
+                        opt("primary", "Primary Video Stream Only"),
+                        opt("all", "All Video Streams"),
+                    ],
+                    Some("Controls how multi-angle files with multiple video streams are evaluated."),
+                ),
+            ],
             outputs: vec![port("match", "Match", "emerald"), port("other", "Other", "amber")],
         },
         BlockDefinition {
             block_type: "check_resolution".into(),
             name: "Check Resolution".into(),
             category: "condition".into(),
-            description: "Compare video height (pixels) against a threshold (e.g. 2160 for 4K, 1080 for 1080p).".into(),
+            description: "Compare video height/width against a threshold or classify named resolution tiers (distinguishing UHD vs DCI 4K).".into(),
             has_input: true,
             inputs: vec![
+                select_field(
+                    "mode",
+                    "Check Mode",
+                    "height_threshold",
+                    vec![
+                        opt("height_threshold", "Height Threshold (px)"),
+                        opt("width_threshold", "Width Threshold (px)"),
+                        opt("resolution_class", "Named Resolution Class (480p..DCI4K/8K)"),
+                    ],
+                    None,
+                ),
                 select_field(
                     "operator",
                     "Operator",
@@ -272,10 +366,19 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
                         opt("gt", "> (Greater than)"),
                         opt("lte", "<= (At most)"),
                         opt("lt", "< (Less than)"),
+                        opt("eq", "== (Equal to)"),
                     ],
                     None,
                 ),
                 number_field("height", "Height (px)", 1080.0, Some("Common heights: 2160, 1440, 1080, 720")),
+                number_field("width", "Width (px, for Width mode)", 1920.0, None),
+                text_field(
+                    "resolutionClasses",
+                    "Resolution Classes (comma-separated)",
+                    "4KUHD",
+                    "480p, 576p, 720p, 1080p, 1440p, 4KUHD, DCI4K, 8KUHD, DCI8K",
+                    Some("Used in Named Resolution Class mode; distinguishes 3840x2160 (4KUHD) from 4096x2160 (DCI4K)."),
+                ),
             ],
             outputs: vec![port("true", "True", "emerald"), port("false", "False", "amber")],
         },
@@ -330,14 +433,15 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
                         opt("has_chapters", "Has Chapter Markers"),
                         opt("has_attachments", "Has Embedded Cover Art / Attachments"),
                         opt("pix_fmt_match", "Pixel Format Contains Substring"),
+                        opt("video_stream_count_gt", "Video Stream Count > Threshold"),
                     ],
                     None,
                 ),
                 number_field(
                     "threshold",
-                    "Threshold (FPS / Mins / Mbps / Bits)",
+                    "Threshold (FPS / Mins / Mbps / Bits / Streams)",
                     30.0,
-                    Some("Used for FPS, Duration (minutes), Video Bitrate (Mbps), or Bit Depth checks."),
+                    Some("Used for FPS, Duration (minutes), Video Bitrate (Mbps), Bit Depth, or Video Stream Count checks."),
                 ),
                 text_field(
                     "matchText",
@@ -345,6 +449,16 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
                     "yuv420p10",
                     "yuv420p10, yuv444p, yuv422",
                     None,
+                ),
+                select_field(
+                    "onUnknown",
+                    "When Video Bitrate Is Unknown",
+                    "false",
+                    vec![
+                        opt("false", "Route to False"),
+                        opt("error", "Fail Flow (Error)"),
+                    ],
+                    Some("Controls behavior when no video stream reports bitrate metadata."),
                 ),
             ],
             outputs: vec![port("true", "True", "emerald"), port("false", "False", "amber")],
@@ -401,24 +515,61 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
         },
         BlockDefinition {
             block_type: "check_audio_codec".into(),
-            name: "Check Audio Codec".into(),
+            name: "Check Audio Codec / Stream".into(),
             category: "condition".into(),
-            description: "Branch if any audio stream uses one of the listed codecs.".into(),
+            description: "Branch if audio stream(s) match optional codec, per-track bitrate range, exact channel count, and language together.".into(),
             has_input: true,
-            inputs: vec![text_field(
-                "codecs",
-                "Audio Codecs (comma-separated)",
-                "dts, truehd, dca",
-                "aac, ac3, eac3, dts, truehd, opus, flac",
-                None,
-            )],
-            outputs: vec![port("match", "Has Codec", "emerald"), port("other", "None", "amber")],
+            inputs: vec![
+                text_field(
+                    "codecs",
+                    "Audio Codecs (comma-separated, blank = any)",
+                    "dts, truehd, dca",
+                    "aac, ac3, eac3, dts, truehd, opus, flac",
+                    None,
+                ),
+                number_field(
+                    "minBitrateKbps",
+                    "Min Track Bitrate (kbps, 0 = off)",
+                    0.0,
+                    Some("Per-stream audio bitrate lower bound in kbps."),
+                ),
+                number_field(
+                    "maxBitrateKbps",
+                    "Max Track Bitrate (kbps, 0 = off)",
+                    0.0,
+                    Some("Per-stream audio bitrate upper bound in kbps."),
+                ),
+                number_field(
+                    "exactChannels",
+                    "Exact Channel Count (0 = any)",
+                    0.0,
+                    Some("Match a specific channel count on the same stream (e.g. 2 for stereo, 6 for 5.1)."),
+                ),
+                text_field(
+                    "languages",
+                    "Languages (ISO 639, blank = any)",
+                    "",
+                    "eng, jpn",
+                    None,
+                ),
+                select_field(
+                    "matchMode",
+                    "Stream Match Mode",
+                    "any",
+                    vec![
+                        opt("any", "Any Audio Stream Matches"),
+                        opt("all", "All Audio Streams Match"),
+                    ],
+                    None,
+                ),
+            ],
+            outputs: vec![port("match", "Has Match", "emerald"), port("other", "No Match", "amber")],
         },
         BlockDefinition {
             block_type: "check_audio_tracks".into(),
             name: "Check Audio Tracks".into(),
             category: "condition".into(),
-            description: "Inspect audio stream channels, commentary/descriptive tracks, unwanted languages, track count, or missing compatibility tracks.".into(),
+            description: "Inspect audio stream channels, per-stream bitrate, commentary/descriptive tracks, unwanted languages, track count, or missing compatibility tracks.".into(),
             has_input: true,
             inputs: vec![
                 select_field(
@@ -429,6 +580,9 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
                         opt("missing_compat_stereo", "Missing Stereo Compat Track (for >2ch / lossless)"),
                         opt("missing_compat_51", "Missing AC3/EAC3 5.1 Compat Track"),
                         opt("max_channels_gt", "Max Audio Channels > Threshold"),
+                        opt("has_exact_channels", "Has Audio Track With Exact Channels == Threshold"),
+                        opt("bitrate_gt", "Any Audio Track Bitrate (kbps) > Threshold"),
+                        opt("bitrate_lt", "Any Audio Track Bitrate (kbps) < Threshold"),
                         opt("has_commentary", "Has Commentary / Descriptive Audio"),
                         opt("has_unwanted_language", "Has Audio Outside Keep Languages"),
                         opt("track_count_gt", "Audio Track Count > Threshold"),
@@ -437,9 +591,9 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
                 ),
                 number_field(
                     "threshold",
-                    "Threshold (Channels / Tracks)",
+                    "Threshold (Channels / Tracks / kbps)",
                     2.0,
-                    Some("Used for Max Audio Channels (e.g. 2 or 6) or Track Count."),
+                    Some("Used for Max/Exact Audio Channels, Track Count, or Per-Track Bitrate (kbps)."),
                 ),
                 text_field(
                     "keepLanguages",
@@ -450,6 +604,184 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
                 ),
             ],
             outputs: vec![port("match", "Match", "emerald"), port("other", "Other", "amber")],
+        },
+        BlockDefinition {
+            block_type: "check_streams_count".into(),
+            name: "Check Stream Count".into(),
+            category: "condition".into(),
+            description: "Compare the number of streams of a given media type (video, audio, subtitle, data, attachment, or all) against a count.".into(),
+            has_input: true,
+            inputs: vec![
+                select_field(
+                    "streamType",
+                    "Stream Type",
+                    "video",
+                    vec![
+                        opt("video", "Video Streams (excluding cover art)"),
+                        opt("audio", "Audio Streams"),
+                        opt("subtitle", "Subtitle Streams"),
+                        opt("data", "Data Streams"),
+                        opt("attachment", "Attachments / Cover Art"),
+                        opt("all", "All Streams"),
+                    ],
+                    None,
+                ),
+                select_field(
+                    "operator",
+                    "Operator",
+                    "gt",
+                    vec![
+                        opt("eq", "== Equal to"),
+                        opt("gt", "> Greater than"),
+                        opt("gte", ">= At least"),
+                        opt("lt", "< Less than"),
+                        opt("lte", "<= At most"),
+                    ],
+                    None,
+                ),
+                number_field("count", "Count", 1.0, None),
+            ],
+            outputs: vec![port("true", "True", "emerald"), port("false", "False", "amber")],
+        },
+        BlockDefinition {
+            block_type: "check_media_property".into(),
+            name: "Check Media / Stream Property".into(),
+            category: "condition".into(),
+            description: "Inspect any ffprobe stream field, codec tag string (FourCC), custom stream tag, or format property by dot-path.".into(),
+            has_input: true,
+            inputs: vec![
+                select_field(
+                    "scope",
+                    "Target Scope",
+                    "any_stream",
+                    vec![
+                        opt("any_stream", "Any Stream"),
+                        opt("all_streams", "All Streams"),
+                        opt("video_stream", "Video Streams"),
+                        opt("audio_stream", "Audio Streams"),
+                        opt("subtitle_stream", "Subtitle Streams"),
+                        opt("data_stream", "Data Streams"),
+                        opt("attachment_stream", "Attachment Streams"),
+                        opt("format", "Container / Format Properties"),
+                    ],
+                    None,
+                ),
+                text_field(
+                    "property",
+                    "Property Path",
+                    "codec_tag_string",
+                    "codec_tag_string, tags.language, tags.custom_key, format_name",
+                    Some("Dot-separated path into the stream or format JSON object."),
+                ),
+                select_field(
+                    "operator",
+                    "Operator",
+                    "equals",
+                    vec![
+                        opt("equals", "Equals"),
+                        opt("not_equals", "Not Equals"),
+                        opt("contains", "Contains"),
+                        opt("not_contains", "Does Not Contain"),
+                        opt("in_list", "In Comma-Separated List"),
+                        opt("regex", "Matches Regex"),
+                        opt("exists", "Exists (non-empty)"),
+                        opt("gt", "> Greater Than (numeric)"),
+                        opt("gte", ">= At Least (numeric)"),
+                        opt("lt", "< Less Than (numeric)"),
+                        opt("lte", "<= At Most (numeric)"),
+                    ],
+                    None,
+                ),
+                text_field(
+                    "value",
+                    "Expected Value",
+                    "",
+                    "avc1, avc3",
+                    Some("Supports {{...}} template interpolation; ignored for 'exists'."),
+                ),
+                switch_field("caseSensitive", "Case Sensitive", false, None),
+                select_field(
+                    "matchMode",
+                    "Multi-Stream Mode",
+                    "any",
+                    vec![opt("any", "Any Stream in Scope"), opt("all", "All Streams in Scope")],
+                    None,
+                ),
+            ],
+            outputs: vec![port("match", "Match", "emerald"), port("other", "Other", "amber")],
+        },
+        BlockDefinition {
+            block_type: "check_file_age".into(),
+            name: "Check File Modification Age".into(),
+            category: "condition".into(),
+            description: "Compare the file's filesystem modification timestamp (mtime) against an age threshold.".into(),
+            has_input: true,
+            inputs: vec![
+                select_field(
+                    "target",
+                    "File to Inspect",
+                    "source",
+                    vec![
+                        opt("source", "Original Source File"),
+                        opt("working", "Current Working File"),
+                    ],
+                    None,
+                ),
+                select_field(
+                    "operator",
+                    "Condition",
+                    "older_than",
+                    vec![
+                        opt("older_than", "Modified Older Than Threshold"),
+                        opt("newer_than", "Modified Newer Than Threshold"),
+                    ],
+                    None,
+                ),
+                number_field("threshold", "Age Threshold", 30.0, None),
+                select_field(
+                    "unit",
+                    "Time Unit",
+                    "days",
+                    vec![
+                        opt("seconds", "Seconds"),
+                        opt("minutes", "Minutes"),
+                        opt("hours", "Hours"),
+                        opt("days", "Days"),
+                    ],
+                    None,
+                ),
+            ],
+            outputs: vec![port("true", "True", "emerald"), port("false", "False", "amber")],
+        },
+        BlockDefinition {
+            block_type: "check_media_type".into(),
+            name: "Check Media Type & Exclusions".into(),
+            category: "condition".into(),
+            description: "Route video files and audio-only files separately while enforcing optional codec and file-size exclusions.".into(),
+            has_input: true,
+            inputs: vec![
+                text_field(
+                    "excludeVideoCodecs",
+                    "Exclude Video Codecs (comma-separated)",
+                    "",
+                    "hevc, av1",
+                    None,
+                ),
+                text_field(
+                    "excludeAudioCodecs",
+                    "Exclude Audio-Only Codecs (comma-separated)",
+                    "",
+                    "mp3, flac",
+                    None,
+                ),
+                number_field("minSizeMb", "Min Size (MB, 0 = off)", 0.0, None),
+                number_field("maxSizeMb", "Max Size (MB, 0 = off)", 0.0, None),
+            ],
+            outputs: vec![
+                port("video", "Video", "cyan"),
+                port("audio", "Audio Only", "emerald"),
+                port("skip", "Excluded / Skip", "amber"),
+            ],
         },
         BlockDefinition {
             block_type: "check_subtitle_codec".into(),
@@ -634,14 +966,24 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
             block_type: "ffmpeg_begin".into(),
             name: "FFmpeg Command Begin".into(),
             category: "ffmpeg".into(),
-            description: "Start a composable FFmpeg command with container & hardware acceleration preference.".into(),
+            description: "Start a composable FFmpeg command with container, hardware acceleration, container conformance, and data-stream preservation options.".into(),
             has_input: true,
             inputs: vec![
                 select_field(
                     "container",
                     "Target Container",
                     "mkv",
-                    vec![opt("mkv", "MKV"), opt("mp4", "MP4")],
+                    vec![
+                        opt("mkv", "MKV (Matroska)"),
+                        opt("mp4", "MP4"),
+                        opt("webm", "WebM"),
+                        opt("mov", "MOV"),
+                        opt("original", "Keep Original Container"),
+                        opt("mp3", "MP3 (Audio Only)"),
+                        opt("flac", "FLAC (Audio Only)"),
+                        opt("m4a", "M4A / AAC (Audio Only)"),
+                        opt("opus", "Opus / OGG (Audio Only)"),
+                    ],
                     None,
                 ),
                 select_field(
@@ -659,6 +1001,18 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
                     ],
                     None,
                 ),
+                switch_field(
+                    "forceConform",
+                    "Force Container Conformance (drop/convert incompatible streams)",
+                    false,
+                    Some("When enabled, automatically converts or drops streams incompatible with the target container (e.g. bitmap subs or attachments in MP4)."),
+                ),
+                switch_field(
+                    "preserveDataStreams",
+                    "Preserve Data Streams (when container supports)",
+                    false,
+                    Some("Explicitly maps and copies container data streams alongside video, audio, subtitles, and attachments."),
+                ),
             ],
             outputs: vec![port("out", "Next", "cyan")],
         },
@@ -666,7 +1020,7 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
             block_type: "ffmpeg_video".into(),
             name: "FFmpeg Set Video".into(),
             category: "ffmpeg".into(),
-            description: "Configure video codec, quality (CRF/CQ), preset, and optional max-height downscale.".into(),
+            description: "Configure video codec (HEVC, AV1, H.264, VP9, Copy), quality or bitrate control, scaling mode, framerate cap, and B-frames.".into(),
             has_input: true,
             inputs: vec![
                 select_field(
@@ -677,17 +1031,78 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
                         opt("hevc", "HEVC (H.265)"),
                         opt("av1", "AV1"),
                         opt("h264", "H.264 (AVC)"),
+                        opt("vp9", "VP9"),
                         opt("copy", "Copy (Stream Remux)"),
                     ],
                     None,
                 ),
                 number_field("quality", "Quality (CRF / CQ)", 24.0, Some("Lower = higher quality (typical 18–28).")),
+                number_field(
+                    "gpuQuality",
+                    "GPU Quality Override (0 = use Quality)",
+                    0.0,
+                    Some("Optional distinct CQ/QP value when a hardware encoder is selected."),
+                ),
                 text_field("preset", "Encoder Preset", "medium", "medium / p5 / slow", None),
+                select_field(
+                    "rateControl",
+                    "Rate Control Mode",
+                    "quality",
+                    vec![
+                        opt("quality", "Constant Quality (CRF / CQ)"),
+                        opt("fixed_bitrate", "Fixed Target Bitrate (kbps)"),
+                        opt("source_multiplier", "Source-Relative Bitrate (% + Fallback)"),
+                    ],
+                    None,
+                ),
+                number_field(
+                    "targetBitrateKbps",
+                    "Target / Fallback Bitrate (kbps)",
+                    0.0,
+                    Some("Used for Fixed Bitrate or as fallback when source bitrate is unknown in Source-Relative mode."),
+                ),
+                number_field(
+                    "bitrateMultiplierPct",
+                    "Source Bitrate Multiplier (%)",
+                    50.0,
+                    Some("Percentage of source bitrate in Source-Relative mode (e.g. 50 = half source bitrate)."),
+                ),
+                number_field("minBitrateKbps", "Min Bitrate Floor (kbps, 0 = off)", 0.0, None),
+                number_field("maxBitrateKbps", "Max Bitrate Ceiling (kbps, 0 = off)", 0.0, None),
+                select_field(
+                    "scaleMode",
+                    "Resolution Scaling Mode",
+                    "downscale_only",
+                    vec![
+                        opt("downscale_only", "Downscale Only (never upscale)"),
+                        opt("exact_height", "Scale to Exact Height (up or down, keep aspect)"),
+                        opt("fit_box", "Fit Within Width x Height Box (keep aspect)"),
+                    ],
+                    None,
+                ),
                 number_field(
                     "maxHeight",
-                    "Max Height Scale (0 = keep original)",
+                    "Target / Max Height (px, 0 = keep original)",
                     0.0,
-                    Some("Downscales only if source exceeds this height (e.g. 1080)."),
+                    Some("Downscales or scales to this height depending on Scale Mode."),
+                ),
+                number_field(
+                    "targetWidth",
+                    "Target Width (px, for Fit Box mode)",
+                    0.0,
+                    None,
+                ),
+                number_field(
+                    "maxFps",
+                    "Max Frame Rate Cap (fps, 0 = unchanged)",
+                    0.0,
+                    Some("Limits frame rate only when source exceeds this FPS; never raises lower frame rates."),
+                ),
+                number_field(
+                    "bFrames",
+                    "B-Frames (-1 = encoder default)",
+                    -1.0,
+                    None,
                 ),
             ],
             outputs: vec![port("out", "Next", "cyan")],
@@ -696,20 +1111,164 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
             block_type: "ffmpeg_audio".into(),
             name: "FFmpeg Set Audio".into(),
             category: "ffmpeg".into(),
-            description: "Configure audio copy or transcode mode on the active FFmpeg command.".into(),
+            description: "Configure audio copy, preset conversion, selective per-codec conversion, standardization, DRC downmix, or custom codec/rate settings.".into(),
             has_input: true,
-            inputs: vec![select_field(
-                "audioMode",
-                "Audio Mode",
-                "copy",
-                vec![
-                    opt("copy", "Copy Original Audio"),
-                    opt("aac_stereo", "AAC Stereo (192k)"),
-                    opt("aac_51", "AAC 5.1 (384k)"),
-                    opt("opus", "Opus (160k)"),
-                ],
-                None,
-            )],
+            inputs: vec![
+                select_field(
+                    "audioMode",
+                    "Audio Mode",
+                    "copy",
+                    vec![
+                        opt("copy", "Copy Original Audio"),
+                        opt("aac_stereo", "AAC Stereo (192k)"),
+                        opt("aac_stereo_drc", "AAC Stereo + Dynamic Range Compression"),
+                        opt("aac_51", "AAC 5.1 (384k)"),
+                        opt("ac3", "AC3 (Dolby Digital)"),
+                        opt("eac3", "EAC3 (Dolby Digital Plus)"),
+                        opt("opus", "Opus (160k)"),
+                        opt("mp3", "MP3 (192k)"),
+                        opt("flac", "FLAC (Lossless)"),
+                        opt("standardize_codec", "Standardize Codec (preserve channels & bitrate)"),
+                        opt("custom", "Custom Codec / Channels / Bitrate"),
+                    ],
+                    None,
+                ),
+                select_field(
+                    "targetCodec",
+                    "Target Codec (Standardize / Custom)",
+                    "aac",
+                    vec![
+                        opt("aac", "AAC"),
+                        opt("ac3", "AC3"),
+                        opt("eac3", "EAC3"),
+                        opt("opus", "Opus"),
+                        opt("mp3", "MP3"),
+                        opt("flac", "FLAC"),
+                    ],
+                    None,
+                ),
+                text_field(
+                    "onlySourceCodecs",
+                    "Only Convert Source Codecs (blank = all)",
+                    "",
+                    "dts, truehd",
+                    Some("Comma-separated source audio codecs to convert; all other audio tracks are stream-copied untouched."),
+                ),
+                select_field(
+                    "channels",
+                    "Channels Override",
+                    "keep",
+                    vec![
+                        opt("keep", "Keep Per-Stream Channels"),
+                        opt("1", "Mono (1.0)"),
+                        opt("2", "Stereo (2.0)"),
+                        opt("6", "5.1 Surround (6ch)"),
+                        opt("8", "7.1 Surround (8ch)"),
+                    ],
+                    None,
+                ),
+                number_field(
+                    "bitrateKbps",
+                    "Bitrate (kbps, 0 = auto/preserve)",
+                    0.0,
+                    None,
+                ),
+                number_field(
+                    "sampleRate",
+                    "Sample Rate (Hz, 0 = preserve)",
+                    0.0,
+                    Some("e.g. 48000 or 44100."),
+                ),
+                switch_field(
+                    "applyDrc",
+                    "Apply Dynamic Range Compression (acompressor)",
+                    false,
+                    None,
+                ),
+            ],
+            outputs: vec![port("out", "Next", "cyan")],
+        },
+        BlockDefinition {
+            block_type: "ffmpeg_ensure_audio".into(),
+            name: "FFmpeg Ensure / Synthesize Audio".into(),
+            category: "ffmpeg".into(),
+            description: "Ensure a specific audio codec/channel/language/sample-rate variant exists (idempotent), add beside matching tracks, or replace matching tracks.".into(),
+            has_input: true,
+            inputs: vec![
+                select_field(
+                    "mode",
+                    "Synthesis Mode",
+                    "ensure_once",
+                    vec![
+                        opt("ensure_once", "Ensure Once (Idempotent if Variant Exists)"),
+                        opt("add_per_source", "Add Variant Beside Each Eligible Source Track"),
+                        opt("replace_matching", "Replace Eligible Source Tracks In-Place"),
+                    ],
+                    None,
+                ),
+                select_field(
+                    "codec",
+                    "Target Audio Codec",
+                    "aac",
+                    vec![
+                        opt("aac", "AAC"),
+                        opt("ac3", "AC3"),
+                        opt("eac3", "EAC3"),
+                        opt("opus", "Opus"),
+                        opt("mp3", "MP3"),
+                        opt("flac", "FLAC"),
+                    ],
+                    None,
+                ),
+                number_field("channels", "Target Channels (1–8)", 2.0, None),
+                text_field(
+                    "language",
+                    "Target Language (ISO 639, blank = any)",
+                    "",
+                    "eng",
+                    Some("Supports {{...}} template interpolation."),
+                ),
+                number_field("bitrateKbps", "Bitrate (kbps, 0 = auto)", 0.0, None),
+                number_field("sampleRate", "Sample Rate (Hz, 0 = preserve)", 0.0, None),
+                number_field(
+                    "onlyIfSourceChannelsGte",
+                    "Only From Sources With Channels >=",
+                    0.0,
+                    Some("e.g. 6 to synthesize only from surround tracks."),
+                ),
+                text_field(
+                    "onlyIfSourceCodecs",
+                    "Only From Source Codecs (blank = any)",
+                    "",
+                    "dts, truehd, flac",
+                    None,
+                ),
+                select_field(
+                    "placement",
+                    "Track Placement",
+                    "after_primary",
+                    vec![
+                        opt("after_primary", "After Primary Audio"),
+                        opt("first_default", "First / Default Audio"),
+                        opt("after_source", "Directly After Each Source Track"),
+                        opt("end", "Append After Existing Audio"),
+                    ],
+                    None,
+                ),
+                text_field(
+                    "titleTemplate",
+                    "Title Policy (blank = auto, 'preserve_source' = keep)",
+                    "",
+                    "preserve_source",
+                    None,
+                ),
+                switch_field(
+                    "fallbackAnyLanguage",
+                    "Fallback to highest-channel track if target language absent",
+                    true,
+                    None,
+                ),
+            ],
             outputs: vec![port("out", "Next", "cyan")],
         },
         BlockDefinition {
@@ -785,6 +1344,64 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
                     ],
                     None,
                 ),
+                switch_field(
+                    "keepUnlistedLanguages",
+                    "Keep unlisted languages (order preferred first without dropping others)",
+                    false,
+                    Some("When on, Keep Languages ranks preferred languages first while retaining unlisted languages."),
+                ),
+                text_field(
+                    "removeChannels",
+                    "Drop Channel Counts (comma-separated)",
+                    "",
+                    "1",
+                    Some("Remove audio tracks matching these exact channel counts (e.g. 1 to drop mono)."),
+                ),
+                text_field(
+                    "removeMatchCodecs",
+                    "Combined Drop: Codecs",
+                    "",
+                    "aac",
+                    Some("Drop only tracks matching ALL non-empty Combined Drop fields together."),
+                ),
+                number_field(
+                    "removeMatchChannels",
+                    "Combined Drop: Exact Channels (0 = any)",
+                    0.0,
+                    None,
+                ),
+                text_field(
+                    "removeMatchLanguages",
+                    "Combined Drop: Languages (ISO 639)",
+                    "",
+                    "eng",
+                    None,
+                ),
+                switch_field(
+                    "keepOneOnly",
+                    "Keep only single best matching audio track",
+                    false,
+                    None,
+                ),
+                number_field(
+                    "keepExactChannels",
+                    "Prefer/Require Exact Channels (0 = any)",
+                    0.0,
+                    None,
+                ),
+                number_field(
+                    "defaultChannels",
+                    "Set Default Track by Channel Count (0 = off)",
+                    0.0,
+                    Some("When > 0 (e.g. 6), makes the first track with this channel count the only default audio track."),
+                ),
+                text_field(
+                    "tagMissingLanguage",
+                    "Tag Missing/Undefined Language (ISO 639)",
+                    "",
+                    "eng",
+                    Some("Assigns this language tag to surviving audio tracks that have no language or 'und'."),
+                ),
             ],
             outputs: vec![port("out", "Next", "cyan")],
         },
@@ -792,7 +1409,7 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
             block_type: "ffmpeg_subtitle_tracks".into(),
             name: "FFmpeg Filter / Clean Subtitles".into(),
             category: "ffmpeg".into(),
-            description: "Filter subtitle tracks by language, strip bitmap/PGS/VobSub, SDH, or commentary tracks, preserve Forced flags, and normalize Default dispositions.".into(),
+            description: "Filter subtitle tracks by language, codec, bitmap/SDH/commentary flags, retag missing languages, strip closed captions, and normalize Default dispositions.".into(),
             has_input: true,
             inputs: vec![
                 text_field(
@@ -800,7 +1417,20 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
                     "Keep Languages (blank = keep all)",
                     "eng, und",
                     "eng, jpn, und",
-                    Some("ISO 639-1/639-2 codes in priority order."),
+                    Some("ISO 639-1/639-2 codes in priority order. Supports {{...}} templates."),
+                ),
+                switch_field(
+                    "keepUnlistedLanguages",
+                    "Keep unlisted languages (order preferred first without dropping others)",
+                    false,
+                    None,
+                ),
+                text_field(
+                    "removeCodecs",
+                    "Drop Subtitle Codecs (comma-separated)",
+                    "",
+                    "ass, webvtt, pgs",
+                    None,
                 ),
                 switch_field(
                     "removeImageSubs",
@@ -835,6 +1465,142 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
                     ],
                     Some("MP4 uses mov_text for text subtitles. If bitmap subtitles remain, encoding stops. Enable Remove image/bitmap subs or choose MKV."),
                 ),
+                text_field(
+                    "tagMissingLanguage",
+                    "Tag Missing/Undefined Subtitle Language",
+                    "",
+                    "eng",
+                    None,
+                ),
+                switch_field(
+                    "removeClosedCaptions",
+                    "Remove Embedded Closed Captions (CEA-608/708 SEI)",
+                    false,
+                    Some("Strips embedded H.264/HEVC closed-caption SEI data while preserving unrelated metadata."),
+                ),
+            ],
+            outputs: vec![port("out", "Next", "cyan")],
+        },
+        BlockDefinition {
+            block_type: "ffmpeg_remove_streams".into(),
+            name: "FFmpeg Remove Streams".into(),
+            category: "ffmpeg".into(),
+            description: "Drop streams matching an arbitrary ffprobe property/tag, or drop data streams or unwanted artwork/MJPEG image streams while preserving fonts and real video angles.".into(),
+            has_input: true,
+            inputs: vec![
+                select_field(
+                    "scope",
+                    "Stream Scope",
+                    "any",
+                    vec![
+                        opt("any", "Any Stream"),
+                        opt("video", "Video Streams"),
+                        opt("audio", "Audio Streams"),
+                        opt("subtitle", "Subtitle Streams"),
+                        opt("data", "Data Streams"),
+                        opt("attachment", "Attachment Streams"),
+                    ],
+                    None,
+                ),
+                text_field(
+                    "property",
+                    "Property Path (optional)",
+                    "",
+                    "tags.custom_tag, codec_name, channels",
+                    Some("Dot-path into stream JSON. Leave blank when using Data/Image stream toggles alone."),
+                ),
+                select_field(
+                    "operator",
+                    "Operator",
+                    "equals",
+                    vec![
+                        opt("equals", "Equals"),
+                        opt("not_equals", "Not Equals"),
+                        opt("contains", "Contains"),
+                        opt("in_list", "In List"),
+                        opt("regex", "Regex"),
+                        opt("exists", "Exists"),
+                    ],
+                    None,
+                ),
+                text_field("value", "Match Value", "", "commentary", None),
+                switch_field("caseSensitive", "Case Sensitive", false, None),
+                switch_field(
+                    "removeDataStreams",
+                    "Remove Data Streams (preserve attachments/fonts, chapters, audio, subs)",
+                    false,
+                    None,
+                ),
+                switch_field(
+                    "removeImageStreams",
+                    "Remove Image/Artwork Video Streams (MJPEG/PNG cover art, keep real angles & fonts)",
+                    false,
+                    None,
+                ),
+                switch_field(
+                    "keepLastAudio",
+                    "Never drop the last remaining audio stream",
+                    true,
+                    None,
+                ),
+            ],
+            outputs: vec![port("out", "Next", "cyan")],
+        },
+        BlockDefinition {
+            block_type: "ffmpeg_reorder_streams".into(),
+            name: "FFmpeg Reorder All Streams".into(),
+            category: "ffmpeg".into(),
+            description: "Sort all streams deterministically on configurable keys (stream type, language priority, channel order, codec priority) while preserving attachments and data streams.".into(),
+            has_input: true,
+            inputs: vec![
+                text_field(
+                    "streamTypeOrder",
+                    "Stream Type Order",
+                    "video, audio, subtitle, attachment, data",
+                    "video, audio, subtitle, attachment, data",
+                    None,
+                ),
+                text_field(
+                    "sortKeys",
+                    "Sort Keys Priority",
+                    "type, language, channels, codec",
+                    "type, language, channels, codec",
+                    None,
+                ),
+                text_field(
+                    "languageOrder",
+                    "Preferred Language Order (ISO 639)",
+                    "",
+                    "eng, jpn",
+                    Some("Unlisted languages follow in original order without being dropped."),
+                ),
+                select_field(
+                    "channelOrder",
+                    "Channel Count Order",
+                    "desc",
+                    vec![
+                        opt("desc", "Highest Channels First (7.1 -> 5.1 -> 2.0)"),
+                        opt("asc", "Lowest Channels First (2.0 -> 5.1 -> 7.1)"),
+                        opt("custom", "Custom Channel Order"),
+                    ],
+                    None,
+                ),
+                text_field(
+                    "customChannelOrder",
+                    "Custom Channel Priority (for Custom mode)",
+                    "",
+                    "6, 2, 8",
+                    None,
+                ),
+                text_field(
+                    "codecOrder",
+                    "Codec Priority (comma-separated)",
+                    "",
+                    "truehd, eac3, ac3, aac",
+                    None,
+                ),
+                switch_field("preserveDataStreams", "Preserve Data Streams", true, None),
+                switch_field("preserveAttachments", "Preserve Attachments / Fonts", true, None),
             ],
             outputs: vec![port("out", "Next", "cyan")],
         },
@@ -842,7 +1608,7 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
             block_type: "ffmpeg_metadata".into(),
             name: "FFmpeg Clean Metadata / Titles".into(),
             category: "ffmpeg".into(),
-            description: "Strip noisy release-group container/stream titles, chapters, or container tags, and optionally generate clean Plex/Jellyfin audio track titles.".into(),
+            description: "Strip noisy release-group container/stream titles (optionally by regex match), chapters, or container tags, and optionally generate clean audio track titles.".into(),
             has_input: true,
             inputs: vec![
                 switch_field(
@@ -866,6 +1632,24 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
                     "Normalize audio titles (e.g. 'English 5.1 (EAC3)')",
                     false,
                     Some("Overrides Strip Audio Titles with clean language/channel/codec labels."),
+                ),
+                text_field(
+                    "cleanTitlePattern",
+                    "Clear Titles Matching Pattern (regex, optional)",
+                    "",
+                    "(?i)rarbg|yts|releasegroup",
+                    Some("When set, clears only container/stream titles matching this pattern and leaves unrelated titles intact."),
+                ),
+                select_field(
+                    "cleanTitleScope",
+                    "Pattern Clean Scope",
+                    "all",
+                    vec![
+                        opt("all", "Container & All Streams"),
+                        opt("container", "Container Title Only"),
+                        opt("streams", "Stream Titles Only"),
+                    ],
+                    None,
                 ),
             ],
             outputs: vec![port("out", "Next", "cyan")],
@@ -982,6 +1766,28 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
                     ],
                     Some("FFmpeg cannot apply loudnorm with stream copy; used automatically if FFmpeg Audio is still set to copy."),
                 ),
+                number_field(
+                    "maxGainDb",
+                    "Max Gain Cap (dB, 0 = uncapped)",
+                    0.0,
+                    Some("Limits positive gain boost on quiet speech so loudness rises by at most this many dB while respecting true peak."),
+                ),
+                select_field(
+                    "streamScope",
+                    "Target Audio Streams",
+                    "all",
+                    vec![
+                        opt("all", "All Output Audio Streams"),
+                        opt("first_only", "Primary Audio Stream Only (copy others)"),
+                    ],
+                    None,
+                ),
+                switch_field(
+                    "tagNormalized",
+                    "Tag normalized streams & skip on rerun (idempotent)",
+                    false,
+                    Some("Writes HELM_LOUDNORM=done on normalized streams and skips them on subsequent passes."),
+                ),
             ],
             outputs: vec![port("out", "Next", "cyan")],
         },
@@ -1017,7 +1823,7 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
             block_type: "ffmpeg_live_size_guard".into(),
             name: "FFmpeg Live Output Size Guard".into(),
             category: "ffmpeg".into(),
-            description: "Monitor growing output file size during FFmpeg encoding and abort early if actual or projected size exceeds the configured percentage of source size.".into(),
+            description: "Monitor growing output file size during FFmpeg encoding and abort early if actual or projected size falls outside the configured percentage band of source size.".into(),
             has_input: true,
             inputs: vec![
                 number_field(
@@ -1025,6 +1831,12 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
                     "Max Output Size (% of Source)",
                     100.0,
                     Some("Abort encode immediately when output exceeds this % of source size, or once projected size exceeds it past Min Progress %."),
+                ),
+                number_field(
+                    "minRatioPct",
+                    "Min Projected Output Size (% of Source, 0 = off)",
+                    0.0,
+                    Some("Abort encode once projected output falls below this % of source size past Min Progress %."),
                 ),
                 number_field(
                     "minProgressPct",
@@ -1037,17 +1849,26 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
         },
         BlockDefinition {
             block_type: "ffmpeg_custom_args".into(),
-            name: "FFmpeg Extra Output Args".into(),
+            name: "FFmpeg Custom Input / Output Args".into(),
             category: "ffmpeg".into(),
-            description: "Append extra FFmpeg output arguments (space-separated tokens).".into(),
+            description: "Insert extra FFmpeg pre-input arguments (before -i) and/or output arguments (after -i).".into(),
             has_input: true,
-            inputs: vec![text_field(
-                "args",
-                "Extra Args",
-                "",
-                "-pix_fmt yuv420p10le -g 240",
-                Some("Split on whitespace; no shell expansion is performed."),
-            )],
+            inputs: vec![
+                text_field(
+                    "inputArgs",
+                    "Pre-Input Args (before -i)",
+                    "",
+                    "-fflags +genpts -hwaccel auto",
+                    Some("Placed directly before -i; split on whitespace with no shell expansion."),
+                ),
+                text_field(
+                    "args",
+                    "Output Args (before output)",
+                    "",
+                    "-pix_fmt yuv420p10le -g 240",
+                    Some("Split on whitespace; no shell expansion is performed."),
+                ),
+            ],
             outputs: vec![port("out", "Next", "cyan")],
         },
         BlockDefinition {
@@ -1244,6 +2065,40 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
                     None,
                 ),
                 switch_field("stripSubtitles", "Strip all subtitle tracks", false, None),
+                text_field(
+                    "customArgs",
+                    "Custom HandBrake CLI Args (optional)",
+                    "",
+                    "--rate 30 --pfr",
+                    Some("Space-separated extra arguments appended safely without shell expansion."),
+                ),
+                BlockInputField {
+                    key: "presetJson".into(),
+                    label: "Inline HandBrake Preset JSON (optional)".into(),
+                    input_type: "textarea".into(),
+                    default_value: json!(""),
+                    placeholder: Some("{\"PresetList\": [{\"PresetName\": \"Custom\"}]}".to_string()),
+                    help: Some("Imported via --preset-import-file on HandBrakeCLI workers.".to_string()),
+                    options: vec![],
+                },
+                number_field(
+                    "liveMaxRatioPct",
+                    "Live Size Guard Max (% of Source, 0 = off)",
+                    0.0,
+                    None,
+                ),
+                number_field(
+                    "liveMinRatioPct",
+                    "Live Size Guard Min (% of Source, 0 = off)",
+                    0.0,
+                    None,
+                ),
+                number_field(
+                    "liveMinProgressPct",
+                    "Live Size Guard Grace Progress (%)",
+                    25.0,
+                    None,
+                ),
             ],
             outputs: vec![
                 port("success", "Success", "emerald"),
@@ -1355,6 +2210,21 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
                     ],
                     None,
                 ),
+                BlockInputField {
+                    key: "chaptersXml".into(),
+                    label: "Replace Chapters XML (optional)".into(),
+                    input_type: "textarea".into(),
+                    default_value: json!(""),
+                    placeholder: Some("<Chapters>...</Chapters>".to_string()),
+                    help: Some("Replaces Matroska chapters via --chapters using inline XML.".to_string()),
+                    options: vec![],
+                },
+                switch_field(
+                    "deleteChapters",
+                    "Delete Existing Chapters",
+                    false,
+                    None,
+                ),
             ],
             outputs: vec![
                 port("success", "Success", "emerald"),
@@ -1363,21 +2233,177 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
             ],
         },
         BlockDefinition {
+            block_type: "extract_subtitles".into(),
+            name: "Extract Subtitles to Sidecar SRT".into(),
+            category: "media".into(),
+            description: "Export matching embedded text subtitle streams to language-tagged .srt sidecars and optionally remove the extracted embedded tracks.".into(),
+            has_input: true,
+            inputs: vec![
+                text_field(
+                    "languages",
+                    "Languages to Extract (ISO 639, blank = all)",
+                    "",
+                    "eng, jpn",
+                    None,
+                ),
+                switch_field(
+                    "removeEmbedded",
+                    "Remove extracted embedded subtitle streams from working file",
+                    false,
+                    None,
+                ),
+                switch_field(
+                    "overwriteExisting",
+                    "Overwrite existing sidecar .srt files",
+                    false,
+                    None,
+                ),
+                switch_field(
+                    "failOnBitmap",
+                    "Fail if matching subtitle is bitmap/image-based",
+                    false,
+                    Some("When off, bitmap subtitles (PGS/VobSub) are safely skipped with a log notice."),
+                ),
+            ],
+            outputs: vec![
+                port("extracted", "Extracted", "emerald"),
+                port("none", "No Matching Subs", "amber"),
+                port("error", "Error", "rose"),
+            ],
+        },
+        BlockDefinition {
+            block_type: "import_subtitles".into(),
+            name: "Import Sidecar Subtitles".into(),
+            category: "media".into(),
+            description: "Discover language-tagged subtitle sidecars (.srt/.ass/.vtt) beside the source file and mux them into the working file with language and forced tags.".into(),
+            has_input: true,
+            inputs: vec![
+                text_field(
+                    "languages",
+                    "Filter Sidecar Languages (ISO 639, blank = all)",
+                    "",
+                    "eng, jpn",
+                    None,
+                ),
+                switch_field(
+                    "skipDuplicateLanguage",
+                    "Skip sidecars whose language & forced flag already exist",
+                    true,
+                    None,
+                ),
+                select_field(
+                    "container",
+                    "Output Container",
+                    "keep",
+                    vec![
+                        opt("keep", "Keep Current Container"),
+                        opt("mkv", "MKV"),
+                        opt("mp4", "MP4"),
+                    ],
+                    None,
+                ),
+            ],
+            outputs: vec![
+                port("imported", "Imported", "emerald"),
+                port("none", "No Sidecars Found", "amber"),
+                port("error", "Error", "rose"),
+            ],
+        },
+        BlockDefinition {
+            block_type: "lookup_original_language".into(),
+            name: "Lookup Original Language".into(),
+            category: "control".into(),
+            description: "Query an external media manager HTTP JSON API to resolve a title's original language into a flow variable (e.g. {{var.original_language}}).".into(),
+            has_input: true,
+            inputs: vec![
+                text_field(
+                    "url",
+                    "Metadata API URL (supports {{...}})",
+                    "",
+                    "http://localhost:7878/api/v3/movie?term={{file.stem}}",
+                    Some("Use a fixed HTTP or HTTPS host. Variables are allowed in the path and query."),
+                ),
+                text_field("apiKeyHeader", "API Key Header", "X-Api-Key", "X-Api-Key", None),
+                text_field("apiKey", "API Key (supports {{...}})", "", "{{global.radarr_key}}", None),
+                text_field(
+                    "jsonPath",
+                    "JSON Language Field Path (blank = auto)",
+                    "",
+                    "originalLanguage.name",
+                    Some("Auto-detects originalLanguage.name, original_language, or language."),
+                ),
+                text_field(
+                    "outputVar",
+                    "Destination Flow Variable",
+                    "original_language",
+                    "original_language",
+                    None,
+                ),
+                text_field(
+                    "fallbackLanguage",
+                    "Fallback Language (optional ISO 639)",
+                    "",
+                    "eng",
+                    None,
+                ),
+                number_field("timeoutSecs", "Timeout (secs)", 10.0, None),
+            ],
+            outputs: vec![
+                port("found", "Resolved", "emerald"),
+                port("error", "Lookup Failed", "rose"),
+            ],
+        },
+        BlockDefinition {
             block_type: "health_check".into(),
             name: "Health Check".into(),
             category: "media".into(),
-            description: "Validate the working file via quick ffprobe inspection or thorough full-frame FFmpeg decode.".into(),
+            description: "Validate the working file via quick ffprobe inspection or thorough full-frame FFmpeg decode (CPU or GPU hardware decode).".into(),
             has_input: true,
-            inputs: vec![select_field(
-                "mode",
-                "Check Mode",
-                "quick",
-                vec![
-                    opt("quick", "Quick (ffprobe streams & container)"),
-                    opt("thorough", "Thorough (Full FFmpeg decode)"),
-                ],
-                None,
-            )],
+            inputs: vec![
+                select_field(
+                    "mode",
+                    "Check Mode",
+                    "quick",
+                    vec![
+                        opt("quick", "Quick (container & stream validation)"),
+                        opt("thorough", "Thorough (Full FFmpeg decode)"),
+                        opt("both", "Both (Quick scan, then Thorough FFmpeg decode)"),
+                    ],
+                    None,
+                ),
+                select_field(
+                    "quickEngine",
+                    "Quick Scan Engine",
+                    "ffprobe",
+                    vec![
+                        opt("ffprobe", "FFprobe (container & stream probe)"),
+                        opt("handbrake", "HandBrakeCLI (--scan)"),
+                    ],
+                    Some("Used when Quick or Both mode is selected, independently of the transcode engine."),
+                ),
+                select_field(
+                    "gpuMode",
+                    "Hardware Decode (Thorough mode)",
+                    "off",
+                    vec![
+                        opt("off", "CPU Software Decode"),
+                        opt("auto", "Auto Detect Node GPU Decoder"),
+                        opt("cuda", "NVIDIA CUDA"),
+                        opt("qsv", "Intel QSV"),
+                        opt("vaapi", "Linux VAAPI"),
+                        opt("d3d11va", "Windows D3D11VA"),
+                        opt("videotoolbox", "Apple VideoToolbox"),
+                        opt("rkmpp", "Rockchip RKMPP"),
+                    ],
+                    Some("Selects hardware-accelerated decoding for thorough checks on capable workers."),
+                ),
+                switch_field(
+                    "gpuFallbackToCpu",
+                    "Allow CPU Fallback on GPU Failure",
+                    true,
+                    Some("Disable to strictly enforce hardware decode without falling back to CPU."),
+                ),
+            ],
             outputs: vec![
                 port("healthy", "Healthy", "emerald"),
                 port("corrupted", "Corrupted", "rose"),
@@ -1718,6 +2744,90 @@ pub fn validate_flow_graph(graph: &FlowGraph) -> Result<(), String> {
                     node.label
                 ));
             }
+            if let Some(raw_json) = node
+                .config
+                .get("presetJson")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                helm_core::validate_handbrake_preset_json(raw_json)
+                    .map_err(|e| format!("Invalid presetJson in node '{}': {e}", node.label))?;
+            }
+        }
+        if node.block_type == "lookup_original_language" {
+            let url = node
+                .config
+                .get("url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let authority = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))
+                .and_then(|rest| rest.split(['/', '?', '#']).next()).unwrap_or("");
+            if authority.is_empty() || authority.contains(['{', '}', '@', '\\']) {
+                return Err(format!(
+                    "Lookup URL in node '{}' requires a fixed HTTP or HTTPS host. Use variables in the path or query.",
+                    node.label
+                ));
+            }
+        }
+        if node.block_type == "ffmpeg_metadata" {
+            if let Some(pat) = node
+                .config
+                .get("cleanTitlePattern")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                RegexBuilder::new(pat)
+                    .size_limit(1 << 20)
+                    .build()
+                    .map_err(|e| format!("Invalid cleanTitlePattern regex in node '{}': {e}", node.label))?;
+            }
+        }
+        if node.block_type == "check_media_property" {
+            let prop = node
+                .config
+                .get("property")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if prop.is_empty() {
+                return Err(format!(
+                    "Node '{}' (Check Media / Stream Property) requires a non-empty property path",
+                    node.label
+                ));
+            }
+            if node
+                .config
+                .get("operator")
+                .and_then(|v| v.as_str())
+                == Some("regex")
+            {
+                let pat = node.config.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                if !pat.contains("{{") {
+                    RegexBuilder::new(pat)
+                        .size_limit(1 << 20)
+                        .build()
+                        .map_err(|e| format!("Invalid regex in node '{}': {e}", node.label))?;
+                }
+            }
+        }
+        if node.block_type == "ffmpeg_remove_streams" {
+            if node
+                .config
+                .get("operator")
+                .and_then(|v| v.as_str())
+                == Some("regex")
+            {
+                let pat = node.config.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                if !pat.is_empty() && !pat.contains("{{") {
+                    RegexBuilder::new(pat)
+                        .size_limit(1 << 20)
+                        .build()
+                        .map_err(|e| format!("Invalid regex in node '{}': {e}", node.label))?;
+                }
+            }
         }
         if node.block_type == "external_plugin" {
             let slug = node
@@ -2010,6 +3120,17 @@ pub fn validate_flow_graph(graph: &FlowGraph) -> Result<(), String> {
                     node.label
                 ));
             }
+            let min_ratio = node
+                .config
+                .get("minRatioPct")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            if !min_ratio.is_finite() || !(0.0..=500.0).contains(&min_ratio) || (min_ratio > 0.0 && min_ratio >= ratio) {
+                return Err(format!(
+                    "Node '{}' minRatioPct must be 0 or less than maxRatioPct",
+                    node.label
+                ));
+            }
             let min_p = node
                 .config
                 .get("minProgressPct")
@@ -2115,6 +3236,9 @@ pub fn validate_flow_graph(graph: &FlowGraph) -> Result<(), String> {
                         "missing_compat_stereo"
                             | "missing_compat_51"
                             | "max_channels_gt"
+                            | "has_exact_channels"
+                            | "bitrate_gt"
+                            | "bitrate_lt"
                             | "has_commentary"
                             | "has_unwanted_language"
                             | "track_count_gt"
@@ -2232,6 +3356,30 @@ pub fn validate_flow_graph(graph: &FlowGraph) -> Result<(), String> {
                         node.label
                     ));
                 }
+            }
+        }
+        if node.block_type == "repeat_until_stable" {
+            let fid = node
+                .config
+                .get("flowId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if fid.is_empty() {
+                return Err(format!(
+                    "Node '{}' (Repeat Sub-Flow Until Compliant) requires a target flowId",
+                    node.label
+                ));
+            }
+            let max_cycles = parse_cfg_num(node, "maxCycles", 4.0);
+            if !max_cycles.is_finite()
+                || max_cycles.fract() != 0.0
+                || !(1.0..=10.0).contains(&max_cycles)
+            {
+                return Err(format!(
+                    "Node '{}' requires integer maxCycles between 1 and 10",
+                    node.label
+                ));
             }
         }
         if node.block_type == "retry_sub_flow" {
@@ -2484,9 +3632,12 @@ pub fn validate_flow_graph(graph: &FlowGraph) -> Result<(), String> {
             "ffmpeg_begin"
             | "ffmpeg_video"
             | "ffmpeg_audio"
+            | "ffmpeg_ensure_audio"
             | "ffmpeg_subtitles"
             | "ffmpeg_audio_tracks"
             | "ffmpeg_subtitle_tracks"
+            | "ffmpeg_remove_streams"
+            | "ffmpeg_reorder_streams"
             | "ffmpeg_metadata"
             | "ffmpeg_hdr_options"
             | "ffmpeg_loudnorm"
@@ -2495,7 +3646,7 @@ pub fn validate_flow_graph(graph: &FlowGraph) -> Result<(), String> {
             | "ffmpeg_custom_args" => {
                 builder_active = true;
             }
-            "ffmpeg_execute" | "ffmpeg_quality_stepdown" => {
+            "ffmpeg_execute" | "ffmpeg_quality_stepdown" | "reset_working_file" => {
                 builder_active = false;
             }
             "replace_original" | "stage_for_approval" => {
@@ -2565,7 +3716,10 @@ pub fn referenced_sub_flow_ids(graph: &FlowGraph) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for node in &graph.nodes {
-        if matches!(node.block_type.as_str(), "sub_flow" | "retry_sub_flow") {
+        if matches!(
+            node.block_type.as_str(),
+            "sub_flow" | "retry_sub_flow" | "repeat_until_stable"
+        ) {
             if let Some(fid) = node
                 .config
                 .get("flowId")
@@ -2582,10 +3736,13 @@ pub fn referenced_sub_flow_ids(graph: &FlowGraph) -> Vec<String> {
     out
 }
 
-/// Rewrite `config.flowId` on all `sub_flow` and `retry_sub_flow` nodes according to `id_map`.
+/// Rewrite `config.flowId` on all `sub_flow`, `retry_sub_flow`, and `repeat_until_stable` nodes according to `id_map`.
 pub fn remap_sub_flow_ids(graph: &mut FlowGraph, id_map: &HashMap<String, String>) {
     for node in &mut graph.nodes {
-        if matches!(node.block_type.as_str(), "sub_flow" | "retry_sub_flow") {
+        if matches!(
+            node.block_type.as_str(),
+            "sub_flow" | "retry_sub_flow" | "repeat_until_stable"
+        ) {
             if let Some(fid) = node
                 .config
                 .get("flowId")
@@ -2639,7 +3796,10 @@ pub fn validate_flow_references(
 ) -> Result<(), String> {
     // Check direct references first for clear error messages.
     for node in &graph.nodes {
-        if matches!(node.block_type.as_str(), "sub_flow" | "retry_sub_flow") {
+        if matches!(
+            node.block_type.as_str(),
+            "sub_flow" | "retry_sub_flow" | "repeat_until_stable"
+        ) {
             let fid = node
                 .config
                 .get("flowId")
@@ -2769,6 +3929,9 @@ pub fn validate_flow_references(
                     | "ffmpeg_quality_stepdown"
                     | "handbrake_encode"
                     | "mkvtoolnix_remux"
+                    | "extract_subtitles"
+                    | "import_subtitles"
+                    | "reset_working_file"
             )
     }
 
@@ -2798,7 +3961,10 @@ pub fn validate_flow_references(
             if is_cache_or_stage_block(n) {
                 has_cache_or_stage = true;
             }
-            if matches!(n.block_type.as_str(), "sub_flow" | "retry_sub_flow") {
+            if matches!(
+                n.block_type.as_str(),
+                "sub_flow" | "retry_sub_flow" | "repeat_until_stable"
+            ) {
                 if let Some(child_id) = n
                     .config
                     .get("flowId")
@@ -2840,7 +4006,10 @@ pub fn validate_flow_references(
             g.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
 
         for node in &g.nodes {
-            if node.block_type == "retry_sub_flow" {
+            if matches!(
+                node.block_type.as_str(),
+                "retry_sub_flow" | "repeat_until_stable"
+            ) {
                 if let Some(child_id) = node
                     .config
                     .get("flowId")
@@ -2890,7 +4059,10 @@ pub fn validate_flow_references(
                 }
                 if let Some(dn) = node_by_id.get(cur) {
                     let downstream_produces_cache_or_stage = is_cache_or_stage_block(dn)
-                        || (matches!(dn.block_type.as_str(), "sub_flow" | "retry_sub_flow")
+                        || (matches!(
+                            dn.block_type.as_str(),
+                            "sub_flow" | "retry_sub_flow" | "repeat_until_stable"
+                        )
                             && dn
                                 .config
                                 .get("flowId")
@@ -3142,7 +4314,30 @@ fn flow_uses_gpu_inner(
                     return (true, hit_cycle);
                 }
             }
-            "sub_flow" | "retry_sub_flow" => {
+            "health_check" => {
+                let mode = node
+                    .config
+                    .get("mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("quick");
+                let gpu_mode = node
+                    .config
+                    .get("gpuMode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("off");
+                if (mode.eq_ignore_ascii_case("thorough") || mode.eq_ignore_ascii_case("both"))
+                    && !gpu_mode.eq_ignore_ascii_case("off")
+                {
+                    if gpu_mode.eq_ignore_ascii_case("auto") {
+                        if helm_media::select_hwaccel_for_health_decode(caps).is_some() {
+                            return (true, hit_cycle);
+                        }
+                    } else {
+                        return (true, hit_cycle);
+                    }
+                }
+            }
+            "sub_flow" | "retry_sub_flow" | "repeat_until_stable" => {
                 if let Some(fid) = node
                     .config
                     .get("flowId")
@@ -3333,8 +4528,36 @@ fn flow_node_has_required_tools_inner(
         };
 
         match node.block_type.as_str() {
-            "ffmpeg_execute" | "health_check" => {
+            "ffmpeg_execute" | "extract_subtitles" | "import_subtitles" => {
                 if caps.ffmpeg_version.is_none() || caps.ffprobe_version.is_none() {
+                    return (false, hit_cycle);
+                }
+            }
+            "health_check" => {
+                let mode = node
+                    .config
+                    .get("mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("quick");
+                let quick_engine = node
+                    .config
+                    .get("quickEngine")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("ffprobe");
+                let runs_quick = mode.eq_ignore_ascii_case("quick")
+                    || mode.eq_ignore_ascii_case("both");
+                let runs_thorough = mode.eq_ignore_ascii_case("thorough")
+                    || mode.eq_ignore_ascii_case("both");
+                if runs_quick && quick_engine.eq_ignore_ascii_case("handbrake") {
+                    if caps.handbrake_version.is_none() {
+                        return (false, hit_cycle);
+                    }
+                } else if runs_quick && caps.ffprobe_version.is_none() {
+                    return (false, hit_cycle);
+                }
+                if runs_thorough
+                    && (caps.ffmpeg_version.is_none() || caps.ffprobe_version.is_none())
+                {
                     return (false, hit_cycle);
                 }
             }
@@ -3381,7 +4604,7 @@ fn flow_node_has_required_tools_inner(
                     return (false, hit_cycle);
                 }
             }
-            "sub_flow" | "retry_sub_flow" => {
+            "sub_flow" | "retry_sub_flow" | "repeat_until_stable" => {
                 if let Some(fid) = node
                     .config
                     .get("flowId")
@@ -3571,13 +4794,24 @@ fn flow_output_verification_spec_inner(
             "mkvtoolnix_remux" | "mkvpropedit_edit" => {
                 allowed_containers.insert("mkv".to_string());
             }
+            "import_subtitles" => {
+                let c = node
+                    .config
+                    .get("container")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().trim_start_matches('.').to_lowercase())
+                    .unwrap_or_default();
+                if !c.is_empty() && c != "keep" && c != "original" {
+                    allowed_containers.insert(c);
+                }
+            }
             "replace_original" => {
                 allows_replace = true;
             }
             "stage_for_approval" => {
                 allows_stage = true;
             }
-            "sub_flow" | "retry_sub_flow" => {
+            "sub_flow" | "retry_sub_flow" | "repeat_until_stable" => {
                 let propagate = node
                     .config
                     .get("propagateCommit")
@@ -3730,6 +4964,20 @@ fn flow_requires_embedded_node_inner(
         }
         if let Some(node) = node_map.get(nid) {
             match node.block_type.as_str() {
+                // Sidecars need the source filesystem. Dynamic stream selections need
+                // the live planner's exact counts, which remote return checks cannot infer.
+                "lookup_original_language" | "extract_subtitles" | "import_subtitles" | "ffmpeg_ensure_audio"
+                | "ffmpeg_remove_streams" | "ffmpeg_reorder_streams" => return (true, hit_cycle),
+                "ffmpeg_begin" if node.config.get("forceConform").and_then(|v| v.as_bool()) == Some(true)
+                    || node.config.get("container").and_then(|v| v.as_str())
+                        .is_some_and(crate::flow_ffmpeg::is_audio_only_container) => return (true, hit_cycle),
+                "ffmpeg_audio_tracks" | "ffmpeg_subtitle_tracks"
+                    if node.config.get("keepLanguages").and_then(|v| v.as_str()).is_some_and(|s| s.contains("{{"))
+                        || (node.block_type == "ffmpeg_audio_tracks" && crate::flow_ffmpeg::parse_audio_track_extras(node).is_active())
+                        || (node.block_type == "ffmpeg_subtitle_tracks" && crate::flow_ffmpeg::parse_subtitle_track_extras(node).is_active()) =>
+                {
+                    return (true, hit_cycle);
+                }
                 "external_plugin" | "notify_integration" => return (true, hit_cycle),
                 "require_node_tag"
                     if depth == 0
@@ -3753,7 +5001,7 @@ fn flow_requires_embedded_node_inner(
                 {
                     return (true, hit_cycle);
                 }
-                "sub_flow" | "retry_sub_flow" => {
+                "sub_flow" | "retry_sub_flow" | "repeat_until_stable" => {
                     if let Some(fid) = node
                         .config
                         .get("flowId")
