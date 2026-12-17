@@ -271,6 +271,8 @@ impl StorageMode {
 pub struct TranscodeProfile {
     pub enabled: bool,
     pub engine: MediaEngine,
+    #[serde(default)]
+    pub command_mode: crate::BasicCommandMode,
     pub target_codec: String,
     pub target_container: String,
     pub hw_accel: HwAccelPreference,
@@ -285,9 +287,17 @@ pub struct TranscodeProfile {
     pub duration_tolerance_pct: f64,
     #[serde(default)]
     pub duration_tolerance_secs: Option<f64>,
+    #[serde(default)]
+    pub input_args: Vec<String>,
     pub extra_args: Vec<String>,
     pub handbrake_preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handbrake_preset_json: Option<String>,
     pub mkv_keep_languages: Vec<String>,
+    #[serde(default)]
+    pub filter: crate::BasicProcessingFilter,
+    #[serde(default)]
+    pub audio_policy: crate::AudioTranscodePolicy,
 }
 
 impl TranscodeProfile {
@@ -297,57 +307,140 @@ impl TranscodeProfile {
             "avc" | "x264" => "h264".to_string(),
             other => other.to_string(),
         };
-        self.target_container = self
-            .target_container
-            .trim()
-            .trim_start_matches('.')
-            .to_ascii_lowercase();
+        self.target_container = crate::normalize_container_token(&self.target_container);
         self.audio_mode = self.audio_mode.trim().to_ascii_lowercase();
         self.preset = self.preset.trim().to_string();
+        self.input_args.retain(|a| !a.trim().is_empty());
+        self.extra_args.retain(|a| !a.trim().is_empty());
+        self.handbrake_preset = self
+            .handbrake_preset
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        self.handbrake_preset_json = self
+            .handbrake_preset_json
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if self.handbrake_preset.is_none() {
+            if let Some(raw_json) = self.handbrake_preset_json.as_deref() {
+                if let Some(name) = crate::extract_handbrake_preset_name_from_json(raw_json) {
+                    self.handbrake_preset = Some(name);
+                }
+            }
+        }
+        self.filter.normalize();
+        self.audio_policy.normalize();
+    }
+
+    pub fn resolve_target_container(&self, source_ext: &str) -> String {
+        crate::resolve_container_extension(&self.target_container, source_ext, "mkv")
+    }
+
+    pub fn resolve_effective_container(&self, is_audio_only: bool, source_ext: &str) -> String {
+        if is_audio_only && self.audio_policy.enabled {
+            self.audio_policy.resolve_target_container(source_ext)
+        } else {
+            self.resolve_target_container(source_ext)
+        }
+    }
+
+    pub fn effective_handbrake_preset_name(&self) -> Option<String> {
+        self.handbrake_preset
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                self.handbrake_preset_json
+                    .as_deref()
+                    .and_then(crate::extract_handbrake_preset_name_from_json)
+            })
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        let codec = self.target_codec.trim().to_ascii_lowercase();
-        if !matches!(
-            codec.as_str(),
-            "hevc" | "h265" | "x265" | "h264" | "avc" | "x264" | "av1" | "copy"
-        ) {
+        crate::validate_encoder_args(&self.input_args, &self.extra_args)?;
+        let container = crate::normalize_container_token(&self.target_container);
+        if !crate::is_valid_container_token(&container) {
             return Err(format!(
-                "Unsupported targetCodec '{}' (expected hevc, h264, av1, or copy).",
-                self.target_codec
-            ));
-        }
-        let container = self
-            .target_container
-            .trim()
-            .trim_start_matches('.')
-            .to_ascii_lowercase();
-        if !matches!(container.as_str(), "mkv" | "mp4" | "webm" | "mov" | "m4v") {
-            return Err(format!(
-                "Unsupported targetContainer '{}' (expected mkv, mp4, webm, mov, or m4v).",
+                "Invalid targetContainer '{}' (expected 1-10 ASCII alphanumeric characters or 'original').",
                 self.target_container
             ));
         }
-        let max_quality = if matches!(codec.as_str(), "av1" | "copy")
-            || self.engine == MediaEngine::Mkvtoolnix
+
+        if let Some(raw_json) = self
+            .handbrake_preset_json
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
-            63
-        } else {
-            51
-        };
-        if self.quality > max_quality {
-            return Err(format!(
-                "Quality ({}) must be between 0 and {} for {}.",
-                self.quality, max_quality, self.target_codec
-            ));
+            crate::validate_handbrake_preset_json(raw_json)?;
         }
-        let audio_mode = self.audio_mode.trim().to_ascii_lowercase();
-        if !matches!(audio_mode.as_str(), "copy" | "aac_stereo" | "aac_51" | "opus") {
-            return Err(format!(
-                "Unsupported audioMode '{}' (expected copy, aac_stereo, aac_51, or opus).",
-                self.audio_mode
-            ));
+
+        match self.command_mode {
+            crate::BasicCommandMode::Structured => {
+                let codec = self.target_codec.trim().to_ascii_lowercase();
+                if !matches!(
+                    codec.as_str(),
+                    "hevc" | "h265" | "x265" | "h264" | "avc" | "x264" | "av1" | "copy"
+                ) {
+                    return Err(format!(
+                        "Unsupported targetCodec '{}' (expected hevc, h264, av1, or copy).",
+                        self.target_codec
+                    ));
+                }
+                let max_quality = if matches!(codec.as_str(), "av1" | "copy")
+                    || self.engine == MediaEngine::Mkvtoolnix
+                {
+                    63
+                } else {
+                    51
+                };
+                if self.quality > max_quality {
+                    return Err(format!(
+                        "Quality ({}) must be between 0 and {} for {}.",
+                        self.quality, max_quality, self.target_codec
+                    ));
+                }
+                let audio_mode = self.audio_mode.trim().to_ascii_lowercase();
+                if !matches!(audio_mode.as_str(), "copy" | "aac_stereo" | "aac_51" | "opus") {
+                    return Err(format!(
+                        "Unsupported audioMode '{}' (expected copy, aac_stereo, aac_51, or opus).",
+                        self.audio_mode
+                    ));
+                }
+                if self.engine == MediaEngine::Handbrake && codec == "copy" {
+                    return Err("HandBrakeCLI does not support video stream copy; choose a video codec or use FFmpeg/MKVToolNix.".to_string());
+                }
+            }
+            crate::BasicCommandMode::PresetOnly => {
+                if self.engine != MediaEngine::Handbrake {
+                    return Err(
+                        "commandMode 'preset_only' is only supported with the HandBrakeCLI engine."
+                            .to_string(),
+                    );
+                }
+                if self.effective_handbrake_preset_name().is_none() {
+                    return Err(
+                        "HandBrake preset_only mode requires handbrakePreset or handbrakePresetJson with a PresetName."
+                            .to_string(),
+                    );
+                }
+            }
+            crate::BasicCommandMode::CustomArgs => {
+                let has_extra = self.extra_args.iter().any(|a| !a.trim().is_empty());
+                let has_input = self.input_args.iter().any(|a| !a.trim().is_empty());
+                if !has_extra && !(self.engine == MediaEngine::Ffmpeg && has_input) {
+                    return Err(
+                        "Custom arguments mode requires at least one argument in extraArgs (or inputArgs for FFmpeg)."
+                            .to_string(),
+                    );
+                }
+            }
         }
+
         if !self.duration_tolerance_pct.is_finite()
             || self.duration_tolerance_pct < 0.0
             || self.duration_tolerance_pct > 100.0
@@ -361,12 +454,13 @@ impl TranscodeProfile {
                 );
             }
         }
-        if self.engine == MediaEngine::Mkvtoolnix && container != "mkv" {
-            return Err("MKVToolNix only produces Matroska (.mkv) outputs; set targetContainer to \"mkv\".".to_string());
+        if self.engine == MediaEngine::Mkvtoolnix
+            && !matches!(container.as_str(), "mkv" | "mka")
+        {
+            return Err("MKVToolNix only produces Matroska (.mkv or .mka) outputs; set targetContainer to \"mkv\".".to_string());
         }
-        if self.engine == MediaEngine::Handbrake && codec == "copy" {
-            return Err("HandBrakeCLI does not support video stream copy; choose a video codec or use FFmpeg/MKVToolNix.".to_string());
-        }
+        self.filter.validate()?;
+        self.audio_policy.validate()?;
         Ok(())
     }
 }
@@ -376,6 +470,7 @@ impl Default for TranscodeProfile {
         Self {
             enabled: true,
             engine: MediaEngine::Ffmpeg,
+            command_mode: crate::BasicCommandMode::Structured,
             target_codec: "hevc".to_string(),
             target_container: "mkv".to_string(),
             hw_accel: HwAccelPreference::Auto,
@@ -388,9 +483,13 @@ impl Default for TranscodeProfile {
             reject_if_larger: true,
             duration_tolerance_pct: 5.0,
             duration_tolerance_secs: None,
+            input_args: Vec::new(),
             extra_args: Vec::new(),
             handbrake_preset: Some("Fast 1080p30".to_string()),
+            handbrake_preset_json: None,
             mkv_keep_languages: Vec::new(),
+            filter: crate::BasicProcessingFilter::default(),
+            audio_policy: crate::AudioTranscodePolicy::default(),
         }
     }
 }

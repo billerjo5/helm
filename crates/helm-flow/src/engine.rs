@@ -786,6 +786,7 @@ impl FfmpegBuilderState {
             extra_args: extra,
             handbrake_preset: None,
             mkv_keep_languages: vec![],
+            ..Default::default()
         })
     }
 }
@@ -1917,6 +1918,7 @@ fn build_handbrake_profile(node: &FlowNode) -> TranscodeProfile {
         extra_args: vec![],
         handbrake_preset: Some(cfg_str(node, "preset", "Fast 1080p30").to_string()),
         mkv_keep_languages: vec![],
+        ..Default::default()
     }
 }
 
@@ -1944,6 +1946,7 @@ fn build_mkv_profile(node: &FlowNode) -> TranscodeProfile {
         extra_args: vec![],
         handbrake_preset: None,
         mkv_keep_languages: langs,
+        ..Default::default()
     }
 }
 

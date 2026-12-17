@@ -16,9 +16,47 @@ export type QueueOrder =
   | 'bitrate_desc'
   | 'modified_newest';
 
+export type BasicCommandMode = 'structured' | 'preset_only' | 'custom_args';
+export type CodecFilterMode = 'exclude' | 'include';
+
+export interface CodecFilterRule {
+  codec: string;
+  enabled: boolean;
+  comment?: string | null;
+}
+
+export interface BasicProcessingFilter {
+  videoCodecsMode: CodecFilterMode;
+  videoCodecs: CodecFilterRule[];
+  videoSizeMinMb?: number | null;
+  videoSizeMaxMb?: number | null;
+  videoHeightMin?: number | null;
+  videoHeightMax?: number | null;
+  videoWidthMin?: number | null;
+  videoWidthMax?: number | null;
+  audioCodecsMode: CodecFilterMode;
+  audioCodecs: CodecFilterRule[];
+  audioSizeMinMb?: number | null;
+  audioSizeMaxMb?: number | null;
+}
+
+export interface AudioTranscodePolicy {
+  enabled: boolean;
+  targetCodec: string;
+  targetContainer: string;
+  bitrate?: string | null;
+  channels?: number | null;
+  sampleRate?: number | null;
+  skipIfAlreadyTargetCodec: boolean;
+  customArgsOnly: boolean;
+  inputArgs: string[];
+  extraArgs: string[];
+}
+
 export interface TranscodeProfile {
   enabled: boolean;
   engine: MediaEngine;
+  commandMode?: BasicCommandMode;
   targetCodec: string;
   targetContainer: string;
   hwAccel: HwAccelPreference;
@@ -31,9 +69,13 @@ export interface TranscodeProfile {
   rejectIfLarger: boolean;
   durationTolerancePct: number;
   durationToleranceSecs: number | null;
+  inputArgs?: string[];
   extraArgs: string[];
   handbrakePreset: string | null;
+  handbrakePresetJson?: string | null;
   mkvKeepLanguages: string[];
+  filter?: BasicProcessingFilter;
+  audioPolicy?: AudioTranscodePolicy;
 }
 
 export type StagingExpireAction = 'reject' | 'approve';

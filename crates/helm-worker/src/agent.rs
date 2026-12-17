@@ -10,9 +10,9 @@ use helm_core::*;
 use helm_db::hash_secret_token;
 use helm_flow::{execute_flow_with_context, FlowExecutionOutcome, FlowRuntimeContext};
 use helm_media::{
-    OutputPlan, TrackProcessingPlan, detect_capabilities, is_confirmed_health_corruption,
+    detect_capabilities, is_confirmed_health_corruption,
     is_health_check_cancelled, run_health_check_with_hwaccel, run_transcode,
-    select_hwaccel_for_health_decode, probe_file,
+    select_hwaccel_for_health_decode,
 };
 use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, RANGE};
 use serde::{Deserialize, Serialize};
@@ -26,7 +26,7 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::telemetry::query_gpu_metrics;
-use crate::{evaluate_local_path_checks, normalize_codec};
+use crate::evaluate_local_path_checks;
 
 const TRANSFER_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1208,28 +1208,26 @@ async fn execute_local_media_work(
 
     // Quick transcode profile path
     let profile = &lib.transcode_profile;
-    if profile.skip_if_already_target_codec && profile.engine != MediaEngine::Mkvtoolnix {
-        let current_codec = file.video_codec.as_deref().unwrap_or("").to_lowercase();
-        let target_codec = normalize_codec(&profile.target_codec);
-        let current_ext = file.extension.to_lowercase();
-        let target_ext = profile.target_container.to_lowercase();
-        if normalize_codec(&current_codec) == target_codec && current_ext == target_ext {
+    let prepared = crate::basic_exec::prepare_basic_run(
+        job_id,
+        file,
+        local_src,
+        local_cache,
+        profile,
+        caps,
+    )
+    .await?;
+    let run_plan = match prepared {
+        crate::basic_exec::PreparedBasicRun::Skip { reason } => {
             return Ok(RemoteJobResult::Skipped {
-                reason: format!("Already {current_codec}/{current_ext}"),
+                reason,
                 post_webhooks: vec![],
                 quality_metrics: None,
             });
         }
-    }
-
-    let ext = profile.target_container.trim().trim_start_matches('.');
-    let ext = if ext.is_empty() { "mkv" } else { ext };
-    let cache_output = local_cache.join(format!("helm-{job_id}.{ext}"));
-
-    let source_probe = probe_file(local_src).await?;
-    let tracks = TrackProcessingPlan::default();
-    let plan = OutputPlan::new(&source_probe, profile, &tracks)?;
-    let (built, _) = plan.command(local_src, &cache_output, caps)?;
+        crate::basic_exec::PreparedBasicRun::Run(plan) => plan,
+    };
+    let cache_output = run_plan.cache_output.clone();
     let _ = ws_tx.send(NodeToServerMsg::JobProgress {
         job_id: job_id.clone(),
         file_id: file.id.clone(),
@@ -1238,12 +1236,12 @@ async fn execute_local_media_work(
         speed: 0.0,
         eta_secs: None,
         current_step: "Starting transcode".to_string(),
-        command_preview: Some(built.preview.clone()),
+        command_preview: Some(run_plan.built.preview.clone()),
     });
 
     if let Err(err) = run_transcode(
-        &built,
-        profile.engine,
+        &run_plan.built,
+        run_plan.engine,
         file.duration_secs,
         ptx,
         ltx.clone(),
@@ -1255,7 +1253,7 @@ async fn execute_local_media_work(
         return Err(err);
     }
 
-    let verified = match plan.verify(&cache_output, assignment.source_size_bytes).await {
+    let verified = match crate::basic_exec::verify_basic_run(&run_plan, assignment.source_size_bytes).await {
         Ok(v) => v,
         Err(err) => {
             let _ = fs::remove_file(&cache_output).await;
@@ -1266,10 +1264,10 @@ async fn execute_local_media_work(
     deliver_transcode_output(
         assignment,
         &cache_output,
-        ext,
+        &run_plan.target_container,
         verified.size_bytes,
         lib.staging_mode,
-        Some(built.preview),
+        Some(run_plan.built.preview.clone()),
         None,
         vec![],
         http_base,

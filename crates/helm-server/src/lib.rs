@@ -1025,7 +1025,7 @@ fn validate_scanner(threads: u32, delay: u32) -> Result<(), ApiError> {
 
 async fn create_library(
     State(state): State<AppState>,
-    Json(req): Json<CreateLibraryRequest>,
+    Json(mut req): Json<CreateLibraryRequest>,
 ) -> ApiResult<Library> {
     validate_scanner(req.scanner_threads, req.intake_delay_secs)?;
     if req.name.trim().is_empty() {
@@ -1064,6 +1064,7 @@ async fn create_library(
         req.output_dir.as_deref(),
         req.quarantine_dir.as_deref(),
     )?;
+    req.transcode_profile.normalize();
     if let Err(msg) = req.transcode_profile.validate() {
         return Err(ApiError::bad_request(msg));
     }
@@ -1086,7 +1087,7 @@ async fn create_library(
 async fn apply_validated_library_update(
     state: &AppState,
     id: &str,
-    req: UpdateLibraryRequest,
+    mut req: UpdateLibraryRequest,
     custom_summary: Option<&str>,
 ) -> ApiResult<Library> {
     let _scan = state.watchers.library_lock(id).await.lock_owned().await;
@@ -1179,7 +1180,8 @@ async fn apply_validated_library_update(
             ));
         }
     }
-    if let Some(profile) = &req.transcode_profile {
+    if let Some(profile) = req.transcode_profile.as_mut() {
+        profile.normalize();
         if let Err(msg) = profile.validate() {
             return Err(ApiError::bad_request(msg));
         }
@@ -2651,15 +2653,19 @@ async fn validate_profile_bundle(
         (profile, None, None)
     };
 
+    profile.normalize();
     if let Err(msg) = profile.validate() {
         return Err(ApiError::bad_request(msg));
     }
-    profile.normalize();
 
     let mut warnings = Vec::new();
-    if !profile.extra_args.is_empty() {
+    if !profile.extra_args.is_empty()
+        || !profile.input_args.is_empty()
+        || !profile.audio_policy.extra_args.is_empty()
+        || !profile.audio_policy.input_args.is_empty()
+    {
         warnings.push(
-            "Profile includes custom extraArgs; review them before enabling on production libraries."
+            "Profile includes custom arguments; review them before enabling on production libraries."
                 .to_string(),
         );
     }

@@ -1,3 +1,4 @@
+mod library_basic;
 mod local_media;
 
 use std::collections::HashSet;
@@ -38,7 +39,8 @@ pub enum CtlAction {
         #[command(subcommand)]
         cmd: StatsCmd,
     },
-    /// Inspect or scan libraries
+    /// Inspect, scan, or configure basic processing rules for libraries
+    #[command(visible_alias = "library")]
     Libraries {
         #[command(subcommand)]
         cmd: LibrariesCmd,
@@ -97,6 +99,16 @@ pub enum LibrariesCmd {
         /// Force a full re-probe of unchanged files
         #[arg(long)]
         fresh: bool,
+    },
+    /// Inspect or update basic processing settings (encoder, container, arguments, bounds, audio policy)
+    Basic {
+        #[command(subcommand)]
+        cmd: library_basic::LibraryBasicCmd,
+    },
+    /// Inspect or edit basic-mode video/audio codec rules
+    Codec {
+        #[command(subcommand)]
+        cmd: library_basic::LibraryCodecCmd,
     },
 }
 
@@ -241,7 +253,7 @@ impl HelmCtlClient {
         Ok(url)
     }
 
-    async fn request_json(
+    pub(crate) async fn request_json(
         &self,
         method: reqwest::Method,
         segments: &[&str],
@@ -458,6 +470,8 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
                     ),
                 })
             }
+            LibrariesCmd::Basic { cmd } => library_basic::run_library_basic(&client, cmd).await,
+            LibrariesCmd::Codec { cmd } => library_basic::run_library_codec(&client, cmd).await,
         },
         CtlAction::Files { cmd } => match cmd {
             FilesCmd::Probe { path, library, source_index } => {

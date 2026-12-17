@@ -3,7 +3,10 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
-use helm_core::{HealthCheckMode, HwAccelPreference, MediaEngine, NodeCapabilities, TranscodeProfile};
+use helm_core::{
+    custom_args_require_gpu, BasicCommandMode, HealthCheckMode, HwAccelPreference, MediaEngine,
+    NodeCapabilities, TranscodeProfile,
+};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
@@ -141,16 +144,22 @@ pub fn resolve_handbrake_video_encoder(
 
 /// Exact single source of truth for whether a transcode profile will run on GPU on a given node.
 pub fn profile_uses_gpu(profile: &TranscodeProfile, caps: &NodeCapabilities) -> bool {
-    match profile.engine {
-        MediaEngine::Mkvtoolnix => false,
-        MediaEngine::Ffmpeg => {
-            resolve_ffmpeg_video_encoder(&profile.target_codec, profile.hw_accel, caps).1
-        }
-        MediaEngine::Handbrake => {
-            resolve_handbrake_video_encoder(&profile.target_codec, profile.hw_accel, caps)
-                .map(|(_, gpu)| gpu)
-                .unwrap_or(false)
-        }
+    if custom_args_require_gpu(profile) {
+        return true;
+    }
+    match profile.command_mode {
+        BasicCommandMode::CustomArgs | BasicCommandMode::PresetOnly => false,
+        BasicCommandMode::Structured => match profile.engine {
+            MediaEngine::Mkvtoolnix => false,
+            MediaEngine::Ffmpeg => {
+                resolve_ffmpeg_video_encoder(&profile.target_codec, profile.hw_accel, caps).1
+            }
+            MediaEngine::Handbrake => {
+                resolve_handbrake_video_encoder(&profile.target_codec, profile.hw_accel, caps)
+                    .map(|(_, gpu)| gpu)
+                    .unwrap_or(false)
+            }
+        },
     }
 }
 
@@ -187,9 +196,6 @@ pub fn build_ffmpeg_command_with_tracks(
     inventory: Option<&TrackInventory>,
     track_plan: Option<&TrackProcessingPlan>,
 ) -> (BuiltCommand, Vec<String>) {
-    let (vcodec, uses_gpu) =
-        resolve_ffmpeg_video_encoder(&profile.target_codec, profile.hw_accel, caps);
-
     let mut args = vec![
         "-y".to_string(),
         "-hide_banner".to_string(),
@@ -200,8 +206,50 @@ pub fn build_ffmpeg_command_with_tracks(
         "0.5".to_string(),
     ];
 
-    if vcodec.ends_with("_vaapi") {
+    if profile.command_mode == BasicCommandMode::CustomArgs {
+        for inp in &profile.input_args {
+            if !inp.trim().is_empty() {
+                args.push(inp.clone());
+            }
+        }
+        args.extend(["-i".to_string(), input.to_string_lossy().to_string()]);
+        for extra in &profile.extra_args {
+            if !extra.trim().is_empty() {
+                args.push(extra.clone());
+            }
+        }
+        args.push(output.to_string_lossy().to_string());
+        let preview = format!("ffmpeg {}", shell_join(&args));
+        return (
+            BuiltCommand {
+                binary: "ffmpeg".to_string(),
+                args,
+                preview,
+                uses_gpu: custom_args_require_gpu(profile),
+            },
+            Vec::new(),
+        );
+    }
+
+    let is_audio_only = inventory.is_some_and(|inv| {
+        inv.video.iter().all(|v| v.attached_pic) && !inv.audio.is_empty()
+    });
+
+    let (vcodec, resolved_gpu) = if is_audio_only {
+        ("none".to_string(), false)
+    } else {
+        resolve_ffmpeg_video_encoder(&profile.target_codec, profile.hw_accel, caps)
+    };
+    let uses_gpu = resolved_gpu || custom_args_require_gpu(profile);
+
+    if !is_audio_only && vcodec.ends_with("_vaapi") {
         args.extend(["-vaapi_device".to_string(), "/dev/dri/renderD128".to_string()]);
+    }
+
+    for inp in &profile.input_args {
+        if !inp.trim().is_empty() {
+            args.push(inp.clone());
+        }
     }
 
     args.extend(["-i".to_string(), input.to_string_lossy().to_string()]);
@@ -226,6 +274,8 @@ pub fn build_ffmpeg_command_with_tracks(
             &profile.audio_mode,
             &profile.target_container,
         );
+    } else if is_audio_only {
+        args.extend(["-vn".to_string(), "-map".to_string(), "0:a".to_string()]);
     } else {
         // Map all real video streams. Uppercase V excludes attached pictures.
         args.extend([
@@ -254,7 +304,7 @@ pub fn build_ffmpeg_command_with_tracks(
     let mut extra_vf_parts: Vec<String> = Vec::new();
     let mut vaapi_ten_bit = false;
     let mut filtered_extra: Vec<String> = Vec::with_capacity(profile.extra_args.len());
-    if vcodec.ends_with("_vaapi") {
+    if !is_audio_only && vcodec.ends_with("_vaapi") {
         let mut i = 0;
         while i < profile.extra_args.len() {
             let a = profile.extra_args[i].as_str();
@@ -300,49 +350,51 @@ pub fn build_ffmpeg_command_with_tracks(
         }
     }
 
-    args.extend(["-c:v".to_string(), vcodec.clone()]);
+    if !is_audio_only {
+        args.extend(["-c:v".to_string(), vcodec.clone()]);
 
-    if vcodec != "copy" {
-        let q = profile.quality.to_string();
-        if vcodec.ends_with("_nvenc") {
-            let preset = if profile.preset.starts_with('p') {
-                profile.preset.clone()
+        if vcodec != "copy" {
+            let q = profile.quality.to_string();
+            if vcodec.ends_with("_nvenc") {
+                let preset = if profile.preset.starts_with('p') {
+                    profile.preset.clone()
+                } else {
+                    "p5".to_string()
+                };
+                args.extend([
+                    "-preset".to_string(),
+                    preset,
+                    "-rc".to_string(),
+                    "vbr".to_string(),
+                    "-cq".to_string(),
+                    q,
+                    "-b:v".to_string(),
+                    "0".to_string(),
+                ]);
+            } else if vcodec.ends_with("_vaapi") {
+                args.extend(["-qp".to_string(), q]);
+            } else if vcodec.ends_with("_qsv") {
+                args.extend(["-global_quality".to_string(), q]);
+            } else if vcodec == "libsvtav1" {
+                args.extend(["-crf".to_string(), q, "-preset".to_string(), "6".to_string()]);
             } else {
-                "p5".to_string()
-            };
-            args.extend([
-                "-preset".to_string(),
-                preset,
-                "-rc".to_string(),
-                "vbr".to_string(),
-                "-cq".to_string(),
-                q,
-                "-b:v".to_string(),
-                "0".to_string(),
-            ]);
-        } else if vcodec.ends_with("_vaapi") {
-            args.extend(["-qp".to_string(), q]);
-        } else if vcodec.ends_with("_qsv") {
-            args.extend(["-global_quality".to_string(), q]);
-        } else if vcodec == "libsvtav1" {
-            args.extend(["-crf".to_string(), q, "-preset".to_string(), "6".to_string()]);
-        } else {
-            let lower_preset = profile.preset.trim().to_lowercase();
-            let sw_preset = match lower_preset.as_str() {
-                "" | "p5" => "medium",
-                "p1" | "p2" => "ultrafast",
-                "p3" => "veryfast",
-                "p4" => "fast",
-                "p6" => "slow",
-                "p7" => "slower",
-                other => other,
-            };
-            args.extend([
-                "-crf".to_string(),
-                q,
-                "-preset".to_string(),
-                sw_preset.to_string(),
-            ]);
+                let lower_preset = profile.preset.trim().to_lowercase();
+                let sw_preset = match lower_preset.as_str() {
+                    "" | "p5" => "medium",
+                    "p1" | "p2" => "ultrafast",
+                    "p3" => "veryfast",
+                    "p4" => "fast",
+                    "p6" => "slow",
+                    "p7" => "slower",
+                    other => other,
+                };
+                args.extend([
+                    "-crf".to_string(),
+                    q,
+                    "-preset".to_string(),
+                    sw_preset.to_string(),
+                ]);
+            }
         }
     }
 
@@ -381,7 +433,7 @@ pub fn build_ffmpeg_command_with_tracks(
             }
         }
 
-        if !profile.strip_subtitles {
+        if !is_audio_only && !profile.strip_subtitles {
             if profile.target_container.eq_ignore_ascii_case("mp4") {
                 args.extend(["-c:s".to_string(), "mov_text".to_string()]);
             } else {
@@ -454,98 +506,7 @@ pub fn build_handbrake_command(
     profile: &TranscodeProfile,
     caps: &NodeCapabilities,
 ) -> Result<BuiltCommand> {
-    let (encoder, uses_gpu) =
-        resolve_handbrake_video_encoder(&profile.target_codec, profile.hw_accel, caps)?;
-
-    let mut args = vec![
-        "--json".to_string(),
-        "-i".to_string(),
-        input.to_string_lossy().to_string(),
-        "-o".to_string(),
-        output.to_string_lossy().to_string(),
-    ];
-
-    if let Some(preset) = &profile.handbrake_preset {
-        if !preset.trim().is_empty() {
-            args.extend(["--preset".to_string(), preset.clone()]);
-        }
-    }
-
-    args.extend([
-        "-e".to_string(),
-        encoder,
-        "-q".to_string(),
-        profile.quality.to_string(),
-    ]);
-
-    if profile.target_container.eq_ignore_ascii_case("mkv") {
-        args.extend(["-f".to_string(), "av_mkv".to_string()]);
-    } else if profile.target_container.eq_ignore_ascii_case("mp4") {
-        args.extend(["-f".to_string(), "av_mp4".to_string()]);
-    }
-
-    // Honor audio mode explicitly so presets do not silently override user selection
-    match profile.audio_mode.as_str() {
-        "aac_stereo" => {
-            args.extend([
-                "--all-audio".to_string(),
-                "-E".to_string(),
-                "av_aac".to_string(),
-                "-6".to_string(),
-                "stereo".to_string(),
-                "-B".to_string(),
-                "192".to_string(),
-            ]);
-        }
-        "aac_51" => {
-            args.extend([
-                "--all-audio".to_string(),
-                "-E".to_string(),
-                "av_aac".to_string(),
-                "-6".to_string(),
-                "5point1".to_string(),
-                "-B".to_string(),
-                "384".to_string(),
-            ]);
-        }
-        "opus" => {
-            args.extend([
-                "--all-audio".to_string(),
-                "-E".to_string(),
-                "opus".to_string(),
-                "-B".to_string(),
-                "160".to_string(),
-            ]);
-        }
-        _ => {
-            args.extend([
-                "--all-audio".to_string(),
-                "-E".to_string(),
-                "copy".to_string(),
-            ]);
-        }
-    }
-
-    // Honor subtitle stripping explicitly
-    if profile.strip_subtitles {
-        args.extend(["--subtitle".to_string(), "none".to_string()]);
-    } else {
-        args.push("--all-subtitles".to_string());
-    }
-
-    for extra in &profile.extra_args {
-        if !extra.trim().is_empty() {
-            args.push(extra.clone());
-        }
-    }
-
-    let preview = format!("HandBrakeCLI {}", shell_join(&args));
-    Ok(BuiltCommand {
-        binary: "HandBrakeCLI".to_string(),
-        args,
-        preview,
-        uses_gpu,
-    })
+    crate::basic_runner::build_handbrake_command_with_preset_file(input, output, profile, caps, None)
 }
 
 pub fn build_mkvmerge_command(
@@ -553,26 +514,30 @@ pub fn build_mkvmerge_command(
     output: &Path,
     profile: &TranscodeProfile,
 ) -> Result<BuiltCommand> {
-    if !profile.target_container.eq_ignore_ascii_case("mkv") {
+    if !profile.target_container.eq_ignore_ascii_case("mkv")
+        && !profile.target_container.eq_ignore_ascii_case("mka")
+    {
         return Err(anyhow!(
-            "MKVToolNix only outputs Matroska (.mkv); refusing target container '{}'",
+            "MKVToolNix only outputs Matroska (.mkv or .mka); refusing target container '{}'",
             profile.target_container
         ));
     }
 
     let mut args = vec!["-o".to_string(), output.to_string_lossy().to_string()];
 
-    if profile.strip_attachments {
-        args.push("--no-attachments".into());
-    }
-    if profile.strip_subtitles {
-        args.push("--no-subtitles".to_string());
-    }
-    if !profile.mkv_keep_languages.is_empty() {
-        let langs = profile.mkv_keep_languages.join(",");
-        args.extend(["--audio-tracks".to_string(), langs.clone()]);
-        if !profile.strip_subtitles {
-            args.extend(["--subtitle-tracks".to_string(), langs]);
+    if profile.command_mode != BasicCommandMode::CustomArgs {
+        if profile.strip_attachments {
+            args.push("--no-attachments".into());
+        }
+        if profile.strip_subtitles {
+            args.push("--no-subtitles".to_string());
+        }
+        if !profile.mkv_keep_languages.is_empty() {
+            let langs = profile.mkv_keep_languages.join(",");
+            args.extend(["--audio-tracks".to_string(), langs.clone()]);
+            if !profile.strip_subtitles {
+                args.extend(["--subtitle-tracks".to_string(), langs]);
+            }
         }
     }
 

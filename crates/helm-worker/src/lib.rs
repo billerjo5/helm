@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod bandwidth;
+pub mod basic_exec;
 pub mod capacity;
 pub mod intake;
 pub mod staged_identity;
@@ -2748,34 +2749,28 @@ impl WorkerManager {
             };
         }
 
-        // Check if already matching target codec & container
-        if profile.skip_if_already_target_codec && profile.engine != MediaEngine::Mkvtoolnix {
-            let current_codec = file.video_codec.as_deref().unwrap_or("").to_lowercase();
-            let target_codec = normalize_codec(&profile.target_codec);
-            let current_ext = file.extension.to_lowercase();
-            let target_ext = profile.target_container.to_lowercase();
-            if normalize_codec(&current_codec) == target_codec && current_ext == target_ext {
-                let _ = ltx.send(format!(
-                    "[helm] Skipping {} — already {current_codec}/{current_ext}",
-                    file.file_name
-                ));
+        // Basic / Quick transcode profile path
+        let cache_dir = PathBuf::from(&lib.cache_dir);
+        let prepared = crate::basic_exec::prepare_basic_run(
+            job_id,
+            file,
+            Path::new(&file.abs_path),
+            &cache_dir,
+            profile,
+            caps,
+        )
+        .await?;
+        let run_plan = match prepared {
+            crate::basic_exec::PreparedBasicRun::Skip { reason } => {
+                let _ = ltx.send(format!("[helm] Skipping {} — {reason}", file.file_name));
                 self.db
                     .update_file_status(&file.id, FileStatus::Skipped, None)
                     .await?;
                 return Ok((JobStatus::Completed, Some(file.size_bytes), None));
             }
-        }
-
-        let cache_dir = PathBuf::from(&lib.cache_dir);
-        fs::create_dir_all(&cache_dir).await?;
-        let ext = profile.target_container.trim().trim_start_matches('.');
-        let ext = if ext.is_empty() { "mkv" } else { ext };
-        let cache_output = cache_dir.join(format!("helm-{job_id}.{ext}"));
-
-        let source_probe = probe_file(Path::new(&file.abs_path)).await?;
-        let tracks = TrackProcessingPlan::default();
-        let plan = OutputPlan::new(&source_probe, profile, &tracks)?;
-        let (built, _) = plan.command(Path::new(&file.abs_path), &cache_output, caps)?;
+            crate::basic_exec::PreparedBasicRun::Run(plan) => plan,
+        };
+        let cache_output = run_plan.cache_output.clone();
         self.db
             .update_job_progress(
                 job_id,
@@ -2784,13 +2779,13 @@ impl WorkerManager {
                 0.0,
                 None,
                 "Starting transcode",
-                Some(&built.preview),
+                Some(&run_plan.built.preview),
             )
             .await?;
 
         let run_res = run_transcode(
-            &built,
-            profile.engine,
+            &run_plan.built,
+            run_plan.engine,
             file.duration_secs,
             ptx,
             ltx.clone(),
@@ -2804,7 +2799,7 @@ impl WorkerManager {
         }
 
         let _ = ltx.send("[helm] Verifying encoded output with ffprobe...".to_string());
-        let verified = match plan.verify(&cache_output, source_size).await {
+        let verified = match crate::basic_exec::verify_basic_run(&run_plan, source_size).await {
             Ok(v) => v,
             Err(err) => {
                 let _ = fs::remove_file(&cache_output).await;
@@ -2850,7 +2845,7 @@ impl WorkerManager {
                 Some(job_id),
                 lib,
                 &cache_output,
-                &profile.target_container,
+                &run_plan.target_container,
                 verified.size_bytes,
                 &verified.probe,
                 source_size,
@@ -5491,7 +5486,11 @@ impl WorkerManager {
             } else {
                 // Quick profile: ALWAYS derive container and staging policy from the server-saved
                 // library assignment — never trust worker-supplied overrides.
-                let canonical = sanitize_strict_container(&lib.transcode_profile.target_container)?;
+                let is_audio_only = file.video_codec.is_none() && !file.audio_codecs.is_empty();
+                let resolved_target = lib
+                    .transcode_profile
+                    .resolve_effective_container(is_audio_only, &file.extension);
+                let canonical = sanitize_strict_container(&resolved_target)?;
                 let mut vp = lib.transcode_profile.clone();
                 vp.target_container = canonical.clone();
                 (canonical, vp, lib.staging_mode)
@@ -5731,6 +5730,9 @@ fn profile_node_has_required_tools(profile: &TranscodeProfile, caps: &NodeCapabi
     if caps.ffprobe_version.is_none() {
         return false;
     }
+    if profile.audio_policy.enabled && caps.ffmpeg_version.is_none() {
+        return false;
+    }
     match profile.engine {
         MediaEngine::Ffmpeg => caps.ffmpeg_version.is_some(),
         MediaEngine::Handbrake => caps.handbrake_version.is_some(),
@@ -5859,14 +5861,6 @@ async fn snapshot_source_identity(path: &Path) -> Result<(i64, i64)> {
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
     Ok((size, mtime_ms))
-}
-
-fn normalize_codec(c: &str) -> &str {
-    match c {
-        "h265" | "hevc" | "x265" => "hevc",
-        "h264" | "avc" | "x264" => "h264",
-        other => other,
-    }
 }
 
 fn compute_relative_path(path: &Path, roots: &[String]) -> String {

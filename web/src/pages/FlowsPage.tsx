@@ -311,7 +311,13 @@ function autoLayoutNodes(
   }));
 }
 
-function FlowStudioInner() {
+function FlowStudioInner({
+  initialFlowId,
+  onConsumedInitialFlow,
+}: {
+  initialFlowId?: string | null;
+  onConsumedInitialFlow?: () => void;
+}) {
   const qc = useQueryClient();
   const { notify } = useToast();
 
@@ -435,7 +441,14 @@ function FlowStudioInner() {
   }, [libraries]);
 
   // Empty `selectedFlowId` shows the Flows Overview; selecting a flow opens the Flow Studio editor.
-  const [selectedFlowId, setSelectedFlowId] = useState<string>('');
+  const [selectedFlowId, setSelectedFlowId] = useState<string>(() => initialFlowId ?? '');
+
+  useEffect(() => {
+    if (initialFlowId) {
+      setSelectedFlowId(initialFlowId);
+      onConsumedInitialFlow?.();
+    }
+  }, [initialFlowId, onConsumedInitialFlow]);
   const [overviewSearch, setOverviewSearch] = useState('');
   const [overviewFilter, setOverviewFilter] = useState<'all' | 'custom' | 'templates'>('all');
   const [flowName, setFlowName] = useState('');
@@ -2086,10 +2099,19 @@ function FlowStudioInner() {
   );
 }
 
-export function FlowsPage() {
+export function FlowsPage({
+  initialFlowId,
+  onConsumedInitialFlow,
+}: {
+  initialFlowId?: string | null;
+  onConsumedInitialFlow?: () => void;
+} = {}) {
   return (
     <ReactFlowProvider>
-      <FlowStudioInner />
+      <FlowStudioInner
+        initialFlowId={initialFlowId}
+        onConsumedInitialFlow={onConsumedInitialFlow}
+      />
     </ReactFlowProvider>
   );
 }
