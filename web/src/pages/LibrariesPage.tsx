@@ -442,7 +442,7 @@ export function LibrariesPage() {
         />
         <LibrariesGlobalToolbar libraries={libraries} scanStates={scanStates} canWrite={canWrite} />
         <div className="p-3 space-y-2">
-          <ConfigurationTools key={selectedLib?.id ?? 'empty'} library={selectedLib} libraries={libraries} />
+          {canWrite && <ConfigurationTools key={selectedLib?.id ?? 'empty'} library={selectedLib} libraries={libraries} />}
           {libraries.length === 0 ? (
             <EmptyState
               icon={<Layers className="h-5 w-5" />}
