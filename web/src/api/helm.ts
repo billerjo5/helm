@@ -128,6 +128,24 @@ export const helmApi = {
     }),
 
   // Libraries
+  deletedConfigurations: () => apiFetch<ConfigRevisionRecord[]>('/api/v1/config-history'),
+  recoverConfiguration: (record: ConfigRevisionRecord, name: string) =>
+    apiFetch<Library | FlowRecord>(
+      `/api/v1/config-history/${record.entityType}/${encodeURIComponent(record.entityId)}/${record.revision}/recover`,
+      { method: 'POST', body: JSON.stringify({ name }) },
+    ),
+  cloneLibrary: (id: string, body: Pick<Library, 'name' | 'sourcePaths' | 'cacheDir' | 'outputDir' | 'quarantineDir'>) =>
+    apiFetch<Library>(`/api/v1/libraries/${encodeURIComponent(id)}/clone`, {
+      method: 'POST', body: JSON.stringify(body),
+    }),
+  copyLibrarySettings: (id: string, targetIds: string[], groups: string[], previewToken?: string) =>
+    apiFetch<{
+      previewToken?: string;
+      updated?: number;
+      changes: { id: string; name: string; fields: { field: string; before: unknown; after: unknown }[] }[];
+    }>(`/api/v1/libraries/${encodeURIComponent(id)}/copy-settings`, {
+      method: 'POST', body: JSON.stringify({ targetIds, groups, previewToken }),
+    }),
   listLibraries: () => apiFetch<Library[]>('/api/v1/libraries'),
   createLibrary: (body: CreateLibraryRequest) =>
     apiFetch<Library>('/api/v1/libraries', { method: 'POST', body: JSON.stringify(body) }),

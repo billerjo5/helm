@@ -1,3 +1,4 @@
+import { ConfigurationTools } from '../components/ConfigurationTools';
 import { ScheduleGrid } from '../components/ScheduleGrid';
 import { useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -435,6 +436,7 @@ export function LibrariesPage() {
           }
         />
         <div className="p-3 space-y-2">
+          <ConfigurationTools key={selectedLib?.id ?? 'empty'} library={selectedLib} libraries={libraries} />
           {libraries.length === 0 ? (
             <EmptyState
               icon={<Layers className="h-5 w-5" />}
