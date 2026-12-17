@@ -29,6 +29,7 @@ import type {
   TestPathMappingsResponse,
 } from '../types/helm';
 import { Badge, Button, Input, Panel, PanelHeader } from '../components/ui';
+import { NodeHealthCheckConfigCard } from '../components/NodeHealthCheckConfigCard';
 import {
   countActiveHours,
   defaultSchedule,
@@ -752,6 +753,8 @@ export function NodesPage() {
               </div>
 
               <ResourceLimits node={node} freeVram={freeVram} />
+
+              <NodeHealthCheckConfigCard key={`hc-${node.id}-${JSON.stringify(node.healthCheckConfig ?? {})}`} node={node} />
 
               {/* Node Tags for Specialization & Mid-Flow Handoff */}
               <div className="rounded-xl border border-slate-800 bg-inset p-3.5 space-y-2">

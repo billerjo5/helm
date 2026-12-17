@@ -40,6 +40,7 @@ import type {
   Library,
   MediaFile,
   NodeCapabilities,
+  NodeHealthCheckConfig,
   NodeRecord,
   OidcConfigView,
   PagedResult,
@@ -312,6 +313,7 @@ export const helmApi = {
     body: {
       name?: string;
       workerLimits?: Partial<WorkerLimits>;
+      healthCheckConfig?: NodeHealthCheckConfig;
       pathMappings?: PathMapping[];
       allowedLibraryIds?: string[];
       tags?: string[];

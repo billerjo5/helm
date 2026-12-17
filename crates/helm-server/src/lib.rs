@@ -1068,6 +1068,11 @@ async fn create_library(
     if let Err(msg) = req.transcode_profile.validate() {
         return Err(ApiError::bad_request(msg));
     }
+    if let Some(ref policy) = req.health_check_policy {
+        if let Err(msg) = policy.validate() {
+            return Err(ApiError::bad_request(msg));
+        }
+    }
     if let Some(fid) = req.flow_id.as_deref().filter(|s| !s.trim().is_empty()) {
         if state.db.get_flow(fid).await?.is_none() {
             return Err(ApiError::bad_request(format!("Flow '{fid}' does not exist")));
@@ -1186,6 +1191,11 @@ async fn apply_validated_library_update(
             return Err(ApiError::bad_request(msg));
         }
     }
+    if let Some(ref policy) = req.health_check_policy {
+        if let Err(msg) = policy.validate() {
+            return Err(ApiError::bad_request(msg));
+        }
+    }
     let lib = {
         if let Some(Some(fid)) = &req.flow_id {
             if !fid.trim().is_empty() && state.db.get_flow(fid).await?.is_none() {
@@ -1240,6 +1250,7 @@ async fn restore_library_revision(
             "Stored library revision #{revision} snapshot is incompatible: {e}"
         ))
     })?;
+    let restored_health_policy = snapshot.effective_health_policy();
     let req = UpdateLibraryRequest {
         name: Some(snapshot.name),
         source_paths: Some(snapshot.source_paths),
@@ -1264,6 +1275,7 @@ async fn restore_library_revision(
         schedule: Some(snapshot.schedule),
         health_check_mode: Some(snapshot.health_check_mode),
         health_check_gpu: Some(snapshot.health_check_gpu),
+        health_check_policy: Some(restored_health_policy),
         transcode_profile: Some(snapshot.transcode_profile),
         flow_id: Some(snapshot.flow_id),
         priority: Some(snapshot.priority),
@@ -2865,13 +2877,18 @@ async fn list_nodes(State(state): State<AppState>) -> ApiResult<Vec<NodeRecord>>
 async fn update_node(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
-    Json(req): Json<UpdateNodeRequest>,
+    Json(mut req): Json<UpdateNodeRequest>,
 ) -> ApiResult<NodeRecord> {
     if let Some(ref sched) = req.schedule {
         if sched.len() != 168 {
             return Err(ApiError::bad_request(
                 "Node schedule must contain exactly 168 hourly booleans (7 days x 24 hours)",
             ));
+        }
+    }
+    if let Some(ref mut hc) = req.health_check_config {
+        if let Err(msg) = hc.validate_and_normalize() {
+            return Err(ApiError::bad_request(msg));
         }
     }
     // Serialize read-modify-write patches and delivery with registration and dispatch.
@@ -3340,6 +3357,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Off,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: profile,
                 flow_id: None,
                 priority: 0,
@@ -3548,6 +3566,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Off,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 0,
@@ -3698,6 +3717,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Off,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: hb_profile,
                 flow_id: None,
                 priority: 0,
@@ -3971,6 +3991,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Off,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: quick_mkv,
                 flow_id: Some(mp4_flow.id.clone()),
                 priority: 0,
@@ -4205,6 +4226,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Off,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: Some(stage_only_flow.id.clone()),
                 priority: 0,

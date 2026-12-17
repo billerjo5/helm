@@ -10,9 +10,9 @@ use helm_core::*;
 use helm_db::hash_secret_token;
 use helm_flow::{execute_flow_with_context, FlowExecutionOutcome, FlowRuntimeContext};
 use helm_media::{
-    detect_capabilities, is_confirmed_health_corruption,
-    is_health_check_cancelled, run_health_check_with_hwaccel, run_transcode,
-    select_hwaccel_for_health_decode,
+    detect_capabilities, is_confirmed_health_corruption, is_health_check_cancelled,
+    resolve_health_hw_decoder, run_health_check_with_options, run_transcode,
+    HealthCheckRunOptions,
 };
 use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, RANGE};
 use serde::{Deserialize, Serialize};
@@ -912,23 +912,29 @@ async fn execute_local_media_work(
     let lib = &assignment.library;
 
     if assignment.job_type == JobType::HealthCheck {
-        let hwaccel = if assignment.uses_gpu {
-            select_hwaccel_for_health_decode(caps)
+        let hw_resolution = if assignment.uses_gpu {
+            resolve_health_hw_decoder(caps, &assignment.node_health_check_config)
         } else {
             None
         };
-        return match run_health_check_with_hwaccel(
+        let opts = HealthCheckRunOptions {
+            policy: lib.effective_health_policy(),
+            node_config: assignment.node_health_check_config.clone(),
+            use_gpu: assignment.uses_gpu,
+            hw_resolution,
+            duration_secs: file.duration_secs,
+            ..Default::default()
+        };
+        return match run_health_check_with_options(
             local_src,
-            lib.health_check_mode,
-            hwaccel,
-            file.duration_secs,
+            opts,
             ptx,
             ltx,
             cancel_rx,
         )
         .await
         {
-            Ok(()) => Ok(RemoteJobResult::HealthOk),
+            Ok(_) => Ok(RemoteJobResult::HealthOk),
             Err(err) => {
                 let msg = err.to_string();
                 if is_health_check_cancelled(&err) {

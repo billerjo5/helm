@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use crate::health::{HealthCheckPolicy, NodeHealthCheckConfig};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +47,7 @@ pub enum HealthCheckMode {
     Off,
     Quick,
     Thorough,
+    Both,
 }
 
 impl HealthCheckMode {
@@ -54,15 +56,38 @@ impl HealthCheckMode {
             Self::Off => "off",
             Self::Quick => "quick",
             Self::Thorough => "thorough",
+            Self::Both => "both",
         }
     }
 
     pub fn from_str_lossy(s: &str) -> Self {
-        match s {
+        match s.trim().to_ascii_lowercase().as_str() {
             "off" => Self::Off,
             "thorough" => Self::Thorough,
+            "both" => Self::Both,
             _ => Self::Quick,
         }
+    }
+
+    pub fn from_checks(quick: bool, thorough: bool) -> Self {
+        match (quick, thorough) {
+            (true, true) => Self::Both,
+            (true, false) => Self::Quick,
+            (false, true) => Self::Thorough,
+            (false, false) => Self::Off,
+        }
+    }
+
+    pub fn runs_quick(&self) -> bool {
+        matches!(self, Self::Quick | Self::Both)
+    }
+
+    pub fn runs_thorough(&self) -> bool {
+        matches!(self, Self::Thorough | Self::Both)
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        !matches!(self, Self::Off)
     }
 }
 
@@ -604,6 +629,8 @@ pub struct Library {
     pub health_check_mode: HealthCheckMode,
     #[serde(default)]
     pub health_check_gpu: bool,
+    #[serde(default)]
+    pub health_check_policy: Option<HealthCheckPolicy>,
     pub transcode_profile: TranscodeProfile,
     pub flow_id: Option<String>,
     #[serde(default)]
@@ -663,6 +690,8 @@ pub struct CreateLibraryRequest {
     pub health_check_mode: HealthCheckMode,
     #[serde(default)]
     pub health_check_gpu: bool,
+    #[serde(default)]
+    pub health_check_policy: Option<HealthCheckPolicy>,
     #[serde(default)]
     pub transcode_profile: TranscodeProfile,
     pub flow_id: Option<String>,
@@ -728,6 +757,7 @@ pub struct UpdateLibraryRequest {
     pub schedule: Option<Vec<bool>>,
     pub health_check_mode: Option<HealthCheckMode>,
     pub health_check_gpu: Option<bool>,
+    pub health_check_policy: Option<HealthCheckPolicy>,
     pub transcode_profile: Option<TranscodeProfile>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub flow_id: Option<Option<String>>,
@@ -1029,6 +1059,8 @@ pub struct NodeRecord {
     pub storage_mode: StorageMode,
     pub capabilities: NodeCapabilities,
     pub worker_limits: WorkerLimits,
+    #[serde(default)]
+    pub health_check_config: NodeHealthCheckConfig,
     pub path_mappings: Vec<PathMapping>,
     #[serde(default)]
     pub allowed_library_ids: Vec<String>,
@@ -1047,6 +1079,7 @@ pub struct NodeRecord {
 pub struct UpdateNodeRequest {
     pub name: Option<String>,
     pub worker_limits: Option<WorkerLimitsPatch>,
+    pub health_check_config: Option<NodeHealthCheckConfig>,
     pub path_mappings: Option<Vec<PathMapping>>,
     pub allowed_library_ids: Option<Vec<String>>,
     pub tags: Option<Vec<String>>,

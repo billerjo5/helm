@@ -21,12 +21,19 @@ import { helmApi } from '../api/helm';
 import { useLiveEvents } from '../hooks/useLiveEvents';
 import type {
   HealthCheckMode,
+  HealthCheckPolicy,
   Library,
   ProfileBundle,
   QueueOrder,
   StagingExpireAction,
   TranscodeProfile,
 } from '../types/helm';
+import {
+  LibraryHealthCheckSection,
+  defaultHealthCheckPolicy,
+  policyToLegacyHealthFields,
+  resolveLibraryHealthPolicy,
+} from '../components/LibraryHealthCheckSection';
 import {
   BasicPolicyEditor,
   DEFAULT_AUDIO_POLICY,
@@ -144,6 +151,7 @@ interface LibraryDraft {
   schedule: boolean[];
   healthCheckMode: HealthCheckMode;
   healthCheckGpu: boolean;
+  healthCheckPolicy: HealthCheckPolicy;
   transcodeProfile: TranscodeProfile;
   flowId: string;
   priorityText: string;
@@ -182,6 +190,7 @@ function toDraft(lib?: Library): LibraryDraft {
       schedule: Array(168).fill(true),
       healthCheckMode: 'quick',
       healthCheckGpu: false,
+      healthCheckPolicy: defaultHealthCheckPolicy(),
       transcodeProfile: mergeProfile(),
       flowId: '',
       priorityText: '0',
@@ -215,6 +224,7 @@ function toDraft(lib?: Library): LibraryDraft {
     schedule: lib.schedule.length === 168 ? [...lib.schedule] : Array(168).fill(true),
     healthCheckMode: lib.healthCheckMode,
     healthCheckGpu: Boolean(lib.healthCheckGpu),
+    healthCheckPolicy: resolveLibraryHealthPolicy(lib),
     transcodeProfile: mergeProfile(lib.transcodeProfile),
     flowId: lib.flowId ?? '',
     priorityText: String(lib.priority ?? 0),
@@ -359,6 +369,7 @@ export function LibrariesPage({
         schedule: draft.schedule,
         healthCheckMode: draft.healthCheckMode,
         healthCheckGpu: draft.healthCheckGpu,
+        healthCheckPolicy: draft.healthCheckPolicy,
         transcodeProfile: draft.transcodeProfile,
         flowId: draft.flowId.trim() || null,
         priority: parsedPriority,
@@ -595,34 +606,19 @@ export function LibrariesPage({
                     onChange={(e) => setDraft({ ...draft, name: e.target.value })}
                   />
                 </div>
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-400 mb-1">
-                    Health Check Mode
-                  </label>
-                  <Select
-                    value={draft.healthCheckMode}
-                    onChange={(e) =>
-                      setDraft({ ...draft, healthCheckMode: e.target.value as HealthCheckMode })
-                    }
-                  >
-                    <option value="quick">Quick (ffprobe container & stream validation)</option>
-                    <option value="thorough">Thorough (Full FFmpeg frame decode)</option>
-                    <option value="off">Off</option>
-                  </Select>
-                  {draft.healthCheckMode === 'thorough' && (
-                    <label className="mt-2 flex items-center gap-2 text-[11px] text-slate-300">
-                      <Switch
-                        checked={draft.healthCheckGpu}
-                        onChange={(v) => setDraft({ ...draft, healthCheckGpu: v })}
-                      />
-                      <span>
-                        Use GPU Health Workers{' '}
-                        <span className="text-slate-500">
-                          (hardware decode via GPU Health slots with safe CPU fallback)
-                        </span>
-                      </span>
-                    </label>
-                  )}
+                <div className="md:col-span-2">
+                  <LibraryHealthCheckSection
+                    policy={draft.healthCheckPolicy}
+                    onChange={(nextPolicy) => {
+                      const legacy = policyToLegacyHealthFields(nextPolicy);
+                      setDraft({
+                        ...draft,
+                        healthCheckPolicy: nextPolicy,
+                        healthCheckMode: legacy.healthCheckMode,
+                        healthCheckGpu: legacy.healthCheckGpu,
+                      });
+                    }}
+                  />
                 </div>
                 <div>
                   <label className="block text-[11px] font-medium text-slate-400 mb-1">

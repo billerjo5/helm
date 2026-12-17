@@ -4,14 +4,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use helm_core::{
-    custom_args_require_gpu, BasicCommandMode, HealthCheckMode, HwAccelPreference, MediaEngine,
+    custom_args_require_gpu, BasicCommandMode, HwAccelPreference, MediaEngine,
     NodeCapabilities, TranscodeProfile,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 
-use crate::probe::probe_file;
 use crate::tracks::{
     append_track_and_metadata_ffmpeg_args, resolve_track_mapping, TrackInventory,
     TrackProcessingPlan,
@@ -1150,302 +1149,11 @@ pub async fn run_transcode_with_guard(
     })
 }
 
-/// Typed health-check error distinguishing confirmed media corruption from operational/storage
-/// errors (such as missing files, unreadable mounts, or missing binaries) and cancellation.
-#[derive(Debug)]
-pub enum HealthCheckError {
-    Corrupted(String),
-    Operational(String),
-    Cancelled,
-}
-
-impl std::fmt::Display for HealthCheckError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Corrupted(msg) => write!(f, "{msg}"),
-            Self::Operational(msg) => write!(f, "{msg}"),
-            Self::Cancelled => write!(f, "Health check cancelled by user"),
-        }
-    }
-}
-
-impl std::error::Error for HealthCheckError {}
-
-/// Returns `true` only when a health-check failure represents confirmed stream/container
-/// corruption (never for spawn failures, storage/mount errors, or cancellation).
-pub fn is_confirmed_health_corruption(err: &anyhow::Error) -> bool {
-    matches!(
-        err.downcast_ref::<HealthCheckError>(),
-        Some(HealthCheckError::Corrupted(_))
-    )
-}
-
-/// Returns `true` when a health-check failure was caused by user cancellation.
-pub fn is_health_check_cancelled(err: &anyhow::Error) -> bool {
-    matches!(
-        err.downcast_ref::<HealthCheckError>(),
-        Some(HealthCheckError::Cancelled)
-    )
-}
-
-// Unknown process failures (including unsupported codecs) must never trigger a move.
-fn has_decode_corruption(summary: &str) -> bool {
-    let msg = summary.to_ascii_lowercase();
-    !["input/output error", "no such file", "permission denied", "stale file handle",
-      "transport endpoint", "cannot allocate memory", "decoder not found"]
-        .iter().any(|s| msg.contains(s))
-        && ["invalid data found when processing input", "corrupt decoded frame",
-            "packet corrupt", "invalid nal unit", "error while decoding mb", "crc mismatch",
-            "file ended prematurely", "invalid frame header"]
-            .iter().any(|s| msg.contains(s))
-}
-
-/// Select a verified FFmpeg `-hwaccel` decode backend for GPU-backed thorough health checks.
-pub fn select_hwaccel_for_health_decode(caps: &NodeCapabilities) -> Option<&'static str> {
-    if caps.hw_encoders.iter().any(|e| e.ends_with("_nvenc")) {
-        Some("cuda")
-    } else if caps.hw_encoders.iter().any(|e| e.ends_with("_qsv")) {
-        Some("qsv")
-    } else if caps.hw_encoders.iter().any(|e| e.ends_with("_vaapi")) {
-        Some("vaapi")
-    } else if caps.hw_encoders.iter().any(|e| e.ends_with("_videotoolbox")) {
-        Some("videotoolbox")
-    } else if caps.hw_encoders.iter().any(|e| e.ends_with("_amf")) {
-        Some("d3d11va")
-    } else {
-        None
-    }
-}
-
-pub async fn run_health_check(
-    input: &Path,
-    mode: HealthCheckMode,
-    duration_secs: Option<f64>,
-    progress_tx: mpsc::UnboundedSender<RunProgress>,
-    log_tx: mpsc::UnboundedSender<String>,
-    cancel_rx: watch::Receiver<bool>,
-) -> Result<()> {
-    run_health_check_with_hwaccel(input, mode, None, duration_secs, progress_tx, log_tx, cancel_rx)
-        .await
-}
-
-pub async fn run_health_check_with_hwaccel(
-    input: &Path,
-    mode: HealthCheckMode,
-    hwaccel: Option<&str>,
-    duration_secs: Option<f64>,
-    progress_tx: mpsc::UnboundedSender<RunProgress>,
-    log_tx: mpsc::UnboundedSender<String>,
-    cancel_rx: watch::Receiver<bool>,
-) -> Result<()> {
-    let _ = log_tx.send(format!(
-        "[helm] Running {:?} health check{} on {}",
-        mode,
-        hwaccel
-            .map(|h| format!(" (GPU decode: {h})"))
-            .unwrap_or_default(),
-        input.display()
-    ));
-
-    // Verify file accessibility before probing so storage/mount outages are classified as
-    // operational errors rather than media corruption.
-    if let Err(err) = tokio::fs::File::open(input).await {
-        return Err(HealthCheckError::Operational(format!(
-            "Source file inaccessible for health check ({}): {err}",
-            input.display()
-        ))
-        .into());
-    }
-
-    let probed = probe_file(input).await;
-    if *cancel_rx.borrow() {
-        return Err(HealthCheckError::Cancelled.into());
-    }
-    let probe = match probed {
-        Ok(p) => p,
-        Err(err) => {
-            let msg = err.to_string();
-            if err.is::<crate::probe::InvalidMediaData>() {
-                return Err(HealthCheckError::Corrupted(msg).into());
-            }
-            return Err(HealthCheckError::Operational(msg).into());
-        }
-    };
-    if probe.video_codec.is_none() && probe.audio_codecs.is_empty() {
-        // Missing codec metadata is not evidence of corruption. In particular,
-        // never auto-quarantine a multi-video file with an unidentified primary.
-        if probe.raw_json["streams"].as_array().is_some_and(|streams| streams.iter().any(|s| {
-            matches!(s["codec_type"].as_str(), Some("video" | "audio"))
-                && s["disposition"]["attached_pic"] != 1
-        })) {
-            return Err(HealthCheckError::Operational(
-                "Media streams found, but the primary codec could not be identified".into(),
-            ).into());
-        }
-        return Err(HealthCheckError::Corrupted(
-            "No playable video or audio streams found".to_string(),
-        )
-        .into());
-    }
-
-    if matches!(mode, HealthCheckMode::Quick | HealthCheckMode::Off) {
-        let _ = progress_tx.send(RunProgress {
-            progress_pct: 100.0,
-            fps: 0.0,
-            speed: 0.0,
-            eta_secs: Some(0.0),
-            step: "Quick probe passed".to_string(),
-        });
-        let _ = log_tx.send("[helm] Quick health check passed (valid streams & container)".to_string());
-        return Ok(());
-    }
-
-    if let Some(hw) = hwaccel.filter(|s| !s.trim().is_empty()) {
-        match run_thorough_decode_pass(
-            input,
-            Some(hw),
-            duration_secs,
-            progress_tx.clone(),
-            log_tx.clone(),
-            cancel_rx.clone(),
-        )
-        .await
-        {
-            Ok(()) => return Ok(()),
-            Err(err) if is_health_check_cancelled(&err) || is_confirmed_health_corruption(&err) => {
-                return Err(err);
-            }
-            Err(err) => {
-                // Hardware decoder unsupported for codec/pixel format or GPU busy: fall back to
-                // CPU thorough decode so healthy files are never falsely flagged as corrupted.
-                let _ = log_tx.send(format!(
-                    "[helm] GPU health decode ({hw}) failed operationally ({err}); falling back to CPU thorough decode"
-                ));
-            }
-        }
-    }
-
-    run_thorough_decode_pass(input, None, duration_secs, progress_tx, log_tx, cancel_rx).await
-}
-
-async fn run_thorough_decode_pass(
-    input: &Path,
-    hwaccel: Option<&str>,
-    duration_secs: Option<f64>,
-    progress_tx: mpsc::UnboundedSender<RunProgress>,
-    log_tx: mpsc::UnboundedSender<String>,
-    mut cancel_rx: watch::Receiver<bool>,
-) -> Result<()> {
-    let mut args = vec![
-        "-v".to_string(),
-        "error".to_string(),
-        "-nostdin".to_string(),
-        "-progress".to_string(),
-        "pipe:1".to_string(),
-        "-stats_period".to_string(),
-        "0.5".to_string(),
-    ];
-    if let Some(hw) = hwaccel {
-        args.push("-hwaccel".to_string());
-        args.push(hw.to_string());
-    }
-    args.extend([
-        "-i".to_string(),
-        input.to_string_lossy().to_string(),
-        "-f".to_string(),
-        "null".to_string(),
-        "-".to_string(),
-    ]);
-    let _ = log_tx.send(format!("$ ffmpeg {}", shell_join(&args)));
-
-    let mut child = Command::new("ffmpeg")
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            anyhow::Error::from(HealthCheckError::Operational(format!(
-                "failed to spawn ffmpeg for thorough health check: {e}"
-            )))
-        })?;
-
-    let stdout = child.stdout.take().expect("stdout piped");
-    let stderr = child.stderr.take().expect("stderr piped");
-
-    let log_tx_err = log_tx.clone();
-    let stderr_task = tokio::spawn(async move {
-        let mut errors = Vec::new();
-        let mut reader = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = reader.next_line().await {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                let _ = log_tx_err.send(format!("[decode error] {trimmed}"));
-                if errors.len() < 10 {
-                    errors.push(trimmed.to_string());
-                }
-            }
-        }
-        errors
-    });
-
-    let step_label = match hwaccel {
-        Some(hw) => format!("Health check (GPU {hw} decode)"),
-        None => "Health check (full decode)".to_string(),
-    };
-    let stdout_task = tokio::spawn(async move {
-        let mut reader = BufReader::new(stdout).lines();
-        let mut state = FfmpegProgressState::default();
-        while let Ok(Some(line)) = reader.next_line().await {
-            if let Some(p) = state.feed_line(&line, duration_secs, &step_label) {
-                let _ = progress_tx.send(p);
-            }
-        }
-    });
-
-    let status = tokio::select! {
-        res = child.wait() => res.map_err(|e| {
-            anyhow::Error::from(HealthCheckError::Operational(format!("wait on ffmpeg failed: {e}")))
-        })?,
-        _ = wait_for_cancel(&mut cancel_rx) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            let _ = stdout_task.await;
-            let _ = stderr_task.await;
-            return Err(HealthCheckError::Cancelled.into());
-        }
-    };
-
-    let _ = stdout_task.await;
-    let errors = stderr_task.await.unwrap_or_default();
-
-    if !status.success() || !errors.is_empty() {
-        let summary = if errors.is_empty() {
-            format!("ffmpeg exited with {}", status.code().unwrap_or(-1))
-        } else {
-            errors.join(" | ")
-        };
-        if status.code().is_none() || !has_decode_corruption(&summary)
-            || tokio::fs::File::open(input).await.is_err()
-        {
-            return Err(HealthCheckError::Operational(format!(
-                "Could not complete health check: {summary}"
-            )).into());
-        }
-        return Err(HealthCheckError::Corrupted(format!(
-            "Health check failed: {summary}"
-        ))
-        .into());
-    }
-
-    let _ = log_tx.send(format!(
-        "[helm] Thorough health check{} passed with zero decode errors",
-        hwaccel
-            .map(|h| format!(" (GPU {h})"))
-            .unwrap_or_default()
-    ));
-    Ok(())
-}
+pub use crate::health::{
+    has_decode_corruption, is_confirmed_health_corruption, is_health_check_cancelled,
+    run_health_check, run_health_check_with_hwaccel, select_hwaccel_for_health_decode,
+    HealthCheckError,
+};
 
 async fn wait_for_cancel(rx: &mut watch::Receiver<bool>) {
     if *rx.borrow() {
@@ -1547,7 +1255,7 @@ pub fn parse_mkvmerge_progress_line(line: &str) -> Option<f64> {
     num.parse::<f64>().ok().map(|p| p.clamp(0.0, 100.0))
 }
 
-fn shell_join(args: &[String]) -> String {
+pub(crate) fn shell_join(args: &[String]) -> String {
     args.iter()
         .map(|a| {
             if a.contains(' ') || a.contains('"') || a.contains('\'') {
@@ -1563,6 +1271,7 @@ fn shell_join(args: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use helm_core::HealthCheckMode;
 
     #[tokio::test]
     async fn health_check_distinguishes_bad_input_from_operational_failures() {

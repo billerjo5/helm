@@ -1,6 +1,34 @@
 export type MediaEngine = 'ffmpeg' | 'handbrake' | 'mkvtoolnix';
 export type HwAccelPreference = 'auto' | 'nvenc' | 'vaapi' | 'qsv' | 'amf' | 'videotoolbox' | 'cpu';
-export type HealthCheckMode = 'off' | 'quick' | 'thorough';
+export type HealthCheckMode = 'off' | 'quick' | 'thorough' | 'both';
+export type QuickHealthEngine = 'ffprobe' | 'handbrake';
+export type HealthHwBackend =
+  | 'auto'
+  | 'cuda'
+  | 'qsv'
+  | 'vaapi'
+  | 'd3d11va'
+  | 'videotoolbox'
+  | 'rkmpp';
+
+export interface HealthCheckPolicy {
+  enabled: boolean;
+  quickEnabled: boolean;
+  thoroughEnabled: boolean;
+  quickEngine: QuickHealthEngine;
+  allowCpuWorkers: boolean;
+  allowGpuWorkers: boolean;
+  gpuFallbackToCpu: boolean;
+}
+
+export interface NodeHealthCheckConfig {
+  cpuInputArgs: string[];
+  cpuOutputArgs: string[];
+  gpuInputArgs: string[];
+  gpuOutputArgs: string[];
+  vaapiDevice?: string | null;
+  hwaccelBackend: HealthHwBackend;
+}
 export type FileStatus = 'queued' | 'processing' | 'staged' | 'completed' | 'skipped' | 'error' | 'hold';
 export type HealthStatus = 'unscanned' | 'queued' | 'healthy' | 'corrupted' | 'error';
 export type JobType = 'transcode' | 'health_check';
@@ -105,6 +133,7 @@ export interface Library {
   schedule: boolean[];
   healthCheckMode: HealthCheckMode;
   healthCheckGpu?: boolean;
+  healthCheckPolicy?: HealthCheckPolicy | null;
   transcodeProfile: TranscodeProfile;
   flowId: string | null;
   priority: number;
@@ -139,6 +168,7 @@ export interface CreateLibraryRequest {
   schedule?: boolean[];
   healthCheckMode?: HealthCheckMode;
   healthCheckGpu?: boolean;
+  healthCheckPolicy?: HealthCheckPolicy;
   transcodeProfile?: TranscodeProfile;
   flowId?: string | null;
   priority?: number;
@@ -303,6 +333,7 @@ export interface NodeRecord {
   storageMode: StorageMode;
   capabilities: NodeCapabilities;
   workerLimits: WorkerLimits;
+  healthCheckConfig?: NodeHealthCheckConfig;
   pathMappings: PathMapping[];
   allowedLibraryIds: string[];
   tags: string[];

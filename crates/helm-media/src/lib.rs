@@ -1,5 +1,6 @@
 pub mod basic_runner;
 pub mod capabilities;
+pub mod health;
 pub mod mkvpropedit;
 pub mod preservation;
 pub mod probe;
@@ -10,6 +11,7 @@ pub mod tracks;
 
 pub use basic_runner::*;
 pub use capabilities::*;
+pub use health::*;
 pub use mkvpropedit::*;
 pub use preservation::*;
 pub use probe::*;

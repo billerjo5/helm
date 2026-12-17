@@ -8,7 +8,7 @@ use anyhow::{ensure, Context, Result};
 use chrono::Utc;
 use futures_util::{stream, StreamExt};
 use helm_core::{
-    FileStatus, HealthCheckMode, HealthStatus, Library, LiveEvent, MediaFile, ScanResult,
+    FileStatus, HealthStatus, Library, LiveEvent, MediaFile, ScanResult,
 };
 use helm_db::{Database, UpsertScannedFile};
 use helm_media::probe_file;
@@ -264,7 +264,7 @@ async fn scan_one(
     };
     let initial_health_status = if failed {
         HealthStatus::Error
-    } else if lib.health_check_mode == HealthCheckMode::Off {
+    } else if !lib.effective_health_policy().enabled {
         HealthStatus::Unscanned
     } else {
         HealthStatus::Queued
@@ -802,6 +802,7 @@ impl FolderWatchManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use helm_core::HealthCheckMode;
     use helm_core::{default_container_filter, default_schedule, CreateLibraryRequest, TranscodeProfile};
     use tempfile::TempDir;
 
@@ -1151,6 +1152,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 0,
@@ -1267,6 +1269,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 0,
@@ -1303,6 +1306,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 0,
