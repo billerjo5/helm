@@ -642,7 +642,7 @@ pub fn compute_next_scheduled_backup(
     }
 }
 
-async fn list_backup_records(data_dir: &Path) -> Result<Vec<BackupRecord>, std::io::Error> {
+pub(crate) async fn list_backup_records(data_dir: &Path) -> Result<Vec<BackupRecord>, std::io::Error> {
     let backups_dir = data_dir.join("backups");
     if !backups_dir.exists() {
         return Ok(Vec::new());
@@ -803,8 +803,18 @@ pub async fn execute_scheduled_backup(
     let name = format!("auto-{stamp}-{suffix}.db");
     let dest = backups_dir.join(&name);
 
+    let mut run_guard = crate::backup_status::BackupRunGuard::begin(
+        state,
+        crate::backup_status::BackupOperationKind::Backup,
+        BackupKind::Scheduled,
+        name.clone(),
+        "snapshotting",
+        Some(dest.clone()),
+    );
+
     match state.db.backup_to(&dest).await {
         Ok(size_bytes) => {
+            run_guard.set_stage("pruning");
             let pruned = prune_scheduled_backups(
                 &state.data_dir,
                 config.retention_count as usize,
@@ -818,6 +828,7 @@ pub async fn execute_scheduled_backup(
             st.last_error = None;
             st.last_pruned_count = pruned.len();
             let _ = state.db.set_backup_schedule_state(&st).await;
+            run_guard.finish_ok(Some(size_bytes), pruned.len());
             info!(
                 backup = %name,
                 size_bytes,
@@ -838,6 +849,7 @@ pub async fn execute_scheduled_backup(
             let msg = err.to_string();
             st.last_error = Some(msg.clone());
             let _ = state.db.set_backup_schedule_state(&st).await;
+            run_guard.finish_err(msg.clone());
             warn!(error = %msg, "Scheduled SQLite backup failed");
             Err(err)
         }
@@ -935,7 +947,11 @@ pub async fn delete_backup(
     State(state): State<AppState>,
     AxumPath(name): AxumPath<String>,
 ) -> ApiResult<serde_json::Value> {
-    let path = resolve_backup_path(&state.data_dir, &name)?;
+    let safe_name = validate_backup_filename(&name)?;
+    let _guard = state.backups.lock.try_lock().map_err(|_| {
+        ApiError::conflict("Cannot delete a snapshot during a backup or restore")
+    })?;
+    let path = resolve_backup_path(&state.data_dir, &safe_name)?;
     fs::remove_file(&path).await?;
     Ok(Json(json!({ "deleted": true })))
 }
@@ -991,7 +1007,16 @@ pub async fn restore_backup(
     let suffix = &Uuid::new_v4().simple().to_string()[..8];
     let safety_name = format!("pre-restore-{stamp}-{suffix}.db");
     let pre_snap = state.data_dir.join("backups").join(&safety_name);
+    let mut run_guard = crate::backup_status::BackupRunGuard::begin(
+        &state,
+        crate::backup_status::BackupOperationKind::Restore,
+        BackupKind::PreRestore,
+        name.clone(),
+        "safety_backup",
+        Some(pre_snap.clone()),
+    );
     if let Err(e) = state.db.backup_to(&pre_snap).await {
+        run_guard.finish_err(format!("Pre-restore safety backup failed: {e}"));
         let _ = state.watchers.sync_watchers().await;
         return Err(ApiError(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -999,25 +1024,55 @@ pub async fn restore_backup(
         ));
     }
 
+    run_guard.set_stage("restoring");
     let restored_tables = match state.db.restore_from(&backup_path, include_auth).await {
         Ok(n) => n,
         Err(e) => {
+            run_guard.finish_err(e.to_string());
             let _ = state.watchers.sync_watchers().await;
             return Err(ApiError::bad_request(e.to_string()));
         }
     };
 
+    run_guard.set_stage("recovering");
     // Reconcile any in-flight jobs/files/remote nodes captured in a hot snapshot so restored
     // records are never stranded in `processing` / `running` state.
-    let recovered_jobs = state.db.recover_stale_processing().await?;
+    let recovered_jobs = match state.db.recover_stale_processing().await {
+        Ok(n) => n,
+        Err(e) => {
+            run_guard.finish_err(e.to_string());
+            let _ = state.watchers.sync_watchers().await;
+            return Err(e.into());
+        }
+    };
     let _ = state.watchers.sync_watchers().await;
-    state.db.mark_all_remote_nodes_offline().await?;
+    if let Err(e) = state.db.mark_all_remote_nodes_offline().await {
+        run_guard.finish_err(e.to_string());
+        return Err(e.into());
+    }
     // A snapshot's VRAM reading cannot authorize new work. Remote nodes must
     // send another heartbeat, and the local sampler will refresh on its next tick.
-    state.db.update_node_metrics(helm_worker::EMBEDDED_NODE_ID, &NodeMetrics::default()).await?;
-    for node in state.db.list_nodes().await? {
+    if let Err(e) = state
+        .db
+        .update_node_metrics(helm_worker::EMBEDDED_NODE_ID, &NodeMetrics::default())
+        .await
+    {
+        run_guard.finish_err(e.to_string());
+        return Err(e.into());
+    }
+    let nodes = match state.db.list_nodes().await {
+        Ok(list) => list,
+        Err(e) => {
+            run_guard.finish_err(e.to_string());
+            return Err(e.into());
+        }
+    };
+    for node in nodes {
         state.workers.push_node_config_update(&node).await;
     }
+
+    let restored_size = std::fs::metadata(&backup_path).ok().map(|m| m.len());
+    run_guard.finish_ok(restored_size, 0);
 
     drop(_scan_guard);
     drop(_state_guard);

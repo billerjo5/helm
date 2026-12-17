@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod automations;
+pub mod backup_status;
 pub mod cron;
 pub mod nodes_ws;
 pub mod oidc;
@@ -59,6 +60,7 @@ pub struct ServerConfig {
 pub struct BackupCoordinator {
     pub lock: Arc<tokio::sync::Mutex<()>>,
     pub wake: Arc<tokio::sync::Notify>,
+    pub tracker: backup_status::BackupStatusTracker,
 }
 
 #[derive(Clone)]
@@ -333,8 +335,16 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/system/waiting-reasons", get(get_waiting_reasons))
         .route("/handoffs", get(list_active_handoffs))
-        .route("/system/backup", post(create_backup))
+        .route("/system/backup", post(backup_status::create_backup))
         .route("/system/backups", get(phase4_routes::list_backups))
+        .route(
+            "/system/backups/status",
+            get(backup_status::get_backup_status),
+        )
+        .route(
+            "/system/backups/reset-status",
+            post(backup_status::reset_backup_status),
+        )
         .route(
             "/system/backups/schedule",
             get(phase4_routes::get_backup_schedule).put(phase4_routes::put_backup_schedule),
@@ -3049,24 +3059,6 @@ async fn put_settings(
     Ok(Json(filter_public_settings(
         state.db.list_settings().await?,
     )))
-}
-
-async fn create_backup(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
-    let _backup_guard = state.backups.lock.lock().await;
-    let backups_dir = state.data_dir.join("backups");
-    let stamp = Utc::now().format("%Y%m%d-%H%M%S");
-    let suffix = &Uuid::new_v4().simple().to_string()[..6];
-    let name = format!("helm-{stamp}-{suffix}.db");
-    let dest = backups_dir.join(&name);
-    let size = state.db.backup_to(&dest).await?;
-    Ok(Json(json!({
-        "ok": true,
-        "name": name,
-        "kind": "manual",
-        "path": dest.to_string_lossy(),
-        "sizeBytes": size,
-        "createdAt": Utc::now().to_rfc3339(),
-    })))
 }
 
 // Filesystem browser

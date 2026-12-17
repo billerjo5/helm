@@ -8,6 +8,8 @@ import type {
   BackupRecord,
   BackupScheduleConfig,
   BackupScheduleStatus,
+  BackupStatusResponse,
+  ResetBackupStatusResponse,
   CacheCapacity,
   StagingDecision,
   StagingResult,
@@ -380,6 +382,11 @@ export const helmApi = {
       },
     ),
   listBackups: () => apiFetch<BackupRecord[]>('/api/v1/system/backups'),
+  getBackupStatus: () => apiFetch<BackupStatusResponse>('/api/v1/system/backups/status'),
+  resetBackupStatus: () =>
+    apiFetch<ResetBackupStatusResponse>('/api/v1/system/backups/reset-status', {
+      method: 'POST',
+    }),
   getBackupSchedule: () => apiFetch<BackupScheduleStatus>('/api/v1/system/backups/schedule'),
   updateBackupSchedule: (body: BackupScheduleConfig) =>
     apiFetch<BackupScheduleStatus>('/api/v1/system/backups/schedule', {
