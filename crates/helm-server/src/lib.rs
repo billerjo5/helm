@@ -4,6 +4,7 @@ pub mod cron;
 pub mod nodes_ws;
 pub mod oidc;
 pub mod phase4_routes;
+mod source_probe;
 mod report_search;
 pub mod scanner;
 
@@ -239,6 +240,7 @@ pub fn build_router(state: AppState) -> Router {
                 .patch(update_library)
                 .delete(delete_library),
         )
+        .route("/libraries/{id}/probe", post(source_probe::probe))
         .route("/libraries/{id}/scan", post(trigger_library_scan))
         .route("/libraries/{id}/revisions", get(list_library_revisions))
         .route(

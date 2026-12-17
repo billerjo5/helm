@@ -1307,6 +1307,16 @@ pub async fn run_health_check_with_hwaccel(
         }
     };
     if probe.video_codec.is_none() && probe.audio_codecs.is_empty() {
+        // Missing codec metadata is not evidence of corruption. In particular,
+        // never auto-quarantine a multi-video file with an unidentified primary.
+        if probe.raw_json["streams"].as_array().is_some_and(|streams| streams.iter().any(|s| {
+            matches!(s["codec_type"].as_str(), Some("video" | "audio"))
+                && s["disposition"]["attached_pic"] != 1
+        })) {
+            return Err(HealthCheckError::Operational(
+                "Media streams found, but the primary codec could not be identified".into(),
+            ).into());
+        }
         return Err(HealthCheckError::Corrupted(
             "No playable video or audio streams found".to_string(),
         )

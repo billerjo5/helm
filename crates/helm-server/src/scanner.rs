@@ -135,6 +135,20 @@ impl ScanFilter {
     }
 }
 
+/// Resolve an unindexed source with the same exclusions as intake, without adding a row.
+pub(crate) async fn probe_source_path(
+    libraries: &[Library], lib: &Library, root: usize, relative: &str,
+) -> Result<PathBuf> {
+    ensure!(!relative.is_empty() && Path::new(relative).components()
+        .all(|c| matches!(c, std::path::Component::Normal(_))), "Enter a relative file path within the selected folder");
+    let base = lib.source_paths.get(root).context("Unknown library source folder")?;
+    let path = Path::new(base).join(relative);
+    let filter = ScanFilter::new(libraries, lib).await;
+    filter.validate_indexed(lib, &path, relative).await?;
+    ensure!(tokio::fs::symlink_metadata(&path).await?.is_file(), "Expected a regular media file");
+    Ok(tokio::fs::canonicalize(base).await?.join(relative))
+}
+
 enum ScanMode<'a> {
     Library {
         fresh: bool,

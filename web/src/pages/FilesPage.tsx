@@ -1,3 +1,4 @@
+import { SourceProbe } from '../components/SourceProbe';
 import { StagingCapacity, useStagingReview, type ReviewFile } from '../components/StagingReview';
 import { useEffect, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -515,6 +516,7 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <SourceProbe libraries={libraries} libraryId={libraryId} />
           <Select
             className="!w-40"
             value={libraryId}
