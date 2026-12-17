@@ -264,6 +264,56 @@ pub(super) async fn recover(
     }
 }
 
+#[derive(Deserialize)]
+pub(super) struct PriorityBatch {
+    expected: Vec<(String, String)>,
+    changes: Vec<(String, i32)>,
+}
+
+pub(super) async fn update_priorities(
+    State(state): State<AppState>,
+    Json(batch): Json<PriorityBatch>,
+) -> ApiResult<Value> {
+    let guard = state.workers.lock_state().await;
+    let current = state.db.list_libraries().await?;
+    if !current
+        .iter()
+        .map(|l| (&l.id, &l.updated_at))
+        .eq(batch.expected.iter().map(|(id, time)| (id, time)))
+    {
+        return Err(ApiError::conflict(
+            "Library order or settings changed. Retry the move.",
+        ));
+    }
+    let mut ids: HashSet<_> = current.iter().map(|l| l.id.as_str()).collect();
+    let mut updates = Vec::new();
+    for (id, priority) in batch.changes {
+        if !ids.remove(id.as_str()) || !(-1000..=1000).contains(&priority) {
+            return Err(ApiError::bad_request("Invalid or repeated priority update"));
+        }
+        updates.push((
+            id,
+            UpdateLibraryRequest {
+                priority: Some(priority),
+                ..Default::default()
+            },
+        ));
+    }
+    let count = updates.len();
+    if state
+        .db
+        .update_libraries_atomically(updates, Some("Reordered libraries"))
+        .await?
+        .len()
+        != count
+    {
+        return Err(ApiError::conflict("Library disappeared during reorder"));
+    }
+    drop(guard);
+    state.workers.notify_work();
+    Ok(Json(json!({"updated":count})))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

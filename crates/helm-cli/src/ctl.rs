@@ -7,6 +7,8 @@ use helm_core::{AutomationRunRecord, DashboardSummary, Job, RoutingWaitingReason
 use serde_json::{json, Value};
 use url::Url;
 
+pub use crate::ctl_admin::{BackupsCmd, ConfigHistoryCmd, FsCmd, LibrariesCmd};
+
 #[derive(Args, Debug, Clone)]
 pub struct CtlArgs {
     /// Base URL of the Helm server (e.g. http://127.0.0.1:8484)
@@ -36,7 +38,8 @@ pub enum CtlAction {
         #[command(subcommand)]
         cmd: StatsCmd,
     },
-    /// Inspect or scan libraries
+    /// Manage, inspect, or scan libraries
+    #[command(alias = "library")]
     Libraries {
         #[command(subcommand)]
         cmd: LibrariesCmd,
@@ -56,10 +59,21 @@ pub enum CtlAction {
         #[command(subcommand)]
         cmd: AutomationsCmd,
     },
-    /// List or create hot SQLite database backups
+    /// Manage hot SQLite database backups and progress status
+    #[command(alias = "backup")]
     Backups {
         #[command(subcommand)]
         cmd: BackupsCmd,
+    },
+    /// Inspect and restore saved library and flow revisions
+    ConfigHistory {
+        #[command(subcommand)]
+        cmd: ConfigHistoryCmd,
+    },
+    /// Browse server filesystem directories
+    Fs {
+        #[command(subcommand)]
+        cmd: FsCmd,
     },
 }
 
@@ -80,20 +94,6 @@ pub enum StatsCmd {
         /// Include daily totals by library, node and publication kind
         #[arg(long)]
         full: bool,
-    },
-}
-
-#[derive(Subcommand, Debug, Clone)]
-pub enum LibrariesCmd {
-    /// List configured libraries
-    List,
-    /// Trigger an immediate scan of a library by ID
-    Scan {
-        /// Library ID
-        id: String,
-        /// Force a full re-probe of unchanged files
-        #[arg(long)]
-        fresh: bool,
     },
 }
 
@@ -170,14 +170,6 @@ pub enum AutomationsCmd {
     Run { id: String },
 }
 
-#[derive(Subcommand, Debug, Clone)]
-pub enum BackupsCmd {
-    /// List stored database backups
-    List,
-    /// Create a hot VACUUM INTO database backup now
-    Create,
-}
-
 pub struct HelmCtlClient {
     base: Url,
     api_key: Option<String>,
@@ -223,13 +215,13 @@ impl HelmCtlClient {
         Ok(url)
     }
 
-    async fn request_json(
+    pub(crate) async fn request_json_status(
         &self,
         method: reqwest::Method,
         segments: &[&str],
         query: &[(&str, String)],
         body: Option<Value>,
-    ) -> Result<Value> {
+    ) -> Result<(reqwest::StatusCode, Value)> {
         let url = self.endpoint(segments, query)?;
         let mut req = self.http.request(method, url.clone());
         if segments == ["api", "v1", "jobs", "search-logs"] {
@@ -248,18 +240,38 @@ impl HelmCtlClient {
             .with_context(|| format!("Request to {} failed", url))?;
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
+        let parsed = if text.trim().is_empty() {
+            json!({ "ok": status.is_success() })
+        } else if status.is_success() {
+            serde_json::from_str(&text)
+                .with_context(|| format!("Invalid JSON response from {}", url.path()))?
+        } else {
+            serde_json::from_str(&text)
+                .unwrap_or_else(|_| json!({ "error": text.trim().to_string() }))
+        };
+        Ok((status, parsed))
+    }
+
+    pub(crate) async fn request_json(
+        &self,
+        method: reqwest::Method,
+        segments: &[&str],
+        query: &[(&str, String)],
+        body: Option<Value>,
+    ) -> Result<Value> {
+        let url = self.endpoint(segments, query)?;
+        let (status, parsed) = self
+            .request_json_status(method, segments, query, body)
+            .await?;
         if !status.is_success() {
-            let detail = serde_json::from_str::<Value>(&text)
-                .ok()
-                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
-                .unwrap_or_else(|| text.trim().to_string());
+            let detail = parsed
+                .get("error")
+                .and_then(|e| e.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| parsed.to_string());
             return Err(anyhow!("HTTP {} from {}: {}", status.as_u16(), url.path(), detail));
         }
-        if text.trim().is_empty() {
-            return Ok(json!({ "ok": true }));
-        }
-        serde_json::from_str(&text)
-            .with_context(|| format!("Invalid JSON response from {}", url.path()))
+        Ok(parsed)
     }
 }
 
@@ -391,56 +403,7 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
                 human: lines.join("\n"),
             })
         }
-        CtlAction::Libraries { cmd } => match cmd {
-            LibrariesCmd::List => {
-                let libs = client
-                    .request_json(reqwest::Method::GET, &["api", "v1", "libraries"], &[], None)
-                    .await?;
-                let mut lines = Vec::new();
-                if let Some(arr) = libs.as_array() {
-                    if arr.is_empty() {
-                        lines.push("No libraries configured.".to_string());
-                    } else {
-                        for l in arr {
-                            let id = l.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                            let name = l.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                            let paused = l
-                                .get("paused")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false);
-                            let prio = l.get("priority").and_then(|v| v.as_i64()).unwrap_or(0);
-                            lines.push(format!(
-                                "{id}  {name}  (priority={prio}, {})",
-                                if paused { "paused" } else { "active" }
-                            ));
-                        }
-                    }
-                }
-                Ok(CtlOutput {
-                    json: libs,
-                    human: lines.join("\n"),
-                })
-            }
-            LibrariesCmd::Scan { id, fresh } => {
-                let res = client
-                    .request_json(
-                        reqwest::Method::POST,
-                        &["api", "v1", "libraries", &id, "scan"],
-                        &[],
-                        Some(json!({ "fresh": fresh })),
-                    )
-                    .await?;
-                let added = res.get("added").and_then(|v| v.as_u64()).unwrap_or(0);
-                let updated = res.get("updated").and_then(|v| v.as_u64()).unwrap_or(0);
-                let removed = res.get("removed").and_then(|v| v.as_u64()).unwrap_or(0);
-                Ok(CtlOutput {
-                    json: res,
-                    human: format!(
-                        "Scan complete for {id}: +{added} added, ~{updated} updated, -{removed} removed"
-                    ),
-                })
-            }
-        },
+        CtlAction::Libraries { cmd } => crate::ctl_admin::execute_libraries(&client, cmd).await,
         CtlAction::Files { cmd } => match cmd {
             FilesCmd::List {
                 library,
@@ -810,54 +773,11 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
                 })
             }
         },
-        CtlAction::Backups { cmd } => match cmd {
-            BackupsCmd::List => {
-                let res = client
-                    .request_json(
-                        reqwest::Method::GET,
-                        &["api", "v1", "system", "backups"],
-                        &[],
-                        None,
-                    )
-                    .await?;
-                let mut lines = Vec::new();
-                if let Some(arr) = res.as_array() {
-                    if arr.is_empty() {
-                        lines.push("No backups found.".to_string());
-                    } else {
-                        for b in arr {
-                            let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                            let sz = b.get("sizeBytes").and_then(|v| v.as_u64()).unwrap_or(0);
-                            let kind = b.get("kind").and_then(|v| v.as_str()).unwrap_or("manual");
-                            lines.push(format!("{name}  [{kind}]  {sz} bytes"));
-                        }
-                    }
-                }
-                Ok(CtlOutput {
-                    json: res,
-                    human: lines.join("\n"),
-                })
-            }
-            BackupsCmd::Create => {
-                let res = client
-                    .request_json(
-                        reqwest::Method::POST,
-                        &["api", "v1", "system", "backup"],
-                        &[],
-                        None,
-                    )
-                    .await?;
-                let name = res
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("backup")
-                    .to_string();
-                Ok(CtlOutput {
-                    json: res,
-                    human: format!("Created hot database backup: {name}"),
-                })
-            }
-        },
+        CtlAction::Backups { cmd } => crate::ctl_admin::execute_backups(&client, cmd).await,
+        CtlAction::ConfigHistory { cmd } => {
+            crate::ctl_admin::execute_config_history(&client, cmd).await
+        }
+        CtlAction::Fs { cmd } => crate::ctl_admin::execute_fs(&client, cmd).await,
     }
 }
 
@@ -945,7 +865,7 @@ mod tests {
             api_key: None,
             json: true,
             action: CtlAction::Libraries {
-                cmd: LibrariesCmd::List,
+                cmd: LibrariesCmd::List { full: false },
             },
         })
         .await;
@@ -1016,7 +936,7 @@ mod tests {
             api_key: Some(created_key.api_key.clone()),
             json: false,
             action: CtlAction::Backups {
-                cmd: BackupsCmd::Create,
+                cmd: BackupsCmd::Create { background: false },
             },
         })
         .await
@@ -1028,7 +948,7 @@ mod tests {
             api_key: Some(created_key.api_key.clone()),
             json: true,
             action: CtlAction::Backups {
-                cmd: BackupsCmd::List,
+                cmd: BackupsCmd::List { full: false },
             },
         })
         .await

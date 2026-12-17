@@ -7,6 +7,7 @@ pub mod oidc;
 pub mod phase4_routes;
 mod library_config;
 pub mod library_maintenance;
+mod library_status;
 mod report_search;
 pub mod scanner;
 
@@ -245,6 +246,8 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/libraries/{id}/clone", post(library_config::clone_library))
         .route("/libraries/{id}/copy-settings", post(library_config::copy_settings))
+        .route("/libraries/priorities", patch(library_config::update_priorities))
+        .route("/libraries/{id}/status", get(library_status::get_library_status))
         .route("/config-history", get(library_config::deleted))
         .route("/config-history/{kind}/{id}/{revision}/recover", post(library_config::recover))
         .route("/libraries/{id}/scan", post(trigger_library_scan))

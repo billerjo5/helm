@@ -4,9 +4,11 @@ use std::path::Path;
 use std::str::FromStr;
 
 mod library_maintenance;
+mod library_status;
 mod phase4;
 mod storage;
 pub use library_maintenance::*;
+pub use library_status::*;
 pub use storage::*;
 
 use anyhow::{Context, Result};

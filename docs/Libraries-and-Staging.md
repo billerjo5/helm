@@ -168,3 +168,17 @@ Repeat the request with the returned `previewToken` added to the body to apply t
 Requeue controls cover all pages. Active files, staged outputs and quarantine records are protected. **Clear Library Records** removes idle index entries while preserving source files and configuration. Statistics resets change the analytics baseline and preserve the job and storage histories.
 
 **Upload Media** streams to an existing folder in a configured source. Uploads require a supported extension, readable audio or video, and a destination filesystem that supports hard links for publication without overwriting existing files. The default file size limit is 16 GiB. Set `HELM_MAX_UPLOAD_BYTES` to change the limit in bytes. Cancel pending files in the queue or inspect a failed file to see its error.
+
+## Library commands
+
+Use `helm ctl libraries describe` to inspect configuration fields and `--json` for script output. For example, these commands show the current profile and preview a settings transfer.
+
+```sh
+helm ctl libraries list
+helm ctl libraries status "$LIBRARY_ID"
+helm ctl libraries get "$LIBRARY_ID" transcodeProfile.targetCodec
+helm ctl libraries copy-settings "$LIBRARY_ID" "$DESTINATION_ID" --groups filters,schedule --dry-run --json
+helm ctl config-history list --deleted
+```
+
+Omit `--dry-run` to fetch a new preview and immediately apply it. Use the HTTP endpoint and the exact token from a previous preview when the operation must fail if settings have changed since review. Moving a library changes its processing priority. If priorities are tied, Helm can rebalance several libraries together.
