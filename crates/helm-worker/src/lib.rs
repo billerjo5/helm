@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod bandwidth;
+pub mod basic_exec;
 pub mod capacity;
 pub mod intake;
 pub mod staged_identity;
@@ -25,9 +26,9 @@ use helm_flow::{
 use helm_media::{
     OutputPlan, TrackProcessingPlan, compute_destination_path, delete_quarantined_file,
     detect_capabilities, is_confirmed_health_corruption, is_health_check_cancelled,
-    plan_quarantine, plan_restore, probe_file, profile_uses_gpu, publish_file_checked,
-    run_health_check_with_hwaccel, run_transcode, select_hwaccel_for_health_decode,
-    verify_output_file, QuarantineMove,
+    node_has_required_health_tools, plan_quarantine, plan_restore, probe_file, profile_uses_gpu,
+    publish_file_checked, resolve_health_hw_decoder, run_health_check_with_options, run_transcode,
+    verify_output_file, HealthCheckRunOptions, QuarantineMove,
 };
 use sysinfo::System;
 use tokio::fs::{self, OpenOptions};
@@ -192,6 +193,10 @@ impl WorkerManager {
             worker_limits: existing
                 .as_ref()
                 .map(|n| n.worker_limits.clone())
+                .unwrap_or_default(),
+            health_check_config: existing
+                .as_ref()
+                .map(|n| n.health_check_config.clone())
                 .unwrap_or_default(),
             path_mappings: existing
                 .as_ref()
@@ -1532,19 +1537,21 @@ impl WorkerManager {
                 }
             }
 
-            // 1. Health checks for this node (separate GPU thorough decode pool + CPU health pool)
-            let can_health =
-                node_caps.ffmpeg_version.is_some() && node_caps.ffprobe_version.is_some();
-            let node_can_gpu_health = can_health
-                && node.worker_limits.health_check_gpu > 0
+            // 1. Health checks for this node (separate GPU thorough decode pool + CPU health pool;
+            //    libraries may allow CPU-only, GPU-only, or both worker classes).
+            let node_can_gpu_health = node.worker_limits.health_check_gpu > 0
                 && node.worker_limits.gpu_dispatch_allowed(&node.metrics)
-                && select_hwaccel_for_health_decode(&node_caps).is_some();
+                && resolve_health_hw_decoder(&node_caps, &node.health_check_config).is_some();
 
             let gpu_health_libs: Vec<(String, i32, QueueOrder)> = if node_can_gpu_health {
                 node_libs
                     .values()
                     .filter(|l| {
-                        l.health_check_mode == HealthCheckMode::Thorough && l.health_check_gpu
+                        let policy = l.effective_health_policy();
+                        policy.enabled
+                            && policy.thorough_enabled
+                            && policy.allow_gpu_workers
+                            && node_has_required_health_tools(&policy, &node_caps)
                     })
                     .map(|l| {
                         (
@@ -1578,7 +1585,8 @@ impl WorkerManager {
                         continue;
                     }
                     if node.is_embedded {
-                        self.spawn_health_job(file, lib, true).await?;
+                        self.spawn_health_job(file, lib, node.health_check_config.clone(), true)
+                            .await?;
                         running_health_gpu += 1;
                     } else if self.spawn_remote_health_job(&node, file, lib, true).await? {
                         running_health_gpu += 1;
@@ -1588,25 +1596,22 @@ impl WorkerManager {
                 }
             }
 
-            let cpu_health_libs: Vec<(String, i32, QueueOrder)> = if can_health {
-                node_libs
-                    .values()
-                    .filter(|l| {
-                        l.health_check_mode != HealthCheckMode::Off
-                            && !(l.health_check_mode == HealthCheckMode::Thorough
-                                && l.health_check_gpu)
-                    })
-                    .map(|l| {
-                        (
-                            l.id.clone(),
-                            l.priority,
-                            l.queue_order.unwrap_or(global_queue_order),
-                        )
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            let cpu_health_libs: Vec<(String, i32, QueueOrder)> = node_libs
+                .values()
+                .filter(|l| {
+                    let policy = l.effective_health_policy();
+                    policy.enabled
+                        && policy.allow_cpu_workers
+                        && node_has_required_health_tools(&policy, &node_caps)
+                })
+                .map(|l| {
+                    (
+                        l.id.clone(),
+                        l.priority,
+                        l.queue_order.unwrap_or(global_queue_order),
+                    )
+                })
+                .collect();
 
             while running_health_cpu < node.worker_limits.health_check
                 && !cpu_health_libs.is_empty()
@@ -1628,7 +1633,8 @@ impl WorkerManager {
                         continue;
                     }
                     if node.is_embedded {
-                        self.spawn_health_job(file, lib, false).await?;
+                        self.spawn_health_job(file, lib, node.health_check_config.clone(), false)
+                            .await?;
                         running_health_cpu += 1;
                     } else if self.spawn_remote_health_job(&node, file, lib, false).await? {
                         running_health_cpu += 1;
@@ -1823,17 +1829,32 @@ impl WorkerManager {
         Ok(())
     }
 
-    async fn spawn_health_job(&self, file: MediaFile, lib: Library, use_gpu: bool) -> Result<()> {
+    async fn spawn_health_job(
+        &self,
+        file: MediaFile,
+        lib: Library,
+        node_health_config: NodeHealthCheckConfig,
+        use_gpu: bool,
+    ) -> Result<()> {
         let job_id = Uuid::new_v4().to_string();
         let report_path = self.report_path(&job_id);
         let slot = if use_gpu { "health_gpu" } else { "health" }.to_string();
+        let policy = lib.effective_health_policy();
+        let engine = if policy.quick_enabled
+            && !policy.thorough_enabled
+            && policy.quick_engine == QuickHealthEngine::Handbrake
+        {
+            MediaEngine::Handbrake
+        } else {
+            MediaEngine::Ffmpeg
+        };
         let job = Job {
             id: job_id.clone(),
             file_id: file.id.clone(),
             library_id: lib.id.clone(),
             file_name: file.file_name.clone(),
             job_type: JobType::HealthCheck,
-            engine: MediaEngine::Ffmpeg,
+            engine,
             node_id: EMBEDDED_NODE_ID.to_string(),
             worker_slot: slot,
             status: JobStatus::Running,
@@ -1844,7 +1865,7 @@ impl WorkerManager {
             eta_secs: None,
             current_step: format!(
                 "Health check ({:?}{})",
-                lib.health_check_mode,
+                policy.effective_mode(),
                 if use_gpu { " · GPU" } else { "" }
             ),
             input_size_bytes: file.size_bytes,
@@ -1877,18 +1898,28 @@ impl WorkerManager {
 
         let mgr = self.clone();
         tokio::spawn(async move {
-            mgr.execute_health_job(job_id, file, lib, use_gpu, report_path, cancel_rx)
-                .await;
+            mgr.execute_health_job(
+                job_id,
+                file,
+                lib,
+                node_health_config,
+                use_gpu,
+                report_path,
+                cancel_rx,
+            )
+            .await;
         });
 
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_health_job(
         &self,
         job_id: String,
         file: MediaFile,
         lib: Library,
+        node_health_config: NodeHealthCheckConfig,
         use_gpu: bool,
         report_path: PathBuf,
         cancel_rx: watch::Receiver<bool>,
@@ -1951,17 +1982,23 @@ impl WorkerManager {
         });
 
         let checked_source = snapshot_source_identity(Path::new(&file.abs_path)).await.ok();
-        let hwaccel = if use_gpu {
+        let hw_resolution = if use_gpu {
             let caps = self.capabilities.read().await;
-            select_hwaccel_for_health_decode(&caps)
+            resolve_health_hw_decoder(&caps, &node_health_config)
         } else {
             None
         };
-        let result = run_health_check_with_hwaccel(
+        let opts = HealthCheckRunOptions {
+            policy: lib.effective_health_policy(),
+            node_config: node_health_config,
+            use_gpu,
+            hw_resolution,
+            duration_secs: file.duration_secs,
+            ..Default::default()
+        };
+        let result = run_health_check_with_options(
             Path::new(&file.abs_path),
-            lib.health_check_mode,
-            hwaccel,
-            file.duration_secs,
+            opts,
             ptx,
             ltx,
             cancel_rx,
@@ -1973,7 +2010,21 @@ impl WorkerManager {
 
         let mut auto_quarantine_reason: Option<String> = None;
         match result {
-            Ok(()) => {
+            Ok(outcome) => {
+                if let Some(cmd) = outcome.commands.last() {
+                    let _ = self
+                        .db
+                        .update_job_progress(
+                            &job_id,
+                            100.0,
+                            0.0,
+                            0.0,
+                            Some(0.0),
+                            "Health check passed",
+                            Some(cmd.as_str()),
+                        )
+                        .await;
+                }
                 let _ = self
                     .db
                     .update_file_health(&file.id, HealthStatus::Healthy, None)
@@ -2748,34 +2799,28 @@ impl WorkerManager {
             };
         }
 
-        // Check if already matching target codec & container
-        if profile.skip_if_already_target_codec && profile.engine != MediaEngine::Mkvtoolnix {
-            let current_codec = file.video_codec.as_deref().unwrap_or("").to_lowercase();
-            let target_codec = normalize_codec(&profile.target_codec);
-            let current_ext = file.extension.to_lowercase();
-            let target_ext = profile.target_container.to_lowercase();
-            if normalize_codec(&current_codec) == target_codec && current_ext == target_ext {
-                let _ = ltx.send(format!(
-                    "[helm] Skipping {} — already {current_codec}/{current_ext}",
-                    file.file_name
-                ));
+        // Basic / Quick transcode profile path
+        let cache_dir = PathBuf::from(&lib.cache_dir);
+        let prepared = crate::basic_exec::prepare_basic_run(
+            job_id,
+            file,
+            Path::new(&file.abs_path),
+            &cache_dir,
+            profile,
+            caps,
+        )
+        .await?;
+        let run_plan = match prepared {
+            crate::basic_exec::PreparedBasicRun::Skip { reason } => {
+                let _ = ltx.send(format!("[helm] Skipping {} — {reason}", file.file_name));
                 self.db
                     .update_file_status(&file.id, FileStatus::Skipped, None)
                     .await?;
                 return Ok((JobStatus::Completed, Some(file.size_bytes), None));
             }
-        }
-
-        let cache_dir = PathBuf::from(&lib.cache_dir);
-        fs::create_dir_all(&cache_dir).await?;
-        let ext = profile.target_container.trim().trim_start_matches('.');
-        let ext = if ext.is_empty() { "mkv" } else { ext };
-        let cache_output = cache_dir.join(format!("helm-{job_id}.{ext}"));
-
-        let source_probe = probe_file(Path::new(&file.abs_path)).await?;
-        let tracks = TrackProcessingPlan::default();
-        let plan = OutputPlan::new(&source_probe, profile, &tracks)?;
-        let (built, _) = plan.command(Path::new(&file.abs_path), &cache_output, caps)?;
+            crate::basic_exec::PreparedBasicRun::Run(plan) => plan,
+        };
+        let cache_output = run_plan.cache_output.clone();
         self.db
             .update_job_progress(
                 job_id,
@@ -2784,13 +2829,13 @@ impl WorkerManager {
                 0.0,
                 None,
                 "Starting transcode",
-                Some(&built.preview),
+                Some(&run_plan.built.preview),
             )
             .await?;
 
         let run_res = run_transcode(
-            &built,
-            profile.engine,
+            &run_plan.built,
+            run_plan.engine,
             file.duration_secs,
             ptx,
             ltx.clone(),
@@ -2804,7 +2849,7 @@ impl WorkerManager {
         }
 
         let _ = ltx.send("[helm] Verifying encoded output with ffprobe...".to_string());
-        let verified = match plan.verify(&cache_output, source_size).await {
+        let verified = match crate::basic_exec::verify_basic_run(&run_plan, source_size).await {
             Ok(v) => v,
             Err(err) => {
                 let _ = fs::remove_file(&cache_output).await;
@@ -2850,7 +2895,7 @@ impl WorkerManager {
                 Some(job_id),
                 lib,
                 &cache_output,
-                &profile.target_container,
+                &run_plan.target_container,
                 verified.size_bytes,
                 &verified.probe,
                 source_size,
@@ -2934,24 +2979,65 @@ impl WorkerManager {
                 continue;
             }
 
-            if q_health > 0
-                && lib.health_check_mode == HealthCheckMode::Thorough
-                && lib.health_check_gpu
-            {
-                let has_gpu_health = matching_nodes.iter().any(|(n, caps)| {
-                    n.worker_limits.health_check_gpu > 0
-                        && n.worker_limits.gpu_dispatch_allowed(&n.metrics)
-                        && select_hwaccel_for_health_decode(caps).is_some()
-                });
-                if !has_gpu_health {
-                    reasons.push(RoutingWaitingReason {
-                        kind: "gpu_health".to_string(),
-                        scope_id: lib.id.clone(),
-                        scope_name: lib.name.clone(),
-                        required_tags: lib.required_node_tags.clone(),
-                        queued_count: q_health,
-                        reason: "Thorough GPU health checks enabled, but no eligible online node has GPU Health slots > 0 with verified hardware decode (or free VRAM threshold is unmet)".to_string(),
+            let policy = lib.effective_health_policy();
+            if q_health > 0 && policy.enabled {
+                let has_gpu_health = policy.thorough_enabled
+                    && policy.allow_gpu_workers
+                    && matching_nodes.iter().any(|(n, caps)| {
+                        node_has_required_health_tools(&policy, caps)
+                            && n.worker_limits.health_check_gpu > 0
+                            && n.worker_limits.gpu_dispatch_allowed(&n.metrics)
+                            && resolve_health_hw_decoder(caps, &n.health_check_config).is_some()
                     });
+                let has_cpu_health = policy.allow_cpu_workers
+                    && matching_nodes.iter().any(|(n, caps)| {
+                        node_has_required_health_tools(&policy, caps)
+                            && n.worker_limits.health_check > 0
+                    });
+                if !has_gpu_health && !has_cpu_health {
+                    if policy.thorough_enabled
+                        && policy.allow_gpu_workers
+                        && !policy.allow_cpu_workers
+                    {
+                        reasons.push(RoutingWaitingReason {
+                            kind: "gpu_health".to_string(),
+                            scope_id: lib.id.clone(),
+                            scope_name: lib.name.clone(),
+                            required_tags: lib.required_node_tags.clone(),
+                            queued_count: q_health,
+                            reason: "Thorough GPU health checks enabled, but no eligible online node has GPU Health slots > 0 with verified hardware decode (or free VRAM threshold is unmet)".to_string(),
+                        });
+                    } else if !matching_nodes
+                        .iter()
+                        .any(|(_, caps)| node_has_required_health_tools(&policy, caps))
+                    {
+                        let missing = if policy.quick_enabled
+                            && policy.quick_engine == QuickHealthEngine::Handbrake
+                        {
+                            "HandBrakeCLI (and FFmpeg/ffprobe if thorough checks are also enabled)"
+                        } else {
+                            "FFmpeg/ffprobe"
+                        };
+                        reasons.push(RoutingWaitingReason {
+                            kind: "health_tools".to_string(),
+                            scope_id: lib.id.clone(),
+                            scope_name: lib.name.clone(),
+                            required_tags: lib.required_node_tags.clone(),
+                            queued_count: q_health,
+                            reason: format!(
+                                "Health checks waiting for an eligible online node with {missing}"
+                            ),
+                        });
+                    } else {
+                        reasons.push(RoutingWaitingReason {
+                            kind: "health_slots".to_string(),
+                            scope_id: lib.id.clone(),
+                            scope_name: lib.name.clone(),
+                            required_tags: lib.required_node_tags.clone(),
+                            queued_count: q_health,
+                            reason: "Health checks waiting for an eligible online node with open CPU or GPU Health slots".to_string(),
+                        });
+                    }
                 }
             }
         }
@@ -3891,13 +3977,22 @@ impl WorkerManager {
             (None, None)
         };
 
+        let policy = lib.effective_health_policy();
+        let engine = if policy.quick_enabled
+            && !policy.thorough_enabled
+            && policy.quick_engine == QuickHealthEngine::Handbrake
+        {
+            MediaEngine::Handbrake
+        } else {
+            MediaEngine::Ffmpeg
+        };
         let job = Job {
             id: job_id.clone(),
             file_id: file.id.clone(),
             library_id: lib.id.clone(),
             file_name: file.file_name.clone(),
             job_type: JobType::HealthCheck,
-            engine: MediaEngine::Ffmpeg,
+            engine,
             node_id: node.id.clone(),
             worker_slot: if use_gpu { "health_gpu" } else { "health" }.to_string(),
             status: JobStatus::Running,
@@ -3909,7 +4004,7 @@ impl WorkerManager {
             current_step: format!(
                 "Dispatched to {} ({:?}{})",
                 node.name,
-                lib.health_check_mode,
+                policy.effective_mode(),
                 if use_gpu { " · GPU" } else { "" }
             ),
             input_size_bytes: source_size,
@@ -3935,6 +4030,7 @@ impl WorkerManager {
             sub_flows: HashMap::new(),
             global_variables: BTreeMap::new(),
             node_tags: node.tags.clone(),
+            node_health_check_config: node.health_check_config.clone(),
             resume_handoff: None,
             uses_gpu: use_gpu,
             storage_mode: node.storage_mode,
@@ -4193,6 +4289,7 @@ impl WorkerManager {
             sub_flows: sub_flows.clone(),
             global_variables,
             node_tags: node.tags.clone(),
+            node_health_check_config: node.health_check_config.clone(),
             resume_handoff: remote_handoff,
             uses_gpu,
             storage_mode: node.storage_mode,
@@ -4327,6 +4424,7 @@ impl WorkerManager {
                     transcode_gpu: if has_gpu { 1 } else { 0 },
                     ..WorkerLimits::default()
                 },
+                health_check_config: NodeHealthCheckConfig::default(),
                 path_mappings: Vec::new(),
                 allowed_library_ids: Vec::new(),
                 tags: Vec::new(),
@@ -5491,7 +5589,11 @@ impl WorkerManager {
             } else {
                 // Quick profile: ALWAYS derive container and staging policy from the server-saved
                 // library assignment — never trust worker-supplied overrides.
-                let canonical = sanitize_strict_container(&lib.transcode_profile.target_container)?;
+                let is_audio_only = file.video_codec.is_none() && !file.audio_codecs.is_empty();
+                let resolved_target = lib
+                    .transcode_profile
+                    .resolve_effective_container(is_audio_only, &file.extension);
+                let canonical = sanitize_strict_container(&resolved_target)?;
                 let mut vp = lib.transcode_profile.clone();
                 vp.target_container = canonical.clone();
                 (canonical, vp, lib.staging_mode)
@@ -5731,6 +5833,9 @@ fn profile_node_has_required_tools(profile: &TranscodeProfile, caps: &NodeCapabi
     if caps.ffprobe_version.is_none() {
         return false;
     }
+    if profile.audio_policy.enabled && caps.ffmpeg_version.is_none() {
+        return false;
+    }
     match profile.engine {
         MediaEngine::Ffmpeg => caps.ffmpeg_version.is_some(),
         MediaEngine::Handbrake => caps.handbrake_version.is_some(),
@@ -5859,14 +5964,6 @@ async fn snapshot_source_identity(path: &Path) -> Result<(i64, i64)> {
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
     Ok((size, mtime_ms))
-}
-
-fn normalize_codec(c: &str) -> &str {
-    match c {
-        "h265" | "hevc" | "x265" => "hevc",
-        "h264" | "avc" | "x264" => "h264",
-        other => other,
-    }
 }
 
 fn compute_relative_path(path: &Path, roots: &[String]) -> String {

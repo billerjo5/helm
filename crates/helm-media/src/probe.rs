@@ -261,13 +261,15 @@ pub fn parse_probe_json(raw_json: serde_json::Value) -> Result<MediaProbeSummary
     let duration_secs = format
         .and_then(|f| f.get("duration"))
         .and_then(|v| v.as_str())
-        .and_then(|s| s.parse::<f64>().ok());
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|d| d.is_finite() && *d >= 0.0);
 
     let bitrate_bps = format
         .and_then(|f| f.get("bit_rate"))
         .and_then(|v| v.as_str())
         .and_then(|s| s.parse::<i64>().ok());
 
+    let mut primary_seen = false;
     let mut video_codec = None;
     let mut video_width = None;
     let mut video_height = None;
@@ -293,7 +295,8 @@ pub fn parse_probe_json(raw_json: serde_json::Value) -> Result<MediaProbeSummary
                         .and_then(|v| v.as_i64())
                         .unwrap_or(0)
                         == 1;
-                    if video_codec.is_none() && !is_attached {
+                    if !primary_seen && !is_attached {
+                        primary_seen = true;
                         video_codec = codec_name;
                         video_width = s.get("width").and_then(|v| v.as_i64());
                         video_height = s.get("height").and_then(|v| v.as_i64());
@@ -301,6 +304,7 @@ pub fn parse_probe_json(raw_json: serde_json::Value) -> Result<MediaProbeSummary
                             .get("bits_per_raw_sample")
                             .and_then(|v| v.as_str())
                             .and_then(|b| b.parse::<i64>().ok())
+                            .filter(|b| *b > 0)
                             .or_else(|| {
                                 s.get("pix_fmt").and_then(|v| v.as_str()).map(|pf| {
                                     if pf.contains("12") {
@@ -651,6 +655,24 @@ pub fn inspect_video_metadata(probe_json: Option<&serde_json::Value>) -> VideoMe
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn incomplete_primary_does_not_inherit_secondary_video_metadata() {
+        let raw = serde_json::json!({
+            "format":{"duration":"NaN"},
+            "streams":[
+                {"codec_type":"video","codec_name":"mjpeg","disposition":{"attached_pic":1}},
+                {"codec_type":"video","width":1920,"pix_fmt":"yuv420p10le","bits_per_raw_sample":"0","color_transfer":"smpte2084"},
+                {"codec_type":"video","width":320,"codec_name":"h264","pix_fmt":"yuv420p"}
+            ]
+        });
+        let probe = super::parse_probe_json(raw).unwrap();
+        assert!(probe.duration_secs.is_none());
+        assert!(probe.video_codec.is_none());
+        assert_eq!(probe.video_width, Some(1920));
+        assert_eq!(probe.video_bit_depth, Some(10));
+        assert_eq!(probe.hdr_format.as_deref(), Some("HDR10"));
+    }
+
     use super::*;
     use serde_json::json;
 

@@ -89,17 +89,24 @@ fn normalize_reservation_key(path: &Path) -> PathBuf {
 
 fn container_matches_target(detected: Option<&str>, target_container: &str) -> bool {
     let target = target_container.trim().trim_start_matches('.').to_lowercase();
-    if target.is_empty() {
+    if target.is_empty() || target == helm_core::ORIGINAL_CONTAINER {
         return true;
     }
     let Some(det) = detected.map(|d| d.to_lowercase()) else {
         return false;
     };
     match target.as_str() {
-        "mkv" => det.contains("matroska") || det.contains("webm"),
-        "mp4" | "m4v" | "mov" => det.contains("mp4") || det.contains("mov") || det.contains("m4a"),
+        "mkv" | "mka" | "mks" => det.contains("matroska") || det.contains("webm"),
+        "mp4" | "m4v" | "mov" | "m4a" | "3gp" => {
+            det.contains("mp4") || det.contains("mov") || det.contains("m4a")
+        }
         "webm" => det.contains("webm") || det.contains("matroska"),
-        other => det.contains(other),
+        "ts" | "m2ts" | "mts" => det.contains("mpegts"),
+        "mpg" | "mpeg" | "vob" => det.contains("mpeg") || det.contains("vob") || det.contains("svcd"),
+        "ogg" | "oga" | "ogv" | "opus" | "ogm" => det.contains("ogg") || det.contains("opus"),
+        "wmv" | "wma" | "asf" => det.contains("asf"),
+        "aif" | "aiff" => det.contains("aiff"),
+        other => det.split(',').any(|part| part.trim() == other) || det.contains(other),
     }
 }
 

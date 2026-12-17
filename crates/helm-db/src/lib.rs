@@ -577,6 +577,11 @@ impl Database {
         } else {
             default_schedule()
         };
+        let health_policy = req.health_check_policy.unwrap_or_else(|| {
+            HealthCheckPolicy::from_legacy(req.health_check_mode, req.health_check_gpu)
+        });
+        let health_check_mode = health_policy.effective_mode();
+        let health_check_gpu = health_policy.effective_gpu();
         let lib = Library {
             id,
             name: req.name,
@@ -603,8 +608,9 @@ impl Database {
                 .filter(|s| !s.is_empty()),
             auto_quarantine_corrupted: req.auto_quarantine_corrupted,
             schedule,
-            health_check_mode: req.health_check_mode,
-            health_check_gpu: req.health_check_gpu,
+            health_check_mode,
+            health_check_gpu,
+            health_check_policy: Some(health_policy),
             transcode_profile: req.transcode_profile,
             flow_id: req.flow_id,
             priority: req.priority.clamp(-1000, 1000),
@@ -625,9 +631,9 @@ impl Database {
                 scan_on_start, scanner_threads, paused, staging_mode,
                 max_staged_files, min_cache_free_mib, staging_auto_expire_hours, staging_expire_action,
                 quarantine_dir, auto_quarantine_corrupted,
-                schedule_json, health_check_mode, health_check_gpu, transcode_profile_json, flow_id,
+                schedule_json, health_check_mode, health_check_gpu, health_check_policy_json, transcode_profile_json, flow_id,
                 priority, queue_order, required_node_tags_json, variables_json, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&lib.id)
@@ -654,6 +660,7 @@ impl Database {
         .bind(serde_json::to_string(&lib.schedule)?)
         .bind(lib.health_check_mode.as_str())
         .bind(if lib.health_check_gpu { 1i64 } else { 0i64 })
+        .bind(serde_json::to_string(&lib.effective_health_policy())?)
         .bind(serde_json::to_string(&lib.transcode_profile)?)
         .bind(&lib.flow_id)
         .bind(lib.priority)
@@ -731,8 +738,15 @@ impl Database {
                 lib.schedule = v;
             }
         }
-        if let Some(v) = req.health_check_mode { lib.health_check_mode = v; }
-        if let Some(v) = req.health_check_gpu { lib.health_check_gpu = v; }
+        let mut health_policy = lib.effective_health_policy();
+        if let Some(v) = req.health_check_policy {
+            health_policy = v;
+        } else if req.health_check_mode.is_some() || req.health_check_gpu.is_some() {
+            health_policy.apply_legacy_patch(req.health_check_mode, req.health_check_gpu);
+        }
+        lib.health_check_mode = health_policy.effective_mode();
+        lib.health_check_gpu = health_policy.effective_gpu();
+        lib.health_check_policy = Some(health_policy);
         if let Some(v) = req.transcode_profile { lib.transcode_profile = v; }
         if let Some(v) = req.flow_id { lib.flow_id = v; }
         if let Some(v) = req.priority { lib.priority = v.clamp(-1000, 1000); }
@@ -752,7 +766,7 @@ impl Database {
                 max_staged_files = ?, min_cache_free_mib = ?,
                 staging_auto_expire_hours = ?, staging_expire_action = ?,
                 quarantine_dir = ?, auto_quarantine_corrupted = ?,
-                schedule_json = ?, health_check_mode = ?, health_check_gpu = ?, transcode_profile_json = ?,
+                schedule_json = ?, health_check_mode = ?, health_check_gpu = ?, health_check_policy_json = ?, transcode_profile_json = ?,
                 flow_id = ?, priority = ?, queue_order = ?, required_node_tags_json = ?, variables_json = ?, updated_at = ?
             WHERE id = ?
             "#,
@@ -780,6 +794,7 @@ impl Database {
         .bind(serde_json::to_string(&lib.schedule)?)
         .bind(lib.health_check_mode.as_str())
         .bind(if lib.health_check_gpu { 1i64 } else { 0i64 })
+        .bind(serde_json::to_string(&lib.effective_health_policy())?)
         .bind(serde_json::to_string(&lib.transcode_profile)?)
         .bind(&lib.flow_id)
         .bind(lib.priority)
@@ -854,6 +869,7 @@ impl Database {
             schedule: Some(snapshot.schedule.clone()),
             health_check_mode: Some(snapshot.health_check_mode),
             health_check_gpu: Some(snapshot.health_check_gpu),
+            health_check_policy: Some(snapshot.effective_health_policy()),
             transcode_profile: Some(snapshot.transcode_profile.clone()),
             flow_id: Some(snapshot.flow_id.clone()),
             priority: Some(snapshot.priority),
@@ -2643,9 +2659,9 @@ impl Database {
             r#"
             INSERT INTO nodes (
                 id, name, is_embedded, status, os, arch, version, storage_mode,
-                capabilities_json, worker_limits_json, path_mappings_json,
+                capabilities_json, worker_limits_json, health_check_config_json, path_mappings_json,
                 allowed_library_ids_json, tags_json, paused, schedule_json, priority, last_seen_at, metrics_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 status = excluded.status,
                 os = excluded.os,
@@ -2666,6 +2682,7 @@ impl Database {
         .bind(node.storage_mode.as_str())
         .bind(serde_json::to_string(&node.capabilities)?)
         .bind(serde_json::to_string(&node.worker_limits)?)
+        .bind(serde_json::to_string(&node.health_check_config)?)
         .bind(serde_json::to_string(&node.path_mappings)?)
         .bind(serde_json::to_string(&node.allowed_library_ids)?)
         .bind(serde_json::to_string(&normalize_node_tags(node.tags.clone()))?)
@@ -2700,6 +2717,10 @@ impl Database {
         };
         if let Some(v) = req.name { node.name = v; }
         if let Some(v) = req.worker_limits { v.apply_to(&mut node.worker_limits); }
+        if let Some(mut v) = req.health_check_config {
+            let _ = v.validate_and_normalize();
+            node.health_check_config = v;
+        }
         if let Some(v) = req.path_mappings { node.path_mappings = v; }
         if let Some(v) = req.allowed_library_ids { node.allowed_library_ids = v; }
         if let Some(v) = req.tags { node.tags = normalize_node_tags(v); }
@@ -2715,7 +2736,7 @@ impl Database {
         sqlx::query(
             r#"
             UPDATE nodes SET
-                name = ?, worker_limits_json = ?, path_mappings_json = ?,
+                name = ?, worker_limits_json = ?, health_check_config_json = ?, path_mappings_json = ?,
                 allowed_library_ids_json = ?, tags_json = ?, storage_mode = ?, paused = ?,
                 schedule_json = ?, priority = ?
             WHERE id = ?
@@ -2723,6 +2744,7 @@ impl Database {
         )
         .bind(&node.name)
         .bind(serde_json::to_string(&node.worker_limits)?)
+        .bind(serde_json::to_string(&node.health_check_config)?)
         .bind(serde_json::to_string(&node.path_mappings)?)
         .bind(serde_json::to_string(&node.allowed_library_ids)?)
         .bind(serde_json::to_string(&node.tags)?)
@@ -5160,6 +5182,18 @@ fn row_to_library(r: &sqlx::sqlite::SqliteRow) -> Result<Library> {
         schedule,
         health_check_mode: HealthCheckMode::from_str_lossy(r.get("health_check_mode")),
         health_check_gpu: r.try_get::<i64, _>("health_check_gpu").unwrap_or(0) != 0,
+        health_check_policy: Some(
+            r.try_get::<Option<String>, _>("health_check_policy_json")
+                .ok()
+                .flatten()
+                .and_then(|s| serde_json::from_str::<HealthCheckPolicy>(&s).ok())
+                .unwrap_or_else(|| {
+                    HealthCheckPolicy::from_legacy(
+                        HealthCheckMode::from_str_lossy(r.get("health_check_mode")),
+                        r.try_get::<i64, _>("health_check_gpu").unwrap_or(0) != 0,
+                    )
+                }),
+        ),
         transcode_profile,
         flow_id: r.get("flow_id"),
         priority: r.try_get::<i32, _>("priority").unwrap_or(0),
@@ -5309,6 +5343,12 @@ fn row_to_node(r: &sqlx::sqlite::SqliteRow) -> Result<NodeRecord> {
         serde_json::from_str(r.get("capabilities_json")).unwrap_or_default();
     let worker_limits: WorkerLimits =
         serde_json::from_str(r.get("worker_limits_json")).unwrap_or_default();
+    let health_check_config: NodeHealthCheckConfig = r
+        .try_get::<Option<String>, _>("health_check_config_json")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
     let path_mappings: Vec<PathMapping> =
         serde_json::from_str(r.get("path_mappings_json")).unwrap_or_default();
     let allowed_library_ids: Vec<String> = r
@@ -5343,6 +5383,7 @@ fn row_to_node(r: &sqlx::sqlite::SqliteRow) -> Result<NodeRecord> {
         storage_mode: StorageMode::from_str_lossy(r.get("storage_mode")),
         capabilities,
         worker_limits,
+        health_check_config,
         path_mappings,
         allowed_library_ids,
         tags,
@@ -5576,6 +5617,7 @@ fn summarize_library_diff(before: &Library, after: &Library) -> String {
     }
     if before.health_check_mode != after.health_check_mode
         || before.health_check_gpu != after.health_check_gpu
+        || before.effective_health_policy() != after.effective_health_policy()
     {
         parts.push("health check");
     }
@@ -5792,6 +5834,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 0,
@@ -5907,6 +5950,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Thorough,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 0,
@@ -6059,6 +6103,7 @@ mod tests {
             storage_mode: StorageMode::Relay,
             capabilities: NodeCapabilities::default(),
             worker_limits: WorkerLimits::default(),
+            health_check_config: NodeHealthCheckConfig::default(),
             path_mappings: vec![],
             allowed_library_ids: vec!["lib-1".into()],
             tags: vec![],
@@ -6107,6 +6152,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 10,
@@ -6142,6 +6188,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: -5,
@@ -6304,6 +6351,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 10,
@@ -6339,6 +6387,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 10,
@@ -6375,6 +6424,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 0,
@@ -6789,6 +6839,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Off,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 0,

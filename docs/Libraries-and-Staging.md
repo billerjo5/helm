@@ -39,13 +39,22 @@ Open **Queues & Files → Intake** to see why a file is waiting and when Helm wi
 - **Release timer now** skips the remaining delay for a finished copy. Helm checks the file again and retains the hold if it changed or still has multiple links under the hardlink policy.
 - **Hold** pauses both queues independently of intake. Requeue releases a manual hold. It leaves any remaining intake wait in place.
 
+## Quick Profile
+
+Select an engine and a target container. Choose `original` to keep each input extension. The encoder must support the selected container and Helm checks the result before publication. Use codec lists to include or exclude files. Disabling a rule keeps its value for later. Video rules can also restrict width, height and file size. Audio-only files have their own size range and optional FFmpeg policy.
+
+Use structured controls for ordinary encodes. For HandBrake you can select a named preset or import its JSON and run the preset without additional encoding overrides. Custom arguments are for trusted operators. Helm supplies the source and destination. For FFmpeg put input options before `<io>` and output options after it when using the CLI. Custom commands and presets still need to preserve the required tracks, chapters and attachments. A preset that only retains the first audio stream can therefore fail verification on multilingual input.
+
+Inspect and edit the policy with `helm ctl library basic show`, `helm ctl library basic set` and `helm ctl library codec`. Append `--help` for arguments and examples of supported options.
+
 ## Health Checks
 
-Helm supports three per-library health-check modes (plus manual bulk health checks from **Files**):
+- **Off** disables automatic checks. You can still request checks from **Files**.
+- **Quick** checks the container and playable streams with FFprobe or scans titles with HandBrakeCLI. HandBrake can report zero titles for unsupported media. That result alone cannot trigger quarantine.
+- **Thorough** decodes the file with FFmpeg to detect truncated files, bitstream errors and broken packets.
+- **Both** runs the quick check first and continues to a full decode if it passes.
 
-- **`off`** — No automatic health checks.
-- **`quick`** — Runs `ffprobe` and verifies container integrity and at least one playable video or audio stream.
-- **`thorough`** — Runs a full-frame `ffmpeg -v error -i <file> -f null -` decode across the entire file to detect bitstream corruption, truncated files, or broken packets.
+Choose CPU and GPU worker eligibility in the library. Configure the decoder and separate input and output arguments for each worker type in **Nodes**. With fallback enabled, a failed hardware decode is retried on the CPU. With fallback disabled, a GPU failure is an operational error and cannot by itself trigger quarantine.
 
 Files track `healthStatus` independently from transcode `status`: `unscanned`, `queued`, `healthy`, `corrupted`, or `error`.
 
@@ -57,7 +66,7 @@ In **Libraries → Output checks**, choose how Helm handles attachments and dura
 
 - Leave **Remove embedded attachments** off to preserve subtitle fonts. Helm compares the name, MIME type, title and SHA-256 payload of each attachment and checks the chapter count. For files with fonts, use FFmpeg or MKVToolNix with MKV output. Use MKVToolNix for embedded cover art. An incompatible conversion stops before encoding. Enable removal only if losing all attachments is acceptable. The API field is `transcodeProfile.stripAttachments`, which defaults to `false`.
 - Set **Maximum duration difference** to `1` to accept up to one second of change in either direction, including on short clips. Missing duration metadata fails this check. The API field `transcodeProfile.durationToleranceSecs` accepts 0 through 3600 seconds. A blank field or `null` keeps the percentage check on inputs longer than five seconds.
-- FFmpeg copies additional video angles and applies video filters to the primary stream. Helm checks the planned audio and subtitle order, languages and codecs, plus MKV default and forced flags. Use the profile and Flow controls for track selection and chapter removal. Custom FFmpeg arguments that override the track plan, such as `-sn`, `-c:a` or `-map_chapters`, stop the job before encoding. Existing `-map 0:t? -c:t copy` font mappings remain supported.
+- FFmpeg copies additional video angles and applies video filters to the primary stream. Helm checks the planned audio and subtitle order, languages and codecs, plus MKV default and forced flags. Use the profile and Flow controls for track selection and chapter removal. In structured mode, FFmpeg arguments that override the track plan, such as `-sn`, `-c:a` or `-map_chapters`, stop the job before encoding. Existing `-map 0:t? -c:t copy` font mappings remain supported.
 - Remote workers check each operation. The server probes returned media again and checks it against the source and the permitted Flow selections. Look in the job report for the mismatched track or attachment.
 
 ## Staging capacity
