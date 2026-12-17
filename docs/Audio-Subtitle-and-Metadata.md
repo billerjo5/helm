@@ -78,3 +78,17 @@ Click any file in **Files** to open the File Inspector slide-over. Whenever `ffp
 - Container title banner (if present)
 - Every audio track (`#index`, language, codec, channels, title, `default` / `commentary` / `AD` badges)
 - Every subtitle track (`#index`, language, codec, title, `default` / `forced` / `bitmap` / `SDH` / `commentary` badges)
+
+## Inspect a file before indexing
+
+Choose **Files → Probe file**, select a library and source folder, then enter a relative file path. Helm applies the library exclusions and reads the file without adding it to the index or queue. Expand the FFprobe result to see every stream. When available, MKVToolNix provides a second track listing for comparison.
+
+The CLI can read a local path or use the same server endpoint as the Files page. Source folders are numbered from zero.
+
+```sh
+helm ctl files probe ./sample.mkv --json
+helm ctl files probe --library "$LIBRARY_ID" --source-index 0 "Season 1/Episode 1.mkv" --json
+helm ctl files refresh-tracks ./sample.mkv --output ./sample-with-statistics.mkv
+```
+
+The last command requires mkvpropedit and enough free space for a full local copy. It verifies the resulting track statistics with FFprobe and refuses an existing destination. The source stays unchanged.

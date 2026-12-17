@@ -102,8 +102,15 @@ pub enum LibrariesCmd {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum FilesCmd {
-    /// Probe an unindexed file on this machine
-    Probe { path: std::path::PathBuf },
+    /// Probe a local path, or a relative path under a server library
+    Probe {
+        path: std::path::PathBuf,
+        #[arg(long)]
+        library: Option<String>,
+        /// Zero-based source folder in the selected library
+        #[arg(long, requires = "library")]
+        source_index: Option<usize>,
+    },
     /// Refresh Matroska statistics in a new local copy. Never overwrite either file.
     RefreshTracks {
         path: std::path::PathBuf,
@@ -453,7 +460,21 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
             }
         },
         CtlAction::Files { cmd } => match cmd {
-            FilesCmd::Probe { path } => local_media::inspect(path, None).await,
+            FilesCmd::Probe { path, library, source_index } => {
+                let Some(id) = library else {
+                    return local_media::inspect(path, None).await;
+                };
+                let relative = path.to_str().context("Library paths must be UTF-8")?;
+                let result = client.request_json(
+                    reqwest::Method::POST, &["api", "v1", "libraries", &id, "probe"], &[],
+                    Some(json!({"sourceIndex":source_index.unwrap_or(0),"relativePath":relative})),
+                ).await?;
+                let probe = &result["probe"];
+                let human = format!("{} · {} · {} streams", relative,
+                    probe["container"].as_str().unwrap_or("unknown"),
+                    probe["rawJson"]["streams"].as_array().map_or(0, Vec::len));
+                Ok(CtlOutput { json: result, human })
+            }
             FilesCmd::RefreshTracks { path, output } => local_media::inspect(path, Some(output)).await,
             FilesCmd::List {
                 library,
@@ -1065,6 +1086,21 @@ mod tests {
         }))
         .unwrap();
         let lib = db.create_library(lib_req).await.unwrap();
+        let unindexed = lib_dir.join("sample.mkv");
+        assert!(tokio::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "sine=duration=0.2", "-c:a", "aac"])
+            .arg(&unindexed).status().await.unwrap().success());
+        let probe = execute_ctl(CtlArgs {
+            server: base.clone(),
+            api_key: Some(created_key.api_key.clone()),
+            json: true,
+            action: CtlAction::Files {
+                cmd: FilesCmd::Probe {
+                    path: "sample.mkv".into(), library: Some(lib.id.clone()), source_index: None,
+                },
+            },
+        }).await.unwrap();
+        assert_eq!(probe.json["probe"]["audioCodecs"][0], "aac");
         let fpath = lib_dir.join("busy.mkv");
         std::fs::write(&fpath, b"busy").unwrap();
         let (busy_file, _) = db.upsert_scanned_file(helm_db::UpsertScannedFile {
