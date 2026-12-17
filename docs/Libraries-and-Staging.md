@@ -146,3 +146,17 @@ For files outside staging, select rows in **Queues & Files** and choose a bulk a
 - **Remove DB** — Removes records from Helm's database (never deletes media files from disk).
 
 Active (`processing`) files are automatically protected and skipped during bulk mutations.
+
+## Clone a library or copy selected settings
+
+Select a saved library. **Clone** creates an independent, paused library with a new ID. Enter its source folders and check the cache, output and quarantine locations. The clone inherits the saved filters, processing profile, Flow assignment, weekly schedule and variables. It starts with an empty index. A blank output folder means in-place processing when you resume.
+
+Choose **Copy settings** to update existing libraries. Select the policy groups and destinations, then choose **Preview changes**. Review each before and after value before applying. Helm preserves each destination’s name, paths and paused state. If the source or a destination changes after preview, generate a new preview. All changes commit together.
+
+API clients can preview with `POST /api/v1/libraries/{id}/copy-settings` and this body.
+
+```json
+{"targetIds":["destination-a","destination-b"],"groups":["filters","schedule"]}
+```
+
+Repeat the request with the returned `previewToken` added to the body to apply the changes. Available groups are `filters`, `scanner`, `processing`, `health`, `staging`, `queue`, `schedule` and `variables`. The processing group includes the assigned Flow. The staging group includes auto-expiry and automatic quarantine settings.
