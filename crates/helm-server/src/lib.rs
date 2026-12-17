@@ -4,6 +4,7 @@ pub mod cron;
 pub mod nodes_ws;
 pub mod oidc;
 pub mod phase4_routes;
+mod library_config;
 mod report_search;
 pub mod scanner;
 
@@ -239,6 +240,10 @@ pub fn build_router(state: AppState) -> Router {
                 .patch(update_library)
                 .delete(delete_library),
         )
+        .route("/libraries/{id}/clone", post(library_config::clone_library))
+        .route("/libraries/{id}/copy-settings", post(library_config::copy_settings))
+        .route("/config-history", get(library_config::deleted))
+        .route("/config-history/{kind}/{id}/{revision}/recover", post(library_config::recover))
         .route("/libraries/{id}/scan", post(trigger_library_scan))
         .route("/libraries/{id}/revisions", get(list_library_revisions))
         .route(
@@ -1025,6 +1030,17 @@ async fn create_library(
     State(state): State<AppState>,
     Json(req): Json<CreateLibraryRequest>,
 ) -> ApiResult<Library> {
+    let lib = {
+        let _guard = state.workers.lock_state().await;
+        insert_library(&state, req).await?
+    };
+    let _ = state.watchers.sync_watchers().await;
+    state.workers.notify_work();
+    Ok(Json(lib))
+}
+
+// Caller holds the worker state lock through reference checks and insertion.
+async fn insert_library(state: &AppState, req: CreateLibraryRequest) -> Result<Library, ApiError> {
     validate_scanner(req.scanner_threads, req.intake_delay_secs)?;
     if req.name.trim().is_empty() {
         return Err(ApiError::bad_request("Library name is required"));
@@ -1071,14 +1087,7 @@ async fn create_library(
         }
     }
 
-    let lib = {
-        // A new library can tighten the limits of a cache already used by other libraries.
-        let _guard = state.workers.lock_state().await;
-        state.db.create_library(req).await?
-    };
-    let _ = state.watchers.sync_watchers().await;
-    state.workers.notify_work();
-    Ok(Json(lib))
+    Ok(state.db.create_library(req).await?)
 }
 
 async fn apply_validated_library_update(
@@ -1094,6 +1103,22 @@ async fn apply_validated_library_update(
         .get_library(id)
         .await?
         .ok_or_else(|| ApiError::not_found("Library not found"))?;
+    validate_update(state, &existing, &req).await?;
+    let lib = {
+        state
+            .db
+            .update_library_with_summary(id, req, custom_summary)
+            .await?
+            .ok_or_else(|| ApiError::not_found("Library not found"))?
+    };
+    drop(guard);
+    let _ = state.watchers.sync_watchers().await;
+    state.workers.notify_work();
+    Ok(Json(lib))
+}
+
+async fn validate_update(state: &AppState, existing: &Library, req: &UpdateLibraryRequest) -> Result<(), ApiError> {
+    let id = &existing.id;
     if let Some(name) = req.name.as_deref() {
         if name.trim().is_empty() {
             return Err(ApiError::bad_request("Library name is required"));
@@ -1182,22 +1207,12 @@ async fn apply_validated_library_update(
             return Err(ApiError::bad_request(msg));
         }
     }
-    let lib = {
-        if let Some(Some(fid)) = &req.flow_id {
-            if !fid.trim().is_empty() && state.db.get_flow(fid).await?.is_none() {
-                return Err(ApiError::bad_request(format!("Flow '{fid}' does not exist")));
-            }
+    if let Some(Some(fid)) = &req.flow_id {
+        if !fid.trim().is_empty() && state.db.get_flow(fid).await?.is_none() {
+            return Err(ApiError::bad_request(format!("Flow '{fid}' does not exist")));
         }
-        state
-            .db
-            .update_library_with_summary(id, req, custom_summary)
-            .await?
-            .ok_or_else(|| ApiError::not_found("Library not found"))?
-    };
-    drop(guard);
-    let _ = state.watchers.sync_watchers().await;
-    state.workers.notify_work();
-    Ok(Json(lib))
+    }
+    Ok(())
 }
 
 async fn update_library(
@@ -1212,13 +1227,13 @@ async fn list_library_revisions(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Vec<ConfigRevisionRecord>> {
-    if state.db.get_library(&id).await?.is_none() {
-        return Err(ApiError::not_found("Library not found"));
-    }
     let revs = state
         .db
         .list_config_revisions(ConfigEntityType::Library, &id, 50)
         .await?;
+    if revs.is_empty() && state.db.get_library(&id).await?.is_none() {
+        return Err(ApiError::not_found("Library not found"));
+    }
     Ok(Json(revs))
 }
 
@@ -2016,13 +2031,17 @@ async fn create_flow(
     State(state): State<AppState>,
     Json(req): Json<CreateFlowRequest>,
 ) -> ApiResult<FlowRecord> {
+    let _guard = state.workers.lock_state().await;
+    insert_flow(&state, req).await
+}
+
+async fn insert_flow(state: &AppState, req: CreateFlowRequest) -> ApiResult<FlowRecord> {
     if req.name.trim().is_empty() {
         return Err(ApiError::bad_request("Flow name is required"));
     }
     if let Err(msg) = validate_flow_graph(&req.graph) {
         return Err(ApiError::bad_request(msg));
     }
-    let _guard = state.workers.lock_state().await;
     if !referenced_sub_flow_ids(&req.graph).is_empty() {
         let all_flows: HashMap<String, FlowRecord> = state
             .db
@@ -2212,13 +2231,13 @@ async fn list_flow_revisions(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Vec<ConfigRevisionRecord>> {
-    if state.db.get_flow(&id).await?.is_none() {
-        return Err(ApiError::not_found("Flow not found"));
-    }
     let revs = state
         .db
         .list_config_revisions(ConfigEntityType::Flow, &id, 50)
         .await?;
+    if revs.is_empty() && state.db.get_flow(&id).await?.is_none() {
+        return Err(ApiError::not_found("Flow not found"));
+    }
     Ok(Json(revs))
 }
 
