@@ -61,3 +61,24 @@ Every **Library** and **Flow** automatically retains up to **50 revisions** in S
 - On an upgraded database, the first edit to a pre-existing Flow or Library automatically snapshots its pre-edit state as Revision #1 (`Baseline before edit`) so even your first edit is reversible.
 - Open **History** from any Flow card, the Flow Studio toolbar, or the Library editor to inspect prior revisions with summaries and timestamps.
 - Clicking **Restore** (`POST /api/v1/flows/{id}/revisions/{revision}/restore` or `POST /api/v1/libraries/{id}/revisions/{revision}/restore`) validates the snapshot against live constraints (sub-flow references, path safety, active jobs, staged/quarantined files) and reverts **only that single Flow or Library** without touching unrelated settings, recording a new revision entry so rollbacks themselves can be undone.
+
+### Recover a deleted library or Flow
+
+Open **Libraries → Recover deleted** and select the configuration and revision. Choose an unused name. Recovery creates a new ID and leaves the original revision history available. A recovered library starts paused. Check its folders and Flow before resuming. Other configurations, indexed files and jobs are left alone. References to the old ID do not follow the new copy.
+
+Deleting a configuration retains its saved settings, including variables, in revision history. The deletion snapshot counts toward the 50 revisions per configuration. Earlier deletions whose revisions were already erased require a database backup.
+
+Use `GET /api/v1/config-history` to list deleted configurations, then the usual library or Flow revisions endpoint to inspect the available versions. Send `{"name":"Recovered"}` to `POST /api/v1/config-history/{kind}/{id}/{revision}/recover`, where `kind` is `library` or `flow`.
+
+### Backup progress and interruption recovery
+
+Settings shows the current backup or restore stage and the last completed snapshot. The byte count is measured from the temporary file. The progress percentage is an estimate until the operation completes. An interrupted operation appears as stale after restart. Use **Reset Status** to clear the marker and clean up orphaned Helm temporary snapshots. Reset and deletion are blocked during active backup and restore operations. These actions require administrator access.
+
+```sh
+helm ctl backups create --background
+helm ctl backups status --json
+helm ctl backups list
+helm ctl backups delete --kind scheduled --keep 5 --dry-run
+```
+
+A named deletion removes one file. Bulk deletion processes matches individually, so a failure can leave some files already removed. Omit `--kind` only if manual, scheduled and pre-restore snapshots should all be eligible. A dry run shows the current selection. A later invocation evaluates the available backups again.

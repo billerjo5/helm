@@ -848,6 +848,45 @@ export interface RunScheduledBackupResponse {
   status: BackupScheduleStatus;
 }
 
+export type BackupRunState = 'idle' | 'running' | 'completed' | 'failed' | 'stale';
+export type BackupOperationKind = 'backup' | 'restore';
+
+export interface BackupStatusResponse {
+  state: BackupRunState;
+  inProgress: boolean;
+  stale: boolean;
+  canReset: boolean;
+  staleReason?: string | null;
+  runId?: string | null;
+  operation?: BackupOperationKind | null;
+  kind?: BackupKind | null;
+  backupName?: string | null;
+  stage?: string | null;
+  startedAt?: string | null;
+  updatedAt?: string | null;
+  completedAt?: string | null;
+  bytesWritten?: number | null;
+  estimatedTotalBytes?: number | null;
+  progressPct: number;
+  sizeBytes?: number | null;
+  prunedCount: number;
+  error?: string | null;
+  orphanedTempFiles: string[];
+  backupCount: number;
+  lastCompletedName?: string | null;
+  lastCompletedKind?: BackupKind | null;
+  lastCompletedAt?: string | null;
+  lastCompletedSizeBytes?: number | null;
+}
+
+export interface ResetBackupStatusResponse {
+  ok: boolean;
+  reset: boolean;
+  previousState: BackupRunState;
+  cleanedTempFiles: string[];
+  status: BackupStatusResponse;
+}
+
 export interface RegistryPluginStatus {
   slug: string;
   name: string;

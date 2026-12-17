@@ -1,3 +1,4 @@
+import { ConfigurationTools } from '../components/ConfigurationTools';
 import { ScheduleGrid } from '../components/ScheduleGrid';
 import { useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -41,6 +42,11 @@ import {
   Textarea,
 } from '../components/ui';
 import { DirectoryPickerModal } from '../components/DirectoryPickerModal';
+import {
+  LibrariesGlobalToolbar,
+  LibraryMaintenancePanel,
+  SourcePathWarnings,
+} from '../components/LibraryMaintenance';
 import { RevisionHistoryModal } from '../components/RevisionHistoryModal';
 import { useToast } from '../components/Toast';
 
@@ -434,7 +440,9 @@ export function LibrariesPage() {
             </Button>
           }
         />
+        <LibrariesGlobalToolbar libraries={libraries} scanStates={scanStates} canWrite={canWrite} />
         <div className="p-3 space-y-2">
+          {canWrite && <ConfigurationTools key={selectedLib?.id ?? 'empty'} library={selectedLib} libraries={libraries} />}
           {libraries.length === 0 ? (
             <EmptyState
               icon={<Layers className="h-5 w-5" />}
@@ -549,6 +557,13 @@ export function LibrariesPage() {
             />
 
             <div className="p-4 space-y-6">
+              {selectedLib && (
+                <LibraryMaintenancePanel
+                  library={selectedLib}
+                  scanState={scanStates[selectedLib.id]}
+                  canWrite={canWrite}
+                />
+              )}
               {/* Basics & Paths */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div>
@@ -775,6 +790,7 @@ export function LibrariesPage() {
                     )}
                   </div>
                 ))}
+                <SourcePathWarnings paths={draft.sourcePaths} />
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">

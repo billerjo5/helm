@@ -1,9 +1,13 @@
 pub mod auth;
 pub mod automations;
+pub mod backup_status;
 pub mod cron;
 pub mod nodes_ws;
 pub mod oidc;
 pub mod phase4_routes;
+mod library_config;
+pub mod library_maintenance;
+mod library_status;
 mod report_search;
 pub mod scanner;
 
@@ -57,6 +61,7 @@ pub struct ServerConfig {
 pub struct BackupCoordinator {
     pub lock: Arc<tokio::sync::Mutex<()>>,
     pub wake: Arc<tokio::sync::Notify>,
+    pub tracker: backup_status::BackupStatusTracker,
 }
 
 #[derive(Clone)]
@@ -239,6 +244,12 @@ pub fn build_router(state: AppState) -> Router {
                 .patch(update_library)
                 .delete(delete_library),
         )
+        .route("/libraries/{id}/clone", post(library_config::clone_library))
+        .route("/libraries/{id}/copy-settings", post(library_config::copy_settings))
+        .route("/libraries/priorities", patch(library_config::update_priorities))
+        .route("/libraries/{id}/status", get(library_status::get_library_status))
+        .route("/config-history", get(library_config::deleted))
+        .route("/config-history/{kind}/{id}/{revision}/recover", post(library_config::recover))
         .route("/libraries/{id}/scan", post(trigger_library_scan))
         .route("/libraries/{id}/revisions", get(list_library_revisions))
         .route(
@@ -327,8 +338,16 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/system/waiting-reasons", get(get_waiting_reasons))
         .route("/handoffs", get(list_active_handoffs))
-        .route("/system/backup", post(create_backup))
+        .route("/system/backup", post(backup_status::create_backup))
         .route("/system/backups", get(phase4_routes::list_backups))
+        .route(
+            "/system/backups/status",
+            get(backup_status::get_backup_status),
+        )
+        .route(
+            "/system/backups/reset-status",
+            post(backup_status::reset_backup_status),
+        )
         .route(
             "/system/backups/schedule",
             get(phase4_routes::get_backup_schedule).put(phase4_routes::put_backup_schedule),
@@ -395,6 +414,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/auth/api-keys/{id}", delete(auth::delete_api_key))
         .route("/fs/list", get(list_directory))
+        .merge(library_maintenance::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::auth_middleware,
@@ -1025,6 +1045,17 @@ async fn create_library(
     State(state): State<AppState>,
     Json(req): Json<CreateLibraryRequest>,
 ) -> ApiResult<Library> {
+    let lib = {
+        let _guard = state.workers.lock_state().await;
+        insert_library(&state, req).await?
+    };
+    let _ = state.watchers.sync_watchers().await;
+    state.workers.notify_work();
+    Ok(Json(lib))
+}
+
+// Caller holds the worker state lock through reference checks and insertion.
+async fn insert_library(state: &AppState, req: CreateLibraryRequest) -> Result<Library, ApiError> {
     validate_scanner(req.scanner_threads, req.intake_delay_secs)?;
     if req.name.trim().is_empty() {
         return Err(ApiError::bad_request("Library name is required"));
@@ -1071,14 +1102,7 @@ async fn create_library(
         }
     }
 
-    let lib = {
-        // A new library can tighten the limits of a cache already used by other libraries.
-        let _guard = state.workers.lock_state().await;
-        state.db.create_library(req).await?
-    };
-    let _ = state.watchers.sync_watchers().await;
-    state.workers.notify_work();
-    Ok(Json(lib))
+    Ok(state.db.create_library(req).await?)
 }
 
 async fn apply_validated_library_update(
@@ -1094,6 +1118,22 @@ async fn apply_validated_library_update(
         .get_library(id)
         .await?
         .ok_or_else(|| ApiError::not_found("Library not found"))?;
+    validate_update(state, &existing, &req).await?;
+    let lib = {
+        state
+            .db
+            .update_library_with_summary(id, req, custom_summary)
+            .await?
+            .ok_or_else(|| ApiError::not_found("Library not found"))?
+    };
+    drop(guard);
+    let _ = state.watchers.sync_watchers().await;
+    state.workers.notify_work();
+    Ok(Json(lib))
+}
+
+async fn validate_update(state: &AppState, existing: &Library, req: &UpdateLibraryRequest) -> Result<(), ApiError> {
+    let id = &existing.id;
     if let Some(name) = req.name.as_deref() {
         if name.trim().is_empty() {
             return Err(ApiError::bad_request("Library name is required"));
@@ -1182,22 +1222,12 @@ async fn apply_validated_library_update(
             return Err(ApiError::bad_request(msg));
         }
     }
-    let lib = {
-        if let Some(Some(fid)) = &req.flow_id {
-            if !fid.trim().is_empty() && state.db.get_flow(fid).await?.is_none() {
-                return Err(ApiError::bad_request(format!("Flow '{fid}' does not exist")));
-            }
+    if let Some(Some(fid)) = &req.flow_id {
+        if !fid.trim().is_empty() && state.db.get_flow(fid).await?.is_none() {
+            return Err(ApiError::bad_request(format!("Flow '{fid}' does not exist")));
         }
-        state
-            .db
-            .update_library_with_summary(id, req, custom_summary)
-            .await?
-            .ok_or_else(|| ApiError::not_found("Library not found"))?
-    };
-    drop(guard);
-    let _ = state.watchers.sync_watchers().await;
-    state.workers.notify_work();
-    Ok(Json(lib))
+    }
+    Ok(())
 }
 
 async fn update_library(
@@ -1212,13 +1242,13 @@ async fn list_library_revisions(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Vec<ConfigRevisionRecord>> {
-    if state.db.get_library(&id).await?.is_none() {
-        return Err(ApiError::not_found("Library not found"));
-    }
     let revs = state
         .db
         .list_config_revisions(ConfigEntityType::Library, &id, 50)
         .await?;
+    if revs.is_empty() && state.db.get_library(&id).await?.is_none() {
+        return Err(ApiError::not_found("Library not found"));
+    }
     Ok(Json(revs))
 }
 
@@ -1276,6 +1306,7 @@ async fn delete_library(
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<serde_json::Value> {
     {
+        let _scan = state.watchers.library_lock(&id).await.lock_owned().await;
         let _guard = state.workers.lock_state().await;
         if state.workers.is_library_active(&id).await {
             return Err(ApiError::conflict(
@@ -2016,13 +2047,17 @@ async fn create_flow(
     State(state): State<AppState>,
     Json(req): Json<CreateFlowRequest>,
 ) -> ApiResult<FlowRecord> {
+    let _guard = state.workers.lock_state().await;
+    insert_flow(&state, req).await
+}
+
+async fn insert_flow(state: &AppState, req: CreateFlowRequest) -> ApiResult<FlowRecord> {
     if req.name.trim().is_empty() {
         return Err(ApiError::bad_request("Flow name is required"));
     }
     if let Err(msg) = validate_flow_graph(&req.graph) {
         return Err(ApiError::bad_request(msg));
     }
-    let _guard = state.workers.lock_state().await;
     if !referenced_sub_flow_ids(&req.graph).is_empty() {
         let all_flows: HashMap<String, FlowRecord> = state
             .db
@@ -2212,13 +2247,13 @@ async fn list_flow_revisions(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Vec<ConfigRevisionRecord>> {
-    if state.db.get_flow(&id).await?.is_none() {
-        return Err(ApiError::not_found("Flow not found"));
-    }
     let revs = state
         .db
         .list_config_revisions(ConfigEntityType::Flow, &id, 50)
         .await?;
+    if revs.is_empty() && state.db.get_flow(&id).await?.is_none() {
+        return Err(ApiError::not_found("Flow not found"));
+    }
     Ok(Json(revs))
 }
 
@@ -3000,7 +3035,7 @@ async fn put_settings(
         body.insert("queue_order".to_string(), json!(parsed.as_str()));
         notify_workers = true;
     }
-    if body.contains_key("backup_schedule_state") || body.contains_key("starter_templates_seeded") {
+    if body.contains_key("library_stats_baselines") || body.contains_key("backup_schedule_state") || body.contains_key("starter_templates_seeded") {
         return Err(ApiError::bad_request(
             "Internal system state settings are managed automatically by Helm",
         ));
@@ -3027,24 +3062,6 @@ async fn put_settings(
     Ok(Json(filter_public_settings(
         state.db.list_settings().await?,
     )))
-}
-
-async fn create_backup(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
-    let _backup_guard = state.backups.lock.lock().await;
-    let backups_dir = state.data_dir.join("backups");
-    let stamp = Utc::now().format("%Y%m%d-%H%M%S");
-    let suffix = &Uuid::new_v4().simple().to_string()[..6];
-    let name = format!("helm-{stamp}-{suffix}.db");
-    let dest = backups_dir.join(&name);
-    let size = state.db.backup_to(&dest).await?;
-    Ok(Json(json!({
-        "ok": true,
-        "name": name,
-        "kind": "manual",
-        "path": dest.to_string_lossy(),
-        "sizeBytes": size,
-        "createdAt": Utc::now().to_rfc3339(),
-    })))
 }
 
 // Filesystem browser
