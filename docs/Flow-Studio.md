@@ -175,3 +175,13 @@ Every execution creates an individual **Automation Run** record (`automation_run
 ## Reusable Global & Library Variables
 
 Define global variables in **Settings → Global Flow Variables** (`PUT /api/v1/system/variables`, admin-only) and per-library overrides in **Libraries → Edit Library → Library Flow Variables**. Inside Flow blocks (webhooks, integrations, custom FFmpeg arguments, skip/fail reasons, `set_variable`, `check_variable`), reference templates such as `{{var.key}}` (flow → library → global precedence), `{{lib.key}}`, `{{global.key}}`, `{{file.stem}}`, `{{file.codec}}`, `{{library.name}}`, and `{{error.message}}`.
+
+### Inspecting and isolating working files
+
+- **Calculate File Hash** reads the original or current working file in chunks and stores a lowercase SHA-256 or SHA-512 digest in a Flow variable. A subsequent Check Variable can compare it with an expected digest.
+- **Check Media Type** routes video, audio and other inputs separately. Attached cover art does not turn an audio file into a video.
+- **Check Working File Change** compares paths, byte sizes or either. A workspace copy changes the path even if its size is identical. The filename regex block can also target the working file.
+- **Check Companion File** looks beside the original for its exact stem plus a suffix. For example, for `Episode.mkv`, use `.en.srt` or `.720p.mkv`. An optional height requires a matching video probe. This block runs on the embedded node.
+- **Copy to Workspace** creates a private working copy. **Return to Original** selects the original and can clear intermediate files owned by this invocation. These blocks cannot follow direct in-place edits. To send a compliant input to a separate destination, connect Copy to Workspace to Commit Output in a library with an output directory.
+
+Simulation does not read file contents or inspect sibling files. Digest comparisons are provisional and the companion check takes the missing branch. Test these branches with a disposable input before using them in production.
