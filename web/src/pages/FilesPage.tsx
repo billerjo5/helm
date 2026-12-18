@@ -1,7 +1,7 @@
 import { FileLocation } from '../components/FileLocation';
 import { CacheBrowser } from '../components/CacheBrowser';
 import { sizeComparison } from '../lib/staging';
-import { StagingCapacity, useStagingReview, type ReviewFile } from '../components/StagingReview';
+import { StagingActivity, StagingCapacity, useStagingReview, type ReviewFile } from '../components/StagingReview';
 import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -877,6 +877,7 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
       )}
 
       {authStatus && isAdmin && status === 'staged' && <CacheBrowser />}
+      {status === 'staged' && <StagingActivity libraryId={libraryId} />}
       <StagingCapacity libraries={libraries} libraryId={libraryId} showAll={status === 'staged'} />
 
       {total > 0 && !invalidFilters && (

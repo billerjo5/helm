@@ -132,3 +132,35 @@ export function useStagingReview(onReviewed?: (ids: string[]) => void) {
   );
   return { buttons, dialog };
 }
+
+export function StagingActivity({ libraryId }: { libraryId?: string }) {
+  const dashboard = useQuery({queryKey:['dashboard'], queryFn:helmApi.dashboard, refetchInterval:5000});
+  const nodes = useQuery({queryKey:['nodes'], queryFn:helmApi.listNodes, refetchInterval:5000});
+  const handoffs = useQuery({queryKey:['handoffs'], queryFn:helmApi.listActiveHandoffs, refetchInterval:5000});
+  const jobs = dashboard.data?.activeJobs.filter(j => j.jobType === 'transcode' && (!libraryId || libraryId === j.libraryId)) ?? [];
+  const waiting = handoffs.data?.filter(h => h.status === 'waiting' && (!libraryId || libraryId === h.libraryId)) ?? [];
+  if (dashboard.error || handoffs.error || nodes.error) {
+    return <p role="alert" className="text-xs text-amber-300">Some worker activity is unavailable. Staged outputs are listed below.</p>;
+  }
+  if (!jobs.length && !waiting.length) return null;
+  return <details className="rounded-xl border border-slate-800 bg-panel px-4 py-3 text-xs text-slate-300" open>
+    <summary className="cursor-pointer font-medium">Transcodes in progress · {jobs.length} running · {waiting.length} waiting for a worker</summary>
+    <ul className="mt-2 max-h-56 divide-y divide-slate-800 overflow-auto">
+      {jobs.map(job => {
+        const worker = nodes.data?.find(n => n.id === job.nodeId);
+        return <li key={job.id} className="flex flex-wrap items-center gap-2 py-2">
+          <span className="mr-auto break-all">{job.fileName}</span>
+          <span>{worker?.name ?? job.nodeId}</span>
+          {worker && worker.status !== 'online' ?
+            <span className="text-amber-300">Disconnected · last seen {new Date(worker.lastSeenAt).toLocaleString()}</span> :
+            <span className="tabular-nums">{job.currentStep} · {job.progressPct.toFixed(1)}%</span>}
+        </li>;
+      })}
+      {waiting.map(h => <li key={h.id} className="flex flex-wrap gap-2 py-2">
+        <span className="mr-auto break-all">{h.workingCachePath || h.fileId}</span>
+        <span>Resume at {h.resumeNodeId} · {h.requireEmbedded ? 'Embedded worker' : h.requiredTags.join(', ') || 'Available worker'}</span>
+      </li>)}
+    </ul>
+    {handoffs.data?.length === 100 && <p>Showing handoffs from the first 100 active records.</p>}
+  </details>;
+}
