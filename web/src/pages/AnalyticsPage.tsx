@@ -1,3 +1,4 @@
+import { DuplicateComparison } from '../components/DuplicateComparison';
 import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -46,6 +47,7 @@ export function AnalyticsPage() {
   const [tab, setTab] = useState<'analytics' | 'duplicates'>('analytics');
   const [range, setRange] = useState<'7d' | '30d' | '90d' | 'all'>('30d');
   const [libraryId, setLibraryId] = useState<string>('');
+  const [comparison, setComparison] = useState<DuplicateGroup | null>(null);
   const [scanningMode, setScanningMode] = useState<'sampled' | 'full' | null>(null);
 
   const { data: libraries = [] } = useQuery({
@@ -103,12 +105,15 @@ export function AnalyticsPage() {
                 <Badge variant={badgeVariant}>{g.kind.replace(/_/g, ' ')}</Badge>
                 <span className="text-xs font-semibold text-slate-100">{g.label}</span>
               </div>
+              {g.files.length >= 2 && (
+                <Button variant="secondary" size="xs" onClick={() => setComparison(g)}>Compare files</Button>
+              )}
               <Badge variant={g.reclaimableBytes > 0 ? 'amber' : 'neutral'}>
                 {g.reclaimableBytes > 0
                   ? `Est. reclaimable: ${formatBytes(g.reclaimableBytes)}`
                   : g.kind === 'sampled_hash'
                     ? 'Candidate (run Full SHA-256 to verify)'
-                    : '0 extra bytes (shared inode)'}
+                    : g.kind === 'hardlink' ? 'Shared storage' : 'No estimated savings'}
               </Badge>
             </div>
             <div className="divide-y divide-slate-800/70">
@@ -140,6 +145,7 @@ export function AnalyticsPage() {
 
   return (
     <div className="space-y-5">
+      {comparison && <DuplicateComparison group={comparison} onClose={() => setComparison(null)} />}
       {/* Top Toolbar: Tabs + Range + Library + CSV Export */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-panel px-4 py-3">
         <div className="flex items-center gap-1.5">
@@ -504,9 +510,9 @@ export function AnalyticsPage() {
                 icon={<Copy className="h-4 w-4" />}
               />
               <StatCard
-                label="Media Property Matches"
+                label="Possible matches"
                 value={dupReport?.totalPropertyDuplicateGroups ?? 0}
-                sub="Same normalized title + duration"
+                sub="Similar metadata or sampled hashes"
                 accent={(dupReport?.totalPropertyDuplicateGroups ?? 0) > 0 ? 'amber' : 'slate'}
                 icon={<BarChart3 className="h-4 w-4" />}
               />
@@ -543,8 +549,8 @@ export function AnalyticsPage() {
 
           <Panel>
             <PanelHeader
-              title="Media Property Matches (Different Encodes / Containers)"
-              subtitle="Files sharing the same normalized title and duration (±2s) across distinct inodes"
+              title="Possible matches"
+              subtitle="Sampled fingerprints or a similar title and duration suggest a match. Verify with a full hash scan."
             />
             <div className="p-4">
               {renderDuplicateGroupList(
