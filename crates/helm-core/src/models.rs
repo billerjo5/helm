@@ -692,6 +692,8 @@ pub struct MediaFile {
     pub staged_source_mtime_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staged_at: Option<String>,
+    #[serde(default)]
+    pub staged_reviewed_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staged_quality_metrics: Option<QualityMetricsSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1479,6 +1481,8 @@ pub struct BulkFileActionRequest {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StagingDecision {
+    Reviewed,
+    Requeue,
     Approve,
     Reject,
     Fail,

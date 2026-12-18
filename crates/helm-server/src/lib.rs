@@ -260,6 +260,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/files/bulk", post(bulk_file_action))
         .route("/files/selection", post(file_selection))
         .route("/files/export.csv", get(export_files))
+        .route("/staging/selection", get(staged_selection))
         .route("/staging/capacity", get(staging_capacity))
         .route("/files/{id}", get(get_file).delete(delete_file))
         .route("/files/{id}/requeue", post(requeue_file))
@@ -1831,6 +1832,13 @@ async fn delete_quarantined_file_handler(
     Ok(Json(json!({ "deleted": true })))
 }
 
+async fn staged_selection(
+    State(state): State<AppState>,
+    Query(q): Query<FilesQueryParams>,
+) -> ApiResult<Vec<serde_json::Value>> {
+    Ok(Json(state.db.staged_selection(file_query(q)?).await?))
+}
+
 async fn staging_capacity(
     State(state): State<AppState>,
 ) -> ApiResult<Vec<helm_worker::capacity::CacheCapacity>> {
@@ -1885,7 +1893,7 @@ async fn review_staged_batch(
                 affected += 1;
                 results.push(json!({
                     "fileId": id, "ok": true, "status": file.status,
-                    "cleanupPending": file.staged_cache_path.is_some(),
+                    "cleanupPending": file.status != FileStatus::Staged && file.staged_cache_path.is_some(),
                 }));
             }
             Err(err) => results.push(json!({"fileId": id, "ok": false, "error": err.to_string()})),
@@ -1899,6 +1907,8 @@ async fn bulk_file_action(
     Json(req): Json<BulkFileActionRequest>,
 ) -> ApiResult<serde_json::Value> {
     let decision = match req.action.as_str() {
+        "reviewed" => Some(StagingDecision::Reviewed),
+        "requeue_staged" => Some(StagingDecision::Requeue),
         "approve" => Some(StagingDecision::Approve),
         "reject" => Some(StagingDecision::Reject),
         "fail" => Some(StagingDecision::Fail),

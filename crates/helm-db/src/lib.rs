@@ -1932,7 +1932,7 @@ impl Database {
                 staged_event_id = COALESCE('job:' || ?, 'stage:' || hex(randomblob(16))),
                 staged_node_id = (SELECT node_id FROM jobs WHERE id = ?),
                 staged_worker_type = (SELECT worker_slot FROM jobs WHERE id = ?),
-                staged_at = ?,
+                staged_at = ?, staged_reviewed_at = NULL,
                 staged_quality_metrics_json = NULL,
                 last_error = NULL,
                 updated_at = ?
@@ -1952,6 +1952,15 @@ impl Database {
         .bind(id)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    pub async fn mark_staged_reviewed(&self, id: &str, version: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let result = sqlx::query("UPDATE media_files SET staged_reviewed_at=COALESCE(staged_reviewed_at,?), updated_at=?
+            WHERE id=? AND status='staged' AND staged_at=? AND quarantined_path IS NULL")
+            .bind(&now).bind(&now).bind(id).bind(version).execute(&self.pool).await?;
+        anyhow::ensure!(result.rows_affected() == 1, "Staged output changed");
         Ok(())
     }
 
@@ -2034,7 +2043,7 @@ impl Database {
                 staged_source_size_bytes = NULL, staged_source_mtime_ms = NULL,
                 staged_output_sha256 = NULL,
                 staged_event_id = NULL, staged_node_id = NULL, staged_worker_type = NULL,
-                staged_at = NULL,
+                staged_at = NULL, staged_reviewed_at = NULL,
                 staged_quality_metrics_json = NULL,
                 output_path = NULL,
                 last_error = NULL,
@@ -2169,7 +2178,7 @@ impl Database {
             UPDATE media_files SET
                 status = 'completed',
                 output_path = ?,
-                staged_cache_path = NULL, staged_at = NULL,
+                staged_cache_path = NULL, staged_at = NULL, staged_reviewed_at = NULL,
                 staged_size_bytes = NULL,
                 staged_source_size_bytes = NULL,
                 staged_source_mtime_ms = NULL,
@@ -2203,7 +2212,7 @@ impl Database {
                 staged_cache_path = CASE WHEN ? THEN NULL ELSE staged_cache_path END,
                 staged_size_bytes = NULL, staged_source_size_bytes = NULL,
                 staged_source_mtime_ms = NULL, staged_output_sha256 = NULL,
-                staged_event_id = NULL, staged_node_id = NULL, staged_worker_type = NULL, staged_at = NULL,
+                staged_event_id = NULL, staged_node_id = NULL, staged_worker_type = NULL, staged_at = NULL, staged_reviewed_at = NULL,
                 staged_quality_metrics_json = NULL, updated_at = ?
             WHERE id = ? AND status = 'staged'"#,
         )
@@ -2307,7 +2316,7 @@ impl Database {
             (false, true) => r#"status = 'hold', health_status = 'corrupted',
                 quarantined_at = ?1, updated_at = ?1, staged_size_bytes = NULL, staged_source_size_bytes = NULL,
                 staged_source_mtime_ms = NULL, staged_output_sha256 = NULL,
-                staged_event_id = NULL, staged_node_id = NULL, staged_worker_type = NULL, staged_at = NULL, staged_quality_metrics_json = NULL"#,
+                staged_event_id = NULL, staged_node_id = NULL, staged_worker_type = NULL, staged_at = NULL, staged_reviewed_at = NULL, staged_quality_metrics_json = NULL"#,
             (true, true) => r#"quarantined_path = NULL, quarantined_at = NULL,
                 quarantine_reason = NULL, status = 'hold', health_status = 'unscanned',
                 last_error = NULL, updated_at = ?1"#,
@@ -5361,6 +5370,7 @@ fn row_to_file(r: &sqlx::sqlite::SqliteRow) -> Result<MediaFile> {
         staged_size_bytes: r.get("staged_size_bytes"),
         staged_source_size_bytes: r.get("staged_source_size_bytes"),
         staged_source_mtime_ms: r.get("staged_source_mtime_ms"),
+        staged_reviewed_at: r.try_get("staged_reviewed_at").unwrap_or_default(),
         staged_at: r.try_get::<Option<String>, _>("staged_at").ok().flatten(),
         staged_quality_metrics,
         quarantined_path: r

@@ -231,3 +231,14 @@ Send the following body to `POST /api/v1/files/selection` to preview across page
 The response includes the matching count, eligible count, example paths and a preview token. Repeat the request with the returned `previewToken` at the top level to apply it. A changed selection returns HTTP 409 and leaves all records untouched. An empty filters object matches the entire index.
 
 Available actions are `skip`, `requeue`, `health_check`, `skip_health` and `reset_priority`. Held, busy, reserved, staged, quarantined and intake records are protected. Skipping a pending health check returns it to unscanned and leaves transcode status unchanged. Use `POST /api/v1/files/bulk` with explicit file IDs for selected rows.
+
+### Staged review and publication recovery
+
+`GET /api/v1/staging/selection` accepts the file browser filters and returns a snapshot of staged IDs, timestamps, paths and sizes across pages. Pass the exact `expectedStagedAt` map and `fileIds` to `POST /api/v1/files/bulk` in batches of up to 200. Each result is independent. Refresh before retrying anything unconfirmed.
+
+- `reviewed` records the review time without publishing or changing expiry.
+- `approve` verifies and publishes the cache. Retry after repairing a missing destination using the same staged version.
+- `reject` discards the cache and skips the file. `fail` discards it and records an error.
+- `requeue_staged` discards the cache before queueing a fresh encode. If cleanup fails the candidate stays staged.
+
+Use `helm ctl staged list [--library ID] [--search TEXT]`, `staged get ID`, `staged approve ID`, `staged reject ID` or `staged verdict ACTION ID...`. The CLI snapshots the current IDs and timestamps before submitting the first verdict.

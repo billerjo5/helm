@@ -251,6 +251,8 @@ export const helmApi = {
   rescanFile: (id: string) =>
     apiFetch<MediaFile>(`/api/v1/files/${encodeURIComponent(id)}/rescan`, { method: 'POST' }),
   stagingCapacity: () => apiFetch<CacheCapacity[]>('/api/v1/staging/capacity'),
+  stagedSelection: (params: FileFilters) =>
+    apiFetch<import('../lib/staging').ReviewFile[]>(`/api/v1/staging/selection?${fileSearch(params)}`),
   reviewStaged: (action: StagingDecision, expectedStagedAt: Record<string, string>) =>
     apiFetch<{ affected: number; results: StagingResult[] }>('/api/v1/files/bulk', {
       method: 'POST',

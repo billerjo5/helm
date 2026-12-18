@@ -3056,8 +3056,18 @@ impl WorkerManager {
             .ok_or_else(|| anyhow!("File has no staged output in cache"))?;
         let cache_path = PathBuf::from(cache_str);
 
+        if decision == StagingDecision::Reviewed {
+            self.db.mark_staged_reviewed(file_id, file.staged_at.as_deref()
+                .ok_or_else(|| anyhow!("Missing staged output timestamp"))?).await?;
+            let _ = self.events.send(LiveEvent::FileUpdated {
+                file_id: file.id.clone(), library_id: file.library_id.clone(),
+            });
+            return self.db.get_file(file_id).await?.ok_or_else(|| anyhow!("File disappeared"));
+        }
+
         if decision != StagingDecision::Approve {
             let (status, error) = match decision {
+                StagingDecision::Requeue => (FileStatus::Queued, None),
                 StagingDecision::Fail => (
                     FileStatus::Error,
                     Some("Staged output marked failed during review"),
@@ -3065,6 +3075,10 @@ impl WorkerManager {
                 _ => (FileStatus::Skipped, None),
             };
             let cleared_cache = remove_file_if_exists(&cache_path).await;
+            // A new encode would overwrite our only reference to a pending cleanup.
+            if decision == StagingDecision::Requeue && !cleared_cache {
+                return Err(anyhow!("Could not discard the cache file. Fix access and retry."));
+            }
             self.db
                 .clear_file_staged(&file.id, status, error, cleared_cache)
                 .await?;

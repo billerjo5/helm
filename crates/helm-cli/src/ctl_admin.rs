@@ -2725,6 +2725,121 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cli_staging_review_requeue_and_retry_publication() {
+        use sha2::{Digest, Sha256};
+        let (dir, state, base, handle) = spawn_disposable_server().await;
+        let src = dir.path().join("src");
+        let cache = dir.path().join("cache");
+        let out = dir.path().join("output");
+        for path in [&src, &cache] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let lib = state
+            .db
+            .create_library(
+                serde_json::from_value(json!({
+                    "name":"test","sourcePaths":[src],"cacheDir":cache,"outputDir":out,
+                    "scanIntervalSecs":0,"intakeDelaySecs":0
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let path = src.join("film.mp4");
+        assert!(std::process::Command::new("ffmpeg")
+            .args([
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=size=32x32:duration=0.2",
+                "-c:v",
+                "mpeg4"
+            ])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        state.watchers.scan_library(&lib.id, false).await.unwrap();
+        let file = state
+            .db
+            .get_file_by_path(path.to_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let candidate = cache.join("candidate.mp4");
+        let id = &file.id;
+        let mut previous = String::new();
+        for action in ["requeue_staged", "reject", "approve"] {
+            std::fs::copy(&path, &candidate).unwrap();
+            state
+                .db
+                .set_file_staged(
+                    id,
+                    candidate.to_str().unwrap(),
+                    file.size_bytes,
+                    file.size_bytes,
+                    file.mtime_ms,
+                    &format!("{:x}", Sha256::digest(&original)),
+                    None,
+                )
+                .await
+                .unwrap();
+            let rows = run_cli(&["--server", &base, "staged", "list", "--search", "film"])
+                .await
+                .unwrap()
+                .json;
+            assert_eq!(rows[0]["id"], file.id);
+            assert_eq!(rows[0]["stagedReviewedAt"], Value::Null);
+            if !previous.is_empty() {
+                assert!(state
+                    .workers
+                    .review_staged(id, helm_core::StagingDecision::Reject, Some(&previous))
+                    .await
+                    .is_err());
+            }
+            previous = rows[0]["stagedAt"].as_str().unwrap().into();
+            run_cli(&["--server", &base, "staged", "verdict", "reviewed", id])
+                .await
+                .unwrap();
+            let info = run_cli(&["--server", &base, "--json", "staged", "get", id])
+                .await
+                .unwrap()
+                .json;
+            assert!(info["stagedReviewedAt"].is_string());
+            assert_eq!(info["deltaBytes"], 0);
+            assert!(candidate.exists());
+            if action == "requeue_staged" {
+                run_cli(&["--server", &base, "staged", "verdict", action, id])
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    state.db.get_file(id).await.unwrap().unwrap().status,
+                    FileStatus::Queued
+                );
+            } else {
+                if action == "approve" {
+                    std::fs::write(&out, b"blocked").unwrap();
+                    assert!(run_cli(&["--server", &base, "staged", "approve", id])
+                        .await
+                        .is_err());
+                    assert!(candidate.exists());
+                    std::fs::remove_file(&out).unwrap();
+                }
+                run_cli(&["--server", &base, "staged", action, id])
+                    .await
+                    .unwrap();
+            }
+            assert!(!candidate.exists());
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+        assert_eq!(std::fs::read(out.join("film.mp4")).unwrap(), original);
+        handle.abort();
+    }
+
+    #[tokio::test]
     async fn cli_library_lifecycle_status_forget_and_move() {
         let (dir, state, base, handle) = spawn_disposable_server().await;
         let mk = |name: &str| {

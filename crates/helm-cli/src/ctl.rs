@@ -49,6 +49,11 @@ pub enum CtlAction {
         #[command(subcommand)]
         cmd: FilesCmd,
     },
+    /// Compare staged outputs and review exact candidates
+    Staged {
+        #[command(subcommand)]
+        cmd: crate::ctl_recovery::StagedCmd,
+    },
     /// Inspect, cancel, or wait for active transcode/health jobs
     Jobs {
         #[command(subcommand)]
@@ -224,6 +229,10 @@ impl HelmCtlClient {
     ) -> Result<(reqwest::StatusCode, Value)> {
         let url = self.endpoint(segments, query)?;
         let mut req = self.http.request(method, url.clone());
+        if segments == ["api", "v1", "files", "bulk"] {
+            // A verdict may hash and publish multi-GB files.
+            req = req.timeout(Duration::from_secs(3600));
+        }
         if segments == ["api", "v1", "jobs", "search-logs"] {
             // The server can finish a large individual report before paging.
             req = req.timeout(Duration::from_secs(300));
@@ -294,6 +303,7 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
     let client = HelmCtlClient::new(&args.server, args.api_key)?;
 
     match args.action {
+        CtlAction::Staged { cmd } => crate::ctl_recovery::execute_staged(&client, cmd).await,
         CtlAction::Stats {
             cmd:
                 StatsCmd::SpaceSaved {
