@@ -269,3 +269,5 @@ Use `helm ctl file` with the following subcommands. The plural `files` also work
 | `delete ID --confirm` | Permanently remove an already quarantined file and its record. |
 
 Set `max_pending_outputs` in system settings or the cache browser to cap staged plus running transcodes across all caches. Zero disables this global limit. Per-cache limits and free space reserves still apply. No running task is cancelled when the limit is lowered.
+
+In the inspector, metadata suggestions replace existing standalone video codec, audio codec and height tags in the filename. Audio suggestions require a single codec. Check the editable preview before confirming. Directory names, the extension and companion files are left alone.
