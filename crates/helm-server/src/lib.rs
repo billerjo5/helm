@@ -258,6 +258,8 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/files", get(list_files))
         .route("/files/bulk", post(bulk_file_action))
+        .route("/files/selection", post(file_selection))
+        .route("/files/export.csv", get(export_files))
         .route("/staging/capacity", get(staging_capacity))
         .route("/files/{id}", get(get_file).delete(delete_file))
         .route("/files/{id}/requeue", post(requeue_file))
@@ -1354,11 +1356,16 @@ async fn trigger_library_scan(
 
 // Files
 #[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct FilesQueryParams {
     library_id: Option<String>,
     status: Option<String>,
     health_status: Option<String>,
+    audio_codec: Option<String>,
+    min_bitrate_bps: Option<i64>,
+    max_bitrate_bps: Option<i64>,
+    min_duration_secs: Option<i64>,
+    max_duration_secs: Option<i64>,
     search: Option<String>,
     video_codec: Option<String>,
     container: Option<String>,
@@ -1398,6 +1405,71 @@ async fn list_files(
     State(state): State<AppState>,
     Query(q): Query<FilesQueryParams>,
 ) -> ApiResult<PagedResult<MediaFile>> {
+    Ok(Json(state.db.list_files(file_query(q)?).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SelectionRequest {
+    filters: FilesQueryParams,
+    action: helm_db::SelectionAction,
+    preview_token: Option<String>,
+}
+
+async fn file_selection(
+    State(state): State<AppState>,
+    Json(req): Json<SelectionRequest>,
+) -> ApiResult<helm_db::SelectionPreview> {
+    let query = file_query(req.filters)?;
+    let _guard = if req.preview_token.is_some() {
+        Some(state.workers.lock_state().await)
+    } else {
+        None
+    };
+    let locked = state.workers.locked_file_ids().await;
+    let result = state
+        .db
+        .file_selection(query, req.action, &locked, req.preview_token.as_deref())
+        .await?
+        .ok_or_else(|| {
+            ApiError::conflict("Matching files changed. Preview the selection again.")
+        })?;
+    if result.affected > 0 {
+        state.workers.notify_work();
+    }
+    Ok(Json(result))
+}
+
+async fn export_files(
+    State(state): State<AppState>,
+    Query(q): Query<FilesQueryParams>,
+) -> Result<Response, ApiError> {
+    let csv = state.db.export_file_selection(&file_query(q)?).await?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=helm-files.csv",
+            ),
+        ],
+        csv,
+    )
+        .into_response())
+}
+
+fn file_query(q: FilesQueryParams) -> Result<FileQuery, ApiError> {
+    for (name, min, max) in [
+        ("bitrate", q.min_bitrate_bps, q.max_bitrate_bps),
+        ("duration", q.min_duration_secs, q.max_duration_secs),
+    ] {
+        if min.is_some_and(|n| n < 0)
+            || max.is_some_and(|n| n < 0)
+            || min.zip(max).is_some_and(|(a, b)| a > b)
+        {
+            return Err(ApiError::bad_request(format!("Invalid {name} range")));
+        }
+    }
     if let Some(hdr) = q.hdr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         if !matches!(
             hdr.to_ascii_lowercase().as_str(),
@@ -1408,7 +1480,12 @@ async fn list_files(
             )));
         }
     }
-    if let Some(sb) = q.sort_by.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(sb) = q
+        .sort_by
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if !matches!(
             sb.to_ascii_lowercase().as_str(),
             "updated_at"
@@ -1423,12 +1500,15 @@ async fn list_files(
                 | "quarantined_at"
                 | "queue_order"
         ) {
-            return Err(ApiError::bad_request(format!(
-                "Invalid sortBy '{sb}'"
-            )));
+            return Err(ApiError::bad_request(format!("Invalid sortBy '{sb}'")));
         }
     }
-    if let Some(sd) = q.sort_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(sd) = q
+        .sort_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if !matches!(sd.to_ascii_lowercase().as_str(), "asc" | "desc") {
             return Err(ApiError::bad_request(format!(
                 "Invalid sortDir '{sd}' (expected 'asc' or 'desc')"
@@ -1452,14 +1532,18 @@ async fn list_files(
     }
     let min_size_bytes = match q.min_size_mb {
         Some(mb) if !mb.is_finite() || mb < 0.0 => {
-            return Err(ApiError::bad_request("minSizeMb must be a non-negative finite number"));
+            return Err(ApiError::bad_request(
+                "minSizeMb must be a non-negative finite number",
+            ));
         }
         Some(mb) => Some(((mb * 1024.0 * 1024.0).ceil()).min(i64::MAX as f64) as i64),
         None => None,
     };
     let max_size_bytes = match q.max_size_mb {
         Some(mb) if !mb.is_finite() || mb < 0.0 => {
-            return Err(ApiError::bad_request("maxSizeMb must be a non-negative finite number"));
+            return Err(ApiError::bad_request(
+                "maxSizeMb must be a non-negative finite number",
+            ));
         }
         Some(mb) => Some(((mb * 1024.0 * 1024.0).floor()).min(i64::MAX as f64) as i64),
         None => None,
@@ -1490,33 +1574,35 @@ async fn list_files(
             ));
         }
     }
-    let res = state
-        .db
-        .list_files(FileQuery {
-            library_id: q.library_id,
-            status: q.status,
-            health_status: q.health_status,
-            search: q.search,
-            video_codec: q.video_codec,
-            container: q.container,
-            hdr: q.hdr,
-            audio_language: q.audio_language,
-            min_audio_channels: q.min_audio_channels,
-            max_audio_channels: q.max_audio_channels,
-            closed_captions: q.closed_captions,
-            min_height: q.min_height,
-            max_height: q.max_height,
-            min_size_bytes,
-            max_size_bytes,
-            path_prefix: q.path_prefix,
-            quarantined: q.quarantined,
-            sort_by: q.sort_by,
-            sort_dir: q.sort_dir,
-            limit: q.limit,
-            offset: q.offset,
-        })
-        .await?;
-    Ok(Json(res))
+    Ok(FileQuery {
+        audio_codec: q.audio_codec,
+        min_bitrate_bps: q.min_bitrate_bps,
+        max_bitrate_bps: q.max_bitrate_bps,
+        min_duration_secs: q.min_duration_secs,
+        max_duration_secs: q.max_duration_secs,
+
+        library_id: q.library_id,
+        status: q.status,
+        health_status: q.health_status,
+        search: q.search,
+        video_codec: q.video_codec,
+        container: q.container,
+        hdr: q.hdr,
+        audio_language: q.audio_language,
+        min_audio_channels: q.min_audio_channels,
+        max_audio_channels: q.max_audio_channels,
+        closed_captions: q.closed_captions,
+        min_height: q.min_height,
+        max_height: q.max_height,
+        min_size_bytes,
+        max_size_bytes,
+        path_prefix: q.path_prefix,
+        quarantined: q.quarantined,
+        sort_by: q.sort_by,
+        sort_dir: q.sort_dir,
+        limit: q.limit,
+        offset: q.offset,
+    })
 }
 
 async fn update_file_priority(
@@ -1845,7 +1931,7 @@ async fn bulk_file_action(
 
     let valid_action = matches!(
         req.action.as_str(),
-        "requeue" | "skip" | "hold" | "health_check" | "delete"
+        "requeue" | "skip" | "hold" | "health_check" | "skip_health" | "delete"
     );
     if !valid_action {
         return Err(ApiError::bad_request(format!(
@@ -1913,6 +1999,11 @@ async fn bulk_file_action(
                         .update_file_status_if_idle(id, FileStatus::Hold, None)
                         .await?
                     {
+                        affected += 1;
+                    }
+                }
+                "skip_health" => {
+                    if state.db.skip_pending_health(id).await? {
                         affected += 1;
                     }
                 }

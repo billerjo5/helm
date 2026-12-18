@@ -3,6 +3,8 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 use std::str::FromStr;
 
+mod file_selection;
+pub use file_selection::*;
 mod library_maintenance;
 mod library_status;
 mod phase4;
@@ -47,11 +49,16 @@ pub struct Database {
     pool: SqlitePool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct FileQuery {
     pub library_id: Option<String>,
     pub status: Option<String>,
     pub health_status: Option<String>,
+    pub audio_codec: Option<String>,
+    pub min_bitrate_bps: Option<i64>,
+    pub max_bitrate_bps: Option<i64>,
+    pub min_duration_secs: Option<i64>,
+    pub max_duration_secs: Option<i64>,
     pub search: Option<String>,
     pub video_codec: Option<String>,
     pub container: Option<String>,
@@ -1290,10 +1297,7 @@ impl Database {
             .unwrap_or(QueueOrder::OldestFirst))
     }
 
-    pub async fn list_files(&self, query: FileQuery) -> Result<PagedResult<MediaFile>> {
-        let limit = if query.limit <= 0 { 50 } else { query.limit.min(500) };
-        let offset = query.offset.max(0);
-
+    fn file_predicate(query: &FileQuery) -> (String, Vec<SqlBind>) {
         let mut where_clauses = vec!["1=1".to_string()];
         let mut binds: Vec<SqlBind> = Vec::new();
 
@@ -1447,7 +1451,51 @@ impl Database {
             }
         }
 
-        let where_sql = where_clauses.join(" AND ");
+        if let Some(codec) = query
+            .audio_codec
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            where_clauses.push(
+                "EXISTS (SELECT 1 FROM json_each(f.audio_codecs_json) WHERE lower(value) = ?)"
+                    .into(),
+            );
+            binds.push(SqlBind::Text(codec.to_ascii_lowercase()));
+        }
+        for (column, min, max) in [
+            ("bitrate_bps", query.min_bitrate_bps, query.max_bitrate_bps),
+            (
+                "duration_secs",
+                query.min_duration_secs,
+                query.max_duration_secs,
+            ),
+        ] {
+            if let Some(lo) = min {
+                where_clauses.push(format!("f.{column} >= ?"));
+                binds.push(SqlBind::Int(lo));
+            }
+            if let Some(hi) = max {
+                where_clauses.push(format!("f.{column} <= ?"));
+                binds.push(SqlBind::Int(hi));
+            }
+        }
+        if query
+            .sort_by
+            .as_deref()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("queue_order"))
+            && query.status.as_deref() == Some("queued")
+        {
+            where_clauses.push(UNRESERVED.into());
+        }
+        (where_clauses.join(" AND "), binds)
+    }
+
+    pub async fn list_files(&self, query: FileQuery) -> Result<PagedResult<MediaFile>> {
+        let limit = if query.limit <= 0 { 50 } else { query.limit.min(500) };
+        let offset = query.offset.max(0);
+
+        let (where_sql, binds) = Self::file_predicate(&query);
         let count_sql = format!(
             "SELECT COUNT(*) FROM media_files f JOIN libraries l ON l.id = f.library_id WHERE {where_sql}"
         );
@@ -1479,40 +1527,19 @@ impl Database {
         };
 
         if sort_key == "queue_order" {
-            let mut preview_where = where_sql.clone();
-            if query.status.as_deref() == Some("queued") {
-                preview_where.push_str(
-                    " AND f.id NOT IN (SELECT file_id FROM flow_handoffs WHERE status IN ('waiting', 'running')) AND f.id NOT IN (SELECT file_id FROM automation_run_items WHERE status IN ('queued', 'running', 'handed_off'))",
-                );
-            }
-            let preview_total: i64 = if preview_where != where_sql {
-                let csql = format!(
-                    "SELECT COUNT(*) FROM media_files f JOIN libraries l ON l.id = f.library_id WHERE {preview_where}"
-                );
-                let mut cq = sqlx::query_scalar::<_, i64>(&csql);
-                for b in &binds {
-                    cq = match b {
-                        SqlBind::Text(s) => cq.bind(s),
-                        SqlBind::Int(n) => cq.bind(*n),
-                    };
-                }
-                cq.fetch_one(&self.pool).await?
-            } else {
-                total
-            };
             let items = self
                 .list_files_in_queue_order(
-                    &preview_where,
+                    &where_sql,
                     &binds,
                     query.library_id.as_deref().filter(|s| !s.is_empty()),
-                    preview_total,
+                    total,
                     limit,
                     offset,
                 )
                 .await?;
             return Ok(PagedResult {
                 items,
-                total: preview_total,
+                total,
                 limit,
                 offset,
             });

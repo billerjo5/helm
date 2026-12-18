@@ -94,6 +94,51 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   return text ? (JSON.parse(text) as T) : (undefined as T);
 }
 
+export type FileFilters = {
+    libraryId?: string;
+    status?: string;
+    healthStatus?: string;
+    search?: string;
+    videoCodec?: string;
+    container?: string;
+    hdr?: string;
+    audioLanguage?: string;
+    minAudioChannels?: number;
+    maxAudioChannels?: number;
+    closedCaptions?: boolean;
+    minHeight?: number;
+    maxHeight?: number;
+    minSizeMb?: number;
+    maxSizeMb?: number;
+    pathPrefix?: string;
+    quarantined?: boolean;
+    sortBy?: string;
+    sortDir?: 'asc' | 'desc';
+    limit?: number;
+    offset?: number;
+    audioCodec?: string;
+    minBitrateBps?: number;
+    maxBitrateBps?: number;
+    minDurationSecs?: number;
+    maxDurationSecs?: number;
+};
+export type SelectionAction = 'skip' | 'requeue' | 'health_check' | 'skip_health' | 'reset_priority';
+export interface FileSelection {
+  previewToken: string;
+  matched: number;
+  eligible: number;
+  affected: number;
+  sample: string[];
+}
+
+function fileSearch(params: FileFilters) {
+  const qs = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value != null && value !== '') qs.set(key, String(value));
+  }
+  return qs.toString();
+}
+
 export const helmApi = {
   health: () =>
     apiFetch<{
@@ -176,62 +221,14 @@ export const helmApi = {
     ),
 
   // Files
-  listFiles: (params: {
-    libraryId?: string;
-    status?: string;
-    healthStatus?: string;
-    search?: string;
-    videoCodec?: string;
-    container?: string;
-    hdr?: string;
-    audioLanguage?: string;
-    minAudioChannels?: number;
-    maxAudioChannels?: number;
-    closedCaptions?: boolean;
-    minHeight?: number;
-    maxHeight?: number;
-    minSizeMb?: number;
-    maxSizeMb?: number;
-    pathPrefix?: string;
-    quarantined?: boolean;
-    sortBy?: string;
-    sortDir?: 'asc' | 'desc';
-    limit?: number;
-    offset?: number;
-  }) => {
-    const qs = new URLSearchParams();
-    if (params.libraryId) qs.set('libraryId', params.libraryId);
-    if (params.status && params.status !== 'all') qs.set('status', params.status);
-    if (params.healthStatus && params.healthStatus !== 'all')
-      qs.set('healthStatus', params.healthStatus);
-    if (params.search) qs.set('search', params.search);
-    if (params.videoCodec && params.videoCodec !== 'all') qs.set('videoCodec', params.videoCodec);
-    if (params.container && params.container !== 'all') qs.set('container', params.container);
-    if (params.hdr && params.hdr !== 'all') qs.set('hdr', params.hdr);
-    if (params.audioLanguage && params.audioLanguage !== 'all')
-      qs.set('audioLanguage', params.audioLanguage);
-    if (params.minAudioChannels !== undefined && params.minAudioChannels >= 0)
-      qs.set('minAudioChannels', String(params.minAudioChannels));
-    if (params.maxAudioChannels !== undefined && params.maxAudioChannels >= 0)
-      qs.set('maxAudioChannels', String(params.maxAudioChannels));
-    if (params.closedCaptions !== undefined)
-      qs.set('closedCaptions', String(params.closedCaptions));
-    if (params.minHeight !== undefined && params.minHeight >= 0)
-      qs.set('minHeight', String(params.minHeight));
-    if (params.maxHeight !== undefined && params.maxHeight >= 0)
-      qs.set('maxHeight', String(params.maxHeight));
-    if (params.minSizeMb !== undefined && params.minSizeMb >= 0)
-      qs.set('minSizeMb', String(params.minSizeMb));
-    if (params.maxSizeMb !== undefined && params.maxSizeMb >= 0)
-      qs.set('maxSizeMb', String(params.maxSizeMb));
-    if (params.pathPrefix) qs.set('pathPrefix', params.pathPrefix);
-    if (params.quarantined !== undefined) qs.set('quarantined', String(params.quarantined));
-    if (params.sortBy) qs.set('sortBy', params.sortBy);
-    if (params.sortDir) qs.set('sortDir', params.sortDir);
-    if (params.limit) qs.set('limit', String(params.limit));
-    if (params.offset) qs.set('offset', String(params.offset));
-    return apiFetch<PagedResult<MediaFile>>(`/api/v1/files?${qs.toString()}`);
-  },
+  listFiles: (params: FileFilters) =>
+    apiFetch<PagedResult<MediaFile>>(`/api/v1/files?${fileSearch(params)}`),
+  exportFilesUrl: (params: FileFilters) => `/api/v1/files/export.csv?${fileSearch(params)}`,
+  fileSelection: (filters: FileFilters, action: SelectionAction, previewToken?: string) =>
+    apiFetch<FileSelection>('/api/v1/files/selection', {
+      method: 'POST',
+      body: JSON.stringify({filters, action, previewToken}),
+    }),
   getFile: (id: string) => apiFetch<MediaFile>(`/api/v1/files/${encodeURIComponent(id)}`),
   deleteFile: (id: string) =>
     apiFetch<{ deleted: boolean }>(`/api/v1/files/${encodeURIComponent(id)}`, {

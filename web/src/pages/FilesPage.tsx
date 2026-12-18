@@ -19,7 +19,8 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
-import { helmApi } from '../api/helm';
+import { FilteredActions } from '../components/FilteredActions';
+import { helmApi, type FileFilters } from '../api/helm';
 import type { Job, Library, MediaFile, QueueOrder } from '../types/helm';
 import { Badge, Button, EmptyState, Input, Panel, Select } from '../components/ui';
 import { QualityMetricBadges, QualityMetricsCard } from '../components/QualityMetricsCard';
@@ -194,6 +195,8 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
   const [resPreset, setResPreset] = useState<ResolutionPreset>('all');
   const [minSizeMbText, setMinSizeMbText] = useState('');
   const [maxSizeMbText, setMaxSizeMbText] = useState('');
+  const [audioCodec, setAudioCodec] = useState('');
+  const [bounds, setBounds] = useState<Record<string, string>>({});
   const [pathPrefix, setPathPrefix] = useState('');
   const [page, setPage] = useState(0);
   const [selected, setSelected] = useState<ReviewFile[]>([]);
@@ -253,8 +256,12 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
     parsedMaxMb !== undefined && Number.isFinite(parsedMaxMb) && parsedMaxMb >= 0
       ? parsedMaxMb
       : undefined;
+  const invalidBounds = Object.values(bounds).some(v => v !== '' && (!Number.isSafeInteger(Number(v)) || Number(v) < 0))
+    || ['BitrateBps', 'DurationSecs'].some(k => bounds['min'+k] && bounds['max'+k] && Number(bounds['min'+k]) > Number(bounds['max'+k]));
   const invalidSizeRange =
-    minSizeMb !== undefined && maxSizeMb !== undefined && minSizeMb > maxSizeMb;
+    (minSizeMbText !== '' && minSizeMb === undefined) || (maxSizeMbText !== '' && maxSizeMb === undefined) ||
+    (minSizeMb !== undefined && maxSizeMb !== undefined && minSizeMb > maxSizeMb);
+  const invalidFilters = invalidBounds || invalidSizeRange;
 
   const minAudioChannels =
     channelPreset === 'surround71' ? 8 : channelPreset === 'surround51' ? 6 : undefined;
@@ -263,6 +270,7 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
     closedCaptions === 'yes' ? true : closedCaptions === 'no' ? false : undefined;
 
   const activeFilterCount = [
+    audioCodec.trim(), ...Object.values(bounds),
     videoCodec !== 'all',
     container !== 'all',
     hdr !== 'all',
@@ -276,6 +284,8 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
   ].filter(Boolean).length;
 
   const clearAdvancedFilters = () => {
+    setAudioCodec('');
+    setBounds({});
     setVideoCodec('all');
     setContainer('all');
     setHdr('all');
@@ -303,56 +313,36 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
     }
   };
 
+  const filters: FileFilters = {
+    audioCodec: audioCodec.trim() || undefined,
+    minBitrateBps: bounds.minBitrateBps ? Number(bounds.minBitrateBps) : undefined,
+    maxBitrateBps: bounds.maxBitrateBps ? Number(bounds.maxBitrateBps) : undefined,
+    minDurationSecs: bounds.minDurationSecs ? Number(bounds.minDurationSecs) : undefined,
+    maxDurationSecs: bounds.maxDurationSecs ? Number(bounds.maxDurationSecs) : undefined,
+    status: status === 'quarantined' ? undefined : status,
+    quarantined: status === 'quarantined' ? true : undefined,
+    healthStatus,
+    libraryId: libraryId || undefined,
+    search: search || undefined,
+    videoCodec: videoCodec !== 'all' ? videoCodec : undefined,
+    container: container !== 'all' ? container : undefined,
+    hdr: hdr !== 'all' ? hdr : undefined,
+    audioLanguage: audioLanguage.trim() || undefined,
+    minAudioChannels,
+    maxAudioChannels,
+    closedCaptions: closedCaptionsBool,
+    minHeight,
+    maxHeight,
+    minSizeMb,
+    maxSizeMb,
+    pathPrefix: pathPrefix.trim() || undefined,
+    sortBy: activeSort.sortBy,
+    sortDir: activeSort.sortDir,
+  };
   const { data: filesPage, isFetching } = useQuery({
-    queryKey: [
-      'files',
-      {
-        status,
-        healthStatus,
-        libraryId,
-        search,
-        videoCodec,
-        container,
-        hdr,
-        audioLanguage,
-        minAudioChannels,
-        maxAudioChannels,
-        closedCaptions: closedCaptionsBool,
-        minHeight,
-        maxHeight,
-        minSizeMb,
-        maxSizeMb,
-        pathPrefix,
-        sortBy: activeSort.sortBy,
-        sortDir: activeSort.sortDir,
-        page,
-      },
-    ],
-    queryFn: () =>
-      helmApi.listFiles({
-        status: status === 'quarantined' ? undefined : status,
-        quarantined: status === 'quarantined' ? true : undefined,
-        healthStatus,
-        libraryId: libraryId || undefined,
-        search: search || undefined,
-        videoCodec: videoCodec !== 'all' ? videoCodec : undefined,
-        container: container !== 'all' ? container : undefined,
-        hdr: hdr !== 'all' ? hdr : undefined,
-        audioLanguage: audioLanguage.trim() || undefined,
-        minAudioChannels,
-        maxAudioChannels,
-        closedCaptions: closedCaptionsBool,
-        minHeight,
-        maxHeight,
-        minSizeMb,
-        maxSizeMb,
-        pathPrefix: pathPrefix.trim() || undefined,
-        sortBy: activeSort.sortBy,
-        sortDir: activeSort.sortDir,
-        limit,
-        offset: page * limit,
-      }),
-    enabled: !invalidSizeRange,
+    queryKey: ['files', filters, page],
+    queryFn: () => helmApi.listFiles({...filters, limit, offset: page * limit}),
+    enabled: !invalidFilters,
     refetchInterval: 6000,
   });
 
@@ -362,8 +352,8 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
     enabled: Boolean(inspectFile?.id),
   });
 
-  const items = invalidSizeRange ? [] : filesPage?.items ?? [];
-  const total = invalidSizeRange ? 0 : filesPage?.total ?? 0;
+  const items = invalidFilters ? [] : filesPage?.items ?? [];
+  const total = invalidFilters ? 0 : filesPage?.total ?? 0;
 
   // A refreshed row can represent a different staged output under the same ID.
   // Require a fresh selection rather than silently switching the review target.
@@ -806,6 +796,23 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
               }}
             />
           </div>
+          <label className="text-[11px] text-slate-400">Audio codec
+            <Input className="!w-32 mt-1" placeholder="e.g. opus" value={audioCodec}
+              onChange={e => { setAudioCodec(e.target.value); setPage(0); }} />
+          </label>
+          {([['BitrateBps', 'Bitrate (bps)'], ['DurationSecs', 'Duration (s)']] as const).map(([field, label]) => (
+            <fieldset key={field}>
+              <legend className="mb-1 text-[11px] text-slate-400">{label}</legend>
+              <div className="flex gap-1">
+                {['min','max'].map(side => (
+                  <Input key={side} type="number" min={0} step={1} className="!w-28"
+                    aria-label={label + ' ' + side} placeholder={side} value={bounds[side+field] ?? ''}
+                    onChange={e => { setBounds({...bounds, [side+field]:e.target.value}); setPage(0); }} />
+                ))}
+              </div>
+            </fieldset>
+          ))}
+          {invalidBounds && <div className="w-full text-xs text-amber-300">Enter whole numbers from zero upwards. Minimum must be at most the maximum.</div>}
           {invalidSizeRange && (
             <div className="w-full text-[11px] text-amber-400">
               Min Size (MB) cannot exceed Max Size (MB).
@@ -850,6 +857,12 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
 
       <StagingCapacity libraries={libraries} libraryId={libraryId} showAll={status === 'staged'} />
 
+      {total > 0 && !invalidFilters && (
+        <FilteredActions key={JSON.stringify(filters)} filters={filters} total={total}
+          writable={Boolean(authStatus && (!authStatus.authEnabled || (authStatus.authenticated && authStatus.user?.role !== 'viewer')))}
+          onApplied={() => { setSelected([]); setPage(0); }} />
+      )}
+
       {/* Bulk action bar */}
       {selectedIds.length > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-cyan-500/35 bg-cyan-500/10 px-4 py-2">
@@ -875,6 +888,8 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                 <Button variant="secondary" size="xs" onClick={() => runBulk('defer_priority')}>
                   <ArrowDown className="h-3.5 w-3.5" /> Defer
                 </Button>
+                <Button variant="secondary" size="xs" onClick={() => runBulk('reset_priority')}>Reset priority</Button>
+                <Button variant="secondary" size="xs" onClick={() => runBulk('skip_health')}>Skip health</Button>
                 <Button variant="secondary" size="xs" onClick={() => runBulk('requeue')}>
                   <RotateCcw className="h-3.5 w-3.5" /> Requeue
                 </Button>
