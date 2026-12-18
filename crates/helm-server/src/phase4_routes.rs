@@ -215,6 +215,7 @@ pub async fn test_plugin(
             staged_source_size_bytes: None,
             staged_source_mtime_ms: None,
             staged_at: None,
+            staged_reviewed_at: None,
             staged_quality_metrics: None,
             quarantined_path: None,
             quarantined_at: None,

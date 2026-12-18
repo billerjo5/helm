@@ -506,7 +506,7 @@ pub async fn publish_file_checked(
 // Pin the parent during the operation. On Linux, walk from / with O_NOFOLLOW on
 // each directory, so replacing an ancestor with a symlink cannot redirect the move.
 #[cfg(target_os = "linux")]
-fn pin_dir(dir: &Path, create: bool) -> Result<(std::os::fd::OwnedFd, PathBuf)> {
+pub(crate) fn pin_dir(dir: &Path, create: bool) -> Result<(std::os::fd::OwnedFd, PathBuf)> {
     use rustix::fs::{mkdirat, open, openat, Mode, OFlags};
     use std::os::fd::AsRawFd;
     let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::RDONLY;
@@ -533,7 +533,7 @@ fn pin_dir(dir: &Path, create: bool) -> Result<(std::os::fd::OwnedFd, PathBuf)> 
 }
 
 #[cfg(not(target_os = "linux"))]
-fn pin_dir(dir: &Path, create: bool) -> Result<((), PathBuf)> {
+pub(crate) fn pin_dir(dir: &Path, create: bool) -> Result<((), PathBuf)> {
     if create {
         std::fs::create_dir_all(dir)?;
     }
@@ -554,12 +554,21 @@ pub struct QuarantineMove {
     pub source: PathBuf,
     pub destination: PathBuf,
     pub restoring: bool,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub index_move: Option<IndexMove>,
     token: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct IndexMove {
+    relative: String,
+    name: String,
+    identity: String,
 }
 
 impl QuarantineMove {
     fn new(source: PathBuf, destination: PathBuf, restoring: bool) -> Self {
-        Self { source, destination, restoring, token: uuid::Uuid::new_v4().simple().to_string() }
+        Self { source, destination, restoring, index_move: None, token: uuid::Uuid::new_v4().simple().to_string() }
     }
 
     pub fn quarantine_path(&self) -> &Path {
@@ -584,6 +593,11 @@ impl QuarantineMove {
                 return Err(anyhow!("Destination already exists: {}", self.destination.display()));
             }
             paths.claim()?;
+            if let Some(index) = &self.index_move {
+                let meta = std::fs::symlink_metadata(paths.payload()?)?;
+                anyhow::ensure!(crate::cache::cache_identity(&meta).as_ref()==Some(&index.identity),
+                    "Source changed before move");
+            }
             paths.publish()
         })
     }
@@ -939,6 +953,56 @@ pub async fn plan_restore(
     })
     .await??;
     Ok(QuarantineMove::new(verified_src, safe_dst, true))
+}
+
+pub async fn plan_library_move(
+    source: &Path,
+    root: &Path,
+    relative: &Path,
+) -> Result<QuarantineMove> {
+    let mut plan = plan_restore(source, root, &root.join(relative), &[root.to_path_buf()]).await?;
+    anyhow::ensure!(
+        plan.source == source && plan.destination == root.join(relative),
+        "Refusing symlinked move"
+    );
+    let meta = fs::symlink_metadata(source).await?;
+    plan.restoring = false;
+    plan.index_move = Some(IndexMove {
+        relative: relative
+            .to_str()
+            .context("Invalid relative path")?
+            .to_owned(),
+        name: relative
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("Invalid filename")?
+            .to_owned(),
+        identity: crate::cache::cache_identity(&meta)
+            .context("File identity unavailable or source linked")?,
+    });
+    Ok(plan)
+}
+
+/// Resolve only an already indexed regular source. Open the verified parent
+/// through its descriptor and reject a substituted final component.
+pub fn open_indexed_media(path: &Path, roots: &[PathBuf]) -> Result<std::fs::File> {
+    let verified = roots
+        .iter()
+        .find_map(|root| verify_path_contained_in_root(path, root).ok())
+        .context("File is outside configured source roots or unavailable")?;
+    let (_guard, pinned) = pinned_file(&verified)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(
+            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+        );
+    }
+    let file = options.open(pinned)?;
+    anyhow::ensure!(file.metadata()?.is_file(), "Expected a media file");
+    Ok(file)
 }
 
 /// Permanently delete a quarantined file after verifying it is a regular file strictly inside

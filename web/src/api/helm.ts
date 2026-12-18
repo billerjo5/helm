@@ -94,6 +94,15 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   return text ? (JSON.parse(text) as T) : (undefined as T);
 }
 
+export type CacheEntry = {
+  path: string;
+  libraries: string[];
+  bytes: number;
+  modifiedAt: string;
+  protected: string | null;
+  token: string | null;
+};
+
 export type FileFilters = {
     libraryId?: string;
     status?: string;
@@ -250,11 +259,22 @@ export const helmApi = {
     apiFetch<MediaFile>(`/api/v1/files/${encodeURIComponent(id)}/release-intake`, { method: 'POST' }),
   rescanFile: (id: string) =>
     apiFetch<MediaFile>(`/api/v1/files/${encodeURIComponent(id)}/rescan`, { method: 'POST' }),
+  cacheEntries: () => apiFetch<CacheEntry[]>('/api/v1/system/cache'),
+  cleanCache: (tokens: string[]) => apiFetch<{removed: number; results: {path:string; ok:boolean; error?:string}[]}>('/api/v1/system/cache', {
+    method: 'POST', body: JSON.stringify({tokens}),
+  }),
   stagingCapacity: () => apiFetch<CacheCapacity[]>('/api/v1/staging/capacity'),
+  stagedSelection: (params: FileFilters) =>
+    apiFetch<import('../lib/staging').ReviewFile[]>(`/api/v1/staging/selection?${fileSearch(params)}`),
   reviewStaged: (action: StagingDecision, expectedStagedAt: Record<string, string>) =>
     apiFetch<{ affected: number; results: StagingResult[] }>('/api/v1/files/bulk', {
       method: 'POST',
       body: JSON.stringify({ fileIds: Object.keys(expectedStagedAt), action, expectedStagedAt }),
+    }),
+  downloadFileUrl: (id: string) => `/api/v1/files/${encodeURIComponent(id)}/download`,
+  moveFile: (file: MediaFile, relativePath: string) =>
+    apiFetch<MediaFile>(`/api/v1/files/${encodeURIComponent(file.id)}/move`, {
+      method: 'POST', body: JSON.stringify({relativePath, expectedUpdatedAt: file.updatedAt}),
     }),
   quarantineFile: (id: string, reason?: string) =>
     apiFetch<MediaFile>(`/api/v1/files/${encodeURIComponent(id)}/quarantine`, {

@@ -45,9 +45,20 @@ pub enum CtlAction {
         cmd: LibrariesCmd,
     },
     /// List, requeue, or adjust queue priority of scanned files
+    #[command(alias="file")]
     Files {
         #[command(subcommand)]
         cmd: FilesCmd,
+    },
+    /// Compare staged outputs and review exact candidates
+    Staged {
+        #[command(subcommand)]
+        cmd: crate::ctl_recovery::StagedCmd,
+    },
+    /// Inspect and remove unclaimed cache entries (admin)
+    Cache {
+        #[command(subcommand)]
+        cmd: crate::ctl_recovery::CacheCmd,
     },
     /// Inspect, cancel, or wait for active transcode/health jobs
     Jobs {
@@ -99,6 +110,8 @@ pub enum StatsCmd {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum FilesCmd {
+    #[command(flatten)]
+    Recovery(crate::ctl_recovery::FileCmd),
     /// List scanned media files
     List {
         #[arg(long)]
@@ -215,6 +228,22 @@ impl HelmCtlClient {
         Ok(url)
     }
 
+    pub(crate) fn transfer(
+        &self,
+        method: reqwest::Method,
+        path: &[&str],
+        query: &[(&str, String)],
+    ) -> Result<reqwest::RequestBuilder> {
+        let mut req = self
+            .http
+            .request(method, self.endpoint(path, query)?)
+            .timeout(Duration::from_secs(86400));
+        if let Some(key) = &self.api_key {
+            req = req.header("X-API-Key", key);
+        }
+        Ok(req)
+    }
+
     pub(crate) async fn request_json_status(
         &self,
         method: reqwest::Method,
@@ -224,6 +253,10 @@ impl HelmCtlClient {
     ) -> Result<(reqwest::StatusCode, Value)> {
         let url = self.endpoint(segments, query)?;
         let mut req = self.http.request(method, url.clone());
+        if matches!(segments, ["api", "v1", "files", "bulk"] | ["api", "v1", "files", _, "move" | "quarantine"] | ["api", "v1", "files", _, "quarantine", "restore"]) {
+            // A verdict may hash and publish multi-GB files.
+            req = req.timeout(Duration::from_secs(3600));
+        }
         if segments == ["api", "v1", "jobs", "search-logs"] {
             // The server can finish a large individual report before paging.
             req = req.timeout(Duration::from_secs(300));
@@ -294,6 +327,8 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
     let client = HelmCtlClient::new(&args.server, args.api_key)?;
 
     match args.action {
+        CtlAction::Cache { cmd } => crate::ctl_recovery::execute_cache(&client, cmd).await,
+        CtlAction::Staged { cmd } => crate::ctl_recovery::execute_staged(&client, cmd).await,
         CtlAction::Stats {
             cmd:
                 StatsCmd::SpaceSaved {
@@ -405,6 +440,7 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
         }
         CtlAction::Libraries { cmd } => crate::ctl_admin::execute_libraries(&client, cmd).await,
         CtlAction::Files { cmd } => match cmd {
+            FilesCmd::Recovery(cmd) => crate::ctl_recovery::execute_file(&client, cmd).await,
             FilesCmd::List {
                 library,
                 status,

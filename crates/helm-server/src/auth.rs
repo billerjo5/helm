@@ -245,6 +245,9 @@ fn is_public_api_path(path: &str) -> bool {
 
 fn is_admin_only_path(path: &str, method: &Method) -> bool {
     let p = path.strip_prefix("/api/v1").unwrap_or(path);
+    if p.starts_with("/files/") && (p.ends_with("/download") || p.ends_with("/move")) {
+        return true;
+    }
     if p.starts_with("/auth/users")
         || p.starts_with("/auth/api-keys")
         || p == "/auth/mode"
@@ -254,7 +257,7 @@ fn is_admin_only_path(path: &str, method: &Method) -> bool {
     }
     // Every database backup endpoint (create, list, download, delete, restore) is strictly admin-only
     // because backups contain password hashes, API key hashes, and integration credentials.
-    if p == "/system/backup" || p == "/system/backups" || p.starts_with("/system/backups/") {
+    if p == "/system/cache" || p == "/system/backup" || p == "/system/backups" || p.starts_with("/system/backups/") {
         return true;
     }
     if p == "/stats/space-saved" && *method == Method::POST {
@@ -284,10 +287,7 @@ fn scope_permits(scope: ApiKeyScope, method: &Method, path: &str) -> bool {
                 return false;
             }
             // Read-scoped keys cannot read admin-only user/api-key/OIDC config listings or download raw DB backups
-            !(p.starts_with("/auth/users")
-                || p.starts_with("/auth/api-keys")
-                || p == "/auth/oidc/config"
-                || p.starts_with("/system/backups"))
+            !is_admin_only_path(p, method)
         }
     }
 }
@@ -740,4 +740,26 @@ pub async fn delete_api_key(
         return Err(ApiError::not_found("API key not found"));
     }
     Ok(Json(json!({ "deleted": true })))
+}
+
+#[cfg(test)]
+mod recovery_access_tests {
+    use super::*;
+
+    #[test]
+    fn media_transfers_and_cache_admin_are_restricted() {
+        for (path,method) in [
+            ("/api/v1/system/cache", Method::GET),
+            ("/api/v1/system/cache", Method::POST),
+            ("/files/123/download", Method::GET),
+            ("/files/123/download", Method::HEAD),
+            ("/files/123/move", Method::POST),
+        ] {
+            assert!(!scope_permits(ApiKeyScope::Read, &method, path));
+            assert!(!scope_permits(ApiKeyScope::Write, &method, path));
+            assert!(scope_permits(ApiKeyScope::Admin, &method, path));
+        }
+        assert!(scope_permits(ApiKeyScope::Read, &Method::GET, "/staging/selection"));
+        assert!(!scope_permits(ApiKeyScope::Read, &Method::POST, "/files/bulk"));
+    }
 }

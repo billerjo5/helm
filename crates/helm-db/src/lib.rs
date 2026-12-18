@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 use std::str::FromStr;
 
+mod cache;
 mod file_selection;
 pub use file_selection::*;
 mod library_maintenance;
@@ -1920,7 +1921,7 @@ impl Database {
     ) -> Result<()> {
         let normalized_sha256 = normalize_staged_sha256(staged_output_sha256)?;
         let now = Utc::now().to_rfc3339();
-        sqlx::query(
+        let result = sqlx::query(
             r#"
             UPDATE media_files SET
                 status = 'staged',
@@ -1932,11 +1933,11 @@ impl Database {
                 staged_event_id = COALESCE('job:' || ?, 'stage:' || hex(randomblob(16))),
                 staged_node_id = (SELECT node_id FROM jobs WHERE id = ?),
                 staged_worker_type = (SELECT worker_slot FROM jobs WHERE id = ?),
-                staged_at = ?,
+                staged_at = ?, staged_reviewed_at = NULL,
                 staged_quality_metrics_json = NULL,
                 last_error = NULL,
                 updated_at = ?
-            WHERE id = ?
+            WHERE id = ? AND pending_move_json IS NULL AND quarantined_path IS NULL
             "#,
         )
         .bind(cache_path)
@@ -1952,6 +1953,16 @@ impl Database {
         .bind(id)
         .execute(&self.pool)
         .await?;
+        anyhow::ensure!(result.rows_affected() == 1, "Staging target disappeared or moved");
+        Ok(())
+    }
+
+    pub async fn mark_staged_reviewed(&self, id: &str, version: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let result = sqlx::query("UPDATE media_files SET staged_reviewed_at=COALESCE(staged_reviewed_at,?), updated_at=?
+            WHERE id=? AND status='staged' AND staged_at=? AND quarantined_path IS NULL")
+            .bind(&now).bind(&now).bind(id).bind(version).execute(&self.pool).await?;
+        anyhow::ensure!(result.rows_affected() == 1, "Staged output changed");
         Ok(())
     }
 
@@ -2034,7 +2045,7 @@ impl Database {
                 staged_source_size_bytes = NULL, staged_source_mtime_ms = NULL,
                 staged_output_sha256 = NULL,
                 staged_event_id = NULL, staged_node_id = NULL, staged_worker_type = NULL,
-                staged_at = NULL,
+                staged_at = NULL, staged_reviewed_at = NULL,
                 staged_quality_metrics_json = NULL,
                 output_path = NULL,
                 last_error = NULL,
@@ -2169,7 +2180,7 @@ impl Database {
             UPDATE media_files SET
                 status = 'completed',
                 output_path = ?,
-                staged_cache_path = NULL, staged_at = NULL,
+                staged_cache_path = NULL, staged_at = NULL, staged_reviewed_at = NULL,
                 staged_size_bytes = NULL,
                 staged_source_size_bytes = NULL,
                 staged_source_mtime_ms = NULL,
@@ -2203,7 +2214,7 @@ impl Database {
                 staged_cache_path = CASE WHEN ? THEN NULL ELSE staged_cache_path END,
                 staged_size_bytes = NULL, staged_source_size_bytes = NULL,
                 staged_source_mtime_ms = NULL, staged_output_sha256 = NULL,
-                staged_event_id = NULL, staged_node_id = NULL, staged_worker_type = NULL, staged_at = NULL,
+                staged_event_id = NULL, staged_node_id = NULL, staged_worker_type = NULL, staged_at = NULL, staged_reviewed_at = NULL,
                 staged_quality_metrics_json = NULL, updated_at = ?
             WHERE id = ? AND status = 'staged'"#,
         )
@@ -2261,6 +2272,38 @@ impl Database {
         rows.iter().map(row_to_file).collect()
     }
 
+    /// Reserve both public names in the existing crash-recovery journal. The
+    /// quarantine marker excludes this row from scans, pruning and dispatch.
+    pub async fn begin_library_move(
+        &self,
+        file: &MediaFile,
+        destination: &str,
+        journal: &str,
+    ) -> Result<bool> {
+        let sql = format!(
+            "UPDATE media_files AS f SET pending_move_json=?, move_published=0,
+            quarantined_path=? WHERE id=? AND abs_path=? AND updated_at=?
+            AND status NOT IN ('processing','staged') AND intake_since_ms IS NULL
+            AND staged_cache_path IS NULL AND quarantined_path IS NULL
+            AND pending_move_json IS NULL AND {}
+            AND NOT EXISTS(SELECT 1 FROM media_files WHERE abs_path=? OR output_path=?
+                OR quarantined_path=? OR output_path=f.abs_path)",
+            file_selection::UNRESERVED
+        );
+        let result = sqlx::query(&sql)
+            .bind(journal)
+            .bind(destination)
+            .bind(&file.id)
+            .bind(&file.abs_path)
+            .bind(&file.updated_at)
+            .bind(destination)
+            .bind(destination)
+            .bind(destination)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     /// Record the exact destination before the first rename. Preserve the old status
     /// and any staged output until publication so an aborted move can be undone.
     pub async fn begin_quarantine_move(
@@ -2302,12 +2345,18 @@ impl Database {
         &self, id: &str, journal: &str, restoring: bool, published: bool,
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
+        let journal_value: serde_json::Value = serde_json::from_str(journal)?;
         let changes = match (restoring, published) {
+            (false, true) if journal_value.get("index_move").is_some() =>
+                r#"abs_path = quarantined_path, quarantined_path = NULL,
+                    relative_path = json_extract(?3,'$.index_move.relative'),
+                    file_name = json_extract(?3,'$.index_move.name'),
+                    quarantine_reason = NULL, updated_at = ?1"#,
             // Leave staged_cache_path for the cleanup sweep if interrupted after commit.
             (false, true) => r#"status = 'hold', health_status = 'corrupted',
                 quarantined_at = ?1, updated_at = ?1, staged_size_bytes = NULL, staged_source_size_bytes = NULL,
                 staged_source_mtime_ms = NULL, staged_output_sha256 = NULL,
-                staged_event_id = NULL, staged_node_id = NULL, staged_worker_type = NULL, staged_at = NULL, staged_quality_metrics_json = NULL"#,
+                staged_event_id = NULL, staged_node_id = NULL, staged_worker_type = NULL, staged_at = NULL, staged_reviewed_at = NULL, staged_quality_metrics_json = NULL"#,
             (true, true) => r#"quarantined_path = NULL, quarantined_at = NULL,
                 quarantine_reason = NULL, status = 'hold', health_status = 'unscanned',
                 last_error = NULL, updated_at = ?1"#,
@@ -5361,6 +5410,7 @@ fn row_to_file(r: &sqlx::sqlite::SqliteRow) -> Result<MediaFile> {
         staged_size_bytes: r.get("staged_size_bytes"),
         staged_source_size_bytes: r.get("staged_source_size_bytes"),
         staged_source_mtime_ms: r.get("staged_source_mtime_ms"),
+        staged_reviewed_at: r.try_get("staged_reviewed_at").unwrap_or_default(),
         staged_at: r.try_get::<Option<String>, _>("staged_at").ok().flatten(),
         staged_quality_metrics,
         quarantined_path: r
@@ -7387,6 +7437,18 @@ mod tests {
             Some(lower_sha.as_str())
         );
 
+        // Even an unguarded maintenance delete cannot orphan the reviewed bytes.
+        assert!(db.delete_file(&file.id).await.is_err());
+        assert!(db.set_file_staged("missing", "/cache/staged/missing.mkv", 1, 2, 3,
+            &lower_sha, None).await.is_err());
+        assert_eq!(db.get_file(&file.id).await.unwrap().unwrap().status, FileStatus::Staged);
+        sqlx::query("INSERT INTO jobs (id, file_id, library_id, file_name, job_type, engine,
+            node_id, worker_slot, status, started_at) VALUES ('active', ?, ?, 'clip.mkv',
+            'transcode', 'ffmpeg', 'node', 'cpu', 'running', '2025-01-01')")
+            .bind(&file.id).bind(&lib.id).execute(&db.pool).await.unwrap();
+        let (names, jobs) = db.cache_reservations().await.unwrap();
+        assert!(names.contains("out.mkv") && jobs.contains("active"));
+
         // Clearing via clear_file_staged must clear staged_output_sha256.
         db.clear_file_staged(&file.id, FileStatus::Skipped, None, true)
             .await
@@ -7476,6 +7538,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(db.get_file_staged_output_sha256(&file.id).await.unwrap(), None);
+
+        // A quarantined file cannot receive a new candidate. Restore first.
+        assert!(db.set_file_staged(&file.id, "/cache/staged/blocked.mkv",
+            1024, 2048, 1_700_000_000_000, &sha2, None).await.is_err());
+        assert!(db.begin_quarantine_move(&file.id, "/quarantine/staged/clip.mkv", None,
+            true, "{}").await.unwrap());
+        db.mark_move_published(&file.id, "{}").await.unwrap();
+        db.finish_quarantine_move(&file.id, "{}", true, true).await.unwrap();
 
         // Simulate an entry staged before migration.
         db.set_file_staged(
