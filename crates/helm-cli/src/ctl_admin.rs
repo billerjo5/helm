@@ -2909,6 +2909,167 @@ mod tests {
         handle.abort();
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cli_file_transfer_move_recover_and_quarantine() {
+        let (dir, state, base, handle) = spawn_disposable_server().await;
+        let src = dir.path().join("media");
+        let cache = src.join("cache");
+        let quarantine = dir.path().join("quarantine");
+        std::fs::create_dir_all(&cache).unwrap();
+        let lib = state
+            .db
+            .create_library(
+                serde_json::from_value(json!({"name":"Video","sourcePaths":[src],"cacheDir":cache,
+        "quarantineDir":quarantine,"intakeDelaySecs":0}))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let local = dir.path().join("input.mp4");
+        assert!(std::process::Command::new("ffmpeg")
+            .args([
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=size=32x32:duration=0.2",
+                "-c:v",
+                "mpeg4"
+            ])
+            .arg(&local)
+            .status()
+            .unwrap()
+            .success());
+        let media = std::fs::read(&local).unwrap();
+        let f = run_cli(&[
+            "--server",
+            &base,
+            "file",
+            "upload",
+            &lib.id,
+            local.to_str().unwrap(),
+        ])
+        .await
+        .unwrap()
+        .json;
+        let id = f["file"]["id"].as_str().unwrap();
+        let original = src.join("input.mp4");
+        let copy = dir.path().join("copy.mp4");
+        let download = [
+            "--server",
+            &base,
+            "file",
+            "download",
+            id,
+            copy.to_str().unwrap(),
+        ];
+        run_cli(&download).await.unwrap();
+        assert_eq!(std::fs::read(&copy).unwrap(), media);
+        assert!(run_cli(&download).await.is_err());
+        run_cli(&["--server", &base, "file", "set", id, "priority", "55"])
+            .await
+            .unwrap();
+        let collision = src.join("occupied.mp4");
+        std::fs::write(&collision, b"taken").unwrap();
+        std::os::unix::fs::symlink(dir.path(), src.join("outside")).unwrap();
+        for bad in [
+            "../escape.mp4",
+            "outside/test.mp4",
+            "cache/bad.mp4",
+            "occupied.mp4",
+            "bad.txt",
+        ] {
+            assert!(
+                run_cli(&["--server", &base, "file", "move", id, bad])
+                    .await
+                    .is_err(),
+                "{bad}"
+            );
+            assert_eq!(std::fs::read(&original).unwrap(), media);
+        }
+        let moved = run_cli(&[
+            "--server",
+            &base,
+            "file",
+            "move",
+            id,
+            "Season 1/episode.mp4",
+        ])
+        .await
+        .unwrap()
+        .json;
+        assert_eq!(moved["id"], id);
+        assert_eq!(moved["queuePriority"], 55);
+        assert_eq!(moved["fileName"], "episode.mp4");
+        let destination = src.join("Season 1/episode.mp4");
+        assert!(!original.exists());
+        assert_eq!(std::fs::read(&destination).unwrap(), media);
+        assert_eq!(std::fs::read(&collision).unwrap(), b"taken");
+        let record = state.db.get_file(id).await.unwrap().unwrap();
+        let plan = helm_media::plan_library_move(&destination, &src, std::path::Path::new("input.mp4"))
+            .await
+            .unwrap();
+        let journal = serde_json::to_string(&plan).unwrap();
+        assert!(state
+            .db
+            .begin_library_move(&record, original.to_str().unwrap(), &journal)
+            .await
+            .unwrap());
+        plan.publish().unwrap();
+        // Emulate a stop before the publication marker was saved.
+        state.workers.recover_quarantine_moves().await.unwrap();
+        state.workers.recover_quarantine_moves().await.unwrap();
+        assert_eq!(
+            state.db.get_file(id).await.unwrap().unwrap().file_name,
+            "input.mp4"
+        );
+        assert!(state.db.pending_move(id).await.unwrap().is_none());
+        assert_eq!(std::fs::read(&original).unwrap(), media);
+        assert!(
+            run_cli(&["--server", &base, "file", "delete", id, "--confirm"])
+                .await
+                .is_err()
+        );
+        run_cli(&["--server", &base, "file", "quarantine", id])
+            .await
+            .unwrap();
+        assert!(!original.exists());
+        std::fs::write(&original, b"other").unwrap();
+        assert!(run_cli(&["--server", &base, "file", "restore", id])
+            .await
+            .is_err());
+        assert_eq!(std::fs::read(&original).unwrap(), b"other");
+        std::fs::remove_file(&original).unwrap();
+        run_cli(&["--server", &base, "file", "restore", id])
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&original).unwrap(), media);
+        run_cli(&["--server", &base, "file", "forget", id])
+            .await
+            .unwrap();
+        assert!(original.exists());
+        assert!(state.db.get_file(id).await.unwrap().is_none());
+        state.watchers.scan_library(&lib.id, false).await.unwrap();
+        let fresh = state
+            .db
+            .get_file_by_path(original.to_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let q = run_cli(&["--server", &base, "file", "quarantine", &fresh.id])
+            .await
+            .unwrap()
+            .json;
+        run_cli(&["--server", &base, "file", "delete", &fresh.id, "--confirm"])
+            .await
+            .unwrap();
+        assert!(!std::path::Path::new(q["quarantinedPath"].as_str().unwrap()).exists());
+        assert!(state.db.get_file(&fresh.id).await.unwrap().is_none());
+        handle.abort();
+    }
+
     #[tokio::test]
     async fn cli_library_lifecycle_status_forget_and_move() {
         let (dir, state, base, handle) = spawn_disposable_server().await;

@@ -3321,13 +3321,130 @@ impl WorkerManager {
         }
     }
 
+    pub async fn move_library_file(
+        &self,
+        file_id: &str,
+        expected_updated_at: &str,
+        relative: &Path,
+    ) -> Result<MediaFile, WorkerOpError> {
+        let lease = self.acquire_file_lease(file_id).await?;
+        let file = self
+            .db
+            .get_file(file_id)
+            .await?
+            .ok_or_else(|| WorkerOpError::NotFound("File not found".into()))?;
+        if file.updated_at != expected_updated_at
+            || file.intake.is_some()
+            || file.status == FileStatus::Staged
+            || file.quarantined_path.is_some()
+            || file.staged_cache_path.is_some()
+        {
+            return Err(WorkerOpError::Conflict(
+                "File changed or is reserved".into(),
+            ));
+        }
+        if relative.components().any(|c| {
+            !matches!(c, std::path::Component::Normal(_))
+                || c.as_os_str().to_string_lossy().starts_with('.')
+        }) || relative.extension().is_none()
+            || relative.extension() != Path::new(&file.abs_path).extension()
+        {
+            return Err(WorkerOpError::BadRequest(
+                "Choose a relative path with the original extension".into(),
+            ));
+        }
+        let libraries = self.db.list_libraries().await?;
+        let lib = libraries
+            .iter()
+            .find(|l| l.id == file.library_id)
+            .ok_or_else(|| WorkerOpError::NotFound("Library not found".into()))?;
+        let source = Path::new(&file.abs_path);
+        let root = lib
+            .source_paths
+            .iter()
+            .map(Path::new)
+            .find(|p| p.join(&file.relative_path) == source)
+            .ok_or_else(|| WorkerOpError::BadRequest("Rescan to confirm this source root".into()))?;
+        let dest = root.join(relative);
+        if dest == source
+            || lib.exclude_patterns.iter().any(|p| {
+                !p.trim().is_empty()
+                    && dest
+                        .to_string_lossy()
+                        .to_lowercase()
+                        .contains(&p.trim().to_lowercase())
+            })
+        {
+            return Err(WorkerOpError::BadRequest(
+                "Destination unchanged or excluded".into(),
+            ));
+        }
+        let canonical = fs::canonicalize(root).await.map_err(anyhow::Error::from)?;
+        if canonical != root {
+            return Err(WorkerOpError::BadRequest(
+                "Moves require a canonical absolute source root".into(),
+            ));
+        }
+        let mut excluded = Vec::new();
+        for library in &libraries {
+            excluded.push(library.cache_dir.clone());
+            excluded.extend(library.quarantine_dir.clone());
+            excluded.extend(library.output_dir.clone());
+        }
+        for path in excluded {
+            if path.trim().is_empty() {
+                continue;
+            }
+            let resolved = match fs::canonicalize(&path).await {
+                Ok(p) => p,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => PathBuf::from(path),
+                Err(e) => return Err(WorkerOpError::Internal(e.into())),
+            };
+            if dest.starts_with(&resolved) || source.starts_with(&resolved) {
+                return Err(WorkerOpError::BadRequest(
+                    "Path overlaps a cache, quarantine or output directory".into(),
+                ));
+            }
+        }
+        let plan = helm_media::plan_library_move(source, root, relative)
+            .await
+            .map_err(classify_quarantine_fs_err)?;
+        let stamp = intake::SourceStamp::read(source, true).await?;
+        if !stamp.matches(&file) || stamp.hardlinks.is_some() {
+            return Err(WorkerOpError::Conflict(
+                "Source changed or has multiple links".into(),
+            ));
+        }
+        let manager = self.clone();
+        tokio::spawn(async move {
+            let _lease = lease;
+            manager.execute_quarantine_move(&file, plan, None).await?;
+            let _ = manager.events.send(LiveEvent::FileUpdated {
+                file_id: file.id.clone(),
+                library_id: file.library_id.clone(),
+            });
+            manager
+                .db
+                .get_file(&file.id)
+                .await?
+                .ok_or_else(|| WorkerOpError::NotFound("File disappeared".into()))
+        })
+        .await
+        .map_err(anyhow::Error::from)?
+    }
+
     async fn execute_quarantine_move(
         &self, file: &MediaFile, plan: QuarantineMove, reason: Option<&str>,
     ) -> Result<(), WorkerOpError> {
         let journal = serde_json::to_string(&plan).map_err(anyhow::Error::from)?;
         let path = plan.quarantine_path().to_str()
             .ok_or_else(|| WorkerOpError::BadRequest("Invalid quarantine path".into()))?;
-        if !self.db.begin_quarantine_move(&file.id, path, reason, plan.restoring, &journal).await? {
+        let reserved = if plan.index_move.is_some() {
+            self.db.begin_library_move(file, path, &journal).await?
+        } else {
+            self.db.begin_quarantine_move(&file.id, path, reason, plan.restoring, &journal).await?
+        };
+        if !reserved {
             return Err(WorkerOpError::Conflict("File changed or another move is pending".into()));
         }
         let operation = plan.clone();

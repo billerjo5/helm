@@ -250,3 +250,20 @@ Administrators can open **Files → Staged → Browse caches** or use `helm ctl 
 `helm ctl cache clean` previews eligible files. Use `cache clean --apply` for a fresh sweep or `cache delete TOKEN` for one listed file. The API accepts an array of 1–1000 inventory tokens under `tokens` via POST to the same endpoint. Refresh after a conflict. Each file is claimed and checked again before deletion. Inspect the individual results for failures.
 
 The global `keep_failed_outputs` setting preserves failed local Quick Profile and server-side remote encoder outputs for diagnosis. These consume cache space until cleaned. Explicit verdicts, transient relay parts and internal Flow scratch files retain their normal cleanup rules.
+
+### Source files and recovery
+
+On a server with authentication enabled, administrators can download indexed sources and move idle media from the Files inspector. `GET /api/v1/files/{id}/download` streams the original. `POST /api/v1/files/{id}/move` takes `relativePath` and `expectedUpdatedAt` from the selected file. Use the same extension under the same canonical source root. A move retains the file ID and job history. It changes only the selected file. Links, stale rows, excluded locations, occupied names and pending work are protected. Moves use the existing publication journal and require Unix file identity support.
+
+Use `helm ctl file` with the following subcommands. The plural `files` also works.
+
+| Command | Effect |
+|---|---|
+| `upload LIBRARY LOCAL_PATH [--root INDEX] [--subdir DIR]` | Stream a new file to a configured source, then index it. Root indexes start at zero. |
+| `download ID LOCAL_PATH` | Stream to a temporary file and publish without replacing an existing local file. |
+| `move ID RELATIVE_PATH` | Rename or move under the source root. |
+| `set ID priority N` or `set ID status queued` | Update the queue priority or choose queued, hold or skipped. |
+| `forget ID` | Remove an idle index entry while keeping the original on disk. A later scan can add it again. |
+| `quarantine ID [--reason TEXT]` | Move media into the library's quarantine directory. |
+| `restore ID` | Restore the quarantined file if its original path is available. |
+| `delete ID --confirm` | Permanently remove an already quarantined file and its record. |

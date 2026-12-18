@@ -181,3 +181,200 @@ pub async fn execute_cache(client: &HelmCtlClient, cmd: CacheCmd) -> Result<CtlO
     );
     output(json!({"removed":results.len(),"results":results}))
 }
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum FileCmd {
+    /// Set an editable field on a file.
+    Set {
+        id: String,
+        #[arg(value_parser=["priority","queuePriority","status"])]
+        field: String,
+        #[arg(allow_hyphen_values = true)]
+        value: String,
+    },
+    /// Remove the index entry only.
+    Forget {
+        id: String,
+    },
+    /// Permanently delete a quarantined file and its index record.
+    Delete {
+        id: String,
+        #[arg(long, required = true)]
+        confirm: bool,
+    },
+    Quarantine {
+        id: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    Restore {
+        id: String,
+    },
+    /// Rename or move within the same source root.
+    Move {
+        id: String,
+        relative_path: String,
+    },
+    /// Download an indexed source without overwriting a local file.
+    Download {
+        id: String,
+        destination: std::path::PathBuf,
+    },
+    Upload {
+        library: String,
+        source: std::path::PathBuf,
+        #[arg(long, default_value_t = 0)]
+        root: usize,
+        #[arg(long)]
+        subdir: Option<String>,
+    },
+}
+
+pub async fn execute_file(client: &HelmCtlClient, cmd: FileCmd) -> Result<CtlOutput> {
+    use tokio::io::AsyncWriteExt;
+    match cmd {
+        FileCmd::Set { id, field, value } => {
+            if field == "status" {
+                let action = match value.as_str() {
+                    "queued" => "requeue",
+                    "skipped" => "skip",
+                    "hold" => "hold",
+                    _ => anyhow::bail!("Use queued, skipped or hold"),
+                };
+                let result = client
+                    .request_json(
+                        Method::POST,
+                        &["api", "v1", "files", "bulk"],
+                        &[],
+                        Some(json!({"fileIds":[id],"action":action})),
+                    )
+                    .await?;
+                ensure!(result["affected"] == 1, "Status unchanged: {result}");
+                output(result)
+            } else {
+                let priority = value.parse::<i32>()?;
+                output(
+                    client
+                        .request_json(
+                            Method::PATCH,
+                            &["api", "v1", "files", &id, "priority"],
+                            &[],
+                            Some(json!({"priority":priority})),
+                        )
+                        .await?,
+                )
+            }
+        }
+        FileCmd::Forget { id } => output(
+            client
+                .request_json(Method::DELETE, &["api", "v1", "files", &id], &[], None)
+                .await?,
+        ),
+        FileCmd::Delete { id, confirm } => {
+            ensure!(confirm, "Use --confirm for permanent deletion");
+            output(
+                client
+                    .request_json(
+                        Method::DELETE,
+                        &["api", "v1", "files", &id, "quarantine"],
+                        &[],
+                        None,
+                    )
+                    .await?,
+            )
+        }
+        FileCmd::Quarantine { id, reason } => output(
+            client
+                .request_json(
+                    Method::POST,
+                    &["api", "v1", "files", &id, "quarantine"],
+                    &[],
+                    Some(json!({"reason":reason})),
+                )
+                .await?,
+        ),
+        FileCmd::Restore { id } => output(
+            client
+                .request_json(
+                    Method::POST,
+                    &["api", "v1", "files", &id, "quarantine", "restore"],
+                    &[],
+                    None,
+                )
+                .await?,
+        ),
+        FileCmd::Move { id, relative_path } => {
+            let f = client
+                .request_json(Method::GET, &["api", "v1", "files", &id], &[], None)
+                .await?;
+            output(client.request_json(Method::POST,&["api","v1","files",&id,"move"],&[],Some(json!({"relativePath":relative_path,"expectedUpdatedAt":f["updatedAt"]}))).await?)
+        }
+        FileCmd::Upload {
+            library,
+            source,
+            root,
+            subdir,
+        } => {
+            let name = source
+                .file_name()
+                .and_then(|v| v.to_str())
+                .context("Invalid filename")?;
+            let file = tokio::fs::File::open(&source).await?;
+            let meta = file.metadata().await?;
+            ensure!(meta.is_file(), "Upload requires a regular file");
+            let mut query = vec![
+                ("fileName", name.to_owned()),
+                ("sourceRootIndex", root.to_string()),
+            ];
+            if let Some(subdir) = subdir {
+                query.push(("subdir", subdir));
+            }
+            let response = client
+                .transfer(
+                    Method::POST,
+                    &["api", "v1", "libraries", &library, "upload"],
+                    &query,
+                )?
+                .header(reqwest::header::CONTENT_LENGTH, meta.len())
+                .body(file)
+                .send()
+                .await?;
+            ensure!(
+                response.status().is_success(),
+                "Upload failed: {}",
+                response.text().await?
+            );
+            output(response.json().await?)
+        }
+        FileCmd::Download { id, destination } => {
+            let parent = destination
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(std::path::Path::new("."));
+            let tmp = tempfile::NamedTempFile::new_in(parent)?;
+            let (file, path) = tmp.into_parts();
+            let mut writer = tokio::fs::File::from_std(file);
+            let mut response = client
+                .transfer(Method::GET, &["api", "v1", "files", &id, "download"], &[])?
+                .send()
+                .await?;
+            ensure!(
+                response.status().is_success(),
+                "Download failed: HTTP {}",
+                response.status()
+            );
+            let expected = response.content_length().context("Missing download size")?;
+            let mut bytes = 0;
+            while let Some(chunk) = response.chunk().await? {
+                writer.write_all(&chunk).await?;
+                bytes += chunk.len() as u64;
+            }
+            ensure!(expected == bytes, "Incomplete download");
+            writer.flush().await?;
+            writer.sync_all().await?;
+            drop(writer);
+            path.persist_noclobber(&destination)?;
+            output(json!({"destination":destination,"bytes":bytes}))
+        }
+    }
+}

@@ -2271,6 +2271,38 @@ impl Database {
         rows.iter().map(row_to_file).collect()
     }
 
+    /// Reserve both public names in the existing crash-recovery journal. The
+    /// quarantine marker excludes this row from scans, pruning and dispatch.
+    pub async fn begin_library_move(
+        &self,
+        file: &MediaFile,
+        destination: &str,
+        journal: &str,
+    ) -> Result<bool> {
+        let sql = format!(
+            "UPDATE media_files AS f SET pending_move_json=?, move_published=0,
+            quarantined_path=? WHERE id=? AND abs_path=? AND updated_at=?
+            AND status NOT IN ('processing','staged') AND intake_since_ms IS NULL
+            AND staged_cache_path IS NULL AND quarantined_path IS NULL
+            AND pending_move_json IS NULL AND {}
+            AND NOT EXISTS(SELECT 1 FROM media_files WHERE abs_path=? OR output_path=?
+                OR quarantined_path=? OR output_path=f.abs_path)",
+            file_selection::UNRESERVED
+        );
+        let result = sqlx::query(&sql)
+            .bind(journal)
+            .bind(destination)
+            .bind(&file.id)
+            .bind(&file.abs_path)
+            .bind(&file.updated_at)
+            .bind(destination)
+            .bind(destination)
+            .bind(destination)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     /// Record the exact destination before the first rename. Preserve the old status
     /// and any staged output until publication so an aborted move can be undone.
     pub async fn begin_quarantine_move(
@@ -2312,7 +2344,13 @@ impl Database {
         &self, id: &str, journal: &str, restoring: bool, published: bool,
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
+        let journal_value: serde_json::Value = serde_json::from_str(journal)?;
         let changes = match (restoring, published) {
+            (false, true) if journal_value.get("index_move").is_some() =>
+                r#"abs_path = quarantined_path, quarantined_path = NULL,
+                    relative_path = json_extract(?3,'$.index_move.relative'),
+                    file_name = json_extract(?3,'$.index_move.name'),
+                    quarantine_reason = NULL, updated_at = ?1"#,
             // Leave staged_cache_path for the cleanup sweep if interrupted after commit.
             (false, true) => r#"status = 'hold', health_status = 'corrupted',
                 quarantined_at = ?1, updated_at = ?1, staged_size_bytes = NULL, staged_source_size_bytes = NULL,

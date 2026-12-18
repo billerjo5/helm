@@ -1,3 +1,4 @@
+import { FileLocation } from '../components/FileLocation';
 import { CacheBrowser } from '../components/CacheBrowser';
 import { sizeComparison } from '../lib/staging';
 import { StagingCapacity, useStagingReview, type ReviewFile } from '../components/StagingReview';
@@ -1258,6 +1259,7 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
             </div>
 
             <div className="flex-1 overflow-y-auto p-4 space-y-4">
+              {authStatus && isAdmin && <FileLocation key={inspectFile.id + inspectFile.absPath} file={inspectFile} onMoved={setInspectFile} />}
               {inspectFile.intake && !inspectFile.quarantinedPath && (
                 <div className="space-y-2 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
                   <div>{intakeReason(inspectFile)}</div>

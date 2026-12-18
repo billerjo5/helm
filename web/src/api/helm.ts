@@ -271,6 +271,11 @@ export const helmApi = {
       method: 'POST',
       body: JSON.stringify({ fileIds: Object.keys(expectedStagedAt), action, expectedStagedAt }),
     }),
+  downloadFileUrl: (id: string) => `/api/v1/files/${encodeURIComponent(id)}/download`,
+  moveFile: (file: MediaFile, relativePath: string) =>
+    apiFetch<MediaFile>(`/api/v1/files/${encodeURIComponent(file.id)}/move`, {
+      method: 'POST', body: JSON.stringify({relativePath, expectedUpdatedAt: file.updatedAt}),
+    }),
   quarantineFile: (id: string, reason?: string) =>
     apiFetch<MediaFile>(`/api/v1/files/${encodeURIComponent(id)}/quarantine`, {
       method: 'POST',

@@ -245,6 +245,9 @@ fn is_public_api_path(path: &str) -> bool {
 
 fn is_admin_only_path(path: &str, method: &Method) -> bool {
     let p = path.strip_prefix("/api/v1").unwrap_or(path);
+    if p.starts_with("/files/") && (p.ends_with("/download") || p.ends_with("/move")) {
+        return true;
+    }
     if p.starts_with("/auth/users")
         || p.starts_with("/auth/api-keys")
         || p == "/auth/mode"
@@ -284,10 +287,7 @@ fn scope_permits(scope: ApiKeyScope, method: &Method, path: &str) -> bool {
                 return false;
             }
             // Read-scoped keys cannot read admin-only user/api-key/OIDC config listings or download raw DB backups
-            !(p.starts_with("/auth/users")
-                || p.starts_with("/auth/api-keys")
-                || p == "/auth/oidc/config"
-                || p == "/system/cache" || p.starts_with("/system/backups"))
+            !is_admin_only_path(p, method)
         }
     }
 }

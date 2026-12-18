@@ -2,6 +2,7 @@ pub mod auth;
 pub mod automations;
 pub mod backup_status;
 mod cache;
+mod file_recovery;
 pub mod cron;
 pub mod nodes_ws;
 pub mod oidc;
@@ -265,6 +266,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/staging/selection", get(staged_selection))
         .route("/staging/capacity", get(staging_capacity))
         .route("/files/{id}", get(get_file).delete(delete_file))
+        .route("/files/{id}/move", post(file_recovery::move_file))
+        .route("/files/{id}/download", get(file_recovery::download))
         .route("/files/{id}/requeue", post(requeue_file))
         .route("/files/{id}/health-check", post(queue_health_check))
         .route("/files/{id}/rescan", post(rescan_file))
