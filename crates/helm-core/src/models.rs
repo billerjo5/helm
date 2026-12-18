@@ -1210,6 +1210,8 @@ pub struct CreateFlowRequest {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateFlowRequest {
+    /// Timestamp from the last read. Includes edits that do not bump graph version.
+    pub expected_updated_at: Option<String>,
     pub name: Option<String>,
     pub description: Option<String>,
     pub graph: Option<FlowGraph>,

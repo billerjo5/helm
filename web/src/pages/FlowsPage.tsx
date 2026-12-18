@@ -394,6 +394,7 @@ function FlowStudioInner({
       const restored = await helmApi.restoreFlowRevision(historyFlow.id, revision);
       if (selectedFlowId === restored.id) {
         hydratedFlowKey.current = '';
+        qc.setQueryData<FlowRecord[]>(['flows'], old => old?.map(f => f.id === restored.id ? restored : f));
         setDirty(false);
       }
       setHistoryFlow(null);
@@ -547,15 +548,22 @@ function FlowStudioInner({
 
   // Hydrate canvas when opening or switching active flow
   const hydratedFlowKey = useRef<string>('');
+  const [baseline, setBaseline] = useState('');
+  const conflict = Boolean(dirty && activeFlow && baseline && activeFlow.updatedAt !== baseline);
   useEffect(() => {
     if (!activeFlow) {
       hydratedFlowKey.current = '';
       history.current = null;
       return;
     }
-    const key = `${activeFlow.id}:${activeFlow.version}`;
+    const key = `${activeFlow.id}:${activeFlow.updatedAt}`;
+    // A background refresh must not replace the open draft. After save, the
+    // query observer can render the previous record once before catching up.
+    if (dirty && hydratedFlowKey.current.startsWith(activeFlow.id + ':')) return;
+    if (activeFlow.updatedAt !== qc.getQueryData<FlowRecord[]>(['flows'])?.find(f => f.id === activeFlow.id)?.updatedAt) return;
     if (hydratedFlowKey.current === key) return;
     hydratedFlowKey.current = key;
+    setBaseline(activeFlow.updatedAt);
     dragging.current = false;
     editGeneration.current++;
     const initialNodes = hydrateNodes(activeFlow.graph, blockMapRef.current, null, flowNameMapRef.current);
@@ -571,7 +579,7 @@ function FlowStudioInner({
     setSelectedNodeId(null);
     setSimResult(null);
     setDirty(false);
-  }, [activeFlow, setNodes, setEdges]);
+  }, [activeFlow, dirty, qc, setNodes, setEdges]);
 
   // Attach block schemas and flow-name lookups once data arrives (guarded to prevent re-render loops)
   useEffect(() => {
@@ -748,18 +756,20 @@ function FlowStudioInner({
   };
 
   const handleSave = async () => {
-    if (!activeFlow || !editable) return;
+    if (!activeFlow || !editable || conflict || !baseline || hydratedFlowKey.current !== activeFlow.id + ':' + baseline) return;
     const savingHistory = history.current;
     setSaving(true);
     try {
       const graph = serializeGraph(nodes, edges);
       const updated = await helmApi.updateFlow(activeFlow.id, {
+        expectedUpdatedAt: baseline,
         name: flowName.trim() || activeFlow.name,
         description: flowDesc,
         graph,
       });
       if (history.current === savingHistory) {
-        hydratedFlowKey.current = `${updated.id}:${updated.version}`;
+        hydratedFlowKey.current = `${updated.id}:${updated.updatedAt}`;
+        setBaseline(updated.updatedAt);
         savingHistory?.markSaved({name: updated.name, description: updated.description, graph});
         setFlowName(updated.name);
         setDirty(false);
@@ -770,7 +780,8 @@ function FlowStudioInner({
       qc.invalidateQueries({ queryKey: ['flow-templates'] });
       qc.invalidateQueries({ queryKey: ['flow-revisions', updated.id] });
     } catch (e) {
-      notify('error', 'Flow validation failed', e instanceof Error ? e.message : undefined);
+      void qc.invalidateQueries({ queryKey: ['flows'] });
+      notify('error', 'Could not save Flow', e instanceof Error ? e.message : undefined);
     } finally {
       setSaving(false);
     }
@@ -1806,7 +1817,7 @@ function FlowStudioInner({
               <Button variant="danger" size="xs" onClick={handleDeleteFlow} disabled={!activeFlow}>
                 <Trash2 className="h-3.5 w-3.5" />
               </Button>
-              <Button variant="primary" size="xs" onClick={handleSave} disabled={!editable || !activeFlow}>
+              <Button variant="primary" size="xs" onClick={handleSave} disabled={!editable || !activeFlow || conflict || !baseline}>
                 <Save className="h-3.5 w-3.5" /> {saving ? 'Saving…' : 'Save Flow'}
               </Button>
             </>
@@ -1840,6 +1851,16 @@ function FlowStudioInner({
           <dt>Double-click a block</dt><dd>Open inspector</dd>
         </dl>
       </Modal>
+
+      {conflict && (
+        <div role="alert" className="flex items-center gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+          <span className="mr-auto">A newer revision is available. Duplicate this draft to keep your edits, or reload to discard them.</span>
+          <Button size="xs" variant="secondary" onClick={handleDuplicate}>Duplicate draft</Button>
+          <Button size="xs" variant="ghost" onClick={() => {
+            if (confirmDiscardIfDirty('reload the saved revision')) setDirty(false);
+          }}>Reload</Button>
+        </div>
+      )}
 
       {/* Main 3-Pane Workspace */}
       <div className="flex-1 grid grid-cols-12 gap-3 min-h-0">
