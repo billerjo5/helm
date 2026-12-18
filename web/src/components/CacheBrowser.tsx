@@ -7,6 +7,7 @@ import { Button, Modal } from './ui';
 
 export function CacheBrowser() {
   const [open, setOpen] = useState(false);
+  const [limit, setLimit] = useState<string>();
   const [pending, setPending] = useState(false);
   const [message, setMessage] = useState('');
   const [chosen, setChosen] = useState<string[]>([]);
@@ -18,13 +19,19 @@ export function CacheBrowser() {
   const eligible = data.flatMap(row => row.token ? [row.token] : []);
   const selected = data.filter(row => row.token && chosen.includes(row.token));
   const bytes = selected.reduce((sum, row) => sum + row.bytes, 0);
-  const run = async (save?: boolean) => {
+  const run = async (save?: boolean | number) => {
     if (save === undefined && !window.confirm(`Permanently remove ${selected.length} cache files (${formatBytes(bytes)})?`)) return;
     setPending(true);
     setMessage('');
     try {
       if (save !== undefined) {
-        qc.setQueryData(['system-settings'], await helmApi.saveSettings({ keep_failed_outputs: save }));
+        const patch = typeof save === 'number' ? {max_pending_outputs: save} : {keep_failed_outputs: save};
+        qc.setQueryData(['system-settings'], await helmApi.saveSettings(patch));
+        if (typeof save === 'number') {
+          setLimit(undefined);
+          setMessage('Updated the limit for all caches.');
+          void qc.invalidateQueries({queryKey:['staging-capacity']});
+        }
       } else {
         const result = await helmApi.cleanCache(selected.map(row => row.token!));
         setMessage([`Removed ${result.removed} entries.`, ...result.results.filter(r => !r.ok).map(r => r.path + ' · ' + r.error)].join(' '));
@@ -43,6 +50,15 @@ export function CacheBrowser() {
     </Button>
     <Modal open={open} title="Library caches" onClose={() => !pending && setOpen(false)} maxWidth="max-w-4xl">
       <div className="space-y-4 text-xs text-slate-300">
+        <div className="space-y-2">
+          <label className="flex items-center gap-2">Maximum pending outputs across all caches
+            <input className="w-24 rounded bg-inset px-2 py-1" type="number" min={0} max={1000000}
+              value={limit ?? String(settings.data?.max_pending_outputs ?? 0)} onChange={e => setLimit(e.target.value)} />
+            <Button variant="secondary" size="xs" disabled={!settings.data || pending || !limit || !Number.isInteger(Number(limit)) || Number(limit) < 0 || Number(limit) > 1000000}
+              onClick={() => run(Number(limit))}>Save limit</Button>
+          </label>
+          <p>Counts staged outputs and running transcodes. Zero disables the global limit. Health checks continue.</p>
+        </div>
         <label className="flex items-center gap-2">
           <input type="checkbox" checked={settings.data?.keep_failed_outputs === true}
             disabled={pending || !settings.data} onChange={e => run(e.target.checked)} />

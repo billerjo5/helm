@@ -3126,6 +3126,12 @@ async fn put_settings(
     Json(mut body): Json<serde_json::Map<String, serde_json::Value>>,
 ) -> ApiResult<serde_json::Map<String, serde_json::Value>> {
     let mut notify_workers = false;
+    if let Some(limit) = body.get("max_pending_outputs") {
+        if !limit.as_u64().is_some_and(|n| n <= 1_000_000) {
+            return Err(ApiError::bad_request("max_pending_outputs must be an integer from 0 to 1000000"));
+        }
+        notify_workers = true;
+    }
     if body.get("keep_failed_outputs").is_some_and(|value| !value.is_boolean()) {
         return Err(ApiError::bad_request("keep_failed_outputs must be a boolean"));
     }

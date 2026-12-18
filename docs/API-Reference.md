@@ -267,3 +267,5 @@ Use `helm ctl file` with the following subcommands. The plural `files` also work
 | `quarantine ID [--reason TEXT]` | Move media into the library's quarantine directory. |
 | `restore ID` | Restore the quarantined file if its original path is available. |
 | `delete ID --confirm` | Permanently remove an already quarantined file and its record. |
+
+Set `max_pending_outputs` in system settings or the cache browser to cap staged plus running transcodes across all caches. Zero disables this global limit. Per-cache limits and free space reserves still apply. No running task is cancelled when the limit is lowered.
