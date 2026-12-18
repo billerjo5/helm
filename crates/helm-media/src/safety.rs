@@ -506,7 +506,7 @@ pub async fn publish_file_checked(
 // Pin the parent during the operation. On Linux, walk from / with O_NOFOLLOW on
 // each directory, so replacing an ancestor with a symlink cannot redirect the move.
 #[cfg(target_os = "linux")]
-fn pin_dir(dir: &Path, create: bool) -> Result<(std::os::fd::OwnedFd, PathBuf)> {
+pub(crate) fn pin_dir(dir: &Path, create: bool) -> Result<(std::os::fd::OwnedFd, PathBuf)> {
     use rustix::fs::{mkdirat, open, openat, Mode, OFlags};
     use std::os::fd::AsRawFd;
     let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::RDONLY;
@@ -533,7 +533,7 @@ fn pin_dir(dir: &Path, create: bool) -> Result<(std::os::fd::OwnedFd, PathBuf)> 
 }
 
 #[cfg(not(target_os = "linux"))]
-fn pin_dir(dir: &Path, create: bool) -> Result<((), PathBuf)> {
+pub(crate) fn pin_dir(dir: &Path, create: bool) -> Result<((), PathBuf)> {
     if create {
         std::fs::create_dir_all(dir)?;
     }

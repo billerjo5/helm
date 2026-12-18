@@ -242,3 +242,11 @@ Available actions are `skip`, `requeue`, `health_check`, `skip_health` and `rese
 - `requeue_staged` discards the cache before queueing a fresh encode. If cleanup fails the candidate stays staged.
 
 Use `helm ctl staged list [--library ID] [--search TEXT]`, `staged get ID`, `staged approve ID`, `staged reject ID` or `staged verdict ACTION ID...`. The CLI snapshots the current IDs and timestamps before submitting the first verdict.
+
+### Cache inspection
+
+Administrators can open **Files → Staged → Browse caches** or use `helm ctl cache list` (`GET /api/v1/system/cache`). Aliases share a listing. Cleanup is restricted to unlinked regular Helm job files at least 24 hours old on Unix, outside protected roots. Active jobs, staged outputs, handoffs, unfamiliar names, symbolic links and hard links are protected.
+
+`helm ctl cache clean` previews eligible files. Use `cache clean --apply` for a fresh sweep or `cache delete TOKEN` for one listed file. The API accepts an array of 1–1000 inventory tokens under `tokens` via POST to the same endpoint. Refresh after a conflict. Each file is claimed and checked again before deletion. Inspect the individual results for failures.
+
+The global `keep_failed_outputs` setting preserves failed local Quick Profile and server-side remote encoder outputs for diagnosis. These consume cache space until cleaned. Explicit verdicts, transient relay parts and internal Flow scratch files retain their normal cleanup rules.

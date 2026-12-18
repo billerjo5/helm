@@ -54,6 +54,11 @@ pub enum CtlAction {
         #[command(subcommand)]
         cmd: crate::ctl_recovery::StagedCmd,
     },
+    /// Inspect and remove unclaimed cache entries (admin)
+    Cache {
+        #[command(subcommand)]
+        cmd: crate::ctl_recovery::CacheCmd,
+    },
     /// Inspect, cancel, or wait for active transcode/health jobs
     Jobs {
         #[command(subcommand)]
@@ -303,6 +308,7 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
     let client = HelmCtlClient::new(&args.server, args.api_key)?;
 
     match args.action {
+        CtlAction::Cache { cmd } => crate::ctl_recovery::execute_cache(&client, cmd).await,
         CtlAction::Staged { cmd } => crate::ctl_recovery::execute_staged(&client, cmd).await,
         CtlAction::Stats {
             cmd:

@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 use std::str::FromStr;
 
+mod cache;
 mod file_selection;
 pub use file_selection::*;
 mod library_maintenance;

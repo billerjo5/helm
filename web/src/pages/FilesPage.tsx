@@ -1,3 +1,4 @@
+import { CacheBrowser } from '../components/CacheBrowser';
 import { sizeComparison } from '../lib/staging';
 import { StagingCapacity, useStagingReview, type ReviewFile } from '../components/StagingReview';
 import { useEffect, useRef, useState } from 'react';
@@ -874,6 +875,7 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
         </div>
       )}
 
+      {authStatus && isAdmin && status === 'staged' && <CacheBrowser />}
       <StagingCapacity libraries={libraries} libraryId={libraryId} showAll={status === 'staged'} />
 
       {total > 0 && !invalidFilters && (

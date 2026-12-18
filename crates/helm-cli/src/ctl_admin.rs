@@ -2839,6 +2839,76 @@ mod tests {
         handle.abort();
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cli_cache_cleanup_protects_links_recent_and_stale_tokens() {
+        use std::fs::{create_dir, File};
+        let (dir, state, base, handle) = spawn_disposable_server().await;
+        let src = dir.path().join("src");
+        let cache = dir.path().join("cache");
+        create_dir(&src).unwrap();
+        create_dir(&cache).unwrap();
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&cache, &alias).unwrap();
+        for (name, root) in [("first", &cache), ("second", &alias)] {
+            state
+                .db
+                .create_library(
+                    serde_json::from_value(json!({"name":name,"sourcePaths":[src],"cacheDir":root}))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+        let stale = |i| {
+            let p = cache.join(format!("helm-00000000-0000-4000-a000-00000000000{i}.mp4"));
+            let file = File::create(&p).unwrap();
+            file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(90000))
+                .unwrap();
+            p
+        };
+        let old = stale(1);
+        let linked = stale(2);
+        std::fs::hard_link(&linked, src.join("safe.mp4")).unwrap();
+        std::os::unix::fs::symlink(
+            &old,
+            cache.join("helm-00000000-0000-4000-a000-000000000003.mp4"),
+        )
+        .unwrap();
+        let recent = stale(4);
+        std::fs::write(&recent, b"recent").unwrap();
+        let args = ["--server", &base, "cache", "list"];
+        let list = run_cli(&args).await.unwrap().json;
+        assert_eq!(list.as_array().unwrap().len(), 4);
+        assert_eq!(list[0]["libraries"].as_array().unwrap().len(), 2);
+        let token = list[0]["token"].as_str().unwrap();
+        std::fs::rename(&old, src.join("old")).unwrap();
+        let replacement = stale(1);
+        assert!(run_cli(&["--server", &base, "cache", "delete", token])
+            .await
+            .is_err());
+        assert!(replacement.exists());
+        let preview = run_cli(&["--server", &base, "cache", "clean"])
+            .await
+            .unwrap()
+            .json;
+        assert_eq!(preview.as_array().unwrap().len(), 1);
+        let token = preview[0]["token"].as_str().unwrap();
+        run_cli(&["--server", &base, "cache", "delete", token])
+            .await
+            .unwrap();
+        assert!(!old.exists());
+        let next = stale(5);
+        let result = run_cli(&["--server", &base, "cache", "clean", "--apply"])
+            .await
+            .unwrap()
+            .json;
+        assert_eq!(result["removed"], 1);
+        assert!(!next.exists());
+        assert!(linked.exists() && recent.exists());
+        handle.abort();
+    }
+
     #[tokio::test]
     async fn cli_library_lifecycle_status_forget_and_move() {
         let (dir, state, base, handle) = spawn_disposable_server().await;

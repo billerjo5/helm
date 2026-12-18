@@ -125,3 +125,59 @@ pub async fn execute_staged(client: &HelmCtlClient, cmd: StagedCmd) -> Result<Ct
     );
     output(json!({"affected":results.len(),"results":results}))
 }
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum CacheCmd {
+    List,
+    /// Pass the exact token from cache list. Paths are never accepted.
+    Delete {
+        token: String,
+    },
+    /// Preview unused entries by default. Use --apply to remove them.
+    Clean {
+        #[arg(long)]
+        apply: bool,
+    },
+}
+pub async fn execute_cache(client: &HelmCtlClient, cmd: CacheCmd) -> Result<CtlOutput> {
+    let path = &["api", "v1", "system", "cache"];
+    let tokens = match cmd {
+        CacheCmd::Delete { token } => vec![token],
+        other => {
+            let entries = client.request_json(Method::GET, path, &[], None).await?;
+            if matches!(other, CacheCmd::List) {
+                return output(entries);
+            }
+            let eligible: Vec<_> = entries
+                .as_array()
+                .context("Invalid cache inventory")?
+                .iter()
+                .filter(|e| e["token"].is_string())
+                .collect();
+            if matches!(other, CacheCmd::Clean { apply: false }) {
+                return output(json!(eligible));
+            }
+            eligible
+                .into_iter()
+                .filter_map(|e| e["token"].as_str().map(str::to_owned))
+                .collect()
+        }
+    };
+    let mut results = Vec::new();
+    for batch in tokens.chunks(1000) {
+        let response = client
+            .request_json(Method::POST, path, &[], Some(json!({"tokens":batch})))
+            .await?;
+        results.extend_from_slice(
+            response["results"]
+                .as_array()
+                .context("Invalid cleanup response")?,
+        );
+    }
+    ensure!(
+        results.iter().all(|r| r["ok"] == true),
+        "Cache cleanup incomplete: {}",
+        json!(results)
+    );
+    output(json!({"removed":results.len(),"results":results}))
+}

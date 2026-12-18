@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod automations;
 pub mod backup_status;
+mod cache;
 pub mod cron;
 pub mod nodes_ws;
 pub mod oidc;
@@ -260,6 +261,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/files/bulk", post(bulk_file_action))
         .route("/files/selection", post(file_selection))
         .route("/files/export.csv", get(export_files))
+        .route("/system/cache", get(cache::list).post(cache::clean))
         .route("/staging/selection", get(staged_selection))
         .route("/staging/capacity", get(staging_capacity))
         .route("/files/{id}", get(get_file).delete(delete_file))
@@ -3121,6 +3123,9 @@ async fn put_settings(
     Json(mut body): Json<serde_json::Map<String, serde_json::Value>>,
 ) -> ApiResult<serde_json::Map<String, serde_json::Value>> {
     let mut notify_workers = false;
+    if body.get("keep_failed_outputs").is_some_and(|value| !value.is_boolean()) {
+        return Err(ApiError::bad_request("keep_failed_outputs must be a boolean"));
+    }
     if body.contains_key("oidc_config") {
         return Err(ApiError::bad_request(
             "OIDC configuration must be managed via /api/v1/auth/oidc/config",

@@ -2799,7 +2799,7 @@ impl WorkerManager {
         .await;
 
         if let Err(err) = run_res {
-            let _ = fs::remove_file(&cache_output).await;
+            self.cleanup_failed_output(&cache_output).await;
             return Err(err);
         }
 
@@ -2807,7 +2807,7 @@ impl WorkerManager {
         let verified = match plan.verify(&cache_output, source_size).await {
             Ok(v) => v,
             Err(err) => {
-                let _ = fs::remove_file(&cache_output).await;
+                self.cleanup_failed_output(&cache_output).await;
                 return Err(err);
             }
         };
@@ -2816,7 +2816,7 @@ impl WorkerManager {
         if self.db.get_file(&file.id).await?.is_none()
             || self.db.get_library(&lib.id).await?.is_none()
         {
-            let _ = fs::remove_file(&cache_output).await;
+            self.cleanup_failed_output(&cache_output).await;
             return Err(anyhow!(
                 "File or library record was removed while job was running; discarding output"
             ));
@@ -2859,7 +2859,7 @@ impl WorkerManager {
             )
             .await
         {
-            let _ = fs::remove_file(&cache_output).await;
+            self.cleanup_failed_output(&cache_output).await;
             return Err(err);
         }
 
@@ -2996,6 +2996,14 @@ impl WorkerManager {
         }
 
         Ok(reasons)
+    }
+
+    async fn cleanup_failed_output(&self, path: &Path) {
+        if matches!(self.db.get_setting("keep_failed_outputs").await, Ok(Some(value)) if value == true) {
+            warn!(path = %path.display(), "Retaining failed cache output for diagnostics");
+            return;
+        }
+        let _ = fs::remove_file(path).await;
     }
 
     pub async fn apply_staging_verdict(&self, file_id: &str, approve: bool) -> Result<MediaFile> {
@@ -5582,7 +5590,7 @@ impl WorkerManager {
         {
             Ok(v) => v,
             Err(err) => {
-                let _ = fs::remove_file(&cache_output).await;
+                self.cleanup_failed_output(&cache_output).await;
                 return Err(anyhow!("Server-side output verification failed: {err}"));
             }
         };
@@ -5590,7 +5598,7 @@ impl WorkerManager {
         if self.db.get_file(&file.id).await?.is_none()
             || self.db.get_library(&lib.id).await?.is_none()
         {
-            let _ = fs::remove_file(&cache_output).await;
+            self.cleanup_failed_output(&cache_output).await;
             return Err(anyhow!(
                 "File or library record was removed while remote job was running; discarding output"
             ));
@@ -5643,7 +5651,7 @@ impl WorkerManager {
             )
             .await
         {
-            let _ = fs::remove_file(&cache_output).await;
+            self.cleanup_failed_output(&cache_output).await;
             return Err(err);
         }
 

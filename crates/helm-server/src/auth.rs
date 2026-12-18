@@ -254,7 +254,7 @@ fn is_admin_only_path(path: &str, method: &Method) -> bool {
     }
     // Every database backup endpoint (create, list, download, delete, restore) is strictly admin-only
     // because backups contain password hashes, API key hashes, and integration credentials.
-    if p == "/system/backup" || p == "/system/backups" || p.starts_with("/system/backups/") {
+    if p == "/system/cache" || p == "/system/backup" || p == "/system/backups" || p.starts_with("/system/backups/") {
         return true;
     }
     if p == "/stats/space-saved" && *method == Method::POST {
@@ -287,7 +287,7 @@ fn scope_permits(scope: ApiKeyScope, method: &Method, path: &str) -> bool {
             !(p.starts_with("/auth/users")
                 || p.starts_with("/auth/api-keys")
                 || p == "/auth/oidc/config"
-                || p.starts_with("/system/backups"))
+                || p == "/system/cache" || p.starts_with("/system/backups"))
         }
     }
 }
