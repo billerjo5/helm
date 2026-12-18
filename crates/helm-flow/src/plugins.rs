@@ -33,6 +33,8 @@ pub struct PluginStreamInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginFileContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ff_probe_data: Option<serde_json::Value>,
     pub id: String,
     pub file_name: String,
     pub abs_path: String,
@@ -156,12 +158,23 @@ fn extract_plugin_streams(
     out
 }
 
+impl PluginFileContext {
+    pub fn for_runtime(file: &MediaFile, runtime: PluginRuntime) -> Self {
+        let mut context = Self::from(file);
+        if runtime == PluginRuntime::Classic {
+            context.ff_probe_data = file.probe_json.clone();
+        }
+        context
+    }
+}
+
 impl From<&MediaFile> for PluginFileContext {
     fn from(f: &MediaFile) -> Self {
         let video_bitrate_bps = extract_video_bitrate(f.probe_json.as_ref());
         let audio_tracks = extract_plugin_streams(f.probe_json.as_ref(), "audio");
         let subtitle_tracks = extract_plugin_streams(f.probe_json.as_ref(), "subtitle");
         Self {
+            ff_probe_data: None,
             id: f.id.clone(),
             file_name: f.file_name.clone(),
             abs_path: f.abs_path.clone(),
@@ -292,7 +305,7 @@ async fn prepare_plugin_command(
                 canon_plugin_dir,
             ))
         }
-        PluginRuntime::Python3 | PluginRuntime::Bash | PluginRuntime::Node => {
+        PluginRuntime::Python3 | PluginRuntime::Bash | PluginRuntime::Node | PluginRuntime::Classic => {
             if plugin.script_content.trim().is_empty() {
                 return Err(anyhow!("Plugin '{}' has empty script content", plugin.slug));
             }
@@ -318,14 +331,15 @@ async fn prepare_plugin_command(
                     }
                 }
                 PluginRuntime::Bash => "bash",
-                PluginRuntime::Node => "node",
+                PluginRuntime::Node | PluginRuntime::Classic => "node",
                 PluginRuntime::Executable => unreachable!(),
             };
-            Ok((
-                interpreter.to_string(),
-                vec![script_path.to_string_lossy().to_string()],
-                canon_plugin_dir,
-            ))
+            let mut args = Vec::new();
+            if plugin.runtime == PluginRuntime::Classic {
+                args.extend(["-e".to_owned(), include_str!("classic_filter.cjs").to_owned()]);
+            }
+            args.push(script_path.to_string_lossy().to_string());
+            Ok((interpreter.to_string(), args, canon_plugin_dir))
         }
     }
 }
@@ -926,5 +940,83 @@ fi
         assert!(res.ok);
         assert_eq!(res.branch, "pass");
         assert_eq!(res.message, "stdout closed early");
+    }
+
+    #[tokio::test]
+    async fn classic_filters_handle_defaults_and_reject_unsupported_operations() {
+        if Command::new("node")
+            .arg("--version")
+            .output()
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        let plugins_root = dir.path().join("plugins");
+        let cache_dir = dir.path().join("cache");
+        fs::create_dir_all(&cache_dir).await.unwrap();
+
+        let mut plugin = PluginRecord {
+            id: "p1".into(),
+            slug: "echo-branch".into(),
+            name: "Echo Branch".into(),
+            description: String::new(),
+            runtime: PluginRuntime::Classic,
+            script_content: r#"
+                exports.details = () => ({ Operation: "Filter", Inputs: [{ name: "codec", defaultValue: "h264" }] });
+                exports.plugin = async (file, lib, inputs) => {
+                    console.log("checking", file.ffProbeData.streams[0].codec_name);
+                    return {processFile: file.video_codec_name === inputs.codec, infoLog: "checked"};
+                };
+            "#.into(),
+            entrypoint: None,
+            timeout_secs: 15,
+            enabled: true,
+            last_run_at: None,
+            last_status: None,
+            last_message: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        let mut file = sample_media_file(100_000_000);
+        file.probe_json = Some(serde_json::json!({"streams":[{"codec_name":"h264"}]}));
+        let mut input = PluginExecutionInput {
+            protocol_version: 1,
+            plugin_id: plugin.id.clone(),
+            plugin_slug: plugin.slug.clone(),
+            config: serde_json::json!({}),
+            file: PluginFileContext::for_runtime(&file, plugin.runtime),
+            working_path: "/media/Movie.mkv".into(),
+            cache_dir: cache_dir.to_string_lossy().to_string(),
+            variables: serde_json::Map::new(),
+        };
+
+        let (_tx, rx) = watch::channel(false);
+        for (config, branch) in [
+            (serde_json::json!({}), "pass"),
+            (serde_json::json!({"codec":"hevc"}), "alt"),
+        ] {
+            input.config = config;
+            let res = run_external_plugin(&plugin, &plugins_root, &input, None, &rx)
+                .await
+                .unwrap();
+            assert!(res.ok, "{}", res.message);
+            assert_eq!(res.branch, branch);
+            assert_eq!(res.message, "checked");
+        }
+        for result in [
+            r#"{processFile: true, preset: "-c copy"}"#,
+            r#"{processFile: "false"}"#,
+        ] {
+            plugin.script_content =
+                format!("exports.details=()=>({{Operation:'Filter'}}); exports.plugin=()=>({result});");
+            let res = run_external_plugin(&plugin, &plugins_root, &input, None, &rx)
+                .await
+                .unwrap();
+            assert!(!res.ok);
+            assert_eq!(res.branch, "fail");
+        }
     }
 }

@@ -2610,7 +2610,7 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
             block_type: "external_plugin".into(),
             name: "Run External Plugin".into(),
             category: "plugin".into(),
-            description: "Invoke an installed process-isolated plugin (Python/Bash/Node/Executable) via JSON stdin/stdout and branch on pass/alt/fail.".into(),
+            description: "Invoke an installed process-isolated plugin (Python/Bash/Node/Classic filter/Executable) via JSON stdin/stdout and branch on pass/alt/fail.".into(),
             has_input: true,
             inputs: vec![
                 text_field("pluginSlug", "Plugin Slug", "", "size-gate", Some("Slug of an enabled plugin configured in the Plugins tab.")),

@@ -7102,7 +7102,7 @@ fn execute_graph_inner<'a>(
                         plugin_id: plugin.id.clone(),
                         plugin_slug: plugin.slug.clone(),
                         config: cfg_val,
-                        file: PluginFileContext::from(file),
+                        file: PluginFileContext::for_runtime(file, plugin.runtime),
                         working_path: state.st.path.to_string_lossy().to_string(),
                         cache_dir: cache_dir.to_string_lossy().to_string(),
                         variables: state.flow_variables.clone(),

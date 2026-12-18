@@ -1694,6 +1694,7 @@ pub enum PluginRuntime {
     Python3,
     Bash,
     Node,
+    Classic,
     Executable,
 }
 
@@ -1703,6 +1704,7 @@ impl PluginRuntime {
             Self::Python3 => "python3",
             Self::Bash => "bash",
             Self::Node => "node",
+            Self::Classic => "classic",
             Self::Executable => "executable",
         }
     }
@@ -1712,6 +1714,7 @@ impl PluginRuntime {
             "python" | "python3" => Self::Python3,
             "sh" | "bash" => Self::Bash,
             "node" | "nodejs" | "javascript" => Self::Node,
+            "classic" => Self::Classic,
             "executable" | "binary" => Self::Executable,
             _ => Self::Python3,
         }
@@ -1722,6 +1725,7 @@ impl PluginRuntime {
             Self::Python3 => "py",
             Self::Bash => "sh",
             Self::Node => "mjs",
+            Self::Classic => "cjs",
             Self::Executable => "bin",
         }
     }

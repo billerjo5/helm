@@ -244,7 +244,7 @@ pub async fn test_plugin(
             req.config
         },
         working_path: file.abs_path.clone(),
-        file: PluginFileContext::from(&file),
+        file: PluginFileContext::for_runtime(&file, plugin.runtime),
         cache_dir: test_cache.to_string_lossy().to_string(),
         variables: serde_json::Map::new(),
     };

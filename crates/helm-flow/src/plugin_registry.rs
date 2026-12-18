@@ -605,6 +605,7 @@ mod tests {
         std::fs::create_dir_all(&cache_dir).unwrap();
 
         let sample_file = PluginFileContext {
+            ff_probe_data: None,
             id: "f-sample".into(),
             file_name: "Blade.Runner.2049.2160p.REMUX.mkv".into(),
             abs_path: "/nonexistent/Blade.Runner.2049.2160p.REMUX.mkv".into(),

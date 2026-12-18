@@ -19,6 +19,7 @@ import {
   Upload,
   XCircle,
 } from 'lucide-react';
+import { PluginStack } from '../components/PluginStack';
 import { helmApi } from '../api/helm';
 import type {
   PluginRecord,
@@ -116,6 +117,22 @@ console.log(JSON.stringify({
   variables: { hasLossless },
 }));
 `,
+  },
+  {
+    id: 'classic-codec-filter',
+    label: 'Classic codec filter',
+    slug: 'classic-codec-filter',
+    name: 'Classic codec filter',
+    description: 'Pass files with the selected video codec.',
+    runtime: 'classic',
+    script: `exports.details = () => ({
+  Operation: 'Filter',
+  Inputs: [{ name: 'codec', defaultValue: 'h264' }],
+});
+exports.plugin = (file, library, inputs) => ({
+  processFile: file.video_codec_name === inputs.codec,
+  infoLog: 'Detected ' + file.video_codec_name,
+});`,
   },
 ];
 
@@ -337,8 +354,8 @@ export function PluginsPage() {
       setImportError('Plugin JSON must include non-empty "slug" and "name" fields.');
       return;
     }
-    if (!['python3', 'bash', 'node', 'executable'].includes(pRuntime)) {
-      setImportError(`Unsupported runtime "${pRuntime}" (expected python3, bash, node, or executable).`);
+    if (!['python3', 'bash', 'node', 'classic', 'executable'].includes(pRuntime)) {
+      setImportError(`Unsupported runtime "${pRuntime}" (expected python3, bash, node, classic, or executable).`);
       return;
     }
 
@@ -451,7 +468,8 @@ export function PluginsPage() {
           icon={<Puzzle className="h-4 w-4 text-fuchsia-400" />}
           action={
             isAdmin ? (
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <PluginStack plugins={plugins} />
                 <Button
                   variant="secondary"
                   size="xs"
@@ -823,6 +841,7 @@ export function PluginsPage() {
                   <option value="python3">python3</option>
                   <option value="bash">bash</option>
                   <option value="node">node</option>
+                  <option value="classic">Classic filter (Node CommonJS)</option>
                   <option value="executable">executable</option>
                 </Select>
               </div>
@@ -866,12 +885,20 @@ export function PluginsPage() {
             <div>
               <div className="flex items-center justify-between mb-1">
                 <label className="text-[11px] text-slate-400">
-                  Script Source (reads JSON on stdin, writes JSON to stdout)
+                  {runtime === 'classic' ? 'Trusted CommonJS source · runs with server permissions' :
+                    'Script Source (reads JSON on stdin, writes JSON to stdout)'}
                 </label>
                 <span className="text-[10px] font-mono text-slate-500">
-                  output: {'{"branch":"pass"|"alt"|"fail","message":"...","variables":{}}'}
+                  {runtime === 'classic' ? 'Export details() and plugin(). Return a boolean processFile.' :
+                    'output: {"branch":"pass"|"alt"|"fail","message":"...","variables":{}}'}
                 </span>
               </div>
+              {runtime === 'classic' && (
+                <p className="mb-2 text-xs text-slate-400">
+                  Use Operation “Filter” before any file changes. Inputs default from details().Inputs.
+                  Library and other arguments are empty objects. Encoding and requeue requests fail.
+                </p>
+              )}
               <Textarea
                 rows={14}
                 value={scriptContent}
