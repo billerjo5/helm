@@ -1,3 +1,4 @@
+import { DispatchControls, HourlyCapacity } from '../components/DispatchControls';
 import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -38,8 +39,9 @@ import {
 import { useToast } from '../components/Toast';
 import { formatBytes } from '../lib/format';
 
-type LimitField = 'minFreeVramMb' | 'relayDownloadMbps' | 'relayUploadMbps';
+type LimitField = 'maxGpuJobs' | 'minFreeVramMb' | 'relayDownloadMbps' | 'relayUploadMbps';
 const LIMIT_FIELDS: [LimitField, string][] = [
+  ['maxGpuJobs', 'Combined GPU slots (0 for no cap)'],
   ['minFreeVramMb', 'Minimum free VRAM (MiB)'],
   ['relayDownloadMbps', 'Download (Mbps)'],
   ['relayUploadMbps', 'Upload (Mbps)'],
@@ -51,7 +53,7 @@ function ResourceLimits({ node, freeVram }: { node: NodeRecord; freeVram: number
   const [draft, setDraft] = useState<Partial<Record<LimitField, string>>>({});
   const [saving, setSaving] = useState(false);
   const relay = !node.isEmbedded && node.storageMode === 'relay';
-  const fields = LIMIT_FIELDS.filter(([key]) => relay || key === 'minFreeVramMb');
+  const fields = LIMIT_FIELDS.filter(([key]) => relay || key === 'minFreeVramMb' || key === 'maxGpuJobs');
   const changes = fields.filter(([key]) =>
     draft[key] !== undefined && Number(draft[key]) !== node.workerLimits[key],
   );
@@ -388,6 +390,7 @@ export function NodesPage() {
 
   return (
     <div className="space-y-5">
+      <DispatchControls />
       {/* Remote Node Enrollment Panel */}
       <Panel>
         <PanelHeader
@@ -583,7 +586,7 @@ export function NodesPage() {
                     </Badge>
                   )}
                   {node.paused && <Badge variant="amber">Paused</Badge>}
-                  {!node.paused && isOnline && !isWithinSchedule(node.schedule, serverSlot) && (
+                  {!node.paused && isOnline && !node.workerLimits.scheduleDisabled && !isWithinSchedule(node.schedule, serverSlot) && (
                     <Badge variant="amber">Scheduled Pause</Badge>
                   )}
                   {countActiveHours(node.schedule) < 168 && (
@@ -704,7 +707,16 @@ export function NodesPage() {
                     key={field}
                     className="flex items-center justify-between rounded-xl border border-slate-800 bg-inset px-3.5 py-2.5"
                   >
-                    <span className="text-xs text-slate-300">{label}</span>
+                    <span className="text-xs text-slate-300">
+                      {label}
+                      {serverSlot != null && !node.workerLimits.scheduleDisabled && (
+                        <span className="block text-[11px] text-slate-400">
+                          Scheduled now {isWithinSchedule(node.schedule, serverSlot)
+                            ? node.workerLimits.hourlySlots[serverSlot]?.[field] ?? node.workerLimits[field]
+                            : 0} · edit base
+                        </span>
+                      )}
+                    </span>
                     <div className="flex items-center gap-2">
                       <Button
                         variant="secondary"
@@ -835,7 +847,7 @@ export function NodesPage() {
                     Node Active Schedule (7×24)
                     <span className="font-mono text-[11px] font-normal text-slate-400">
                       ({countActiveHours(node.schedule)}/168h active
-                      {!isWithinSchedule(node.schedule, serverSlot)
+                      {!node.workerLimits.scheduleDisabled && !isWithinSchedule(node.schedule, serverSlot)
                         ? ' · currently paused by schedule'
                         : ''}
                       {serverTimezone ? ` · Server ${serverTimezone}` : ''})
@@ -890,6 +902,7 @@ export function NodesPage() {
                     description="Green hours allow new transcodes and health checks. Gray hours pause new jobs while running jobs finish. Times use the Helm server time zone."
                   />
                 )}
+                <HourlyCapacity node={node} slot={serverSlot} />
               </div>
 
               {/* Storage Mode & Path Mappings (Remote Nodes) */}

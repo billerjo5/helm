@@ -845,6 +845,10 @@ impl WorkerManager {
         // can NEVER race with a worker claiming a file or library.
         let _state_guard = self.state_lock.lock().await;
 
+        if self.db.get_setting("dispatch_paused").await? == Some(serde_json::Value::Bool(true)) {
+            return Ok(());
+        }
+
         // Bound the time spent deferring a large backlog under the scheduler lock.
         let mut deferred = 0;
         let started = Instant::now();
@@ -919,8 +923,9 @@ impl WorkerManager {
 
         let embedded_caps = self.capabilities.read().await.clone();
 
-        for node in nodes {
-            if node.paused || !is_within_schedule(&node.schedule) || node.status != "online" {
+        let (slot, _) = current_schedule_slot_and_tz();
+        for mut node in nodes {
+            if node.paused || node.status != "online" || !node.worker_limits.apply_hour(&node.schedule, slot) {
                 continue;
             }
             if !node.is_embedded && !self.remote_nodes.read().await.contains_key(&node.id) {
@@ -1003,7 +1008,7 @@ impl WorkerManager {
                 let mut exhausted = false;
                 loop {
                     let has_any_slot = running_cpu < node.worker_limits.transcode_cpu
-                        || (running_gpu < node.worker_limits.transcode_gpu
+                        || (node.worker_limits.gpu_transcode_open(running_gpu, running_health_gpu)
                             && node.worker_limits.gpu_dispatch_allowed(&node.metrics));
                     if !has_any_slot {
                         saw_unclaimed_handoff = true;
@@ -1025,7 +1030,7 @@ impl WorkerManager {
                     cursor = page.last().map(|h| (h.created_at.clone(), h.id.clone()));
                     for h in page {
                         let has_any_slot = running_cpu < node.worker_limits.transcode_cpu
-                            || (running_gpu < node.worker_limits.transcode_gpu
+                            || (node.worker_limits.gpu_transcode_open(running_gpu, running_health_gpu)
                                 && node.worker_limits.gpu_dispatch_allowed(&node.metrics));
                         if !has_any_slot {
                             saw_unclaimed_handoff = true;
@@ -1207,7 +1212,7 @@ impl WorkerManager {
                             Some(&h.resume_node_id),
                         );
                         let has_slot = if uses_gpu {
-                            running_gpu < node.worker_limits.transcode_gpu
+                            node.worker_limits.gpu_transcode_open(running_gpu, running_health_gpu)
                                 && node.worker_limits.gpu_dispatch_allowed(&node.metrics)
                         } else {
                             running_cpu < node.worker_limits.transcode_cpu
@@ -1297,7 +1302,7 @@ impl WorkerManager {
                 let mut exhausted = false;
                 loop {
                     let has_any_slot = running_cpu < node.worker_limits.transcode_cpu
-                        || (running_gpu < node.worker_limits.transcode_gpu
+                        || (node.worker_limits.gpu_transcode_open(running_gpu, running_health_gpu)
                             && node.worker_limits.gpu_dispatch_allowed(&node.metrics));
                     if !has_any_slot {
                         saw_unclaimed_item = true;
@@ -1323,7 +1328,7 @@ impl WorkerManager {
                         .map(|i| (i.created_at.clone(), i.seq, i.id.clone()));
                     for item in page {
                         let has_any_slot = running_cpu < node.worker_limits.transcode_cpu
-                            || (running_gpu < node.worker_limits.transcode_gpu
+                            || (node.worker_limits.gpu_transcode_open(running_gpu, running_health_gpu)
                                 && node.worker_limits.gpu_dispatch_allowed(&node.metrics));
                         if !has_any_slot {
                             saw_unclaimed_item = true;
@@ -1409,7 +1414,7 @@ impl WorkerManager {
                             None,
                         );
                         let has_slot = if uses_gpu {
-                            running_gpu < node.worker_limits.transcode_gpu
+                            node.worker_limits.gpu_transcode_open(running_gpu, running_health_gpu)
                                 && node.worker_limits.gpu_dispatch_allowed(&node.metrics)
                         } else {
                             running_cpu < node.worker_limits.transcode_cpu
@@ -1559,6 +1564,7 @@ impl WorkerManager {
             };
 
             while running_health_gpu < node.worker_limits.health_check_gpu
+                && node.worker_limits.gpu_slot_open(running_gpu, running_health_gpu)
                 && !gpu_health_libs.is_empty()
             {
                 let exclude = self.locked_file_ids().await;
@@ -1696,7 +1702,7 @@ impl WorkerManager {
                 }
             }
 
-            while running_gpu < node.worker_limits.transcode_gpu
+            while node.worker_limits.gpu_transcode_open(running_gpu, running_health_gpu)
                 && !gpu_libs.is_empty()
                 && node.worker_limits.gpu_dispatch_allowed(&node.metrics)
             {
@@ -2871,7 +2877,10 @@ impl WorkerManager {
     /// routing requirements cannot be satisfied by any currently online eligible worker node.
     pub async fn compute_waiting_reasons(&self) -> Result<Vec<RoutingWaitingReason>> {
         let libraries = self.db.list_libraries().await?;
-        let nodes = self.db.list_nodes().await?;
+        let (slot, _) = current_schedule_slot_and_tz();
+        let nodes: Vec<_> = self.db.list_nodes().await?.into_iter().filter_map(|mut node| {
+            node.worker_limits.apply_hour(&node.schedule, slot).then_some(node)
+        }).collect();
         let queued_by_lib = self.db.queued_counts_by_library().await?;
         let handoffs = self.db.list_waiting_flow_handoffs(100).await?;
         let embedded_caps = self.capabilities.read().await.clone();
@@ -2884,7 +2893,6 @@ impl WorkerManager {
             .iter()
             .filter(|n| {
                 !n.paused
-                    && is_within_schedule(&n.schedule)
                     && n.status == "online"
                     && (n.is_embedded || connected_remote.contains(&n.id))
             })

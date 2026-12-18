@@ -150,9 +150,9 @@ export function AutomationsPage() {
     }
   };
 
-  const handleRunNow = async (a: AutomationRecord) => {
+  const handleRunNow = async (a: AutomationRecord, targets?: Record<string, string>) => {
     try {
-      const res = await helmApi.runAutomation(a.id);
+      const res = await helmApi.runAutomation(a.id, targets);
       notify(
         res.run?.status === 'skipped_overlap' ? 'info' : 'success',
         `Ran "${a.name}"`,
@@ -442,11 +442,9 @@ export function AutomationsPage() {
             />
           ) : (
             automations.map((a) => {
-              const libIds = a.targetLibraryIds?.length
-                ? a.targetLibraryIds
-                : a.targetLibraryId
-                  ? [a.targetLibraryId]
-                  : [];
+              const libIds = Array.from(new Set([
+                ...(a.targetLibraryId ? [a.targetLibraryId] : []), ...(a.targetLibraryIds ?? []),
+              ]));
               const libNames = libIds
                 .map((id) => libraries.find((l) => l.id === id)?.name)
                 .filter(Boolean);
@@ -484,6 +482,38 @@ export function AutomationsPage() {
                         </Badge>
                       )}
                     </div>
+                    {a.actionType === 'run_flow' && (
+                      <details className="pt-1 text-xs text-slate-300">
+                        <summary className="cursor-pointer text-cyan-300">Run with narrower targets</summary>
+                        <form className="mt-2 flex flex-wrap items-end gap-2" onSubmit={event => {
+                          event.preventDefault();
+                          const data = new FormData(event.currentTarget);
+                          const libraryId = String(data.get('libraryId') || '');
+                          const nodeId = String(data.get('nodeId') || '');
+                          if (!libraryId && !nodeId) {
+                            notify('error', 'Choose a library or node for this run');
+                            return;
+                          }
+                          const targets: Record<string, string> = {};
+                          if (libraryId) targets.libraryId = libraryId;
+                          if (nodeId) targets.nodeId = nodeId;
+                          void handleRunNow(a, targets);
+                        }}>
+                          <label>Library<Select name="libraryId">
+                            <option value="">All configured</option>
+                            {libraries.filter(l => libIds.includes(l.id)).map(l =>
+                              <option key={l.id} value={l.id}>{l.name}</option>)}
+                          </Select></label>
+                          <label>Node<Select name="nodeId">
+                            <option value="">Any configured</option>
+                            {nodes.filter(n => !a.targetNodeIds?.length || a.targetNodeIds.includes(n.id)).map(n =>
+                              <option key={n.id} value={n.id}>{n.name} ({n.status})</option>)}
+                          </Select></label>
+                          <button type="submit" className="rounded bg-cyan-900 px-3 py-2">Run once</button>
+                        </form>
+                        <p className="mt-1 text-slate-400">Saved targets stay unchanged. Work waits for an eligible worker.</p>
+                      </details>
+                    )}
                     {a.lastMessage && (
                       <div className="text-[11px] font-mono text-slate-400 truncate max-w-2xl">
                         {a.lastMessage}

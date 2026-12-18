@@ -698,9 +698,9 @@ export const helmApi = {
     apiFetch<{ deleted: boolean }>(`/api/v1/automations/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
-  runAutomation: (id: string) =>
+  runAutomation: (id: string, targets?: Record<string, string>) =>
     apiFetch<{ ok: boolean; message: string; run?: AutomationRunRecord }>(
-      `/api/v1/automations/${encodeURIComponent(id)}/run`,
+      `/api/v1/automations/${encodeURIComponent(id)}/run${targets ? '?' + new URLSearchParams(targets) : ''}`,
       { method: 'POST' },
     ),
 };

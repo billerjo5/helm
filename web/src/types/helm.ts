@@ -226,7 +226,12 @@ export interface NodeCapabilities {
   totalMemoryBytes: number;
 }
 
+export type HourlySlots = Partial<Record<'transcodeCpu' | 'transcodeGpu' | 'healthCheck' | 'healthCheckGpu', number | null>>;
+
 export interface WorkerLimits {
+  hourlySlots: HourlySlots[];
+  scheduleDisabled: boolean;
+  maxGpuJobs: number;
   transcodeCpu: number;
   transcodeGpu: number;
   healthCheck: number;
