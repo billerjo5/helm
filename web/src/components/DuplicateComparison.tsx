@@ -1,4 +1,7 @@
-import { useState } from 'react';
+import { useQueries } from '@tanstack/react-query';
+import { helmApi } from '../api/helm';
+import { compareTracks } from '../lib/duplicateDetails';
+import { useMemo, useState } from 'react';
 import type { DuplicateGroup } from '../types/helm';
 import { Input, Modal, Select } from './ui';
 
@@ -15,9 +18,20 @@ export function DuplicateComparison({ group, onClose }: {group: DuplicateGroup; 
   const [search, setSearch] = useState('');
   const [left, right] = pair.map(i => group.files[i]);
   const sameInode = Boolean(left.inodeKey && left.inodeKey === right.inodeKey);
-  const visible = fields.filter(([key,label]) =>
-    (!changedOnly || left[key] !== right[key]) &&
-    [label, left[key], right[key]].some(v => String(v ?? '').toLowerCase().includes(search.trim().toLowerCase())));
+  const [a, b] = useQueries({queries: [left, right].map(entry => ({
+    queryKey: ['files', 'compare', entry.fileId],
+    queryFn: () => helmApi.getFile(entry.fileId),
+    retry: false,
+  }))});
+  const stale = [a.data,b.data].some((file,i) => {
+    const entry = i === 0 ? left : right;
+    return file && (file.absPath !== entry.absPath || file.sizeBytes !== entry.sizeBytes);
+  });
+  const details = useMemo(() => a.data && b.data && !stale ? compareTracks(a.data,b.data) : [], [a.data,b.data,stale]);
+  const rows = [...fields.map(([key,label]) => ({label,first:left[key],second:right[key]})), ...details];
+  const visible = rows.filter(({label,first,second}) =>
+    (!changedOnly || first !== second) &&
+    [label, first, second].some(v => String(v ?? '').toLowerCase().includes(search.trim().toLowerCase())));
   const hint = sameInode ? 'Both paths point to the same physical file.'
     : group.kind === 'exact_hash' ? 'Both files have the same full SHA-256 fingerprint.'
     : group.kind === 'sampled_hash' ? 'Only sampled regions match. Run a full hash scan to verify the files.'
@@ -26,6 +40,9 @@ export function DuplicateComparison({ group, onClose }: {group: DuplicateGroup; 
     <Modal open onClose={onClose} title="Compare indexed files" maxWidth="max-w-4xl">
       <div className="space-y-4 text-sm text-slate-300">
         <p>{hint}</p>
+        {stale ? <p role="alert">File details have changed since the report. Refresh the scan to compare tracks.</p>
+          : a.isError || b.isError ? <p role="alert">Track details unavailable. Showing report fields only.</p>
+          : (a.isPending || b.isPending) && <p>Loading track details…</p>}
         <div className="grid grid-cols-2 gap-3">
           {pair.map((value,side) => (
             <label key={side} className="min-w-0 text-xs">File {side+1}
@@ -49,10 +66,10 @@ export function DuplicateComparison({ group, onClose }: {group: DuplicateGroup; 
         </div>
         <table className="w-full table-fixed text-left text-xs">
           <thead className="text-slate-400"><tr><th className="w-1/5 py-2">Property</th><th>File 1</th><th>File 2</th></tr></thead>
-          <tbody>{visible.map(([key,label]) => (
-            <tr key={key} className="border-t border-slate-800 align-top">
+          <tbody>{visible.map(({label,first,second}) => (
+            <tr key={label} className="border-t border-slate-800 align-top">
               <th scope="row" className="py-2 pr-2 text-slate-400">{label}</th>
-              {[left,right].map(f => <td key={f.fileId} className={'break-all py-2 pr-3 font-mono ' + (left[key] !== right[key] ? 'text-cyan-200' : '')}>{f[key] ?? 'Unknown'}</td>)}
+              {[first,second].map((value,i) => <td key={i} className={'break-all py-2 pr-3 font-mono ' + (first !== second ? 'text-cyan-200' : '')}>{value ?? 'Unknown'}</td>)}
             </tr>
           ))}</tbody>
         </table>
