@@ -1921,7 +1921,7 @@ impl Database {
     ) -> Result<()> {
         let normalized_sha256 = normalize_staged_sha256(staged_output_sha256)?;
         let now = Utc::now().to_rfc3339();
-        sqlx::query(
+        let result = sqlx::query(
             r#"
             UPDATE media_files SET
                 status = 'staged',
@@ -1937,7 +1937,7 @@ impl Database {
                 staged_quality_metrics_json = NULL,
                 last_error = NULL,
                 updated_at = ?
-            WHERE id = ?
+            WHERE id = ? AND pending_move_json IS NULL AND quarantined_path IS NULL
             "#,
         )
         .bind(cache_path)
@@ -1953,6 +1953,7 @@ impl Database {
         .bind(id)
         .execute(&self.pool)
         .await?;
+        anyhow::ensure!(result.rows_affected() == 1, "Staging target disappeared or moved");
         Ok(())
     }
 
@@ -7436,6 +7437,18 @@ mod tests {
             Some(lower_sha.as_str())
         );
 
+        // Even an unguarded maintenance delete cannot orphan the reviewed bytes.
+        assert!(db.delete_file(&file.id).await.is_err());
+        assert!(db.set_file_staged("missing", "/cache/staged/missing.mkv", 1, 2, 3,
+            &lower_sha, None).await.is_err());
+        assert_eq!(db.get_file(&file.id).await.unwrap().unwrap().status, FileStatus::Staged);
+        sqlx::query("INSERT INTO jobs (id, file_id, library_id, file_name, job_type, engine,
+            node_id, worker_slot, status, started_at) VALUES ('active', ?, ?, 'clip.mkv',
+            'transcode', 'ffmpeg', 'node', 'cpu', 'running', '2025-01-01')")
+            .bind(&file.id).bind(&lib.id).execute(&db.pool).await.unwrap();
+        let (names, jobs) = db.cache_reservations().await.unwrap();
+        assert!(names.contains("out.mkv") && jobs.contains("active"));
+
         // Clearing via clear_file_staged must clear staged_output_sha256.
         db.clear_file_staged(&file.id, FileStatus::Skipped, None, true)
             .await
@@ -7525,6 +7538,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(db.get_file_staged_output_sha256(&file.id).await.unwrap(), None);
+
+        // A quarantined file cannot receive a new candidate. Restore first.
+        assert!(db.set_file_staged(&file.id, "/cache/staged/blocked.mkv",
+            1024, 2048, 1_700_000_000_000, &sha2, None).await.is_err());
+        assert!(db.begin_quarantine_move(&file.id, "/quarantine/staged/clip.mkv", None,
+            true, "{}").await.unwrap());
+        db.mark_move_published(&file.id, "{}").await.unwrap();
+        db.finish_quarantine_move(&file.id, "{}", true, true).await.unwrap();
 
         // Simulate an entry staged before migration.
         db.set_file_staged(

@@ -741,3 +741,25 @@ pub async fn delete_api_key(
     }
     Ok(Json(json!({ "deleted": true })))
 }
+
+#[cfg(test)]
+mod recovery_access_tests {
+    use super::*;
+
+    #[test]
+    fn media_transfers_and_cache_admin_are_restricted() {
+        for (path,method) in [
+            ("/api/v1/system/cache", Method::GET),
+            ("/api/v1/system/cache", Method::POST),
+            ("/files/123/download", Method::GET),
+            ("/files/123/download", Method::HEAD),
+            ("/files/123/move", Method::POST),
+        ] {
+            assert!(!scope_permits(ApiKeyScope::Read, &method, path));
+            assert!(!scope_permits(ApiKeyScope::Write, &method, path));
+            assert!(scope_permits(ApiKeyScope::Admin, &method, path));
+        }
+        assert!(scope_permits(ApiKeyScope::Read, &Method::GET, "/staging/selection"));
+        assert!(!scope_permits(ApiKeyScope::Read, &Method::POST, "/files/bulk"));
+    }
+}
