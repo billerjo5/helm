@@ -1,3 +1,4 @@
+import { FlowHistory, copyBlock, type FlowDraft } from '../lib/flowHistory';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -7,6 +8,7 @@ import {
   MiniMap,
   ReactFlow,
   ReactFlowProvider,
+  useReactFlow,
   useEdgesState,
   useNodesState,
   type Connection,
@@ -14,6 +16,7 @@ import {
   type Node,
 } from '@xyflow/react';
 import {
+  Undo2, Redo2, Lock, Unlock, Magnet, Keyboard,
   ArrowLeft,
   Check,
   Copy,
@@ -351,6 +354,7 @@ function FlowStudioInner({
     () => flowTemplates.filter((t) => !t.installed),
     [flowTemplates],
   );
+  const [templateSearch, setTemplateSearch] = useState('');
   const [templatesModalOpen, setTemplatesModalOpen] = useState(false);
   const [installingTemplates, setInstallingTemplates] = useState<string | null>(null);
   const [historyFlow, setHistoryFlow] = useState<{ id: string; name: string } | null>(null);
@@ -390,6 +394,7 @@ function FlowStudioInner({
       const restored = await helmApi.restoreFlowRevision(historyFlow.id, revision);
       if (selectedFlowId === restored.id) {
         hydratedFlowKey.current = '';
+        qc.setQueryData<FlowRecord[]>(['flows'], old => old?.map(f => f.id === restored.id ? restored : f));
         setDirty(false);
       }
       setHistoryFlow(null);
@@ -412,9 +417,8 @@ function FlowStudioInner({
     queryKey: ['auth-status'],
     queryFn: helmApi.authStatus,
   });
-  const canWrite =
-    !authStatus?.authEnabled ||
-    (authStatus?.user?.role !== 'viewer' && Boolean(authStatus?.authenticated));
+  const canWrite = Boolean(authStatus && (!authStatus.authEnabled ||
+    (authStatus.user?.role !== 'viewer' && authStatus.authenticated)));
 
   const { data: filesPage } = useQuery({
     queryKey: ['files', 'simulator-picker'],
@@ -492,6 +496,49 @@ function FlowStudioInner({
     [flows, selectedFlowId],
   );
 
+  const { screenToFlowPosition } = useReactFlow();
+  const [shortcuts, setShortcuts] = useState(false);
+  const [preferences, setPreferences] = useState<Record<string, boolean>>(() => {
+    try { return JSON.parse(localStorage.getItem('helm.studio.preferences') || '{}') ?? {}; }
+    catch { return {}; }
+  });
+  const locked = preferences['lock.' + selectedFlowId] === true;
+  const snap = preferences.snap === true;
+  const togglePreference = (key: string) => {
+    const next = { ...preferences, [key]: !preferences[key] };
+    setPreferences(next);
+    try { localStorage.setItem('helm.studio.preferences', JSON.stringify(next)); }
+    catch { notify('warn', 'Canvas preferences will reset on reload'); }
+  };
+  const editable = canWrite && !saving && !locked;
+  const history = useRef<FlowHistory | null>(null);
+  const [, refreshHistory] = useState(0);
+  const snapshot = (): FlowDraft => ({
+    name: flowName, description: flowDesc, graph: serializeGraph(nodes, edges),
+  });
+  const dragging = useRef(false);
+  const editGeneration = useRef(0);
+  const checkpoint = (group = '') => {
+    editGeneration.current++;
+    history.current?.checkpoint(snapshot(), group);
+    refreshHistory(v => v + 1);
+    setSimResult(null);
+    setDirty(true);
+  };
+  const step = (direction: 'undo' | 'redo') => {
+    if (!editable || !history.current) return;
+    const draft = history.current.step(snapshot(), direction);
+    if (!draft) return;
+    editGeneration.current++;
+    setNodes(hydrateNodes(draft.graph, blockMap, null, flowNameMap));
+    setEdges(hydrateEdges(draft.graph, null));
+    setFlowName(draft.name);
+    setFlowDesc(draft.description);
+    setDirty(history.current.isDirty(draft));
+    setSelectedNodeId(null);
+    setSimResult(null);
+  };
+
   // Auto-select first sample file for simulator
   useEffect(() => {
     if (!simFileId && sampleFiles.length > 0) {
@@ -501,22 +548,38 @@ function FlowStudioInner({
 
   // Hydrate canvas when opening or switching active flow
   const hydratedFlowKey = useRef<string>('');
+  const [baseline, setBaseline] = useState('');
+  const conflict = Boolean(dirty && activeFlow && baseline && activeFlow.updatedAt !== baseline);
   useEffect(() => {
     if (!activeFlow) {
       hydratedFlowKey.current = '';
+      history.current = null;
       return;
     }
-    const key = `${activeFlow.id}:${activeFlow.version}`;
+    const key = `${activeFlow.id}:${activeFlow.updatedAt}`;
+    // A background refresh must not replace the open draft. After save, the
+    // query observer can render the previous record once before catching up.
+    if (dirty && hydratedFlowKey.current.startsWith(activeFlow.id + ':')) return;
+    if (activeFlow.updatedAt !== qc.getQueryData<FlowRecord[]>(['flows'])?.find(f => f.id === activeFlow.id)?.updatedAt) return;
     if (hydratedFlowKey.current === key) return;
     hydratedFlowKey.current = key;
+    setBaseline(activeFlow.updatedAt);
+    dragging.current = false;
+    editGeneration.current++;
+    const initialNodes = hydrateNodes(activeFlow.graph, blockMapRef.current, null, flowNameMapRef.current);
+    const initialEdges = hydrateEdges(activeFlow.graph, null);
+    history.current = new FlowHistory({
+      name: activeFlow.name, description: activeFlow.description,
+      graph: serializeGraph(initialNodes, initialEdges),
+    });
     setFlowName(activeFlow.name);
     setFlowDesc(activeFlow.description);
-    setNodes(hydrateNodes(activeFlow.graph, blockMapRef.current, null, flowNameMapRef.current));
-    setEdges(hydrateEdges(activeFlow.graph, null));
+    setNodes(initialNodes);
+    setEdges(initialEdges);
     setSelectedNodeId(null);
     setSimResult(null);
     setDirty(false);
-  }, [activeFlow, setNodes, setEdges]);
+  }, [activeFlow, dirty, qc, setNodes, setEdges]);
 
   // Attach block schemas and flow-name lookups once data arrives (guarded to prevent re-render loops)
   useEffect(() => {
@@ -593,40 +656,41 @@ function FlowStudioInner({
     });
   }, [simResult, setNodes, setEdges]);
 
-  const onConnect = useCallback(
-    (connection: Connection) => {
-      if (!canWrite) return;
-      if (!connection.source || !connection.target) return;
-      const sh = connection.sourceHandle || 'out';
-      // Enforce single outgoing edge per output port (replaces previous connection from same port)
-      setEdges((eds) => {
-        const filtered = eds.filter(
-          (e) => !(e.source === connection.source && (e.sourceHandle || 'out') === sh),
-        );
-        return addEdge(
-          {
-            ...connection,
-            id: `e-${generateId(6)}`,
-            sourceHandle: sh,
-            targetHandle: connection.targetHandle || 'in',
-          },
-          filtered,
-        );
-      });
-      setDirty(true);
-    },
-    [canWrite, setEdges],
-  );
+  const onConnect = (connection: Connection) => {
+    if (!editable) return;
+    if (!connection.source || !connection.target) return;
+    const sh = connection.sourceHandle || 'out';
+    // Enforce single outgoing edge per output port (replaces previous connection from same port)
+    setEdges((eds) => {
+      const filtered = eds.filter(
+        (e) => !(e.source === connection.source && (e.sourceHandle || 'out') === sh),
+      );
+      return addEdge(
+        {
+          ...connection,
+          id: `e-${generateId(6)}`,
+          sourceHandle: sh,
+          targetHandle: connection.targetHandle || 'in',
+        },
+        filtered,
+      );
+    });
+    checkpoint();
+  };
 
-  const addBlockNode = (def: BlockDefinition) => {
-    if (!canWrite) return;
+  const addBlockNode = (def: BlockDefinition, point?: { x: number; y: number }) => {
+    if (!editable) return;
+    if (def.blockType === 'input_file' || (def.blockType === 'on_flow_error' && nodes.some(n => n.data.blockType === def.blockType))) {
+      notify('warn', 'This Flow already has that entry block');
+      return;
+    }
     const id = `n-${generateId(6)}`;
     const x = 180 + (nodes.length % 4) * 260;
     const y = 120 + Math.floor(nodes.length / 4) * 160;
     const newNode: Node<HelmCanvasNodeData> = {
       id,
       type: 'helmNode',
-      position: { x, y },
+      position: point ?? { x, y },
       data: {
         blockType: def.blockType,
         label: def.name,
@@ -638,7 +702,7 @@ function FlowStudioInner({
     setNodes((prev) => [...prev, newNode]);
     setSelectedNodeId(id);
     setRightTab('inspector');
-    setDirty(true);
+    checkpoint();
   };
 
   const selectedNode = useMemo(
@@ -647,7 +711,7 @@ function FlowStudioInner({
   );
 
   const updateSelectedNode = (patch: { label?: string; config?: Record<string, unknown> }) => {
-    if (!canWrite || !selectedNodeId) return;
+    if (!editable || !selectedNodeId) return;
     setNodes((prev) =>
       prev.map((n) => {
         if (n.id !== selectedNodeId) return n;
@@ -661,11 +725,24 @@ function FlowStudioInner({
         };
       }),
     );
-    setDirty(true);
+    checkpoint('inspector.' + selectedNodeId + '.' + (patch.label !== undefined ? 'label' :
+      Object.keys(patch.config ?? {}).find(k => patch.config?.[k] !== selectedNode?.data.config[k])));
+  };
+
+  const duplicateBlock = () => {
+    if (!editable || !selectedNode) return;
+    const node = snapshot().graph.nodes.find(n => n.id === selectedNode.id);
+    const clone = node && copyBlock(node, 'n-' + generateId(6));
+    if (!clone) return;
+    checkpoint();
+    const [item] = hydrateNodes({nodes: [clone], edges: []}, blockMap, null, flowNameMap);
+    setNodes(prev => [...prev.map(n => ({...n, selected:false})), {...item, selected:true}]);
+    setSelectedNodeId(clone.id);
+    setRightTab('inspector');
   };
 
   const deleteSelectedNode = () => {
-    if (!canWrite || !selectedNodeId) return;
+    if (!editable || !selectedNodeId) return;
     if (selectedNode?.data.blockType === 'input_file') {
       notify('warn', 'Cannot delete Input File entry node');
       return;
@@ -675,31 +752,59 @@ function FlowStudioInner({
       prev.filter((e) => e.source !== selectedNodeId && e.target !== selectedNodeId),
     );
     setSelectedNodeId(null);
-    setDirty(true);
+    checkpoint();
   };
 
   const handleSave = async () => {
-    if (!activeFlow) return;
+    if (!activeFlow || !editable || conflict || !baseline || hydratedFlowKey.current !== activeFlow.id + ':' + baseline) return;
+    const savingHistory = history.current;
     setSaving(true);
     try {
       const graph = serializeGraph(nodes, edges);
       const updated = await helmApi.updateFlow(activeFlow.id, {
+        expectedUpdatedAt: baseline,
         name: flowName.trim() || activeFlow.name,
         description: flowDesc,
         graph,
       });
-      hydratedFlowKey.current = `${updated.id}:${updated.version}`;
-      setDirty(false);
+      if (history.current === savingHistory) {
+        hydratedFlowKey.current = `${updated.id}:${updated.updatedAt}`;
+        setBaseline(updated.updatedAt);
+        savingHistory?.markSaved({name: updated.name, description: updated.description, graph});
+        setFlowName(updated.name);
+        setDirty(false);
+      }
+      qc.setQueryData<FlowRecord[]>(['flows'], old => old?.map(f => f.id === updated.id ? updated : f));
       notify('success', 'Flow saved', `${updated.name} (v${updated.version})`);
       qc.invalidateQueries({ queryKey: ['flows'] });
       qc.invalidateQueries({ queryKey: ['flow-templates'] });
       qc.invalidateQueries({ queryKey: ['flow-revisions', updated.id] });
     } catch (e) {
-      notify('error', 'Flow validation failed', e instanceof Error ? e.message : undefined);
+      void qc.invalidateQueries({ queryKey: ['flows'] });
+      notify('error', 'Could not save Flow', e instanceof Error ? e.message : undefined);
     } finally {
       setSaving(false);
     }
   };
+
+  useEffect(() => {
+    if (!activeFlow || !canWrite || historyFlow || exportModal || importModalOpen || templatesModalOpen || shortcuts) return;
+    const keydown = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.defaultPrevented) return;
+      const key = event.key.toLowerCase();
+      if (key === 's') {
+        event.preventDefault();
+        if (!event.repeat && dirty && editable) void handleSave();
+        return;
+      }
+      if (!editable || (event.target instanceof Element && event.target.closest('input,textarea,select,[contenteditable=true]'))) return;
+      if (key !== 'z' && key !== 'y') return;
+      event.preventDefault();
+      step(key === 'y' || event.shiftKey ? 'redo' : 'undo');
+    };
+    window.addEventListener('keydown', keydown);
+    return () => window.removeEventListener('keydown', keydown);
+  });
 
   const handleCreateNew = async () => {
     if (selectedFlowId && !confirmDiscardIfDirty('create a new flow')) return;
@@ -949,14 +1054,19 @@ function FlowStudioInner({
         };
       }
 
+      const unavailable = new Set<string>();
       const pluginSlugs = new Set<string>();
       for (const f of [bundle.primaryFlow, ...bundle.subFlows]) {
         for (const n of f.graph?.nodes ?? []) {
+          if (blockMap.size && !blockMap.has(n.blockType)) unavailable.add(f.name + ' / ' + String(n.blockType));
           if (n.blockType === 'external_plugin') {
             const slug = String((n.config as Record<string, unknown>)?.pluginSlug ?? '').trim();
             if (slug) pluginSlugs.add(slug);
           }
         }
+      }
+      if (unavailable.size) {
+        return {bundle:null, error:'Unavailable blocks in this bundle · ' + [...unavailable].join(', '), plugins:[]};
       }
       return { bundle, error: null, plugins: Array.from(pluginSlugs) };
     } catch (e) {
@@ -966,7 +1076,7 @@ function FlowStudioInner({
         plugins: [],
       };
     }
-  }, [importJsonText]);
+  }, [importJsonText, blockMap]);
 
   const handleConfirmImportBundle = async () => {
     if (!parsedImportPreview.bundle) return;
@@ -1004,6 +1114,7 @@ function FlowStudioInner({
       notify('warn', 'Select an indexed file first to run the Flow Simulator');
       return;
     }
+    const generation = editGeneration.current;
     setSimulating(true);
     try {
       const res = await helmApi.simulateFlow(
@@ -1011,6 +1122,7 @@ function FlowStudioInner({
         simFileId,
         serializeGraph(nodes, edges),
       );
+      if (generation !== editGeneration.current) return;
       setSimResult(res);
       setRightTab('simulator');
     } catch (e) {
@@ -1279,7 +1391,11 @@ function FlowStudioInner({
           </div>
 
           <div className="space-y-2 max-h-[60vh] overflow-y-auto pr-1">
-            {flowTemplates.map((tpl) => (
+            <Input type="search" placeholder="Find a template by name" value={templateSearch}
+              onChange={e => setTemplateSearch(e.target.value)} />
+            {!flowTemplates.some(t => t.name.toLowerCase().includes(templateSearch.trim().toLowerCase())) &&
+              <p className="p-3 text-slate-400">No matching templates.</p>}
+            {flowTemplates.filter(t => t.name.toLowerCase().includes(templateSearch.trim().toLowerCase())).map((tpl) => (
               <div
                 key={tpl.key}
                 className="rounded-xl border border-slate-800 bg-inset p-3 flex flex-wrap items-start justify-between gap-3"
@@ -1631,10 +1747,10 @@ function FlowStudioInner({
           <Input
             className="!w-52"
             value={flowName}
-            disabled={!canWrite}
+            disabled={!editable}
             onChange={(e) => {
+              checkpoint('name');
               setFlowName(e.target.value);
-              setDirty(true);
             }}
             placeholder="Flow name"
           />
@@ -1653,9 +1769,10 @@ function FlowStudioInner({
               <Button
                 variant="secondary"
                 size="xs"
+                disabled={!editable}
                 onClick={() => {
+                  checkpoint();
                   setNodes((prev) => autoLayoutNodes(prev, edges));
-                  setDirty(true);
                 }}
               >
                 <LayoutGrid className="h-3.5 w-3.5" /> Tidy
@@ -1700,13 +1817,50 @@ function FlowStudioInner({
               <Button variant="danger" size="xs" onClick={handleDeleteFlow} disabled={!activeFlow}>
                 <Trash2 className="h-3.5 w-3.5" />
               </Button>
-              <Button variant="primary" size="xs" onClick={handleSave} disabled={saving || !activeFlow}>
+              <Button variant="primary" size="xs" onClick={handleSave} disabled={!editable || !activeFlow || conflict || !baseline}>
                 <Save className="h-3.5 w-3.5" /> {saving ? 'Saving…' : 'Save Flow'}
               </Button>
             </>
           )}
         </div>
       </div>
+
+      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+        {canWrite && <>
+          <Button variant="secondary" size="xs" disabled={!editable || !history.current?.canUndo} onClick={() => step('undo')}><Undo2 className="h-3.5 w-3.5" /> Undo</Button>
+          <Button variant="secondary" size="xs" disabled={!editable || !history.current?.canRedo} onClick={() => step('redo')}><Redo2 className="h-3.5 w-3.5" /> Redo</Button>
+          <Button variant="secondary" size="xs" aria-pressed={snap} onClick={() => togglePreference('snap')}>
+            <Magnet className="h-3.5 w-3.5" /> Snap {snap ? 'on' : 'off'}
+          </Button>
+          <Button variant="secondary" size="xs" aria-pressed={locked} onClick={() => togglePreference('lock.' + selectedFlowId)}>
+            {locked ? <Lock className="h-3.5 w-3.5" /> : <Unlock className="h-3.5 w-3.5" />} {locked ? 'Unlock canvas' : 'Lock canvas'}
+          </Button>
+        </>}
+        {locked && <span>Locked for inspection</span>}
+        {blocks.length > 0 && nodes.some(n => !blockMap.has(n.data.blockType)) &&
+          <span className="text-amber-300">Unavailable blocks · {[...new Set(nodes.filter(n => !blockMap.has(n.data.blockType)).map(n => n.data.blockType))].join(', ')}</span>}
+        <Button variant="ghost" size="xs" className="ml-auto" onClick={() => setShortcuts(true)}><Keyboard className="h-4 w-4" /> Shortcuts</Button>
+      </div>
+      <Modal open={shortcuts} onClose={() => setShortcuts(false)} title="Flow Studio shortcuts">
+        <dl className="grid grid-cols-2 gap-3 text-sm">
+          <dt>Ctrl / ⌘ S</dt><dd>Save Flow</dd>
+          <dt>Ctrl / ⌘ Z</dt><dd>Undo</dd>
+          <dt>Ctrl / ⌘ Shift Z</dt><dd>Redo</dd>
+          <dt>Shift + drag</dt><dd>Select multiple blocks</dd>
+          <dt>Delete / Backspace</dt><dd>Remove selection</dd>
+          <dt>Double-click a block</dt><dd>Open inspector</dd>
+        </dl>
+      </Modal>
+
+      {conflict && (
+        <div role="alert" className="flex items-center gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+          <span className="mr-auto">A newer revision is available. Duplicate this draft to keep your edits, or reload to discard them.</span>
+          <Button size="xs" variant="secondary" onClick={handleDuplicate}>Duplicate draft</Button>
+          <Button size="xs" variant="ghost" onClick={() => {
+            if (confirmDiscardIfDirty('reload the saved revision')) setDirty(false);
+          }}>Reload</Button>
+        </div>
+      )}
 
       {/* Main 3-Pane Workspace */}
       <div className="flex-1 grid grid-cols-12 gap-3 min-h-0">
@@ -1741,7 +1895,12 @@ function FlowStudioInner({
                     <button
                       key={def.blockType}
                       type="button"
-                      disabled={!canWrite}
+                      disabled={!editable || (def.blockType === 'on_flow_error' && nodes.some(n => n.data.blockType === def.blockType))}
+                      draggable={editable}
+                      onDragStart={event => {
+                        event.dataTransfer.setData('application/x-helm-block', def.blockType);
+                        event.dataTransfer.effectAllowed = 'copy';
+                      }}
                       onClick={() => addBlockNode(def)}
                       title={def.description}
                       className="w-full rounded-lg border border-slate-800/80 bg-inset px-2.5 py-1.5 text-left hover:border-cyan-500/50 hover:bg-slate-800/60 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:border-slate-800/80 disabled:hover:bg-inset"
@@ -1763,8 +1922,23 @@ function FlowStudioInner({
             nodes={nodes}
             edges={edges}
             nodeTypes={NODE_TYPES}
-            nodesDraggable={canWrite}
-            nodesConnectable={canWrite}
+            snapToGrid={snap}
+            snapGrid={[20, 20]}
+            selectionKeyCode="Shift"
+            onDragOver={e => {
+              if (!editable || !e.dataTransfer.types.includes('application/x-helm-block')) return;
+              e.preventDefault();
+              e.dataTransfer.dropEffect = 'copy';
+            }}
+            onDrop={e => {
+              if (!editable) return;
+              e.preventDefault();
+              const def = blockMap.get(e.dataTransfer.getData('application/x-helm-block'));
+              if (def) addBlockNode(def, screenToFlowPosition({ x: e.clientX, y: e.clientY }, {snapToGrid:snap}));
+            }}
+            onNodeDoubleClick={(_,node) => {setSelectedNodeId(node.id); setRightTab('inspector');}}
+            nodesDraggable={editable}
+            nodesConnectable={editable}
             onNodesChange={(changes) => {
               // Never allow keyboard Delete/Backspace to remove the Input File entry node,
               // and block mutating node changes in read-only viewer mode while keeping selection.
@@ -1773,25 +1947,32 @@ function FlowStudioInner({
               );
               const safeChanges = changes.filter((c) => {
                 if (c.type === 'remove' && entryIds.has(c.id)) return false;
-                if (!canWrite && (c.type === 'position' || c.type === 'remove' || c.type === 'add' || c.type === 'replace')) {
+                if (!editable && (c.type === 'position' || c.type === 'remove' || c.type === 'add' || c.type === 'replace')) {
                   return false;
                 }
                 return true;
               });
               if (safeChanges.length === 0) return;
               onNodesChange(safeChanges);
-              if (canWrite && safeChanges.some((c) => c.type === 'position' || c.type === 'remove')) {
-                setDirty(true);
+              if (editable && safeChanges.some((c) => c.type === 'position' || c.type === 'remove')) {
+                if (safeChanges.some(c => c.type === 'remove')) {
+                  checkpoint('delete');
+                } else {
+                  // Each pointer gesture is one step regardless of how long the drag lasts.
+                  const moving = safeChanges.some(c => c.type === 'position' && c.dragging);
+                  if (!dragging.current) checkpoint(moving ? '' : 'keyboard-move');
+                  dragging.current = moving;
+                }
               }
             }}
             onEdgesChange={(changes) => {
-              const safeChanges = canWrite
+              const safeChanges = editable
                 ? changes
                 : changes.filter((c) => c.type === 'select');
               if (safeChanges.length === 0) return;
               onEdgesChange(safeChanges);
-              if (canWrite && safeChanges.some((c) => c.type === 'remove')) {
-                setDirty(true);
+              if (editable && safeChanges.some((c) => c.type === 'remove')) {
+                checkpoint('delete');
               }
             }}
             onConnect={onConnect}
@@ -1801,10 +1982,10 @@ function FlowStudioInner({
             }}
             onPaneClick={() => setSelectedNodeId(null)}
             fitView
-            deleteKeyCode={canWrite ? ['Backspace', 'Delete'] : null}
+            deleteKeyCode={editable ? ['Backspace', 'Delete'] : null}
           >
             <Background color="var(--color-slate-700)" gap={20} size={1} />
-            <Controls />
+            <Controls showInteractive={false} />
             <MiniMap nodeColor="var(--color-slate-600)" />
           </ReactFlow>
         </div>
@@ -1848,7 +2029,7 @@ function FlowStudioInner({
                         {selectedNode.data.schema?.description}
                       </p>
                     </div>
-                    {canWrite && selectedNode.data.blockType !== 'input_file' && (
+                    {editable && selectedNode.data.blockType !== 'input_file' && (
                       <Button variant="danger" size="xs" onClick={deleteSelectedNode}>
                         <Trash2 className="h-3.5 w-3.5" />
                       </Button>
@@ -1859,11 +2040,23 @@ function FlowStudioInner({
                     <label className="block text-[11px] text-slate-400 mb-1">Display Label</label>
                     <Input
                       value={selectedNode.data.label}
-                      disabled={!canWrite}
+                      disabled={!editable}
                       onChange={(e) => updateSelectedNode({ label: e.target.value })}
                     />
                   </div>
 
+                  {editable && !['input_file','on_flow_error'].includes(selectedNode.data.blockType) &&
+                    <Button variant="secondary" size="xs" onClick={duplicateBlock}><Copy className="h-3.5 w-3.5" /> Duplicate block</Button>}
+                  {selectedNode.data.schema?.outputs.length ? (
+                    <div className="text-xs text-slate-400">
+                      <span className="font-medium">Output branches</span>
+                      {selectedNode.data.schema.outputs.map(port => {
+                        const edge = edges.find(e => e.source === selectedNode.id && e.sourceHandle === port.id);
+                        const target = nodes.find(n => n.id === edge?.target);
+                        return <div key={port.id} className="mt-1 break-words">{port.label} → {target?.data.label ?? 'Unconnected'}</div>;
+                      })}
+                    </div>
+                  ) : null}
                   {(selectedNode.data.schema?.inputs ?? []).map((field) => {
                     const val =
                       selectedNode.data.config[field.key] !== undefined
@@ -1884,7 +2077,7 @@ function FlowStudioInner({
                         {field.inputType === 'select' && (
                           <Select
                             value={String(val ?? '')}
-                            disabled={!canWrite}
+                            disabled={!editable}
                             onChange={(e) => setVal(e.target.value)}
                           >
                             {field.options.map((o) => (
@@ -1902,7 +2095,7 @@ function FlowStudioInner({
                             <div className="space-y-1.5">
                               <Select
                                 value={currentId}
-                                disabled={!canWrite}
+                                disabled={!editable}
                                 onChange={(e) => setVal(e.target.value)}
                               >
                                 <option value="">Select a saved Flow…</option>
@@ -1934,7 +2127,7 @@ function FlowStudioInner({
                         {field.inputType === 'text' && (
                           <Input
                             value={String(val ?? '')}
-                            disabled={!canWrite}
+                            disabled={!editable}
                             placeholder={field.placeholder ?? undefined}
                             onChange={(e) => setVal(e.target.value)}
                           />
@@ -1943,7 +2136,7 @@ function FlowStudioInner({
                           <Textarea
                             rows={3}
                             value={String(val ?? '')}
-                            disabled={!canWrite}
+                            disabled={!editable}
                             placeholder={field.placeholder ?? undefined}
                             onChange={(e) => setVal(e.target.value)}
                           />
@@ -1952,14 +2145,14 @@ function FlowStudioInner({
                           <Input
                             type="number"
                             value={Number(val ?? 0)}
-                            disabled={!canWrite}
+                            disabled={!editable}
                             onChange={(e) => setVal(Number(e.target.value))}
                           />
                         )}
                         {field.inputType === 'switch' && (
                           <Switch
                             checked={Boolean(val)}
-                            disabled={!canWrite}
+                            disabled={!editable}
                             onChange={(checked) => setVal(checked)}
                             label={field.label}
                           />
@@ -1980,10 +2173,10 @@ function FlowStudioInner({
                     <Textarea
                       rows={3}
                       value={flowDesc}
-                      disabled={!canWrite}
+                      disabled={!editable}
                       onChange={(e) => {
+                        checkpoint('description');
                         setFlowDesc(e.target.value);
-                        setDirty(true);
                       }}
                     />
                   </div>

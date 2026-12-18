@@ -185,3 +185,15 @@ Use the FFmpeg builder to ensure an audio track exists, remove streams by proper
 **Extract Subtitles** exports text tracks beside the source as SRT files. Existing files are kept by default, along with the corresponding embedded tracks. Only successful, nonempty exports qualify for embedded removal. Sidecars are published during this step and remain on disk even if a later step fails or a staged video is rejected. **Import Subtitles** reads matching sidecars beside the original source.
 
 Sidecar operations, metadata lookup and dynamic stream changes that require the exact local selection run on the embedded worker. For a metadata lookup, use a fixed HTTP or HTTPS host, put variables in the path or query, and reference a stored variable for the API key. Redirects are disabled.
+
+## Editing shortcuts
+
+Drag a block from the palette to place it at the pointer, or click to insert it. Shift-drag selects multiple blocks. Double-click a block to inspect its settings and output connections. **Duplicate block** copies the selected block and its settings without copying its connections. The input and global error handler are unique.
+
+Use Ctrl or Command with S to save, Z to undo and Shift Z to redo. Text fields retain their own undo behavior while focused. Undo history holds up to 80 recent edits for the open Flow. Switching Flows or reloading clears that history. Saved revisions remain available in History.
+
+**Lock canvas** keeps the current Flow open for inspection and prevents graph edits. The browser remembers the lock for each Flow and the snap-to-grid setting across Flows. Search starter templates by name. The import preview identifies unavailable block types in the main graph and bundled child Flows.
+
+### Saving a shared Flow
+
+The editor includes the saved record’s `updatedAt` value as `expectedUpdatedAt` when saving. The API returns HTTP 409 if another edit has landed, including a rename or description change. Your draft stays on the canvas. Choose **Duplicate draft** to keep it as a separate Flow, or **Reload** to discard it and open the latest saved revision.
