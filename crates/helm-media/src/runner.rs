@@ -5,7 +5,6 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context, Result};
 use helm_core::{HealthCheckMode, HwAccelPreference, MediaEngine, NodeCapabilities, TranscodeProfile};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 
 use crate::probe::probe_file;
@@ -16,6 +15,7 @@ use crate::tracks::{
 
 #[derive(Debug, Clone)]
 pub struct RunProgress {
+    pub written_bytes: Option<u64>,
     pub progress_pct: f64,
     pub fps: f64,
     pub speed: f64,
@@ -761,7 +761,7 @@ pub async fn detect_black_bars_crop(
             "null".to_string(),
             "-".to_string(),
         ]);
-        let mut child = Command::new("ffmpeg")
+        let mut child = crate::process_priority::media_command("ffmpeg")
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -941,7 +941,7 @@ pub async fn measure_loudnorm_pass1_stream(
         shell_join(&args)
     ));
 
-    let mut child = Command::new("ffmpeg")
+    let mut child = crate::process_priority::media_command("ffmpeg")
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1036,7 +1036,7 @@ pub async fn run_transcode_with_guard(
 ) -> Result<RunOutcome> {
     let _ = log_tx.send(format!("$ {}", built.preview));
 
-    let mut child = Command::new(&built.binary)
+    let mut child = crate::process_priority::media_command(&built.binary)
         .args(&built.args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1114,6 +1114,7 @@ pub async fn run_transcode_with_guard(
                     if let Some(pct) = parse_mkvmerge_progress_line(&line) {
                         check_guard(pct, &mut last_size_check);
                         let _ = prog_tx.send(RunProgress {
+                            written_bytes: None,
                             progress_pct: pct,
                             fps: 0.0,
                             speed: 0.0,
@@ -1315,6 +1316,7 @@ pub async fn run_health_check_with_hwaccel(
 
     if matches!(mode, HealthCheckMode::Quick | HealthCheckMode::Off) {
         let _ = progress_tx.send(RunProgress {
+            written_bytes: None,
             progress_pct: 100.0,
             fps: 0.0,
             speed: 0.0,
@@ -1383,7 +1385,7 @@ async fn run_thorough_decode_pass(
     ]);
     let _ = log_tx.send(format!("$ ffmpeg {}", shell_join(&args)));
 
-    let mut child = Command::new("ffmpeg")
+    let mut child = crate::process_priority::media_command("ffmpeg")
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1486,6 +1488,7 @@ async fn wait_for_cancel(rx: &mut watch::Receiver<bool>) {
 
 #[derive(Default)]
 pub struct FfmpegProgressState {
+    pub written_bytes: Option<u64>,
     pub fps: f64,
     pub speed: f64,
     pub out_time_us: i64,
@@ -1512,6 +1515,7 @@ impl FfmpegProgressState {
                     self.speed = n;
                 }
             }
+            "total_size" => self.written_bytes = val.parse().ok(),
             "out_time_us" | "out_time_ms" => {
                 if let Ok(n) = val.parse::<i64>() {
                     self.out_time_us = n;
@@ -1534,6 +1538,7 @@ impl FfmpegProgressState {
                 };
 
                 return Some(RunProgress {
+                    written_bytes: self.written_bytes,
                     progress_pct: pct,
                     fps: self.fps,
                     speed: self.speed,
@@ -1557,6 +1562,7 @@ pub fn parse_handbrake_progress_json(raw: &str) -> Option<RunProgress> {
         .unwrap_or(0.0);
     let eta = working.get("ETASeconds").and_then(|e| e.as_f64());
     Some(RunProgress {
+        written_bytes: None,
         progress_pct: (frac * 100.0).clamp(0.0, 100.0),
         fps,
         speed: 0.0,

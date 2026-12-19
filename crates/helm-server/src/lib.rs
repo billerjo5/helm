@@ -1,4 +1,6 @@
 pub mod auth;
+mod automation_controls;
+mod automation_notifications;
 pub mod automations;
 pub mod backup_status;
 mod cache;
@@ -9,6 +11,7 @@ pub mod oidc;
 pub mod phase4_routes;
 mod library_config;
 pub mod library_maintenance;
+mod node_controls;
 mod library_status;
 mod report_search;
 pub mod scanner;
@@ -223,7 +226,7 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
     let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port).parse()?;
     info!(%addr, data_dir = %cfg.data_dir.display(), "Helm server listening");
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
     Ok(())
 }
 
@@ -309,8 +312,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/automation-runs", get(list_all_automation_runs))
         .route(
             "/automations/{id}",
-            patch(update_automation).delete(delete_automation),
+            get(automation_controls::get).patch(update_automation).delete(delete_automation),
         )
+        .route("/automation-runs/{id}/items", get(automation_controls::details))
+        .route("/automation-runs/clear", post(automation_controls::clear))
         .route("/automations/{id}/run", post(run_automation_now))
         .route("/automations/{id}/runs", get(list_automation_runs_by_id))
         .route("/nodes", get(list_nodes))
@@ -423,6 +428,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/auth/api-keys/{id}", delete(auth::delete_api_key))
         .route("/fs/list", get(list_directory))
         .merge(library_maintenance::routes())
+        .merge(node_controls::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::auth_middleware,
@@ -2907,6 +2913,9 @@ async fn update_automation(
         .get_automation(&id)
         .await?
         .ok_or_else(|| ApiError::not_found("Automation not found"))?;
+    if req.name.as_ref().is_some_and(|name| name.trim().is_empty()) {
+        return Err(ApiError::bad_request("Automation name is required"));
+    }
     let next_trigger = req.trigger_type.as_deref().unwrap_or(&existing.trigger_type);
     let next_trigger_cfg = req
         .trigger_config
@@ -2915,6 +2924,7 @@ async fn update_automation(
     let next_action = req.action_type.as_deref().unwrap_or(&existing.action_type);
     let next_lib: Option<&str> = match &req.target_library_id {
         Some(opt) => opt.as_deref(),
+        None if req.target_library_ids.is_some() => None,
         None => existing.target_library_id.as_deref(),
     };
     let next_libs: Vec<String> = match &req.target_library_ids {
@@ -2966,6 +2976,9 @@ async fn delete_automation(
 ) -> ApiResult<serde_json::Value> {
     let deleted = state.db.delete_automation(&id).await?;
     if !deleted {
+        if state.db.get_automation(&id).await?.is_some() {
+            return Err(ApiError::conflict("Cannot delete an automation while a run is active"));
+        }
         return Err(ApiError::not_found("Automation not found"));
     }
     Ok(Json(json!({ "deleted": true })))
@@ -2982,37 +2995,25 @@ async fn run_automation_now(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
     Query(target): Query<RunTargets>,
+    body: axum::body::Bytes,
 ) -> ApiResult<serde_json::Value> {
     let mut auto = state
         .db
         .get_automation(&id)
         .await?
         .ok_or_else(|| ApiError::not_found("Automation not found"))?;
-    // Narrow only this run's snapshot. Cron/event triggers keep the saved scope.
-    if auto.action_type != "run_flow" && (target.library_id.is_some() || target.node_id.is_some()) {
-        return Err(ApiError::bad_request(
-            "Only Flow runs support target overrides",
-        ));
-    }
-    if let Some(id) = target.library_id {
-        let allowed = automations::effective_target_libraries(
-            auto.target_library_id.as_deref(),
-            &auto.target_library_ids,
-        );
-        if !allowed.contains(&id) || state.db.get_library(&id).await?.is_none() {
-            return Err(ApiError::bad_request("Select a configured target library"));
+    // Reject malformed bodies and null targets rather than accidentally widening a run.
+    let launch: automation_controls::Launch = if body.is_empty() {
+        Default::default()
+    } else {
+        let value: serde_json::Value = serde_json::from_slice(&body)
+            .map_err(|e| ApiError::bad_request(format!("Invalid launch JSON: {e}")))?;
+        if !value.as_object().is_some_and(|o| o.values().all(|v| !v.is_null())) {
+            return Err(ApiError::bad_request("Provide a JSON object with non-null launch options"));
         }
-        auto.target_library_id = None;
-        auto.target_library_ids = vec![id];
-    }
-    if let Some(id) = target.node_id {
-        if (!auto.target_node_ids.is_empty() && !auto.target_node_ids.contains(&id))
-            || state.db.get_node(&id).await?.is_none()
-        {
-            return Err(ApiError::bad_request("Select an eligible target node"));
-        }
-        auto.target_node_ids = vec![id];
-    }
+        serde_json::from_value(value).map_err(|e| ApiError::bad_request(e.to_string()))?
+    };
+    launch.apply(&state, &mut auto, target).await?;
     let (run, message) = execute_automation(&state, &auto, "api")
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
@@ -3066,6 +3067,9 @@ async fn update_node(
                 "Hourly worker counts must be between 0 and 32",
             ));
         }
+    }
+    if req.worker_limits.as_ref().and_then(|v| v.awake_grace_secs).is_some_and(|n| n>86400) {
+        return Err(ApiError::bad_request("Sleep grace must be 0 to 86400 seconds"));
     }
     // Serialize read-modify-write patches and delivery with registration and dispatch.
     let _guard = state.workers.lock_state().await;
@@ -3186,6 +3190,16 @@ async fn put_settings(
     Json(mut body): Json<serde_json::Map<String, serde_json::Value>>,
 ) -> ApiResult<serde_json::Map<String, serde_json::Value>> {
     let mut notify_workers = false;
+    if body.get("media_priority").is_some_and(|v| !matches!(v.as_u64(), Some(0..=2))) {
+        return Err(ApiError::bad_request("media_priority must be 0, 1 or 2"));
+    }
+    if body.get("worker_stall_secs").is_some_and(|v| !matches!(v.as_u64(), Some(0 | 60..=86400))) {
+        return Err(ApiError::bad_request("worker_stall_secs must be 0 (disabled) or 60 to 86400"));
+    }
+    if body.get("use_node_priority").is_some_and(|v| !v.is_boolean()) {
+        return Err(ApiError::bad_request("use_node_priority must be a boolean"));
+    }
+    if body.contains_key("use_node_priority") { notify_workers = true; }
     if body.get("dispatch_paused").is_some_and(|value| !value.is_boolean()) {
         return Err(ApiError::bad_request("dispatch_paused must be a boolean"));
     }
@@ -3233,6 +3247,14 @@ async fn put_settings(
         let _guard = state.workers.lock_state().await;
         state.db.set_setting("dispatch_paused", &paused).await?;
         notify_workers = true;
+    }
+    if let Some(priority) = body.remove("media_priority") {
+        let _guard = state.workers.lock_state().await;
+        state.db.set_setting("media_priority", &priority).await?;
+        helm_media::process_priority::set_media_priority(priority.as_u64().unwrap_or(0) as u8);
+        for node in state.db.list_nodes().await? {
+            state.workers.push_node_config_update(&node).await;
+        }
     }
     for (k, v) in body {
         state.db.set_setting(&k, &v).await?;
@@ -7367,7 +7389,7 @@ mod tests {
                 "targetLibraryIds": [lib.id],
                 "targetNodeIds": [],
                 "flowId": flow.id,
-                "actionConfig": { "fileScope": "queued" },
+                "actionConfig": { "fileScope": "queued", "payload":{"mode":"regular","crf":15} },
                 "allowOverlap": false
             }))
             .send()
@@ -7391,8 +7413,15 @@ mod tests {
             .error_for_status().unwrap();
         // 6. Trigger via API -> creates a running AutomationRun; triggering again immediately while
         //    running must record a `skipped_overlap` run instead of overlapping!
+        for invalid in [json!({"targetNodeNames":["absent"]}), json!({"targetNodeIds": []}),
+            json!({"libraryIds":null}), json!({"libraryIds":["unconfigured"]}), json!({"bypassWorkerLimits":true})] {
+            let response = client.post(&url).json(&invalid).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        let embedded = db.get_node(helm_worker::EMBEDDED_NODE_ID).await.unwrap().unwrap();
         let run1: serde_json::Value = client.post(&url)
-            .query(&[("libraryId", lib.id.as_str()), ("nodeId", helm_worker::EMBEDDED_NODE_ID)])
+            .json(&json!({"libraryIds":[lib.id],"targetNodeNames":[embedded.name],
+                "executeImmediately":true,"bypassWorkerLimits":true,"payload":{"mode":"override"}}))
             .send()
             .await
             .unwrap()
@@ -7422,6 +7451,17 @@ mod tests {
         let waiting = db.list_queued_automation_run_items(10).await.unwrap();
         assert_eq!(waiting.len(), 1);
         assert_eq!(waiting[0].allowed_node_ids, [helm_worker::EMBEDDED_NODE_ID]);
+        assert_eq!(waiting[0].launch_priority, 2);
+        let mut snapshot = lib.clone();
+        db.apply_automation_payload(&waiting[0].id, &mut snapshot).await.unwrap();
+        assert_eq!(snapshot.variables["automation.payload.mode"], "override");
+        assert_eq!(snapshot.variables["automation.payload.crf"], "15");
+        assert_eq!(db.get_automation(&auto.id).await.unwrap().unwrap().action_config["payload"]["mode"], "regular");
+        assert_eq!(db.clear_automation_history(&[waiting[0].run_id.clone()], false).await.unwrap(), 0);
+        assert!(!db.delete_automation(&auto.id).await.unwrap());
+        client.patch(format!("{base}/api/v1/nodes/{}", embedded.id))
+            .json(&json!({"workerLimits":{"transcodeCpu":0,"transcodeGpu":0}}))
+            .send().await.unwrap().error_for_status().unwrap();
         client.put(&settings).json(&json!({"dispatch_paused": false})).send().await.unwrap()
             .error_for_status().unwrap();
         let mut finished_ok = false;
@@ -7441,6 +7481,35 @@ mod tests {
             }
         }
         assert!(finished_ok, "run_flow automation item should execute on embedded node and finalize automation_runs");
+        let rows: Vec<serde_json::Value> = client.get(format!("{base}/api/v1/automation-runs/{}/items", waiting[0].run_id))
+            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["status"], "skipped");
+        assert_eq!(rows[0]["file"], "sample.mkv");
+        assert!(rows[0]["elapsedMs"].is_number());
+        let job_id = rows[0]["jobId"].as_str().unwrap();
+        let deleted: serde_json::Value = client.post(format!("{base}/api/v1/automation-runs/clear"))
+            .json(&json!({"runIds":[waiting[0].run_id]})).send().await.unwrap().json().await.unwrap();
+        assert_eq!(deleted["deleted"], 1);
+        assert!(db.get_job(job_id).await.unwrap().is_some());
+
+        // Metadata-only runs reuse the variable-and-skip Flow without a media job.
+        client.patch(format!("{base}/api/v1/automations/{}", auto.id))
+            .json(&json!({"actionConfig":{"executionMode":"per_node"}}))
+            .send().await.unwrap().error_for_status().unwrap();
+        let response: serde_json::Value = client.post(&url).send().await.unwrap()
+            .error_for_status().unwrap().json().await.unwrap();
+        let notification = &response["run"];
+        assert_eq!(notification["completedFiles"], 1);
+        let reports = db.automation_run_details(notification["id"].as_str().unwrap(), -1)
+            .await.unwrap();
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0]["jobId"].is_null());
+        assert_eq!(reports[0]["node"], embedded.name);
+        client.patch(format!("{base}/api/v1/nodes/{}", embedded.id))
+            .json(&json!({"workerLimits":{"excludedLibraryIds":[lib.id]}}))
+            .send().await.unwrap().error_for_status().unwrap();
+        assert_eq!(client.post(&url).send().await.unwrap().status(), StatusCode::BAD_REQUEST);
 
         server_task.abort();
     }

@@ -1105,6 +1105,7 @@ pub async fn measure_video_quality(
         let span_pct = 100.0 / (total_windows as f64);
 
         let _ = progress_tx.send(RunProgress {
+            written_bytes: None,
             progress_pct: base_pct,
             fps: 0.0,
             speed: 0.0,
@@ -1175,6 +1176,7 @@ pub async fn measure_video_quality(
 
         if use_vmaf_cli {
             let _ = progress_tx.send(RunProgress {
+                written_bytes: None,
                 progress_pct: base_pct + span_pct * 0.35,
                 fps: 0.0,
                 speed: 0.0,
@@ -1206,6 +1208,7 @@ pub async fn measure_video_quality(
             let _ = tokio::fs::remove_file(&out_json).await;
         } else if use_ffmpeg_ssim_fallback {
             let _ = progress_tx.send(RunProgress {
+                written_bytes: None,
                 progress_pct: base_pct + span_pct * 0.35,
                 fps: 0.0,
                 speed: 0.0,
@@ -1232,6 +1235,7 @@ pub async fn measure_video_quality(
 
         if opts.ssimulacra2 {
             let _ = progress_tx.send(RunProgress {
+                written_bytes: None,
                 progress_pct: base_pct + span_pct * 0.70,
                 fps: 0.0,
                 speed: 0.0,
@@ -1369,6 +1373,7 @@ pub async fn measure_video_quality(
         report_parts.join(" | ")
     ));
     let _ = progress_tx.send(RunProgress {
+        written_bytes: None,
         progress_pct: 100.0,
         fps: 0.0,
         speed: 0.0,

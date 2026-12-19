@@ -266,7 +266,8 @@ pub async fn run_remote_node(cfg: RemoteNodeConfig) -> Result<()> {
         .connect_timeout(Duration::from_secs(15))
         .build()?;
 
-    let mut backoff_secs = 1u64;
+    let reconnect = crate::controls::reconnect_secs()?;
+    let mut backoff_secs = reconnect.unwrap_or(1);
     let mut skip_persisted_once = false;
 
     loop {
@@ -298,6 +299,12 @@ pub async fn run_remote_node(cfg: RemoteNodeConfig) -> Result<()> {
         )
         .await
         {
+            Ok(SessionExit::Stop { restart }) => {
+                if restart {
+                    crate::controls::restart_agent()?;
+                }
+                return Ok(());
+            }
             Ok(SessionExit::AuthRejected(msg)) => {
                 if fallback_to_cli_on_reject {
                     warn!(
@@ -311,7 +318,7 @@ pub async fn run_remote_node(cfg: RemoteNodeConfig) -> Result<()> {
             }
             Ok(SessionExit::Disconnected { was_welcomed }) => {
                 if was_welcomed {
-                    backoff_secs = 1;
+                    backoff_secs = reconnect.unwrap_or(1);
                 }
                 warn!(
                     retry_in_secs = backoff_secs,
@@ -328,11 +335,12 @@ pub async fn run_remote_node(cfg: RemoteNodeConfig) -> Result<()> {
         }
 
         tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
-        backoff_secs = (backoff_secs * 2).min(10);
+        backoff_secs = reconnect.unwrap_or((backoff_secs * 2).min(10));
     }
 }
 
 enum SessionExit {
+    Stop { restart: bool },
     AuthRejected(String),
     Disconnected { was_welcomed: bool },
 }
@@ -367,6 +375,7 @@ async fn run_single_ws_session(
 
     // Send Hello handshake immediately
     let hello = NodeToServerMsg::Hello {
+        provision: Some(crate::controls::provision_from_env()?),
         node_id: node_id_opt,
         name: node_name.to_string(),
         token: auth_token.clone(),
@@ -385,6 +394,7 @@ async fn run_single_ws_session(
         http: http_client,
         upload: RelayRate::new(0),
     };
+    let (limits_tx, limits_rx) = watch::channel(WorkerLimits::default());
     let mut was_welcomed = false;
     let first_msg = tokio::time::timeout(Duration::from_secs(15), ws_source.next())
         .await
@@ -403,6 +413,8 @@ async fn run_single_ws_session(
                     ..
                 } => {
                     http_client.upload.set(worker_limits.relay_upload_mbps);
+                    helm_media::process_priority::set_media_priority(worker_limits.media_priority);
+                    limits_tx.send_replace(worker_limits.clone());
                     was_welcomed = true;
                     if let Some(tok) = node_token {
                         let creds = PersistedCredentials {
@@ -513,6 +525,8 @@ async fn run_single_ws_session(
     let hb_gpu = cached_gpu.clone();
     let hb_task = tokio::spawn(async move {
         let mut sys = System::new_all();
+        let mut peak = 0;
+        let mut inhibitor = crate::inhibitor::Inhibitor::default();
         loop {
             sys.refresh_cpu_usage();
             sys.refresh_memory();
@@ -526,6 +540,8 @@ async fn run_single_ws_session(
                 gpu_vram_used_mb,
                 gpu_vram_total_mb,
                 active_workers: active_job_ids.len() as u32,
+                inhibitor: inhibitor.tick(&limits_rx.borrow(), !active_job_ids.is_empty()),
+                ..crate::controls::process_metrics(&mut sys, &mut peak)
             };
             if hb_tx
                 .send(NodeToServerMsg::Heartbeat {
@@ -545,6 +561,7 @@ async fn run_single_ws_session(
     let mut ping_interval = tokio::time::interval(WS_PING_INTERVAL);
     ping_interval.tick().await; // consume immediate first tick
     let mut auth_rejected: Option<String> = None;
+    let mut stop = None;
 
     loop {
         tokio::select! {
@@ -584,7 +601,16 @@ async fn run_single_ws_session(
                                 ..
                             } => {
                                 http_client.upload.set(worker_limits.relay_upload_mbps);
+                                helm_media::process_priority::set_media_priority(worker_limits.media_priority);
+                                limits_tx.send_replace(worker_limits.clone());
                                 info!(?worker_limits, ?storage_mode, paused, "Applied server config update");
+                            }
+                            ServerToNodeMsg::StopAgent { restart } => {
+                                if active_cancels.read().await.is_empty() {
+                                    stop = Some(restart);
+                                    break;
+                                }
+                                warn!("Refused shutdown with an active assignment");
                             }
                             ServerToNodeMsg::AssignJob { assignment } => {
                                 let job_id = assignment.job_id.clone();
@@ -679,6 +705,9 @@ async fn run_single_ws_session(
     gpu_task.abort();
     writer_handle.abort();
 
+    if let Some(restart) = stop {
+        return Ok(SessionExit::Stop { restart });
+    }
     if let Some(message) = auth_rejected {
         return Ok(SessionExit::AuthRejected(message));
     }
@@ -707,6 +736,7 @@ async fn execute_remote_assignment(
         while let Some(p) = prx.recv().await {
             if last_sent.elapsed() >= Duration::from_millis(500) || p.progress_pct >= 100.0 {
                 let _ = ws_p.send(NodeToServerMsg::JobProgress {
+                    written_bytes: p.written_bytes,
                     job_id: jid_p.clone(),
                     file_id: fid_p.clone(),
                     progress_pct: p.progress_pct,
@@ -845,6 +875,7 @@ async fn run_remote_job_inner(
                     file.file_name, expected_download_size
                 ));
                 let _ = ws_tx.send(NodeToServerMsg::JobProgress {
+                    written_bytes: None,
                     job_id: job_id.clone(),
                     file_id: file.id.clone(),
                     progress_pct: 0.0,
@@ -1231,6 +1262,7 @@ async fn execute_local_media_work(
     let plan = OutputPlan::new(&source_probe, profile, &tracks)?;
     let (built, _) = plan.command(local_src, &cache_output, caps)?;
     let _ = ws_tx.send(NodeToServerMsg::JobProgress {
+        written_bytes: None,
         job_id: job_id.clone(),
         file_id: file.id.clone(),
         progress_pct: 0.0,
@@ -1324,6 +1356,7 @@ async fn deliver_transcode_output(
                 "[helm:relay] Uploading encoded output ({size_bytes} bytes) back to server..."
             ));
             let _ = ws_tx.send(NodeToServerMsg::JobProgress {
+                written_bytes: None,
                 job_id: assignment.job_id.clone(),
                 file_id: assignment.file.id.clone(),
                 progress_pct: 99.0,

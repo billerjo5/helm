@@ -1,4 +1,6 @@
 pub mod agent;
+pub mod controls;
+mod inhibitor;
 pub mod bandwidth;
 pub mod capacity;
 pub mod intake;
@@ -104,6 +106,9 @@ enum JobControl {
 }
 
 struct ActiveJob {
+    step: controls::Step,
+    acknowledged: bool,
+    retiring: bool,
     node_id: String,
     file_id: String,
     library_id: String,
@@ -116,6 +121,10 @@ struct ActiveJob {
 }
 
 struct RemoteNodeSession {
+    supports_control: bool,
+    stopping: bool,
+    connected_at: Instant,
+    peer: Option<std::net::SocketAddr>,
     download: bandwidth::RelayRate,
     session_id: u64,
     tx: mpsc::UnboundedSender<ServerToNodeMsg>,
@@ -178,9 +187,8 @@ impl WorkerManager {
 
         let node = NodeRecord {
             id: EMBEDDED_NODE_ID.to_string(),
-            name: existing
-                .as_ref()
-                .map(|n| n.name.clone())
+            name: std::env::var("HELM_EMBEDDED_NODE_NAME").ok().filter(|s| !s.trim().is_empty())
+                .or_else(|| existing.as_ref().map(|n| n.name.clone()))
                 .unwrap_or_else(|| format!("{hostname} (Embedded)")),
             is_embedded: true,
             status: "online".to_string(),
@@ -223,6 +231,8 @@ impl WorkerManager {
             "Embedded worker initialized"
         );
 
+        let priority = db.get_setting("media_priority").await?.and_then(|v| v.as_u64()).unwrap_or(0);
+        helm_media::process_priority::set_media_priority(priority.min(2) as u8);
         let manager = Self {
             db,
             events,
@@ -466,8 +476,7 @@ impl WorkerManager {
             let libs = self.db.list_libraries().await?;
             let mut seen = HashSet::new();
             for lib in libs {
-                if !node.allowed_library_ids.is_empty()
-                    && !node.allowed_library_ids.iter().any(|id| id == &lib.id)
+                if !controls::accepts_library(&node, &lib.id)
                 {
                     continue;
                 }
@@ -551,7 +560,10 @@ impl WorkerManager {
         if let Some(session) = self.remote_nodes.read().await.get(&node.id) {
             session.download.set(node.worker_limits.relay_download_mbps);
             let _ = session.tx.send(ServerToNodeMsg::ConfigUpdate {
-                worker_limits: node.worker_limits.clone(),
+                worker_limits: WorkerLimits {
+                    media_priority: helm_media::process_priority::media_priority(),
+                    ..node.worker_limits.clone()
+                },
                 path_mappings: node.path_mappings.clone(),
                 storage_mode: node.storage_mode,
                 paused: node.paused,
@@ -567,6 +579,7 @@ impl WorkerManager {
         let remote_target = {
             let guard = self.active_jobs.read().await;
             match guard.get(job_id) {
+                Some(active) if active.finalizing => return false,
                 Some(active) => match &active.control {
                     JobControl::Embedded { cancel_tx } => {
                         let _ = cancel_tx.send(true);
@@ -579,10 +592,9 @@ impl WorkerManager {
         };
         if let Some(node_id) = remote_target {
             if let Some(session) = self.remote_nodes.read().await.get(&node_id) {
-                let _ = session.tx.send(ServerToNodeMsg::CancelJob {
+                return session.tx.send(ServerToNodeMsg::CancelJob {
                     job_id: job_id.to_string(),
-                });
-                return true;
+                }).is_ok();
             }
         }
         false
@@ -597,6 +609,8 @@ impl WorkerManager {
     }
 
     pub fn start_background_loops(&self) {
+        let watchdog = self.clone();
+        tokio::spawn(async move { watchdog.stall_watchdog().await; });
         let mgr_tel = self.clone();
         tokio::spawn(async move {
             mgr_tel.telemetry_loop().await;
@@ -637,6 +651,8 @@ impl WorkerManager {
 
     async fn telemetry_loop(&self) {
         let mut sys = System::new_all();
+        let mut peak = 0;
+        let mut inhibitor = inhibitor::Inhibitor::default();
         loop {
             sys.refresh_cpu_usage();
             sys.refresh_memory();
@@ -653,7 +669,10 @@ impl WorkerManager {
                 .count() as u32;
             let (gpu_usage_pct, gpu_vram_used_mb, gpu_vram_total_mb) = query_gpu_metrics().await;
 
+            let limits = self.db.get_node(EMBEDDED_NODE_ID).await.ok().flatten()
+                .map(|node|node.worker_limits).unwrap_or_default();
             let metrics = NodeMetrics {
+                inhibitor: inhibitor.tick(&limits, active_workers > 0),
                 cpu_usage_pct,
                 memory_used_bytes,
                 memory_total_bytes,
@@ -661,6 +680,7 @@ impl WorkerManager {
                 gpu_vram_used_mb,
                 gpu_vram_total_mb,
                 active_workers,
+                ..controls::process_metrics(&mut sys, &mut peak)
             };
 
             let _ = self.db.update_node_metrics(EMBEDDED_NODE_ID, &metrics).await;
@@ -914,9 +934,9 @@ impl WorkerManager {
 
         // Dispatch across all eligible nodes in priority order (highest priority first).
         let mut nodes = self.db.list_nodes().await?;
+        let priority_enabled = self.db.get_setting("use_node_priority").await? != Some(serde_json::json!(false));
         nodes.sort_by(|a, b| {
-            b.priority
-                .cmp(&a.priority)
+            (if priority_enabled { b.priority.cmp(&a.priority) } else { std::cmp::Ordering::Equal })
                 .then_with(|| b.is_embedded.cmp(&a.is_embedded))
                 .then_with(|| a.name.cmp(&b.name))
         });
@@ -928,7 +948,7 @@ impl WorkerManager {
             if node.paused || node.status != "online" || !node.worker_limits.apply_hour(&node.schedule, slot) {
                 continue;
             }
-            if !node.is_embedded && !self.remote_nodes.read().await.contains_key(&node.id) {
+            if !node.is_embedded && !self.remote_nodes.read().await.get(&node.id).is_some_and(|s| !s.stopping) {
                 continue;
             }
 
@@ -943,8 +963,7 @@ impl WorkerManager {
             let node_libs: HashMap<String, &Library> = active_libs
                 .iter()
                 .filter(|(lid, lib)| {
-                    if !node.allowed_library_ids.is_empty()
-                        && !node.allowed_library_ids.iter().any(|id| id == *lid)
+                    if !controls::accepts_library(&node, *lid)
                     {
                         return false;
                     }
@@ -999,6 +1018,12 @@ impl WorkerManager {
                 (c, g, hc, hg)
             };
 
+            // CPU work borrowing a GPU slot still occupies that slot next tick.
+            if node.worker_limits.gpu_accepts_cpu {
+                let borrowed = running_cpu.saturating_sub(node.worker_limits.transcode_cpu);
+                running_gpu = running_gpu.saturating_add(borrowed);
+                running_cpu -= borrowed;
+            }
             // 0a. Waiting mid-flow worker handoffs routed by required tags / embedded-server policy.
             // Keyset-paginated so an arbitrarily large blocked batch never starves runnable handoffs behind it.
             if has_waiting_handoffs {
@@ -1050,7 +1075,7 @@ impl WorkerManager {
                             saw_unclaimed_handoff = true;
                             continue;
                         }
-                        let Some(lib) = all_libs_map.get(&h.library_id).cloned() else {
+                        let Some(mut lib) = all_libs_map.get(&h.library_id).cloned() else {
                             let _ = self.db.finish_flow_handoff(&h.id, "failed").await;
                             if let Some(ref cp) = h.working_cache_path {
                                 let _ = fs::remove_file(cp).await;
@@ -1068,10 +1093,12 @@ impl WorkerManager {
                             }
                             continue;
                         };
+                        if let Some(id) = h.automation_item_id.as_deref() {
+                            self.db.apply_automation_payload(id, &mut lib).await?;
+                        }
                         // Enforce node-library authorization on every handoff leg!
                         // (Node tag requirement for this leg is explicitly `h.required_tags` from `require_node_tag`.)
-                        if !node.allowed_library_ids.is_empty()
-                            && !node.allowed_library_ids.iter().any(|id| id == &lib.id)
+                        if !controls::accepts_library(&node, &lib.id)
                         {
                             saw_unclaimed_handoff = true;
                             continue;
@@ -1297,14 +1324,14 @@ impl WorkerManager {
             // Keyset-paginated so a large batch targeting another node never starves later items.
             if has_queued_auto_items {
                 const PAGE_SIZE: i64 = 500;
-                let mut cursor: Option<(String, i64, String)> = None;
+                let mut cursor: Option<(i64, String, i64, String)> = None;
                 let mut saw_unclaimed_item = false;
                 let mut exhausted = false;
                 loop {
                     let has_any_slot = running_cpu < node.worker_limits.transcode_cpu
                         || (node.worker_limits.gpu_transcode_open(running_gpu, running_health_gpu)
                             && node.worker_limits.gpu_dispatch_allowed(&node.metrics));
-                    if !has_any_slot {
+                    if !has_any_slot && cursor.as_ref().is_some_and(|(priority, ..)| *priority < 2) {
                         saw_unclaimed_item = true;
                         break;
                     }
@@ -1313,7 +1340,7 @@ impl WorkerManager {
                         .list_queued_automation_run_items_page(
                             cursor
                                 .as_ref()
-                                .map(|(c, s, id)| (c.as_str(), *s, id.as_str())),
+                                .map(|(p, c, s, id)| (*p, c.as_str(), *s, id.as_str())),
                             PAGE_SIZE,
                         )
                         .await
@@ -1325,12 +1352,12 @@ impl WorkerManager {
                     let page_len = page.len() as i64;
                     cursor = page
                         .last()
-                        .map(|i| (i.created_at.clone(), i.seq, i.id.clone()));
+                        .map(|i| (i.launch_priority, i.created_at.clone(), i.seq, i.id.clone()));
                     for item in page {
                         let has_any_slot = running_cpu < node.worker_limits.transcode_cpu
                             || (node.worker_limits.gpu_transcode_open(running_gpu, running_health_gpu)
                                 && node.worker_limits.gpu_dispatch_allowed(&node.metrics));
-                        if !has_any_slot {
+                        if !has_any_slot && item.launch_priority < 2 {
                             saw_unclaimed_item = true;
                             break;
                         }
@@ -1340,7 +1367,7 @@ impl WorkerManager {
                             saw_unclaimed_item = true;
                             continue;
                         }
-                        let Some(lib) = all_libs_map.get(&item.library_id).cloned() else {
+                        let Some(mut lib) = all_libs_map.get(&item.library_id).cloned() else {
                             let _ = self
                                 .db
                                 .complete_automation_run_item(
@@ -1352,8 +1379,7 @@ impl WorkerManager {
                                 .await;
                             continue;
                         };
-                        if !node.allowed_library_ids.is_empty()
-                            && !node.allowed_library_ids.iter().any(|id| id == &lib.id)
+                        if !controls::accepts_library(&node, &lib.id)
                         {
                             saw_unclaimed_item = true;
                             continue;
@@ -1419,7 +1445,17 @@ impl WorkerManager {
                         } else {
                             running_cpu < node.worker_limits.transcode_cpu
                         };
-                        if !has_slot || !capacity.allows(&lib.id) {
+                        // Permit at most one extra slot per class. VRAM, combined GPU
+                        // limits, disk reserves and explicit node pauses still apply.
+                        let extra_slot = item.launch_priority == 2 && if uses_gpu {
+                            running_gpu == node.worker_limits.transcode_gpu
+                                && node.worker_limits.gpu_slot_open(running_gpu, running_health_gpu)
+                                && node.worker_limits.gpu_dispatch_allowed(&node.metrics)
+                        } else {
+                            running_cpu == node.worker_limits.transcode_cpu
+                        };
+                        if (!has_slot && !extra_slot)
+                            || !capacity.allows_automation(&lib.id, item.bypass_staging) {
                             saw_unclaimed_item = true;
                             continue;
                         }
@@ -1444,6 +1480,7 @@ impl WorkerManager {
                             saw_unclaimed_item = true;
                             continue;
                         }
+                        self.db.apply_automation_payload(&item.id, &mut lib).await?;
                         match self
                             .db
                             .claim_automation_run_item_with_file(
@@ -1765,7 +1802,9 @@ impl WorkerManager {
                 }
             }
 
-            while running_cpu < node.worker_limits.transcode_cpu && !cpu_libs.is_empty() {
+            // Only lend idle transcode slots after native GPU work has had first choice.
+            let cpu_limit = controls::cpu_capacity(&node.worker_limits, running_gpu, running_health_gpu);
+            while running_cpu < cpu_limit && !cpu_libs.is_empty() {
                 cpu_libs.retain(|(id, _, _)| capacity.allows(id));
                 if cpu_libs.is_empty() {
                     break;
@@ -1868,6 +1907,9 @@ impl WorkerManager {
         self.active_jobs.write().await.insert(
             job_id.clone(),
             ActiveJob {
+                step: controls::Step::default(),
+                acknowledged: true,
+                retiring: false,
                 node_id: EMBEDDED_NODE_ID.to_string(),
                 file_id: file.id.clone(),
                 library_id: lib.id.clone(),
@@ -1906,9 +1948,13 @@ impl WorkerManager {
         let ev_p = self.events.clone();
         let jid_p = job_id.clone();
         let fid_p = file.id.clone();
+        let active = self.active_jobs.clone();
         let prog_task = tokio::spawn(async move {
             let mut last_db = Instant::now() - Duration::from_secs(5);
             while let Some(p) = prx.recv().await {
+                if let Some(job) = active.write().await.get_mut(&jid_p) {
+                    job.step.update(&p.step, p.written_bytes);
+                }
                 let _ = ev_p.send(LiveEvent::JobProgress {
                     job_id: jid_p.clone(),
                     file_id: fid_p.clone(),
@@ -2102,12 +2148,15 @@ impl WorkerManager {
             quality_metrics: None,
         };
 
-        self.db.insert_job(&job).await?;
+        self.db.insert_dispatched_job(&job, automation_item_id.as_deref()).await?;
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let handoff_id = resume_handoff.as_ref().map(|h| h.id.clone());
         self.active_jobs.write().await.insert(
             job_id.clone(),
             ActiveJob {
+                step: controls::Step::default(),
+                acknowledged: true,
+                retiring: false,
                 node_id: EMBEDDED_NODE_ID.to_string(),
                 file_id: file.id.clone(),
                 library_id: lib.id.clone(),
@@ -2164,9 +2213,13 @@ impl WorkerManager {
         let ev_p = self.events.clone();
         let jid_p = job_id.clone();
         let fid_p = file.id.clone();
+        let active = self.active_jobs.clone();
         let prog_task = tokio::spawn(async move {
             let mut last_db = Instant::now() - Duration::from_secs(5);
             while let Some(p) = prx.recv().await {
+                if let Some(job) = active.write().await.get_mut(&jid_p) {
+                    job.step.update(&p.step, p.written_bytes);
+                }
                 let _ = ev_p.send(LiveEvent::JobProgress {
                     job_id: jid_p.clone(),
                     file_id: fid_p.clone(),
@@ -2921,8 +2974,7 @@ impl WorkerManager {
             let matching_nodes: Vec<&(&NodeRecord, NodeCapabilities)> = eligible_nodes
                 .iter()
                 .filter(|(n, _)| {
-                    (n.allowed_library_ids.is_empty()
-                        || n.allowed_library_ids.iter().any(|id| id == &lib.id))
+                    controls::accepts_library(n, &lib.id)
                         && node_matches_required_tags(&n.tags, &lib.required_node_tags)
                 })
                 .collect();
@@ -4095,6 +4147,9 @@ impl WorkerManager {
         self.active_jobs.write().await.insert(
             job_id.clone(),
             ActiveJob {
+                step: controls::Step::default(),
+                acknowledged: false,
+                retiring: false,
                 node_id: node.id.clone(),
                 file_id: file.id.clone(),
                 library_id: lib.id.clone(),
@@ -4258,7 +4313,7 @@ impl WorkerManager {
             quality_metrics: None,
         };
 
-        self.db.insert_job(&job).await?;
+        self.db.insert_dispatched_job(&job, automation_item_id.as_deref()).await?;
         let lease_db = (Utc::now() + ChronoDuration::seconds(REMOTE_JOB_LEASE_SECS as i64)).to_rfc3339();
         let _ = self.db.renew_job_leases(std::slice::from_ref(&job_id), &lease_db).await;
 
@@ -4353,6 +4408,9 @@ impl WorkerManager {
         self.active_jobs.write().await.insert(
             job_id.clone(),
             ActiveJob {
+                step: controls::Step::default(),
+                acknowledged: false,
+                retiring: false,
                 node_id: node.id.clone(),
                 file_id: file.id.clone(),
                 library_id: lib.id.clone(),
@@ -4401,6 +4459,15 @@ impl WorkerManager {
 
     #[allow(clippy::too_many_arguments)]
     pub async fn authenticate_and_register_remote_node(
+        &self, requested_node_id: Option<String>, name: String, token: String, os: String,
+        arch: String, version: String, requested_storage_mode: StorageMode, capabilities: NodeCapabilities,
+    ) -> Result<(NodeRecord, Option<String>, mpsc::UnboundedReceiver<ServerToNodeMsg>, watch::Receiver<bool>, u64)> {
+        self.register_provisioned_node(requested_node_id, name, token, os, arch, version,
+            requested_storage_mode, capabilities, None).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn register_provisioned_node(
         &self,
         requested_node_id: Option<String>,
         name: String,
@@ -4410,6 +4477,7 @@ impl WorkerManager {
         version: String,
         requested_storage_mode: StorageMode,
         capabilities: NodeCapabilities,
+        provision: Option<NodeProvision>,
     ) -> Result<(
         NodeRecord,
         Option<String>,
@@ -4417,6 +4485,8 @@ impl WorkerManager {
         watch::Receiver<bool>,
         u64,
     )> {
+        let supports_control = provision.is_some();
+        let initial = provision.unwrap_or_default();
         let trimmed_tok = token.trim();
         if trimmed_tok.is_empty() {
             return Err(anyhow!("Missing node authentication or enrollment token"));
@@ -4448,6 +4518,7 @@ impl WorkerManager {
             existing
         } else {
             // 2. Otherwise validate & atomically consume a one-time / reusable enrollment token.
+            controls::validate_provision(&initial)?;
             let Some(_consumed) = self.db.consume_enrollment_token(trimmed_tok).await? else {
                 return Err(anyhow!(
                     "Invalid, expired, revoked, or exhausted enrollment token"
@@ -4471,15 +4542,19 @@ impl WorkerManager {
                 storage_mode: requested_storage_mode,
                 capabilities,
                 worker_limits: WorkerLimits {
-                    transcode_gpu: if has_gpu { 1 } else { 0 },
+                    transcode_gpu: initial.transcode_gpu.unwrap_or(u32::from(has_gpu)),
+                    transcode_cpu: initial.transcode_cpu.unwrap_or(1),
+                    health_check: initial.health_check.unwrap_or(2),
+                    health_check_gpu: initial.health_check_gpu.unwrap_or(0),
+                    excluded_library_ids: initial.excluded_library_ids,
                     ..WorkerLimits::default()
                 },
-                path_mappings: Vec::new(),
+                path_mappings: initial.path_mappings,
                 allowed_library_ids: Vec::new(),
                 tags: Vec::new(),
-                paused: false,
+                paused: initial.paused,
                 schedule: default_schedule(),
-                priority: 15,
+                priority: initial.priority.unwrap_or(15),
                 last_seen_at: Utc::now().to_rfc3339(),
                 metrics: NodeMetrics::default(),
             };
@@ -4503,6 +4578,10 @@ impl WorkerManager {
             sessions.insert(
                 node.id.clone(),
                 RemoteNodeSession {
+                    supports_control,
+                    stopping: false,
+                    connected_at: Instant::now(),
+                    peer: None,
                     download: bandwidth::RelayRate::new(node.worker_limits.relay_download_mbps),
                     session_id,
                     tx,
@@ -4671,9 +4750,11 @@ impl WorkerManager {
                 if let Some(job) = guard.get_mut(jid) {
                     if job.node_id == node_id {
                         if let JobControl::Remote {
-                            lease_expires_at, ..
+                            lease_expires_at, session_id: active_session, ..
                         } = &mut job.control
                         {
+                            if *active_session != session_id { continue; }
+                            job.acknowledged = true;
                             *lease_expires_at = new_expiry;
                             renewed_ids.push(jid.clone());
                         }
@@ -4703,6 +4784,8 @@ impl WorkerManager {
     pub async fn handle_remote_job_progress(
         &self,
         node_id: &str,
+        session_id: u64,
+        written_bytes: Option<u64>,
         job_id: &str,
         file_id: &str,
         progress_pct: f64,
@@ -4720,6 +4803,11 @@ impl WorkerManager {
             if job.node_id != node_id {
                 return;
             }
+            if !matches!(&job.control,JobControl::Remote{session_id: id,..} if *id==session_id) || job.file_id != file_id {
+                return;
+            }
+            job.acknowledged = true;
+            job.step.update(&current_step,written_bytes);
             if let JobControl::Remote {
                 lease_expires_at,
                 last_progress_db,

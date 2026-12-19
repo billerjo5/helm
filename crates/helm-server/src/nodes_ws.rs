@@ -22,11 +22,12 @@ use crate::{ApiError, AppState};
 pub async fn node_ws_upgrade(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_node_socket(socket, state))
+    ws.on_upgrade(move |socket| handle_node_socket(socket, state, peer.map(|addr| addr.0.0)))
 }
 
-async fn handle_node_socket(socket: WebSocket, state: AppState) {
+async fn handle_node_socket(socket: WebSocket, state: AppState, peer: Option<std::net::SocketAddr>) {
     let (mut ws_tx, mut ws_rx) = socket.split();
 
     // Expect Hello message within 15 seconds
@@ -47,7 +48,7 @@ async fn handle_node_socket(socket: WebSocket, state: AppState) {
         _ => return,
     };
 
-    let (node_id_req, name, token, os, arch, version, storage_mode, capabilities) = match hello_msg {
+    let (node_id_req, name, token, os, arch, version, storage_mode, capabilities, provision) = match hello_msg {
         NodeToServerMsg::Hello {
             node_id,
             name,
@@ -57,6 +58,7 @@ async fn handle_node_socket(socket: WebSocket, state: AppState) {
             version,
             storage_mode,
             capabilities,
+            provision,
         } => (
             node_id,
             name,
@@ -66,6 +68,7 @@ async fn handle_node_socket(socket: WebSocket, state: AppState) {
             version,
             storage_mode,
             capabilities,
+            provision,
         ),
         _ => {
             let err = ServerToNodeMsg::AuthError {
@@ -80,7 +83,7 @@ async fn handle_node_socket(socket: WebSocket, state: AppState) {
 
     let (node, issued_token, mut outbound_rx, mut shutdown_rx, session_id) = match state
         .workers
-        .authenticate_and_register_remote_node(
+        .register_provisioned_node(
             node_id_req,
             name,
             token,
@@ -89,6 +92,7 @@ async fn handle_node_socket(socket: WebSocket, state: AppState) {
             version,
             storage_mode,
             capabilities,
+            provision,
         )
         .await
     {
@@ -106,11 +110,15 @@ async fn handle_node_socket(socket: WebSocket, state: AppState) {
     };
 
     let node_id = node.id.clone();
+    state.workers.record_session_peer(&node_id, session_id, peer).await;
 
     let welcome = ServerToNodeMsg::Welcome {
         node_id: node.id.clone(),
         node_token: issued_token,
-        worker_limits: node.worker_limits.clone(),
+        worker_limits: WorkerLimits {
+            media_priority: helm_media::process_priority::media_priority(),
+            ..node.worker_limits.clone()
+        },
         path_mappings: node.path_mappings.clone(),
         storage_mode: node.storage_mode,
         paused: node.paused,
@@ -193,6 +201,7 @@ async fn handle_node_socket(socket: WebSocket, state: AppState) {
                             .await;
                     }
                     NodeToServerMsg::JobProgress {
+                        written_bytes,
                         job_id,
                         file_id,
                         progress_pct,
@@ -206,6 +215,8 @@ async fn handle_node_socket(socket: WebSocket, state: AppState) {
                             .workers
                             .handle_remote_job_progress(
                                 &node_id,
+                                session_id,
+                                written_bytes,
                                 &job_id,
                                 &file_id,
                                 progress_pct,

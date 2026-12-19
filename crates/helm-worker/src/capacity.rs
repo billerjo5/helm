@@ -262,6 +262,22 @@ impl Capacity {
         Ok(plan)
     }
 
+    // A pending-file override may never bypass a disk-space reserve.
+    pub fn allows_automation(&self, id: &str, bypass_staging: bool) -> bool {
+        if !bypass_staging {
+            return self.allows(id);
+        }
+        self.by_library.get(id).is_none_or(|&i| {
+            let cache = &self.caches[i];
+            if cache.blocked_reason != Some("Pending output limit reached") {
+                return cache.blocked_reason.is_none();
+            }
+            cache.min_cache_free_mib == 0 || cache.available_bytes.is_some_and(|bytes| {
+                bytes > u64::from(cache.min_cache_free_mib) * 1_048_576
+            })
+        })
+    }
+
     pub fn allows(&self, id: &str) -> bool {
         self.global
             .as_ref()
