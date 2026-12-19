@@ -711,11 +711,41 @@ export const helmApi = {
       method: 'DELETE',
     }),
 
-  // Filesystem
+  // Filesystem & Help Console
   listDir: (path?: string) => {
     const qs = path ? `?path=${encodeURIComponent(path)}` : '';
     return apiFetch<DirectoryListing>(`/api/v1/fs/list${qs}`);
   },
+  runHelpCommand: (body: { tool: 'ffmpeg' | 'handbrake'; topic: string; target?: string }) =>
+    apiFetch<{
+      tool: string;
+      topic: string;
+      command: string;
+      available: boolean;
+      exitCode: number | null;
+      truncated: boolean;
+      output: string;
+    }>('/api/v1/system/help-command', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  getCatalogTuning: () =>
+    apiFetch<{
+      catalogTier: 'standard' | 'medium' | 'large';
+      largeCatalogThreshold: number;
+      totalFiles: number;
+      librariesCount: number;
+      onlineNodes: number;
+      dbBytes: number;
+      recommendedRefreshSecs: number;
+      recommendedScannerThreads: number;
+      recommendations: Array<{
+        id: string;
+        severity: 'ok' | 'info' | 'warn';
+        title: string;
+        detail: string;
+      }>;
+    }>('/api/v1/system/tuning'),
 
   // Flows & Blocks
   listBlocks: () => apiFetch<BlockDefinition[]>('/api/v1/blocks'),

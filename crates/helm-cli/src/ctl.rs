@@ -100,6 +100,38 @@ pub enum CtlAction {
         #[command(subcommand)]
         cmd: FsCmd,
     },
+    /// Inspect or update global console preferences (theme, language)
+    Settings {
+        #[command(subcommand)]
+        cmd: SettingsCmd,
+    },
+    /// Run a strictly allowlisted FFmpeg or HandBrakeCLI help query on the server
+    HelpConsole {
+        /// Tool to query (ffmpeg or handbrake)
+        #[arg(value_parser = ["ffmpeg", "handbrake"])]
+        tool: String,
+        /// Allowlisted help topic (e.g. version, help, encoders, decoders, hwaccels, formats, filters, encoder_detail, decoder_detail, presets)
+        #[arg(default_value = "version")]
+        topic: String,
+        /// Optional codec name for encoder_detail / decoder_detail
+        #[arg(long)]
+        target: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum SettingsCmd {
+    /// Get or set the console appearance theme (dark or light)
+    Theme {
+        /// Optional theme to set (dark or light); omit to read current value
+        #[arg(value_parser = ["dark", "light"])]
+        value: Option<String>,
+    },
+    /// Get or set the default interface language (en, es, fr, de, pt, it, nl, ja, zh)
+    Language {
+        #[arg(value_parser = ["en", "es", "fr", "de", "pt", "it", "nl", "ja", "zh"])]
+        value: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -482,6 +514,90 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
             Ok(CtlOutput { json: data, human })
         }
         CtlAction::Dashboard { cmd } => crate::ctl_dashboards::execute_dashboard(&client, cmd).await,
+        CtlAction::Settings { cmd } => match cmd {
+            SettingsCmd::Theme { value } => {
+                if let Some(theme) = value {
+                    let updated = client
+                        .request_json(
+                            reqwest::Method::PUT,
+                            &["api", "v1", "system", "settings"],
+                            &[],
+                            Some(json!({ "ui_theme": theme })),
+                        )
+                        .await?;
+                    let chosen = updated["ui_theme"].as_str().unwrap_or(&theme).to_string();
+                    Ok(CtlOutput {
+                        json: json!({ "theme": chosen }),
+                        human: format!("Theme: {chosen}"),
+                    })
+                } else {
+                    let settings = client
+                        .request_json(
+                            reqwest::Method::GET,
+                            &["api", "v1", "system", "settings"],
+                            &[],
+                            None,
+                        )
+                        .await?;
+                    let chosen = settings["ui_theme"].as_str().unwrap_or("dark").to_string();
+                    Ok(CtlOutput {
+                        json: json!({ "theme": chosen }),
+                        human: format!("Theme: {chosen}"),
+                    })
+                }
+            }
+            SettingsCmd::Language { value } => {
+                if let Some(lang) = value {
+                    let updated = client
+                        .request_json(
+                            reqwest::Method::PUT,
+                            &["api", "v1", "system", "settings"],
+                            &[],
+                            Some(json!({ "ui_language": lang })),
+                        )
+                        .await?;
+                    let chosen = updated["ui_language"].as_str().unwrap_or(&lang).to_string();
+                    Ok(CtlOutput {
+                        json: json!({ "language": chosen }),
+                        human: format!("Language: {chosen}"),
+                    })
+                } else {
+                    let settings = client
+                        .request_json(
+                            reqwest::Method::GET,
+                            &["api", "v1", "system", "settings"],
+                            &[],
+                            None,
+                        )
+                        .await?;
+                    let chosen = settings["ui_language"].as_str().unwrap_or("en").to_string();
+                    Ok(CtlOutput {
+                        json: json!({ "language": chosen }),
+                        human: format!("Language: {chosen}"),
+                    })
+                }
+            }
+        },
+        CtlAction::HelpConsole {
+            tool,
+            topic,
+            target,
+        } => {
+            let mut body = json!({ "tool": tool, "topic": topic });
+            if let Some(t) = target {
+                body["target"] = json!(t);
+            }
+            let data = client
+                .request_json(
+                    reqwest::Method::POST,
+                    &["api", "v1", "system", "help-command"],
+                    &[],
+                    Some(body),
+                )
+                .await?;
+            let human = data["output"].as_str().unwrap_or("").to_string();
+            Ok(CtlOutput { json: data, human })
+        }
         CtlAction::Node { cmd } => crate::ctl_workers::node(&client, cmd).await,
         CtlAction::Worker { cmd } => crate::ctl_workers::worker(&client, cmd).await,
         CtlAction::Cache { cmd } => crate::ctl_recovery::execute_cache(&client, cmd).await,
@@ -1481,7 +1597,11 @@ mod tests {
             action: CtlAction::Jobs {
                 cmd: JobsCmd::List {
                     status: Some("failed".into()),
+                    library: None,
+                    job_type: None,
+                    node: None,
                     limit: 10,
+                    offset: 0,
                 },
             },
         })

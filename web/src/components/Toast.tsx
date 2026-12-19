@@ -12,8 +12,10 @@ interface ToastItem {
 
 const positions = {
   'Bottom right': 'bottom-4 right-4',
+  'Bottom center': 'bottom-4 left-1/2 -translate-x-1/2',
   'Bottom left': 'bottom-4 left-4',
   'Top right': 'top-4 right-4',
+  'Top center': 'top-4 left-1/2 -translate-x-1/2',
   'Top left': 'top-4 left-4',
 };
 type ToastPosition = keyof typeof positions;

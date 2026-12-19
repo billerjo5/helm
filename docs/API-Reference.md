@@ -27,6 +27,8 @@ When local authentication is enabled, authenticate using either a session cookie
 | `GET` | `/api/v1/duplicates` | Read-only duplicate media report separating same-inode hardlinks (0 extra bytes) from exact SHA-256 duplicates and media-property matches (`?libraryId=...`). |
 | `POST` | `/api/v1/duplicates/scan` | Compute sampled (default) or full SHA-256 fingerprints & inode keys without modifying any media files (`{ libraryId?, mode?: "sampled" \| "full" }`). |
 | `GET` | `/api/v1/fs/list?path=...` | Server filesystem directory browser for library path pickers. |
+| `POST` | `/api/v1/system/help-command` | Run a strictly allowlisted FFmpeg or HandBrakeCLI help query (`{ tool: "ffmpeg" \| "handbrake", topic, target? }`). Arbitrary shell execution is rejected with HTTP 400. |
+| `GET` | `/api/v1/system/tuning` | Return live catalog tier (`standard`, `medium`, `large` at 100k+ files), SQLite footprint, and tuning recommendations. |
 
 ### Reading storage history
 

@@ -6,6 +6,7 @@ pub mod backup_status;
 mod cache;
 pub mod dashboards;
 mod file_recovery;
+pub mod help_console;
 pub mod cron;
 pub mod nodes_ws;
 pub mod oidc;
@@ -451,6 +452,7 @@ pub fn build_router_with_metrics(
         .merge(library_maintenance::routes())
         .merge(node_controls::routes())
         .merge(dashboards::routes())
+        .merge(help_console::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::auth_middleware,
@@ -3264,6 +3266,21 @@ async fn put_settings(
     }
     if body.get("keep_failed_outputs").is_some_and(|value| !value.is_boolean()) {
         return Err(ApiError::bad_request("keep_failed_outputs must be a boolean"));
+    }
+    if let Some(theme) = body.get("ui_theme") {
+        if !matches!(theme.as_str(), Some("dark" | "light")) {
+            return Err(ApiError::bad_request("ui_theme must be 'dark' or 'light'"));
+        }
+    }
+    if let Some(lang) = body.get("ui_language") {
+        if !matches!(
+            lang.as_str(),
+            Some("en" | "es" | "fr" | "de" | "pt" | "it" | "nl" | "ja" | "zh")
+        ) {
+            return Err(ApiError::bad_request(
+                "ui_language must be one of en, es, fr, de, pt, it, nl, ja, zh",
+            ));
+        }
     }
     if body.contains_key("oidc_config") {
         return Err(ApiError::bad_request(
