@@ -43,13 +43,22 @@ Generate scoped API keys under **System → API Keys** (`POST /api/v1/auth/api-k
   curl -H "Authorization: Bearer hlm_key_..." http://localhost:8484/api/v1/dashboard
   ```
 
-### Optional OpenID Connect (OIDC / External SSO)
+### Multi-Provider Federated Sign-In (Google, Microsoft Entra, GitHub & Custom OIDC)
 
-Helm supports optional OpenID Connect SSO alongside local break-glass authentication (configured under **System → Security → External SSO (OpenID Connect / OIDC)** or `GET/PUT /api/v1/auth/oidc/config`):
-- **Standards-Compliant Flow:** Auto-discovers `{issuerUrl}/.well-known/openid-configuration`, enforces **PKCE (`S256`)**, validates `state` against both a one-time server store and `HttpOnly` cookie, verifies asymmetric ID token signatures (`RS256`/`ES256`/`PS256`/`EdDSA`) directly against `jwks_uri` (blocking `alg: none` and symmetric downgrade attacks), and verifies `iss`, `aud`, `exp`, and `nonce`.
-- **Anti-Hijack Identity Linking:** External identities are bound strictly by `(issuer, subject)` in `oidc_identities`. Auto-provisioned SSO accounts never take over existing local password accounts (deriving a `-sso` suffix on username collision) and receive a non-loginable sentinel hash (`!oidc-only`).
-- **Group-to-Role Mapping:** Map any OIDC claim (default `groups`) to Helm `admin`, `operator`, or `defaultRole` (`viewer`/`operator`/`admin`), with optional role sync on login (respecting last-admin protection).
-- **Break-Glass Safety:** Local username/password sign-in remains available on the sign-in screen even when OIDC is enabled.
+Helm supports running multiple federated identity providers simultaneously alongside local break-glass authentication under **System → Security → Federated Sign-In Providers (SSO)** (`GET /api/v1/auth/sso/providers`, `PUT /api/v1/auth/sso/providers/{provider}`), while keeping legacy single-OIDC routes (`GET/PUT /api/v1/auth/oidc/config`, `/api/v1/auth/oidc/login`, `/api/v1/auth/oidc/callback`) fully backwards compatible:
+
+- **Built-in Providers:**
+  - **Google (`google`):** OIDC with PKCE (`S256`) + JWKS verification and guided **Google OAuth JSON import** (`POST /api/v1/auth/sso/providers/google/import-json`) that extracts `client_id` / `client_secret` and validates `redirect_uris` against Helm's expected callback URL (`/api/v1/auth/sso/google/callback`).
+  - **Microsoft Entra (`entra`):** Dedicated tenant selector (`common`, `organizations`, `consumers`, or a specific Directory GUID/domain) with Entra v2.0 discovery and `{tenantid}` / `tid` claim verification.
+  - **GitHub (`github`):** Standard GitHub OAuth 2.0 flow with PKCE (`S256`), CSRF state validation, and `/user/emails` verified-email checks.
+  - **Custom OIDC (`oidc` or custom slug):** Connects Authentik, Authelia, Keycloak, Okta, or any OpenID Connect issuer via `/.well-known/openid-configuration`, asymmetric JWKS signature verification (blocking `alg: none` and symmetric downgrade attacks), `iss`/`aud`/`exp`/`nonce` verification, and optional group-to-role mapping.
+- **Per-Provider New Sign-In Gating:** Toggle `allowNewSignins` independently on each provider to pause new sign-ins for one provider without affecting others.
+- **Environment-Managed Providers:** Configure providers via `HELM_SSO_GOOGLE_*`, `HELM_SSO_ENTRA_*`, `HELM_SSO_GITHUB_*`, or `HELM_SSO_OIDC_*` (`_CLIENT_ID`, `_CLIENT_SECRET`, `_TENANT_ID`, `_ISSUER_URL`, `_REDIRECT_URI`, `_ALLOW_NEW_SIGNINS`, `_REQUIRE_VERIFIED_EMAIL`, `_DEFAULT_ROLE`, `_AUTO_PROVISION`). Environment-managed providers appear as read-only (`envManaged: true`) in the API and UI and cannot be edited while managed via environment variables.
+- **Account Linking, Pending Assignments & SSO-Only Enforcement:**
+  - Signed-in users can link additional SSO providers (`GET/POST /api/v1/auth/sso/{provider}/link`), unlink secondary providers (`POST /api/v1/auth/sso/{provider}/unlink`), or disable/re-enable their own local password login (`POST /api/v1/auth/password-login/disable`, `POST /api/v1/auth/password-login/enable`).
+  - Administrators can pre-assign provider email addresses (`PUT /api/v1/auth/users/{id}/login-methods`) or create SSO-only users (`POST /api/v1/auth/users` with `ssoOnly: true`). A pending provider email binds automatically on the user's next verified SSO sign-in without hijacking unrelated local accounts.
+  - Helm strictly protects every user's **last remaining sign-in method** (blocking unlinking the last provider or disabling local password without a linked SSO provider) and preserves at least one local break-glass administrator. Users marked `ssoOnly` cannot re-enable local password login.
+  - `/api/v1/auth/status` reports the current login identity, `authMethod` (`password`, `sso`, or `api_key`), active `authProvider` / `authProviderName`, and all enabled public `ssoProviders`.
 
 ---
 

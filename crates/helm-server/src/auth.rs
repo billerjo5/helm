@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -14,7 +14,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use helm_core::{
     ApiKeyRecord, ApiKeyScope, AuthStatusResponse, CreateApiKeyRequest, CreateApiKeyResponse,
-    PublicSsoProvider, ResetUserPasswordResponse, UserRecord, UserRole,
+    ResetUserPasswordResponse, SsoProviderStoredConfig, UserLoginMethodsView, UserRecord, UserRole,
 };
 use helm_db::{hash_secret_token, Database};
 use hmac::{Hmac, Mac};
@@ -37,11 +37,25 @@ const MAX_CONCURRENT_ARGON2: usize = 4;
 #[derive(Clone, Default)]
 pub struct AuthRuntime {
     pub signing_secret: Option<String>,
+    pub env_sso_providers: Arc<BTreeMap<String, SsoProviderStoredConfig>>,
 }
 
 impl AuthRuntime {
     pub fn with_signing_secret(signing_secret: Option<String>) -> Self {
-        Self { signing_secret }
+        Self {
+            signing_secret,
+            env_sso_providers: Arc::new(BTreeMap::new()),
+        }
+    }
+
+    pub fn with_startup(
+        signing_secret: Option<String>,
+        env_sso_providers: BTreeMap<String, SsoProviderStoredConfig>,
+    ) -> Self {
+        Self {
+            signing_secret,
+            env_sso_providers: Arc::new(env_sso_providers),
+        }
     }
 }
 
@@ -51,6 +65,10 @@ impl std::fmt::Debug for AuthRuntime {
             .field(
                 "signing_secret",
                 &self.signing_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "env_sso_providers",
+                &self.env_sso_providers.keys().collect::<Vec<_>>(),
             )
             .finish()
     }
@@ -566,24 +584,57 @@ fn role_to_scope(role: UserRole) -> ApiKeyScope {
 }
 
 fn is_public_api_path(path: &str) -> bool {
+    let p = path.strip_prefix("/api/v1").unwrap_or(path);
     matches!(
-        path,
+        p,
         "/auth/status"
             | "/auth/setup"
             | "/auth/login"
             | "/auth/logout"
             | "/auth/oidc/login"
             | "/auth/oidc/callback"
+            | "/auth/sso/providers/public"
             | "/nodes/ws"
-            | "/api/v1/auth/status"
-            | "/api/v1/auth/setup"
-            | "/api/v1/auth/login"
-            | "/api/v1/auth/logout"
-            | "/api/v1/auth/oidc/login"
-            | "/api/v1/auth/oidc/callback"
-            | "/api/v1/nodes/ws"
-    ) || path.starts_with("/relay/jobs/")
-        || path.starts_with("/api/v1/relay/jobs/")
+    ) || p.starts_with("/relay/jobs/")
+        || is_public_sso_flow_path(p)
+}
+
+fn is_public_sso_flow_path(norm_path: &str) -> bool {
+    let Some(rest) = norm_path.strip_prefix("/auth/sso/") else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    let Some(provider) = parts.next() else {
+        return false;
+    };
+    let Some(action) = parts.next() else {
+        return false;
+    };
+    !provider.is_empty()
+        && provider != "providers"
+        && matches!(action, "login" | "callback")
+        && parts.next().is_none()
+}
+
+fn is_user_self_service_path(norm_path: &str) -> bool {
+    if matches!(
+        norm_path,
+        "/auth/change-password"
+            | "/auth/me/login-methods"
+            | "/auth/password-login/disable"
+            | "/auth/password-login/enable"
+    ) {
+        return true;
+    }
+    if let Some(rest) = norm_path.strip_prefix("/auth/sso/") {
+        let mut parts = rest.split('/');
+        if let (Some(provider), Some(action), None) = (parts.next(), parts.next(), parts.next()) {
+            return !provider.is_empty()
+                && provider != "providers"
+                && matches!(action, "link" | "unlink");
+        }
+    }
+    false
 }
 
 fn is_admin_only_path(path: &str, method: &Method) -> bool {
@@ -592,6 +643,7 @@ fn is_admin_only_path(path: &str, method: &Method) -> bool {
         || p.starts_with("/auth/api-keys")
         || p == "/auth/mode"
         || p == "/auth/oidc/config"
+        || (p.starts_with("/auth/sso/providers") && p != "/auth/sso/providers/public")
     {
         return true;
     }
@@ -626,10 +678,11 @@ fn scope_permits(scope: ApiKeyScope, method: &Method, path: &str) -> bool {
             if *method != Method::GET && *method != Method::HEAD {
                 return false;
             }
-            // Read-scoped keys cannot read admin-only user/api-key/OIDC config listings or download raw DB backups
+            // Read-scoped keys cannot read admin-only user/api-key/SSO/OIDC config listings or download raw DB backups
             !(p.starts_with("/auth/users")
                 || p.starts_with("/auth/api-keys")
                 || p == "/auth/oidc/config"
+                || (p.starts_with("/auth/sso/providers") && p != "/auth/sso/providers/public")
                 || p.starts_with("/system/backups"))
         }
     }
@@ -767,7 +820,7 @@ pub async fn auth_middleware(
             .into_response();
     }
 
-    let permitted = if norm_path == "/auth/change-password" && identity.user.is_some() {
+    let permitted = if is_user_self_service_path(norm_path) && identity.user.is_some() {
         true
     } else {
         scope_permits(identity.scope, &method, norm_path)
@@ -794,29 +847,30 @@ pub async fn get_auth_status(
     let has_users = state.db.count_users().await? > 0;
     let auth_enabled = state.db.is_auth_enabled().await?;
     let identity = resolve_request_identity(&state, &headers).await?;
-    let oidc_cfg = state.db.get_oidc_config().await.unwrap_or_default();
-    let oidc_enabled = oidc_cfg.enabled
-        && !oidc_cfg.issuer_url.trim().is_empty()
-        && !oidc_cfg.client_id.trim().is_empty();
-    let sso_providers = if oidc_enabled {
-        vec![PublicSsoProvider {
-            id: "oidc".to_string(),
-            kind: "oidc".to_string(),
-            name: oidc_cfg.provider_name.clone(),
-            login_url: "/api/v1/auth/oidc/login".to_string(),
-        }]
+    let all_providers = crate::oidc::effective_sso_providers(&state)
+        .await
+        .unwrap_or_default();
+    let sso_providers = crate::oidc::public_sso_providers_from(&all_providers);
+    let legacy_oidc = all_providers.iter().find(|(p, _)| p.id == "oidc");
+    let oidc_enabled = legacy_oidc
+        .map(|(p, _)| p.enabled && p.allow_new_signins && p.is_configured())
+        .unwrap_or(false);
+    let oidc_provider_name = if oidc_enabled {
+        legacy_oidc.map(|(p, _)| p.display_name.clone())
     } else {
-        Vec::new()
+        None
     };
+
     let auth_method = identity.as_ref().map(|i| i.auth_method.clone());
     let auth_provider = identity.as_ref().and_then(|i| i.auth_provider.clone());
-    let auth_provider_name = auth_provider.as_deref().map(|p| {
-        if p == "oidc" {
-            oidc_cfg.provider_name.clone()
-        } else {
-            p.to_string()
-        }
+    let auth_provider_name = auth_provider.as_deref().map(|pid| {
+        all_providers
+            .iter()
+            .find(|(p, _)| p.id.eq_ignore_ascii_case(pid))
+            .map(|(p, _)| p.display_name.clone())
+            .unwrap_or_else(|| pid.to_string())
     });
+
     Ok(Json(AuthStatusResponse {
         auth_enabled,
         has_users,
@@ -826,11 +880,7 @@ pub async fn get_auth_status(
         auth_provider,
         auth_provider_name,
         oidc_enabled,
-        oidc_provider_name: if oidc_enabled {
-            Some(oidc_cfg.provider_name)
-        } else {
-            None
-        },
+        oidc_provider_name,
         sso_providers,
     }))
 }
@@ -1064,13 +1114,27 @@ pub async fn list_users(State(state): State<AppState>) -> ApiResult<Vec<UserReco
     Ok(Json(state.db.list_users().await?))
 }
 
+#[derive(Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct SsoAssignmentInput {
+    pub provider_id: String,
+    pub email: String,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateUserPayload {
     pub username: String,
-    pub password: String,
+    #[serde(default)]
+    pub password: Option<String>,
     #[serde(default = "default_operator_role")]
     pub role: UserRole,
+    #[serde(default)]
+    pub password_login_enabled: Option<bool>,
+    #[serde(default)]
+    pub sso_only: bool,
+    #[serde(default)]
+    pub sso_assignments: Vec<SsoAssignmentInput>,
 }
 
 fn default_operator_role() -> UserRole {
@@ -1082,7 +1146,6 @@ pub async fn create_user(
     Json(body): Json<CreateUserPayload>,
 ) -> ApiResult<UserRecord> {
     let username = validate_username(&body.username).map_err(ApiError::bad_request)?;
-    validate_password(&body.password).map_err(ApiError::bad_request)?;
     if state
         .db
         .get_user_by_username_with_password(&username)
@@ -1093,8 +1156,49 @@ pub async fn create_user(
             "Username '{username}' already exists"
         )));
     }
-    let hash = hash_password(body.password).await?;
-    let user = state.db.create_user(&username, &hash, body.role).await?;
+    let want_password = !body.sso_only && body.password_login_enabled.unwrap_or(true);
+    let password_hash = if want_password {
+        let raw_pw = body
+            .password
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ApiError::bad_request("Password is required when local password login is enabled"))?;
+        validate_password(raw_pw).map_err(ApiError::bad_request)?;
+        Some(hash_password(raw_pw.to_string()).await?)
+    } else {
+        None
+    };
+
+    let assignments: Vec<(String, String)> = body
+        .sso_assignments
+        .into_iter()
+        .map(|a| (a.provider_id, a.email))
+        .collect();
+
+    if password_hash.is_none() && assignments.is_empty() {
+        return Err(ApiError::bad_request(
+            "An account without a local password must have at least one SSO provider email assignment",
+        ));
+    }
+
+    let user = if !body.sso_only && assignments.is_empty() {
+        state
+            .db
+            .create_user(&username, password_hash.as_deref().unwrap_or("!oidc-only"), body.role)
+            .await?
+    } else {
+        state
+            .db
+            .create_user_with_login_methods(
+                &username,
+                password_hash.as_deref(),
+                body.role,
+                body.sso_only,
+                &assignments,
+            )
+            .await
+            .map_err(|e| ApiError::bad_request(e.to_string()))?
+    };
     Ok(Json(user))
 }
 
@@ -1245,4 +1349,150 @@ pub async fn reset_user_password(
         temporary_password: temp_password,
         must_change_password: require_change,
     }))
+}
+
+pub async fn me_login_methods(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<UserLoginMethodsView> {
+    let identity = resolve_request_identity(&state, &headers)
+        .await?
+        .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "Authentication required".into()))?;
+    let user = identity
+        .user
+        .ok_or_else(|| ApiError::bad_request("Sign-in methods require a user session"))?;
+    let view = state
+        .db
+        .detailed_login_methods(&user.id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("User not found"))?;
+    Ok(Json(view))
+}
+
+pub async fn disable_own_password_login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<UserLoginMethodsView> {
+    let identity = resolve_request_identity(&state, &headers)
+        .await?
+        .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "Authentication required".into()))?;
+    let user = identity
+        .user
+        .ok_or_else(|| ApiError::bad_request("Disabling local password requires a user session"))?;
+    state
+        .db
+        .disable_user_password_login(&user.id)
+        .await
+        .map_err(ApiError::conflict)?;
+    let view = state
+        .db
+        .detailed_login_methods(&user.id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("User not found"))?;
+    Ok(Json(view))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnablePasswordLoginPayload {
+    pub new_password: String,
+}
+
+pub async fn enable_own_password_login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<EnablePasswordLoginPayload>,
+) -> ApiResult<UserLoginMethodsView> {
+    validate_password(&body.new_password).map_err(ApiError::bad_request)?;
+    let identity = resolve_request_identity(&state, &headers)
+        .await?
+        .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "Authentication required".into()))?;
+    let user = identity
+        .user
+        .ok_or_else(|| ApiError::bad_request("Enabling local password requires a user session"))?;
+    if user.sso_only {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "This account is restricted to SSO-only sign-in by an administrator".into(),
+        ));
+    }
+    let hash = hash_password(body.new_password).await?;
+    state
+        .db
+        .enable_user_password_login(&user.id, &hash, false)
+        .await
+        .map_err(|e| ApiError(StatusCode::FORBIDDEN, e.to_string()))?;
+    let view = state
+        .db
+        .detailed_login_methods(&user.id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("User not found"))?;
+    Ok(Json(view))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateUserLoginMethodsPayload {
+    pub password_login_enabled: Option<bool>,
+    pub new_password: Option<String>,
+    pub sso_only: Option<bool>,
+    #[serde(default)]
+    pub assign_providers: Vec<SsoAssignmentInput>,
+    #[serde(default)]
+    pub remove_providers: Vec<String>,
+}
+
+pub async fn update_user_login_methods(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<UpdateUserLoginMethodsPayload>,
+) -> ApiResult<UserLoginMethodsView> {
+    let new_hash = match body.new_password.as_deref().filter(|s| !s.is_empty()) {
+        Some(pw) => {
+            validate_password(pw).map_err(ApiError::bad_request)?;
+            Some(hash_password(pw.to_string()).await?)
+        }
+        None => None,
+    };
+    let assigns: Vec<(String, String)> = body
+        .assign_providers
+        .into_iter()
+        .map(|a| (a.provider_id, a.email))
+        .collect();
+    let updated = state
+        .db
+        .update_user_login_methods_admin(
+            &id,
+            body.password_login_enabled,
+            new_hash.as_deref(),
+            body.sso_only,
+            &assigns,
+            &body.remove_providers,
+        )
+        .await
+        .map_err(ApiError::conflict)?
+        .ok_or_else(|| ApiError::not_found("User not found"))?;
+    Ok(Json(updated))
+}
+
+pub async fn admin_unlink_user_sso(
+    State(state): State<AppState>,
+    AxumPath((id, provider)): AxumPath<(String, String)>,
+) -> ApiResult<UserLoginMethodsView> {
+    let removed = state
+        .db
+        .unlink_sso_identity(&id, &provider)
+        .await
+        .map_err(ApiError::conflict)?;
+    if !removed {
+        return Err(ApiError::not_found(
+            "Linked SSO provider not found on this user",
+        ));
+    }
+    let view = state
+        .db
+        .detailed_login_methods(&id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("User not found"))?;
+    Ok(Json(view))
 }

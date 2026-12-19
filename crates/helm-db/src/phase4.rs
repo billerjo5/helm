@@ -637,7 +637,18 @@ impl Database {
 
     pub async fn set_oidc_config(&self, cfg: &OidcStoredConfig) -> Result<()> {
         let val = serde_json::to_value(cfg)?;
-        self.set_setting("oidc_config", &val).await
+        self.set_setting("oidc_config", &val).await?;
+        // Keep the multi-provider catalog's `"oidc"` slot synchronized while preserving its `allow_new_signins`.
+        let mut providers = self.get_sso_providers_stored().await?;
+        let prev_allow = providers
+            .get("oidc")
+            .map(|p| p.allow_new_signins)
+            .unwrap_or(true);
+        let mut synced = SsoProviderStoredConfig::from_legacy_oidc(cfg);
+        synced.allow_new_signins = prev_allow;
+        providers.insert("oidc".to_string(), synced);
+        let pval = serde_json::to_value(&providers)?;
+        self.set_setting("sso_providers", &pval).await
     }
 
     /// Resolve or auto-provision a user linked strictly by `(issuer, subject)`.

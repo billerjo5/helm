@@ -22,6 +22,10 @@ import {
 import { helmApi } from '../api/helm';
 import type { ApiKeyScope, BackupScheduleConfig, QueueOrder, UserRole } from '../types/helm';
 import { Badge, Button, Input, Panel, PanelHeader, Select, Switch } from '../components/ui';
+import {
+  SelfServiceLoginMethodsPanel,
+  SsoProvidersPanel,
+} from '../components/SsoProvidersPanel';
 import { useToast } from '../components/Toast';
 import { formatBytes, formatRelativeTime, formatUptime } from '../lib/format';
 
@@ -44,27 +48,10 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
 
   // Change password state
   const [currPass, setCurrPass] = useState('');
-
-  // OIDC / SSO state
-  const [oidcEnabled, setOidcEnabled] = useState(false);
-  const [oidcProviderName, setOidcProviderName] = useState('SSO');
-  const [oidcIssuerUrl, setOidcIssuerUrl] = useState('');
-  const [oidcClientId, setOidcClientId] = useState('');
-  const [oidcClientSecret, setOidcClientSecret] = useState('');
-  const [oidcClearSecret, setOidcClearSecret] = useState(false);
-  const [oidcRedirectUri, setOidcRedirectUri] = useState('');
-  const [oidcScopes, setOidcScopes] = useState('openid email profile');
-  const [oidcRoleClaim, setOidcRoleClaim] = useState('groups');
-  const [oidcAdminGroups, setOidcAdminGroups] = useState('');
-  const [oidcOperatorGroups, setOidcOperatorGroups] = useState('');
-  const [oidcDefaultRole, setOidcDefaultRole] = useState<UserRole>('viewer');
-  const [oidcAutoProvision, setOidcAutoProvision] = useState(true);
-  const [oidcVerified, setOidcVerified] = useState(false);
   const [inspectedUser, setInspectedUser] = useState('');
   const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
-  const [oidcSyncRole, setOidcSyncRole] = useState(true);
-  const [oidcDirty, setOidcDirty] = useState(false);
-  const [savingOidc, setSavingOidc] = useState(false);
+  const [assignProviderId, setAssignProviderId] = useState('google');
+  const [assignProviderEmail, setAssignProviderEmail] = useState('');
   const [newPass, setNewPass] = useState('');
   const [pwBusy, setPwBusy] = useState(false);
 
@@ -72,6 +59,9 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
   const [newUsername, setNewUsername] = useState('');
   const [newUserPass, setNewUserPass] = useState('');
   const [newUserRole, setNewUserRole] = useState<UserRole>('operator');
+  const [newUserSsoOnly, setNewUserSsoOnly] = useState(false);
+  const [newUserSsoProvider, setNewUserSsoProvider] = useState('google');
+  const [newUserSsoEmail, setNewUserSsoEmail] = useState('');
 
   // API key state
   const [keyName, setKeyName] = useState('');
@@ -270,69 +260,6 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
     enabled: Boolean(authStatus?.hasUsers && isAdmin),
   });
 
-  const { data: oidcConfig } = useQuery({
-    queryKey: ['auth-oidc-config'],
-    queryFn: helmApi.getOidcConfig,
-    enabled: Boolean(authStatus?.hasUsers && isAdmin),
-  });
-
-  useEffect(() => {
-    if (!oidcConfig || oidcDirty) return;
-    setOidcEnabled(oidcConfig.enabled);
-    setOidcProviderName(oidcConfig.providerName || 'SSO');
-    setOidcIssuerUrl(oidcConfig.issuerUrl || '');
-    setOidcClientId(oidcConfig.clientId || '');
-    setOidcClientSecret('');
-    setOidcClearSecret(false);
-    setOidcRedirectUri(oidcConfig.redirectUri || '');
-    setOidcScopes(oidcConfig.scopes || 'openid email profile');
-    setOidcRoleClaim(oidcConfig.roleClaim || 'groups');
-    setOidcAdminGroups((oidcConfig.adminGroups ?? []).join(', '));
-    setOidcOperatorGroups((oidcConfig.operatorGroups ?? []).join(', '));
-    setOidcDefaultRole(oidcConfig.defaultRole ?? 'viewer');
-    setOidcAutoProvision(oidcConfig.autoProvisionUsers ?? true);
-    setOidcSyncRole(oidcConfig.syncRoleOnLogin ?? true);
-    setOidcVerified(oidcConfig.requireVerifiedEmail ?? false);
-  }, [oidcConfig, oidcDirty]);
-
-  const handleSaveOidc = async () => {
-    setSavingOidc(true);
-    try {
-      const splitGroups = (raw: string) =>
-        raw
-          .split(',')
-          .map((s) => s.trim())
-          .filter(Boolean);
-      const updated = await helmApi.updateOidcConfig({
-        enabled: oidcEnabled,
-        providerName: oidcProviderName.trim() || 'SSO',
-        issuerUrl: oidcIssuerUrl.trim(),
-        clientId: oidcClientId.trim(),
-        clientSecret: oidcClientSecret.trim() ? oidcClientSecret.trim() : undefined,
-        clearClientSecret: oidcClearSecret,
-        redirectUri: oidcRedirectUri.trim(),
-        scopes: oidcScopes.trim() || 'openid email profile',
-        roleClaim: oidcRoleClaim.trim() || 'groups',
-        adminGroups: splitGroups(oidcAdminGroups),
-        operatorGroups: splitGroups(oidcOperatorGroups),
-        defaultRole: oidcDefaultRole,
-        autoProvisionUsers: oidcAutoProvision,
-        syncRoleOnLogin: oidcSyncRole,
-        requireVerifiedEmail: oidcVerified,
-      });
-      setOidcClientSecret('');
-      setOidcClearSecret(false);
-      setOidcDirty(false);
-      qc.setQueryData(['auth-oidc-config'], updated);
-      qc.invalidateQueries({ queryKey: ['auth-status'] });
-      notify('success', 'OIDC / SSO settings saved');
-    } catch (e) {
-      notify('error', 'Failed to save OIDC settings', e instanceof Error ? e.message : undefined);
-    } finally {
-      setSavingOidc(false);
-    }
-  };
-
   const handleBackup = async () => {
     setBackingUp(true);
     try {
@@ -462,18 +389,88 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
   };
 
   const handleCreateUser = async () => {
-    if (!newUsername.trim() || newUserPass.length < 8) {
-      notify('error', 'Username and password (min 8 chars) are required');
+    if (!newUsername.trim()) {
+      notify('error', 'Username is required');
+      return;
+    }
+    if (!newUserSsoOnly && newUserPass.length < 8) {
+      notify('error', 'Password (min 8 chars) is required unless creating an SSO-only account');
+      return;
+    }
+    if (newUserSsoOnly && !newUserSsoEmail.trim().includes('@')) {
+      notify('error', 'Enter a provider email address for the SSO-only account');
       return;
     }
     try {
-      await helmApi.createUser(newUsername.trim(), newUserPass, newUserRole);
+      await helmApi.createUser(
+        newUsername.trim(),
+        newUserSsoOnly ? undefined : newUserPass,
+        newUserRole,
+        newUserSsoOnly
+          ? {
+              passwordLoginEnabled: false,
+              ssoOnly: true,
+              ssoAssignments: [
+                { providerId: newUserSsoProvider, email: newUserSsoEmail.trim() },
+              ],
+            }
+          : newUserSsoEmail.trim().includes('@')
+            ? {
+                ssoAssignments: [
+                  { providerId: newUserSsoProvider, email: newUserSsoEmail.trim() },
+                ],
+              }
+            : undefined,
+      );
       setNewUsername('');
       setNewUserPass('');
+      setNewUserSsoEmail('');
+      setNewUserSsoOnly(false);
       notify('success', 'User created');
       qc.invalidateQueries({ queryKey: ['auth-users'] });
     } catch (e) {
       notify('error', 'Create user failed', e instanceof Error ? e.message : undefined);
+    }
+  };
+
+  const handleAssignUserProviderEmail = async (userId: string) => {
+    if (!assignProviderEmail.trim().includes('@')) {
+      notify('error', 'Enter a valid provider email address');
+      return;
+    }
+    try {
+      await helmApi.updateUserLoginMethods(userId, {
+        assignProviders: [{ providerId: assignProviderId, email: assignProviderEmail.trim() }],
+      });
+      setAssignProviderEmail('');
+      qc.invalidateQueries({ queryKey: ['login-methods', userId] });
+      notify('success', 'Assigned provider email', 'Pending link will activate on next SSO login');
+    } catch (e) {
+      notify('error', 'Assignment failed', e instanceof Error ? e.message : undefined);
+    }
+  };
+
+  const handleToggleUserSsoOnly = async (userId: string, nextSsoOnly: boolean) => {
+    try {
+      await helmApi.updateUserLoginMethods(userId, { ssoOnly: nextSsoOnly });
+      qc.invalidateQueries({ queryKey: ['login-methods', userId] });
+      qc.invalidateQueries({ queryKey: ['auth-users'] });
+      notify(
+        'success',
+        nextSsoOnly ? 'Enforced SSO-only access' : 'Relaxed SSO-only restriction',
+      );
+    } catch (e) {
+      notify('error', 'Update failed', e instanceof Error ? e.message : undefined);
+    }
+  };
+
+  const handleAdminRemoveUserProvider = async (userId: string, provider: string) => {
+    try {
+      await helmApi.adminUnlinkUserSso(userId, provider);
+      qc.invalidateQueries({ queryKey: ['login-methods', userId] });
+      notify('info', `Detached ${provider}`);
+    } catch (e) {
+      notify('error', 'Detach failed', e instanceof Error ? e.message : undefined);
     }
   };
 
@@ -723,31 +720,39 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
                     )}
                   </div>
                   {authStatus.user && (
-                    <div className="pt-2 border-t border-slate-800 space-y-2">
-                      <div className="text-[11px] text-slate-400">Change Your Password</div>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        <Input
-                          type="password"
-                          placeholder="Current password"
-                          value={currPass}
-                          onChange={(e) => setCurrPass(e.target.value)}
-                        />
-                        <Input
-                          type="password"
-                          placeholder="New password (8+ chars)"
-                          value={newPass}
-                          onChange={(e) => setNewPass(e.target.value)}
-                        />
-                      </div>
-                      <Button
-                        variant="secondary"
-                        size="xs"
-                        disabled={pwBusy}
-                        onClick={handleChangePassword}
-                      >
-                        {pwBusy ? 'Updating…' : 'Update Password'}
-                      </Button>
-                    </div>
+                    <>
+                      {!authStatus.user.ssoOnly && (
+                        <div className="pt-2 border-t border-slate-800 space-y-2">
+                          <div className="text-[11px] text-slate-400">Change Your Password</div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <Input
+                              type="password"
+                              placeholder="Current password"
+                              value={currPass}
+                              onChange={(e) => setCurrPass(e.target.value)}
+                            />
+                            <Input
+                              type="password"
+                              placeholder="New password (8+ chars)"
+                              value={newPass}
+                              onChange={(e) => setNewPass(e.target.value)}
+                            />
+                          </div>
+                          <Button
+                            variant="secondary"
+                            size="xs"
+                            disabled={pwBusy}
+                            onClick={handleChangePassword}
+                          >
+                            {pwBusy ? 'Updating…' : 'Update Password'}
+                          </Button>
+                        </div>
+                      )}
+                      <SelfServiceLoginMethodsPanel
+                        authStatus={authStatus}
+                        onAuthChanged={onAuthChanged}
+                      />
+                    </>
                   )}
                 </div>
 
@@ -824,11 +829,105 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
                                 Reset Password
                               </Button>
                             )}
-                            {inspectedUser === u.id && <span role="status" className="break-all text-xs text-slate-400">
-                              {methods.isError ? 'Could not load sign-in methods' : !methods.data ? 'Loading…' :
-                                [methods.data.password && 'Password', ...methods.data.providers.map(p =>
-                                  [p.issuer, p.email].filter(Boolean).join(' · '))].filter(Boolean).join(', ') || 'None'}
-                            </span>}
+                            {inspectedUser === u.id && (
+                              <div className="w-full pt-2 mt-1 border-t border-slate-800/80 space-y-2">
+                                <div role="status" className="break-all text-[11px] text-slate-300">
+                                  {methods.isError ? (
+                                    'Could not load sign-in methods'
+                                  ) : !methods.data ? (
+                                    'Loading…'
+                                  ) : (
+                                    <div className="space-y-1.5">
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        <span className="text-slate-400">Active:</span>
+                                        {methods.data.password && (
+                                          <Badge variant="emerald">Password</Badge>
+                                        )}
+                                        {methods.data.providers.map((p) => (
+                                          <span
+                                            key={`${p.providerId ?? p.issuer}:${p.issuer}`}
+                                            className="inline-flex items-center gap-1 rounded-md border border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 text-[11px] text-cyan-200"
+                                          >
+                                            <span>
+                                              {[p.providerId || p.issuer, p.email]
+                                                .filter(Boolean)
+                                                .join(' · ')}
+                                            </span>
+                                            <button
+                                              type="button"
+                                              className="text-rose-300 hover:text-rose-200 cursor-pointer"
+                                              title="Detach provider"
+                                              onClick={() =>
+                                                handleAdminRemoveUserProvider(
+                                                  u.id,
+                                                  p.providerId || p.issuer,
+                                                )
+                                              }
+                                            >
+                                              ✕
+                                            </button>
+                                          </span>
+                                        ))}
+                                        {(methods.data.pendingProviders ?? []).map((p) => (
+                                          <span
+                                            key={`pending:${p.providerId}:${p.email}`}
+                                            className="inline-flex items-center gap-1 rounded-md border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[11px] text-amber-200"
+                                          >
+                                            <span>
+                                              Pending {p.providerId}: {p.email}
+                                            </span>
+                                            <button
+                                              type="button"
+                                              className="text-rose-300 hover:text-rose-200 cursor-pointer"
+                                              title="Remove pending assignment"
+                                              onClick={() =>
+                                                handleAdminRemoveUserProvider(u.id, p.providerId)
+                                              }
+                                            >
+                                              ✕
+                                            </button>
+                                          </span>
+                                        ))}
+                                      </div>
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        <Select
+                                          className="!w-24"
+                                          value={assignProviderId}
+                                          onChange={(e) => setAssignProviderId(e.target.value)}
+                                        >
+                                          <option value="google">google</option>
+                                          <option value="entra">entra</option>
+                                          <option value="github">github</option>
+                                          <option value="oidc">oidc</option>
+                                        </Select>
+                                        <Input
+                                          className="!w-44"
+                                          placeholder="user@domain.com"
+                                          value={assignProviderEmail}
+                                          onChange={(e) => setAssignProviderEmail(e.target.value)}
+                                        />
+                                        <Button
+                                          size="xs"
+                                          variant="secondary"
+                                          onClick={() => handleAssignUserProviderEmail(u.id)}
+                                        >
+                                          Assign Email
+                                        </Button>
+                                        <Button
+                                          size="xs"
+                                          variant="ghost"
+                                          onClick={() =>
+                                            handleToggleUserSsoOnly(u.id, !u.ssoOnly)
+                                          }
+                                        >
+                                          {u.ssoOnly ? 'Allow Local Password' : 'Enforce SSO-Only'}
+                                        </Button>
+                                      </div>
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            )}
                           </div>
                           <Button
                             variant="danger"
@@ -840,29 +939,63 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
                         </div>
                       ))}
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-4 gap-1.5 pt-1 border-t border-slate-800">
-                      <Input
-                        placeholder="username"
-                        value={newUsername}
-                        onChange={(e) => setNewUsername(e.target.value)}
-                      />
-                      <Input
-                        type="password"
-                        placeholder="password"
-                        value={newUserPass}
-                        onChange={(e) => setNewUserPass(e.target.value)}
-                      />
-                      <Select
-                        value={newUserRole}
-                        onChange={(e) => setNewUserRole(e.target.value as UserRole)}
-                      >
-                        <option value="operator">operator</option>
-                        <option value="viewer">viewer</option>
-                        <option value="admin">admin</option>
-                      </Select>
-                      <Button variant="secondary" size="xs" onClick={handleCreateUser}>
-                        <UserPlus className="h-3.5 w-3.5" /> Add
-                      </Button>
+                    <div className="space-y-1.5 pt-1 border-t border-slate-800">
+                      <div className="grid grid-cols-1 sm:grid-cols-4 gap-1.5">
+                        <Input
+                          placeholder="username"
+                          value={newUsername}
+                          onChange={(e) => setNewUsername(e.target.value)}
+                        />
+                        <Input
+                          type="password"
+                          disabled={newUserSsoOnly}
+                          placeholder={newUserSsoOnly ? 'SSO-only (no password)' : 'password'}
+                          value={newUserPass}
+                          onChange={(e) => setNewUserPass(e.target.value)}
+                        />
+                        <Select
+                          value={newUserRole}
+                          onChange={(e) => setNewUserRole(e.target.value as UserRole)}
+                        >
+                          <option value="operator">operator</option>
+                          <option value="viewer">viewer</option>
+                          <option value="admin">admin</option>
+                        </Select>
+                        <Button variant="secondary" size="xs" onClick={handleCreateUser}>
+                          <UserPlus className="h-3.5 w-3.5" /> Add
+                        </Button>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
+                        <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            className="accent-cyan-500"
+                            checked={newUserSsoOnly}
+                            onChange={(e) => setNewUserSsoOnly(e.target.checked)}
+                          />
+                          SSO-only
+                        </label>
+                        <Select
+                          className="!w-24"
+                          value={newUserSsoProvider}
+                          onChange={(e) => setNewUserSsoProvider(e.target.value)}
+                        >
+                          <option value="google">google</option>
+                          <option value="entra">entra</option>
+                          <option value="github">github</option>
+                          <option value="oidc">oidc</option>
+                        </Select>
+                        <Input
+                          className="flex-1 min-w-36"
+                          placeholder={
+                            newUserSsoOnly
+                              ? 'Required SSO email (e.g. user@company.com)'
+                              : 'Optional pre-assigned SSO email'
+                          }
+                          value={newUserSsoEmail}
+                          onChange={(e) => setNewUserSsoEmail(e.target.value)}
+                        />
+                      </div>
                     </div>
                   </div>
                 )}
@@ -994,232 +1127,8 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
                 </div>
               )}
 
-              {/* Optional OpenID Connect (OIDC / SSO) */}
-              {isAdmin && (
-                <div className="rounded-xl border border-slate-800 bg-inset p-3.5 space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <ShieldCheck className="h-3.5 w-3.5 text-cyan-400" />
-                      <span className="font-semibold text-slate-200">
-                        External SSO (OpenID Connect / OIDC)
-                      </span>
-                      <Badge variant={oidcEnabled ? 'emerald' : 'neutral'}>
-                        {oidcEnabled ? 'Enabled' : 'Disabled'}
-                      </Badge>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <Switch
-                        checked={oidcEnabled}
-                        onChange={(v) => {
-                          setOidcEnabled(v);
-                          setOidcDirty(true);
-                        }}
-                      />
-                      <Button
-                        variant="primary"
-                        size="xs"
-                        disabled={savingOidc}
-                        onClick={handleSaveOidc}
-                      >
-                        <Save className="h-3.5 w-3.5" />
-                        {savingOidc ? 'Saving…' : 'Save OIDC'}
-                      </Button>
-                    </div>
-                  </div>
-                  <p className="text-[11px] text-slate-400">
-                    Connect Authentik, Authelia, Keycloak, Okta, or Google Workspace via PKCE S256 + JWKS
-                    verification. Local break-glass admin sign-in always remains available. Callback URL:{' '}
-                    <code className="font-mono text-slate-300">
-                      {`${window.location.origin}/api/v1/auth/oidc/callback`}
-                    </code>
-                  </p>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                    <div>
-                      <label className="block text-[10px] uppercase tracking-wider text-slate-500 mb-1">
-                        Provider Button Label
-                      </label>
-                      <Input
-                        value={oidcProviderName}
-                        placeholder="Authentik"
-                        onChange={(e) => {
-                          setOidcProviderName(e.target.value);
-                          setOidcDirty(true);
-                        }}
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10px] uppercase tracking-wider text-slate-500 mb-1">
-                        Issuer URL
-                      </label>
-                      <Input
-                        value={oidcIssuerUrl}
-                        placeholder="https://auth.example.com/application/o/helm"
-                        onChange={(e) => {
-                          setOidcIssuerUrl(e.target.value);
-                          setOidcDirty(true);
-                        }}
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10px] uppercase tracking-wider text-slate-500 mb-1">
-                        Client ID
-                      </label>
-                      <Input
-                        value={oidcClientId}
-                        placeholder="helm-web"
-                        onChange={(e) => {
-                          setOidcClientId(e.target.value);
-                          setOidcDirty(true);
-                        }}
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10px] uppercase tracking-wider text-slate-500 mb-1">
-                        Client Secret {oidcConfig?.hasClientSecret ? '(configured)' : '(optional for public PKCE)'}
-                      </label>
-                      <Input
-                        type="password"
-                        value={oidcClientSecret}
-                        placeholder={
-                          oidcConfig?.hasClientSecret
-                            ? 'Leave blank to keep existing secret'
-                            : 'Optional confidential client secret'
-                        }
-                        onChange={(e) => {
-                          setOidcClientSecret(e.target.value);
-                          if (e.target.value) setOidcClearSecret(false);
-                          setOidcDirty(true);
-                        }}
-                      />
-                      {oidcConfig?.hasClientSecret && (
-                        <label className="mt-1 inline-flex items-center gap-1.5 text-[11px] text-slate-400 cursor-pointer">
-                          <input
-                            type="checkbox"
-                            className="accent-cyan-500"
-                            checked={oidcClearSecret}
-                            onChange={(e) => {
-                              setOidcClearSecret(e.target.checked);
-                              setOidcDirty(true);
-                            }}
-                          />
-                          Clear stored secret on save
-                        </label>
-                      )}
-                    </div>
-                    <div>
-                      <label className="block text-[10px] uppercase tracking-wider text-slate-500 mb-1">
-                        Redirect URI (optional override)
-                      </label>
-                      <Input
-                        value={oidcRedirectUri}
-                        placeholder={`${window.location.origin}/api/v1/auth/oidc/callback`}
-                        onChange={(e) => {
-                          setOidcRedirectUri(e.target.value);
-                          setOidcDirty(true);
-                        }}
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10px] uppercase tracking-wider text-slate-500 mb-1">
-                        Scopes
-                      </label>
-                      <Input
-                        value={oidcScopes}
-                        placeholder="openid email profile"
-                        onChange={(e) => {
-                          setOidcScopes(e.target.value);
-                          setOidcDirty(true);
-                        }}
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10px] uppercase tracking-wider text-slate-500 mb-1">
-                        Role / Groups Claim
-                      </label>
-                      <Input
-                        value={oidcRoleClaim}
-                        placeholder="groups"
-                        onChange={(e) => {
-                          setOidcRoleClaim(e.target.value);
-                          setOidcDirty(true);
-                        }}
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10px] uppercase tracking-wider text-slate-500 mb-1">
-                        Admin Groups (comma-separated)
-                      </label>
-                      <Input
-                        value={oidcAdminGroups}
-                        placeholder="helm-admins, admins"
-                        onChange={(e) => {
-                          setOidcAdminGroups(e.target.value);
-                          setOidcDirty(true);
-                        }}
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10px] uppercase tracking-wider text-slate-500 mb-1">
-                        Operator Groups (comma-separated)
-                      </label>
-                      <Input
-                        value={oidcOperatorGroups}
-                        placeholder="media-ops, operators"
-                        onChange={(e) => {
-                          setOidcOperatorGroups(e.target.value);
-                          setOidcDirty(true);
-                        }}
-                      />
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-4 pt-1 border-t border-slate-800/80">
-                    <div className="flex items-center gap-2">
-                      <span className="text-[11px] text-slate-400">Default Role:</span>
-                      <Select
-                        className="!w-32"
-                        value={oidcDefaultRole}
-                        onChange={(e) => {
-                          setOidcDefaultRole(e.target.value as UserRole);
-                          setOidcDirty(true);
-                        }}
-                      >
-                        <option value="viewer">viewer</option>
-                        <option value="operator">operator</option>
-                        <option value="admin">admin</option>
-                      </Select>
-                    </div>
-                    <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        className="accent-cyan-500"
-                        checked={oidcAutoProvision}
-                        onChange={(e) => {
-                          setOidcAutoProvision(e.target.checked);
-                          setOidcDirty(true);
-                        }}
-                      />
-                      Auto-provision new SSO users
-                    </label>
-                    <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        className="accent-cyan-500"
-                        checked={oidcSyncRole}
-                        onChange={(e) => {
-                          setOidcSyncRole(e.target.checked);
-                          setOidcDirty(true);
-                        }}
-                      />
-                      Sync role from groups on every login
-                    </label>
-                    <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300">
-                      <input type="checkbox" className="accent-cyan-500" checked={oidcVerified}
-                        onChange={e => { setOidcVerified(e.target.checked); setOidcDirty(true); }} />
-                      Require a verified email in the provider’s ID token
-                    </label>
-                  </div>
-                </div>
-              )}
+              {/* Multi-provider Federated Sign-In (Google, Entra, GitHub, Custom OIDC) */}
+              {isAdmin && <SsoProvidersPanel onAuthChanged={onAuthChanged} />}
             </div>
           )}
         </div>
