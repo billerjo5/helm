@@ -3609,4 +3609,225 @@ mod tests {
         let _ = BackupRunState::Idle;
         handle.abort();
     }
+
+    #[tokio::test]
+    async fn cli_account_reset_password_sso_providers_and_unlink() {
+        let (dir, state, base, handle) = spawn_disposable_server().await;
+        let owner_hash = helm_server::auth::hash_password("OwnerPass123!".into())
+            .await
+            .unwrap();
+        let owner = state
+            .db
+            .create_initial_admin_user("owner", &owner_hash)
+            .await
+            .unwrap()
+            .unwrap();
+        let admin_key = state
+            .db
+            .create_api_key(
+                helm_core::CreateApiKeyRequest {
+                    name: "cli-admin".into(),
+                    scope: helm_core::ApiKeyScope::Admin,
+                    expires_in_days: None,
+                },
+                Some(&owner.id),
+            )
+            .await
+            .unwrap()
+            .api_key;
+
+        // 1. Create an SSO-only viewer via CLI (`--sso-only --sso google:viewer@example.test`)
+        let created = run_cli(&[
+            "--server",
+            &base,
+            "--api-key",
+            &admin_key,
+            "--json",
+            "user",
+            "create",
+            "sso-viewer",
+            "--role",
+            "viewer",
+            "--sso-only",
+            "--sso",
+            "google:viewer@example.test",
+        ])
+        .await
+        .unwrap();
+        let uid = created.json["id"].as_str().unwrap().to_string();
+        assert_eq!(created.json["role"], "viewer");
+        assert_eq!(created.json["ssoOnly"], true);
+
+        let lm = run_cli(&[
+            "--server",
+            &base,
+            "--api-key",
+            &admin_key,
+            "--json",
+            "user",
+            "login-methods",
+            &uid,
+        ])
+        .await
+        .unwrap();
+        assert_eq!(lm.json["password"], false);
+        assert_eq!(lm.json["ssoOnly"], true);
+        assert_eq!(lm.json["pendingProviders"][0]["providerId"], "google");
+
+        // 2. Add a second pending provider via `user login-methods --sso`, then unlink google via `sso unlink`
+        run_cli(&[
+            "--server",
+            &base,
+            "--api-key",
+            &admin_key,
+            "--json",
+            "user",
+            "login-methods",
+            &uid,
+            "--sso",
+            "github:viewer@example.test",
+        ])
+        .await
+        .unwrap();
+        let after_unlink = run_cli(&[
+            "--server",
+            &base,
+            "--api-key",
+            &admin_key,
+            "--json",
+            "sso",
+            "unlink",
+            "google",
+            "--user",
+            &uid,
+        ])
+        .await
+        .unwrap();
+        assert_eq!(after_unlink.json["pendingProviders"].as_array().unwrap().len(), 1);
+        assert_eq!(after_unlink.json["pendingProviders"][0]["providerId"], "github");
+
+        // Last-login-method protection: unlinking the final remaining provider fails!
+        assert!(run_cli(&[
+            "--server",
+            &base,
+            "--api-key",
+            &admin_key,
+            "--json",
+            "sso",
+            "unlink",
+            "github",
+            "--user",
+            &uid,
+        ])
+        .await
+        .is_err());
+
+        // 3. Configure Google via `--credentials` JSON file + Entra via `--tenant` + check `sso list` & `sso providers`
+        let google_json = dir.path().join("google-client.json");
+        std::fs::write(
+            &google_json,
+            serde_json::json!({
+                "web": {
+                    "client_id": "cli-google-client",
+                    "client_secret": "cli-google-secret",
+                    "redirect_uris": [format!("{base}/api/v1/auth/sso/google/callback")]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let g_import = run_cli(&[
+            "--server",
+            &base,
+            "--api-key",
+            &admin_key,
+            "--json",
+            "sso",
+            "set",
+            "google",
+            "--credentials",
+            &google_json.to_string_lossy(),
+            "--enabled",
+            "true",
+        ])
+        .await
+        .unwrap();
+        assert_eq!(g_import.json["applied"], true);
+        assert_eq!(g_import.json["callbackMatched"], true);
+
+        let entra_set = run_cli(&[
+            "--server",
+            &base,
+            "--api-key",
+            &admin_key,
+            "--json",
+            "sso",
+            "set",
+            "entra",
+            "--tenant",
+            "organizations",
+            "--client-id",
+            "entra-cli-client",
+            "--enabled",
+            "true",
+        ])
+        .await
+        .unwrap();
+        assert_eq!(
+            entra_set.json["effectiveIssuerUrl"],
+            "https://login.microsoftonline.com/organizations/v2.0"
+        );
+
+        let sso_list = run_cli(&[
+            "--server",
+            &base,
+            "--api-key",
+            &admin_key,
+            "--json",
+            "sso",
+            "list",
+        ])
+        .await
+        .unwrap();
+        assert!(sso_list.json.get("requireVerifiedEmail").is_some());
+        assert!(sso_list.json["providers"].as_array().unwrap().len() >= 4);
+
+        let pub_sso = run_cli(&["--server", &base, "--json", "sso", "providers"])
+            .await
+            .unwrap();
+        let pub_ids: Vec<&str> = pub_sso.json["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["id"].as_str())
+            .collect();
+        assert!(pub_ids.contains(&"google"));
+        assert!(pub_ids.contains(&"entra"));
+
+        // 4. Issue temporary password for a local account via `user reset-password`
+        let local_hash = helm_server::auth::hash_password("OldLocal123!".into())
+            .await
+            .unwrap();
+        let local_user = state
+            .db
+            .create_user("local-op", &local_hash, helm_core::UserRole::Operator)
+            .await
+            .unwrap();
+        let reset = run_cli(&[
+            "--server",
+            &base,
+            "--api-key",
+            &admin_key,
+            "--json",
+            "user",
+            "reset-password",
+            &local_user.id,
+        ])
+        .await
+        .unwrap();
+        assert_eq!(reset.json["mustChangePassword"], true);
+        assert!(reset.json["temporaryPassword"].as_str().unwrap().len() >= 16);
+
+        handle.abort();
+    }
 }

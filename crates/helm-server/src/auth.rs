@@ -644,6 +644,8 @@ fn is_admin_only_path(path: &str, method: &Method) -> bool {
         || p == "/auth/mode"
         || p == "/auth/oidc/config"
         || (p.starts_with("/auth/sso/providers") && p != "/auth/sso/providers/public")
+        || p == "/nodes/tokens"
+        || p.starts_with("/nodes/tokens/")
     {
         return true;
     }
@@ -678,11 +680,16 @@ fn scope_permits(scope: ApiKeyScope, method: &Method, path: &str) -> bool {
             if *method != Method::GET && *method != Method::HEAD {
                 return false;
             }
-            // Read-scoped keys cannot read admin-only user/api-key/SSO/OIDC config listings or download raw DB backups
+            // Read-scoped keys/viewers cannot read admin-only user/api-key/SSO/OIDC/node-token/backup
+            // endpoints or enumerate host filesystem paths.
             !(p.starts_with("/auth/users")
                 || p.starts_with("/auth/api-keys")
                 || p == "/auth/oidc/config"
                 || (p.starts_with("/auth/sso/providers") && p != "/auth/sso/providers/public")
+                || p == "/nodes/tokens"
+                || p.starts_with("/nodes/tokens/")
+                || p == "/fs/list"
+                || p == "/fs/check"
                 || p.starts_with("/system/backups"))
         }
     }
@@ -839,6 +846,38 @@ pub async fn auth_middleware(
 }
 
 // ─── Auth HTTP Handlers ──────────────────────────────────────────────────────
+
+pub async fn verify_auth_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<serde_json::Value> {
+    let auth_enabled = state.db.is_auth_enabled().await?;
+    let identity = resolve_request_identity(&state, &headers).await?;
+    if auth_enabled && identity.is_none() {
+        return Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "Authentication required".into(),
+        ));
+    }
+    Ok(Json(match identity {
+        Some(id) => json!({
+            "valid": true,
+            "authEnabled": auth_enabled,
+            "authMethod": id.auth_method,
+            "authProvider": id.auth_provider,
+            "scope": id.scope,
+            "user": id.user,
+        }),
+        None => json!({
+            "valid": true,
+            "authEnabled": false,
+            "authMethod": "open",
+            "authProvider": null,
+            "scope": "admin",
+            "user": null,
+        }),
+    }))
+}
 
 pub async fn get_auth_status(
     State(state): State<AppState>,

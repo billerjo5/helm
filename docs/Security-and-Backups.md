@@ -119,16 +119,30 @@ Use `helm ctl` with your configured server and administrator key. Add `--json` f
 ```sh
 helm ctl user list
 helm ctl user create reviewer --role viewer < /path/to/password-file
+helm ctl user create sso-viewer --role viewer --sso-only --sso google:reviewer@example.com
 helm ctl user get USER_ID
 helm ctl user login-methods USER_ID
+helm ctl user login-methods USER_ID --sso github:reviewer@example.com --sso-only true
 helm ctl user set-role USER_ID operator
+helm ctl user reset-password USER_ID
+helm ctl user passwd --username reviewer < /path/to/old-and-new-passwords
 helm ctl api-key list
 helm ctl api-key create reporting --scope read --expires-in-days 30
 helm ctl api-key rename KEY_ID weekly-reports
 helm ctl sso providers
 helm ctl sso list
+helm ctl sso set google --credentials /path/to/google-client.json --enabled true
+helm ctl sso set entra --tenant organizations --client-id CLIENT_ID --client-secret-stdin --enabled true < /path/to/secret
+helm ctl sso set github --client-id CLIENT_ID --client-secret-stdin --enabled true < /path/to/secret
+helm ctl sso unlink github --user USER_ID
 ```
 
-The CLI reads a new password from redirected input. Protect the file and delete it when finished. The CLI defaults new users to viewer and new keys to read. Only key creation returns the secret. Renaming changes the label alone. Labels are trimmed and must be unique ignoring ASCII case. The delete commands take the user ID or key ID.
+The CLI reads a new password from redirected input. Protect the file and delete it when finished. The CLI defaults new users to viewer and new keys to read. Only key creation returns the secret. Renaming changes the label alone. Labels are trimmed and must be unique ignoring ASCII case. Reserved internal node key names are rejected. The delete commands take the user ID or key ID.
 
-Use `helm ctl sso set < provider.json` to replace the OIDC configuration. The JSON follows `PUT /api/v1/auth/oidc/config`. Omitted secrets are retained only for the same issuer and client ID. Configuration reads redact secrets.
+Use `helm ctl sso set < provider.json` to replace the legacy OIDC configuration, or `helm ctl sso set <provider> ...` to manage `google`, `entra`, `github`, or `oidc` independently. Omitted secrets are retained only for the same issuer and client ID. Configuration reads redact secrets.
+
+### Role & API Key Scope Enforcement and Interactive API Docs
+
+- **Admin (`admin` role / `admin` key):** Full control over users, API keys, auth mode, SSO providers, node enrollment tokens (`/api/v1/nodes/tokens`), hot backups/restore, system settings/variables, plugins, integrations, libraries, and flows.
+- **Operator (`operator` role / `write` key):** Manage libraries, scans, filesystem browsing (`/api/v1/fs/list`, `/api/v1/fs/check`), files, staging verdicts, jobs, flows, automations, and worker nodes. Blocked (`403`) from user/key/SSO admin endpoints, node enrollment tokens, backups, and plugin/integration/settings mutations.
+- **Viewer (`viewer` role / `read` key):** Read-only access to dashboards, analytics, libraries, files, jobs, logs, flows, nodes, and interactive API docs (`/api/v1/docs`, `/api/v1/openapi.json`, `/api/v1/auth/verify`). Blocked (`403`) from all mutations, admin listings, node enrollment tokens, backups, and host filesystem browsing. Signed-in users of any role may still manage their own password and own SSO provider links.

@@ -78,6 +78,14 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
   const [globalVarsDirty, setGlobalVarsDirty] = useState(false);
   const [savingGlobalVars, setSavingGlobalVars] = useState(false);
 
+  // Inline Interactive API Docs tester
+  const [apiTestPath, setApiTestPath] = useState('/api/v1/auth/verify');
+  const [apiTestBusy, setApiTestBusy] = useState(false);
+  const [apiTestResult, setApiTestResult] = useState<{
+    status: number;
+    body: string;
+  } | null>(null);
+
   const { data: health } = useQuery({
     queryKey: ['health'],
     queryFn: helmApi.health,
@@ -1575,6 +1583,100 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
                 )}
               </div>
             ))
+          )}
+        </div>
+      </Panel>
+
+      {/* Interactive API Documentation */}
+      <Panel>
+        <PanelHeader
+          title="Interactive API Documentation"
+          subtitle="OpenAPI 3.1 specification and live session-authenticated endpoint explorer"
+          icon={<CheckCircle2 className="h-4 w-4 text-cyan-400" />}
+          action={
+            <div className="flex items-center gap-2">
+              <a
+                href="/api/v1/openapi.json"
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-700/80 bg-slate-800/90 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700/90"
+              >
+                OpenAPI JSON
+              </a>
+              <a
+                href="/api/v1/docs"
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-medium text-cyan-200 hover:bg-cyan-500/25"
+              >
+                Open Interactive Explorer
+              </a>
+            </div>
+          }
+        />
+        <div className="p-4 space-y-3 text-xs">
+          <p className="text-slate-400">
+            Browse every REST route and try read/write endpoints using your current signed-in
+            session cookie (<code className="font-mono text-slate-300">credentials: same-origin</code>
+            ) without exposing raw API keys.
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <Select
+              className="!w-64 font-mono"
+              value={apiTestPath}
+              onChange={(e) => setApiTestPath(e.target.value)}
+            >
+              <option value="/api/v1/auth/verify">GET /api/v1/auth/verify</option>
+              <option value="/api/v1/auth/status">GET /api/v1/auth/status</option>
+              <option value="/api/v1/dashboard">GET /api/v1/dashboard</option>
+              <option value="/api/v1/libraries">GET /api/v1/libraries</option>
+              <option value="/api/v1/jobs?limit=10">GET /api/v1/jobs?limit=10</option>
+              <option value="/api/v1/nodes">GET /api/v1/nodes</option>
+              <option value="/api/v1/system/capabilities">GET /api/v1/system/capabilities</option>
+              <option value="/api/v1/openapi.json">GET /api/v1/openapi.json</option>
+            </Select>
+            <Button
+              variant="secondary"
+              size="xs"
+              disabled={apiTestBusy}
+              onClick={async () => {
+                setApiTestBusy(true);
+                try {
+                  const res = await fetch(apiTestPath, { credentials: 'same-origin' });
+                  const raw = await res.text();
+                  let pretty = raw;
+                  try {
+                    pretty = JSON.stringify(JSON.parse(raw), null, 2);
+                  } catch {
+                    // keep text
+                  }
+                  setApiTestResult({ status: res.status, body: pretty });
+                } catch (e) {
+                  setApiTestResult({
+                    status: 0,
+                    body: e instanceof Error ? e.message : 'Request failed',
+                  });
+                } finally {
+                  setApiTestBusy(false);
+                }
+              }}
+            >
+              <Play className="h-3 w-3" />
+              {apiTestBusy ? 'Running…' : 'Try Endpoint'}
+            </Button>
+          </div>
+          {apiTestResult && (
+            <div className="space-y-1">
+              <div className="flex items-center gap-2 text-[11px]">
+                <Badge variant={apiTestResult.status >= 200 && apiTestResult.status < 300 ? 'emerald' : 'rose'}>
+                  HTTP {apiTestResult.status}
+                </Badge>
+                <span className="font-mono text-slate-400">{apiTestPath}</span>
+              </div>
+              <pre className="rounded-lg border border-slate-800 bg-inset p-3 text-[11px] font-mono text-slate-200 overflow-x-auto max-h-64">
+                {apiTestResult.body}
+              </pre>
+            </div>
           )}
         </div>
       </Panel>

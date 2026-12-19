@@ -4,6 +4,7 @@ pub mod backup_status;
 pub mod cron;
 pub mod nodes_ws;
 pub mod oidc;
+pub mod openapi;
 pub mod phase4_routes;
 mod library_config;
 pub mod library_maintenance;
@@ -404,6 +405,9 @@ pub fn build_router(state: AppState) -> Router {
             post(phase4_routes::test_integration_handler),
         )
         .route("/auth/status", get(auth::get_auth_status))
+        .route("/auth/verify", get(auth::verify_auth_token))
+        .route("/openapi.json", get(openapi::get_openapi_spec))
+        .route("/docs", get(openapi::get_interactive_docs))
         .route("/auth/setup", post(auth::setup_initial_admin))
         .route("/auth/login", post(auth::login))
         .route("/auth/logout", post(auth::logout))
@@ -9244,5 +9248,337 @@ mod tests {
 
         server_task.abort();
         gh_task.abort();
+    }
+
+    #[tokio::test]
+    async fn rbac_api_key_scopes_verify_and_interactive_openapi_docs() {
+        let tmp = TempDir::new().unwrap();
+        let db = Database::connect(&tmp.path().join("helm.db")).await.unwrap();
+        let (events_tx, _) = broadcast::channel(64);
+        let workers = WorkerManager::new(
+            db.clone(),
+            events_tx.clone(),
+            tmp.path().to_path_buf(),
+            "0.1.0-test".into(),
+        )
+        .await
+        .unwrap();
+        let wake = workers.clone();
+        let watchers = FolderWatchManager::new(
+            db.clone(),
+            events_tx.clone(),
+            Arc::new(move || wake.notify_work()),
+            workers.clone(),
+        );
+        let state = AppState {
+            db: db.clone(),
+            workers,
+            watchers,
+            events: events_tx,
+            data_dir: tmp.path().to_path_buf(),
+            web_dir: None,
+            started_at: Instant::now(),
+            version: "0.1.0-test".into(),
+            login_limiter: auth::LoginRateLimiter::default(),
+            backups: BackupCoordinator::default(),
+            oidc_states: oidc::OidcStateStore::default(),
+            auth_runtime: auth::AuthRuntime::default(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, build_router(state)).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+
+        // Setup admin, operator, viewer, plus read/write/admin API keys
+        let setup = client
+            .post(format!("{base}/api/v1/auth/setup"))
+            .header(header::ORIGIN, &base)
+            .json(&json!({ "username": "admin1", "password": "AdminPassword123!" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(setup.status(), StatusCode::OK);
+        let admin_cookie = setup
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        for (uname, role) in [("op1", "operator"), ("view1", "viewer")] {
+            assert_eq!(
+                client
+                    .post(format!("{base}/api/v1/auth/users"))
+                    .header(header::ORIGIN, &base)
+                    .header(header::COOKIE, &admin_cookie)
+                    .json(&json!({ "username": uname, "password": "UserPassword123!", "role": role }))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::OK
+            );
+        }
+        let login_cookie = |uname: &str| {
+            let client = client.clone();
+            let base = base.clone();
+            let uname = uname.to_string();
+            async move {
+                let r = client
+                    .post(format!("{base}/api/v1/auth/login"))
+                    .header(header::ORIGIN, &base)
+                    .json(&json!({ "username": uname, "password": "UserPassword123!" }))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), StatusCode::OK);
+                r.headers()
+                    .get(header::SET_COOKIE)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .split(';')
+                    .next()
+                    .unwrap()
+                    .to_string()
+            }
+        };
+        let op_cookie = login_cookie("op1").await;
+        let view_cookie = login_cookie("view1").await;
+
+        let mk_key = |name: &str, scope: &str| {
+            let client = client.clone();
+            let base = base.clone();
+            let admin_cookie = admin_cookie.clone();
+            let name = name.to_string();
+            let scope = scope.to_string();
+            async move {
+                let r: CreateApiKeyResponse = client
+                    .post(format!("{base}/api/v1/auth/api-keys"))
+                    .header(header::ORIGIN, &base)
+                    .header(header::COOKIE, &admin_cookie)
+                    .json(&json!({ "name": name, "scope": scope }))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                r.api_key
+            }
+        };
+        let read_key = mk_key("Read CI", "read").await;
+        let write_key = mk_key("Write CI", "write").await;
+        let admin_key = mk_key("Admin CI", "admin").await;
+
+        // 1. Unauthenticated requests blocked on /auth/verify, /openapi.json, /docs, /nodes/tokens
+        for path in [
+            "/api/v1/auth/verify",
+            "/api/v1/openapi.json",
+            "/api/v1/docs",
+            "/api/v1/nodes/tokens",
+        ] {
+            assert_eq!(
+                client
+                    .get(format!("{base}{path}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::UNAUTHORIZED,
+                "unauthenticated GET {path} must return 401"
+            );
+        }
+
+        // 2. /auth/verify works for valid session cookies and API keys
+        let v_view: serde_json::Value = client
+            .get(format!("{base}/api/v1/auth/verify"))
+            .header(header::COOKIE, &view_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(v_view["valid"], true);
+        assert_eq!(v_view["scope"], "read");
+        assert_eq!(v_view["user"]["username"], "view1");
+
+        let v_key: serde_json::Value = client
+            .get(format!("{base}/api/v1/auth/verify"))
+            .header("X-Api-Key", &write_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(v_key["valid"], true);
+        assert_eq!(v_key["authMethod"], "api_key");
+        assert_eq!(v_key["scope"], "write");
+
+        // 3. Interactive API Docs (/docs) & OpenAPI spec (/openapi.json) work with signed-in viewer session
+        let spec_resp = client
+            .get(format!("{base}/api/v1/openapi.json"))
+            .header(header::COOKIE, &view_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(spec_resp.status(), StatusCode::OK);
+        let spec_json: serde_json::Value = spec_resp.json().await.unwrap();
+        assert_eq!(spec_json["openapi"], "3.1.0");
+        assert!(spec_json["paths"]["/dashboard"]["get"].is_object());
+        assert!(spec_json["paths"]["/auth/verify"]["get"].is_object());
+
+        let docs_resp = client
+            .get(format!("{base}/api/v1/docs"))
+            .header(header::COOKIE, &view_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(docs_resp.status(), StatusCode::OK);
+        let docs_html = docs_resp.text().await.unwrap();
+        assert!(docs_html.contains("Helm Interactive API Docs"));
+        assert!(docs_html.contains("credentials: 'same-origin'"));
+
+        // 4. Node enrollment tokens are strictly admin-only (blocked for viewer, operator, read key, write key)
+        for (label, hdr_name, hdr_val) in [
+            ("viewer cookie", header::COOKIE.as_str(), view_cookie.as_str()),
+            ("operator cookie", header::COOKIE.as_str(), op_cookie.as_str()),
+            ("read key", "X-Api-Key", read_key.as_str()),
+            ("write key", "X-Api-Key", write_key.as_str()),
+        ] {
+            assert_eq!(
+                client
+                    .get(format!("{base}/api/v1/nodes/tokens"))
+                    .header(hdr_name, hdr_val)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN,
+                "{label} must not list /nodes/tokens"
+            );
+            assert_eq!(
+                client
+                    .post(format!("{base}/api/v1/nodes/tokens"))
+                    .header(header::ORIGIN, &base)
+                    .header(hdr_name, hdr_val)
+                    .json(&json!({ "label": "hijack" }))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN,
+                "{label} must not create /nodes/tokens"
+            );
+        }
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/nodes/tokens"))
+                .header("X-Api-Key", &admin_key)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        // 5. Filesystem browsing (/fs/list, /fs/check) blocked for viewer/read key, allowed for operator/write/admin
+        let check_dir = tmp.path().to_string_lossy().to_string();
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/fs/list"))
+                .query(&[("path", &check_dir)])
+                .header(header::COOKIE, &view_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/fs/list"))
+                .query(&[("path", &check_dir)])
+                .header("X-Api-Key", &read_key)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/fs/list"))
+                .query(&[("path", &check_dir)])
+                .header(header::COOKIE, &op_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/fs/check"))
+                .query(&[("path", &check_dir)])
+                .header("X-Api-Key", &write_key)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        // 6. Operator/write key blocked from admin SSO/users/api-keys/backups while viewer self-service works
+        for admin_path in [
+            "/api/v1/auth/users",
+            "/api/v1/auth/api-keys",
+            "/api/v1/auth/sso/providers",
+            "/api/v1/system/backups",
+        ] {
+            assert_eq!(
+                client
+                    .get(format!("{base}{admin_path}"))
+                    .header(header::COOKIE, &op_cookie)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN,
+                "operator must not access {admin_path}"
+            );
+            assert_eq!(
+                client
+                    .get(format!("{base}{admin_path}"))
+                    .header("X-Api-Key", &write_key)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN,
+                "write key must not access {admin_path}"
+            );
+        }
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/auth/me/login-methods"))
+                .header(header::COOKIE, &view_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        server_task.abort();
     }
 }
