@@ -54,3 +54,24 @@ Open **Worker Nodes**, find the node and choose **Save limits** after editing it
 - **Lease Recovery:** Remote jobs maintain rolling server leases; if a worker crashes or disconnects mid-job, the server automatically reaps the lease, cleans up partial relay files, and returns the media file (or mid-flow handoff checkpoint) to its queue.
 - **GPU-Backed Thorough Health Checks:** Each worker node exposes a dedicated **GPU Health Slots** pool (`workerLimits.healthCheckGpu`) separate from CPU health slots (`workerLimits.healthCheck`). Libraries configured with `healthCheckMode: "thorough"` and `healthCheckGpu: true` decode via hardware acceleration (`cuda`, `qsv`, `vaapi`, `videotoolbox`, or `d3d11va`) with automatic fallback to CPU decode when an unsupported stream format is encountered so healthy files are never falsely flagged as corrupted.
 - **Node Tags & Mid-Flow Tag Handoff:** Assign arbitrary tags (`tags: ["gpu-4k", "nvenc", "cpu-vmaf"]`) to nodes and set `requiredNodeTags` on libraries or add a `require_node_tag` block mid-flow. When no online eligible node matches required tags or GPU health slots, Helm surfaces an explicit waiting reason on the Dashboard and `GET /api/v1/system/waiting-reasons`. Mid-flow handoffs preserve server-only handling of integration credentials and external plugins (`requireEmbedded: true` routes the final leg back to the embedded server).
+
+## Provisioning and operating a worker
+
+Use `helm node --server https://host.example --show-config` to inspect launch options without displaying the token or connecting. For plain HTTP you can use `--server-ip` and `--server-port` instead. Set `HELM_NODE_LOG_FILE` to append service logs to a file. Set `HELM_NODE_RECONNECT_SECS` to an interval from 1 through 3600 seconds.
+
+On first enrollment, set `HELM_NODE_PAUSED=true` to inspect a node before it claims work. The server retains node settings on reconnect.
+
+| First enrollment variable | Value |
+|---|---|
+| `HELM_NODE_TRANSCODE_CPU`, `HELM_NODE_TRANSCODE_GPU` | 0–32 slots each |
+| `HELM_NODE_HEALTH_CPU`, `HELM_NODE_HEALTH_GPU` | 0–32 slots each |
+| `HELM_NODE_PRIORITY` | Integer priority |
+| `HELM_NODE_EXCLUDED_LIBRARIES` | Comma-separated library IDs |
+| `HELM_NODE_PATH_MAPPINGS` | JSON array of objects containing `serverPrefix` and `nodePrefix` |
+| `HELM_NODE_PATH_MAPPINGS_BASE64` | Base64-encoded JSON if the plain variable is absent |
+
+A global pause stops new assignments and lets running jobs finish. Resume preserves individual pauses. Weekly overrides use server local time, starting Sunday at midnight. Blank counts inherit the base limit and zero closes that class for the hour. Disabling the schedule keeps the saved hours. A positive combined GPU limit applies to GPU health checks and GPU transcodes together.
+
+Use `helm ctl node status ID` and `helm ctl worker list` to inspect assignments. Cancel ends the current job and keeps its slot. The `kill` alias uses this same cancellation path. Use `helm ctl worker retire JOB_ID` to lower base capacity by one while the job finishes. An hourly override can prevent retirement. For an idle remote agent, `helm ctl node restart ID` relaunches the agent and `helm ctl node disconnect ID` stops it. A service supervisor may start it again.
+
+Sleep prevention depends on the host helper and permissions. Inspect the reported error if it fails. A stall timeout of zero disables automatic cancellation. When enabled, use 60–86400 seconds and allow enough time for long steps without progress reports.

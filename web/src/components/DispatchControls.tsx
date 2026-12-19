@@ -47,6 +47,7 @@ export function HourlyCapacity({ node, slot }: { node: NodeRecord; slot?: number
   const { notify } = useToast();
   const [field, setField] = useState<Field>('transcodeCpu');
   const [count, setCount] = useState('');
+  const [allClasses, setAllClasses] = useState(false);
   const [draft, setDraft] = useState<HourlySlots[]>();
   const hours = draft ?? limits.hourlySlots;
   const save = useMutation({
@@ -61,7 +62,8 @@ export function HourlyCapacity({ node, slot }: { node: NodeRecord; slot?: number
   function paint(start: number, length: number) {
     const next = Array.from({ length: 168 }, (_, index) => hours[index] ?? {});
     for (let i = start; i < start + length; i++) {
-      next[i] = { ...next[i], [field]: count === '' ? null : Number(count) };
+      const keys = allClasses ? Object.keys(classes) : [field];
+      next[i] = { ...next[i], ...Object.fromEntries(keys.map(k => [k, count === '' ? null : Number(count)])) };
     }
     setDraft(next);
   }
@@ -83,9 +85,10 @@ export function HourlyCapacity({ node, slot }: { node: NodeRecord; slot?: number
               {Object.entries(classes).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
             </Select></label>
             <label>Slots<Select value={count} onChange={e => setCount(e.target.value)}>
-              <option value="">Base ({limits[field]})</option>
+              <option value="">Base {allClasses ? 'per class' : '(' + limits[field] + ')'}</option>
               {Array.from({ length: 33 }, (_, i) => <option key={i} value={i}>{i}</option>)}
             </Select></label>
+            <label><input type="checkbox" checked={allClasses} onChange={e => setAllClasses(e.target.checked)} /> Apply changes to all four classes</label>
             <Button size="xs" variant="secondary" onClick={() => paint(0, 168)}>Apply to week</Button>
           </div>
           <div className="overflow-x-auto">

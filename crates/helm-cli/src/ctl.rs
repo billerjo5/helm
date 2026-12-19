@@ -31,6 +31,12 @@ pub struct CtlArgs {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum CtlAction {
+    /// Inspect and configure local and remote nodes
+    #[command(alias="nodes")]
+    Node { #[command(subcommand)] cmd: crate::ctl_workers::NodeCmd },
+    /// Control worker slots and active jobs
+    #[command(alias="workers")]
+    Worker { #[command(subcommand)] cmd: crate::ctl_workers::WorkerCmd },
     /// Show server health, queue metrics, node status, and waiting reasons
     Status,
     /// Inspect committed storage history
@@ -327,6 +333,8 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
     let client = HelmCtlClient::new(&args.server, args.api_key)?;
 
     match args.action {
+        CtlAction::Node { cmd } => crate::ctl_workers::node(&client, cmd).await,
+        CtlAction::Worker { cmd } => crate::ctl_workers::worker(&client, cmd).await,
         CtlAction::Cache { cmd } => crate::ctl_recovery::execute_cache(&client, cmd).await,
         CtlAction::Staged { cmd } => crate::ctl_recovery::execute_staged(&client, cmd).await,
         CtlAction::Stats {

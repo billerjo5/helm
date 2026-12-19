@@ -1,3 +1,4 @@
+import { DispatchPolicy, LiveWorkers, NodeSession } from '../components/WorkerManagement';
 import { DispatchControls, HourlyCapacity } from '../components/DispatchControls';
 import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -391,6 +392,8 @@ export function NodesPage() {
   return (
     <div className="space-y-5">
       <DispatchControls />
+      <DispatchPolicy />
+      <LiveWorkers />
       {/* Remote Node Enrollment Panel */}
       <Panel>
         <PanelHeader
@@ -644,6 +647,7 @@ export function NodesPage() {
             />
 
             <div className="p-4 space-y-5">
+              <NodeSession node={node} metrics={m} libraries={libraries} />
               {/* Live telemetry */}
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                 <div className="rounded-xl border border-slate-800 bg-inset p-3">

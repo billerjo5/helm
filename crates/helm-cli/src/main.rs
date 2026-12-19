@@ -1,6 +1,7 @@
 mod node_options;
 mod ctl;
 mod ctl_recovery;
+mod ctl_workers;
 mod ctl_admin;
 
 use std::path::PathBuf;

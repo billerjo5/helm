@@ -333,6 +333,18 @@ export const helmApi = {
     }),
 
   // Nodes & Enrollment Tokens
+  retireWorker: (id: string) => apiFetch<NodeRecord>(`/api/v1/workers/${encodeURIComponent(id)}/retire`, { method: 'POST' }),
+  activeWorkers: () => apiFetch<{
+    retiring: boolean;
+    job: Job; sourcePath: string | null; originalBytes: number | null; usesGpu: boolean;
+    finalizing: boolean; acknowledged: boolean; reason: string; elapsedSecs: number | null;
+    step: string; stepSecs: number | null; writtenBytes: number | null; estimatedBytes: number | null;
+  }[]>('/api/v1/workers'),
+  nodeSessions: () => apiFetch<Record<string, {
+    sessionId: number; address: string | null; stopping: boolean; supportsControl: boolean; connectedSecs: number;
+  }>>('/api/v1/nodes/sessions'),
+  nodeLifecycle: (id: string, action: 'restart' | 'disconnect') =>
+    apiFetch<{ requested: boolean }>(`/api/v1/nodes/${encodeURIComponent(id)}/${action}`, { method: 'POST' }),
   listNodes: () => apiFetch<NodeRecord[]>('/api/v1/nodes'),
   updateNode: (
     id: string,
