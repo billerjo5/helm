@@ -1,6 +1,8 @@
 mod ctl;
 mod ctl_access;
 mod ctl_admin;
+mod ctl_config;
+mod ctl_platform;
 
 use std::path::PathBuf;
 
@@ -18,7 +20,7 @@ use tracing_subscriber::EnvFilter;
     version,
     about = "Helm — Open-source media transcoding, health-checking & automation engine"
 )]
-struct Cli {
+pub(crate) struct Cli {
     #[command(subcommand)]
     command: Commands,
 }

@@ -2,6 +2,7 @@ pub mod auth;
 pub mod automations;
 pub mod backup_status;
 pub mod cron;
+pub mod diagnostics;
 pub mod external;
 pub mod nodes_ws;
 pub mod oidc;
@@ -351,6 +352,24 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/system/capabilities", get(get_capabilities))
         .route("/system/settings", get(get_settings).put(put_settings))
+        .route("/system/settings/schema", get(diagnostics::get_settings_schema))
+        .route(
+            "/system/time",
+            get(diagnostics::get_server_time).post(diagnostics::get_server_time),
+        )
+        .route("/system/debug", get(diagnostics::get_system_debug))
+        .route(
+            "/system/debug/{category}",
+            get(diagnostics::get_system_debug_category),
+        )
+        .route(
+            "/system/db-status",
+            get(diagnostics::get_db_statuses).post(diagnostics::get_db_statuses),
+        )
+        .route("/system/db-smoke", get(diagnostics::get_db_smoke))
+        .route("/system/db-export", post(diagnostics::db_export_readonly))
+        .route("/system/processes", get(diagnostics::get_system_processes))
+        .route("/system/tool-help/{tool}", get(diagnostics::get_tool_help))
         .route(
             "/system/variables",
             get(get_global_variables).put(put_global_variables),
@@ -506,6 +525,10 @@ pub fn build_router(state: AppState) -> Router {
     let api_v2 = Router::new()
         .route("/status", get(external::external_widget_status))
         .route("/is-server-alive", post(external::is_server_alive))
+        .route("/get-time-now", post(diagnostics::get_server_time))
+        .route("/get-db-statuses", post(diagnostics::get_db_statuses))
+        .route("/rust/db-smoke", get(diagnostics::get_db_smoke))
+        .route("/cruddb", post(diagnostics::db_export_readonly))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::auth_middleware,
@@ -534,6 +557,12 @@ impl ApiError {
     }
     pub fn conflict(msg: impl std::fmt::Display) -> Self {
         Self(StatusCode::CONFLICT, msg.to_string())
+    }
+    pub fn forbidden(msg: impl Into<String>) -> Self {
+        Self(StatusCode::FORBIDDEN, msg.into())
+    }
+    pub fn internal(msg: impl Into<String>) -> Self {
+        Self(StatusCode::INTERNAL_SERVER_ERROR, msg.into())
     }
 }
 

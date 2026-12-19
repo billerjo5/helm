@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
@@ -8,29 +9,102 @@ use serde_json::{json, Value};
 use url::Url;
 
 pub use crate::ctl_admin::{BackupsCmd, ConfigHistoryCmd, FsCmd, LibrariesCmd};
+pub use crate::ctl_config::{ConfigCmd, OutputFormat, ResolvedConnection};
+pub use crate::ctl_platform::{ApiCmd, CompletionShell, NotifyCmd, ServerCmd, SettingsCmd};
 
 #[derive(Args, Debug, Clone)]
 pub struct CtlArgs {
-    /// Base URL of the Helm server (e.g. http://127.0.0.1:8484)
-    #[arg(
-        long,
-        env = "HELM_SERVER_URL",
-        default_value = "http://127.0.0.1:8484",
-        global = true
-    )]
-    pub server: String,
+    /// Base URL of the Helm server (overrides saved profile; default: http://127.0.0.1:8484)
+    #[arg(long, env = "HELM_SERVER_URL", global = true)]
+    pub server: Option<String>,
     /// Optional API key (hlm_key_...) for authenticated Helm instances
-    #[arg(long, env = "HELM_API_KEY", global = true)]
+    #[arg(long, env = "HELM_API_KEY", global = true, hide_env_values = true)]
     pub api_key: Option<String>,
-    /// Output raw JSON suitable for scripts and jq
+    /// Optional session token (helm_session value) for cookie-based authentication
+    #[arg(long, env = "HELM_SESSION_TOKEN", global = true, hide_env_values = true)]
+    pub token: Option<String>,
+    /// Select a named client profile from the config file
+    #[arg(long, env = "HELM_PROFILE", global = true)]
+    pub profile: Option<String>,
+    /// Path to client configuration file (default: ~/.config/helm/config.json)
+    #[arg(long, env = "HELM_CONFIG_FILE", global = true)]
+    pub config_file: Option<PathBuf>,
+    /// Per-request HTTP timeout in seconds (default: 30)
+    #[arg(long, env = "HELM_TIMEOUT", global = true)]
+    pub timeout: Option<u64>,
+    /// Trace redacted client configuration and HTTP requests/responses to stderr
+    #[arg(short = 'v', long, global = true)]
+    pub verbose: bool,
+    /// Output format: human, table, json, or yaml
+    #[arg(short = 'o', long, value_enum, global = true)]
+    pub output: Option<OutputFormat>,
+    /// Output raw JSON suitable for scripts and jq (shorthand for --output json)
     #[arg(long, global = true)]
     pub json: bool,
+    /// Auto-confirm destructive or mutating prompts
+    #[arg(short = 'y', long, global = true)]
+    pub yes: bool,
+    /// Never prompt interactively on stdin (fail cleanly if confirmation is required)
+    #[arg(long, global = true)]
+    pub no_input: bool,
     #[command(subcommand)]
     pub action: CtlAction,
 }
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum CtlAction {
+    /// Manage saved client server profiles and login sessions
+    Config {
+        #[command(subcommand)]
+        cmd: ConfigCmd,
+    },
+    /// Inspect, configure, and test Discord & webhook notifications
+    Notify {
+        #[command(subcommand)]
+        cmd: NotifyCmd,
+    },
+    /// Inspect server readiness, clock, database health, processes, and edition status
+    Server {
+        #[command(subcommand)]
+        cmd: ServerCmd,
+    },
+    /// Read, describe, and update global server settings
+    Settings {
+        #[command(subcommand)]
+        cmd: SettingsCmd,
+    },
+    /// Query a server database collection (read-only safe export)
+    Db {
+        /// Collection name (libraries, files, jobs, nodes, flows, automations, plugins, integrations, settings)
+        collection: String,
+        /// Optional record ID filter
+        #[arg(long)]
+        id: Option<String>,
+        /// Maximum records to return (1..=500)
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        /// Pagination offset
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+    },
+    /// Retrieve media encoder/tool help output from the server
+    ToolHelp {
+        /// Tool name: ffmpeg, ffprobe, handbrake, mkvpropedit, mkvmerge
+        tool: String,
+        /// Optional FFmpeg/FFprobe help topic (e.g. encoder=libx265)
+        #[arg(long)]
+        topic: Option<String>,
+    },
+    /// Discover and call Helm REST API operations via OpenAPI
+    Api {
+        #[command(subcommand)]
+        cmd: ApiCmd,
+    },
+    /// Generate shell completion script (bash, zsh, fish, powershell)
+    Completions {
+        #[arg(value_enum)]
+        shell: CompletionShell,
+    },
     /// Manage accounts, roles and sign-in methods
     User {
         #[command(subcommand)]
@@ -59,7 +133,8 @@ pub enum CtlAction {
         #[command(subcommand)]
         cmd: LibrariesCmd,
     },
-    /// List, requeue, or adjust queue priority of scanned files
+    /// List, requeue, adjust priority, or create sample clips for scanned files
+    #[command(alias = "file")]
     Files {
         #[command(subcommand)]
         cmd: FilesCmd,
@@ -188,24 +263,70 @@ pub enum AutomationsCmd {
 pub struct HelmCtlClient {
     base: Url,
     api_key: Option<String>,
+    session_token: Option<String>,
+    explicit_timeout: bool,
+    verbose: bool,
     http: reqwest::Client,
 }
 
 impl HelmCtlClient {
+    #[allow(dead_code)]
     pub fn new(server: &str, api_key: Option<String>) -> Result<Self> {
+        Self::new_with_options(server, api_key, None, 30, false, false)
+    }
+
+    pub fn from_connection(conn: &ResolvedConnection) -> Result<Self> {
+        let client = Self::new_with_options(
+            &conn.server,
+            conn.api_key.clone(),
+            conn.session_token.clone(),
+            conn.timeout_secs,
+            conn.timeout_secs != 30,
+            conn.verbose,
+        )?;
+        if conn.verbose {
+            eprintln!(
+                "[helm:ctl] profile={} server={} apiKey={} sessionToken={} timeout={}s output={}",
+                conn.profile_name,
+                conn.server,
+                crate::ctl_config::redact_secret(conn.api_key.as_deref())
+                    .unwrap_or_else(|| "none".into()),
+                crate::ctl_config::redact_secret(conn.session_token.as_deref())
+                    .unwrap_or_else(|| "none".into()),
+                conn.timeout_secs,
+                conn.output.as_str(),
+            );
+        }
+        Ok(client)
+    }
+
+    pub fn new_with_options(
+        server: &str,
+        api_key: Option<String>,
+        session_token: Option<String>,
+        timeout_secs: u64,
+        explicit_timeout: bool,
+        verbose: bool,
+    ) -> Result<Self> {
         let trimmed = server.trim().trim_end_matches('/');
         let base = Url::parse(trimmed)
             .with_context(|| format!("Invalid Helm server URL '{server}'"))?;
         if !matches!(base.scheme(), "http" | "https") || base.host_str().is_none() {
             return Err(anyhow!("Helm server URL must use http:// or https://"));
         }
+        let secs = timeout_secs.max(1);
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(secs))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Self {
             base,
             api_key: api_key.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            session_token: session_token
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            explicit_timeout,
+            verbose,
             http,
         })
     }
@@ -216,6 +337,88 @@ impl HelmCtlClient {
 
     pub(crate) fn http_client(&self) -> &reqwest::Client {
         &self.http
+    }
+
+    fn apply_auth_headers(
+        &self,
+        mut req: reqwest::RequestBuilder,
+        method: &reqwest::Method,
+        prefer_token: bool,
+    ) -> reqwest::RequestBuilder {
+        let use_session = if prefer_token {
+            self.session_token.is_some()
+        } else {
+            self.api_key.is_none() && self.session_token.is_some()
+        };
+        if use_session {
+            if let Some(tok) = &self.session_token {
+                req = req.header("Cookie", format!("helm_session={tok}"));
+                if !matches!(*method, reqwest::Method::GET | reqwest::Method::HEAD) {
+                    let origin = format!(
+                        "{}://{}{}",
+                        self.base.scheme(),
+                        self.base.host_str().unwrap_or("127.0.0.1"),
+                        self.base
+                            .port()
+                            .map(|p| format!(":{p}"))
+                            .unwrap_or_default()
+                    );
+                    req = req.header("Origin", origin);
+                }
+            }
+        } else if let Some(key) = &self.api_key {
+            req = req.header("X-API-Key", key);
+        }
+        req
+    }
+
+    pub(crate) async fn login_session(&self, username: &str, password: &str) -> Result<String> {
+        let url = self.endpoint(&["api", "v1", "auth", "login"], &[])?;
+        let origin = format!(
+            "{}://{}{}",
+            self.base.scheme(),
+            self.base.host_str().unwrap_or("127.0.0.1"),
+            self.base
+                .port()
+                .map(|p| format!(":{p}"))
+                .unwrap_or_default()
+        );
+        let started = Instant::now();
+        let resp = self
+            .http
+            .post(url.clone())
+            .header("Origin", origin)
+            .json(&json!({ "username": username, "password": password }))
+            .send()
+            .await
+            .with_context(|| format!("Login request to {} failed", url))?;
+        let status = resp.status();
+        if self.verbose {
+            eprintln!(
+                "[helm:ctl] POST {} -> {} ({}ms)",
+                url.path(),
+                status.as_u16(),
+                started.elapsed().as_millis()
+            );
+        }
+        let cookie_val = resp
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|h| h.to_str().ok())
+            .find_map(|raw| {
+                let first = raw.split(';').next()?.trim();
+                first.strip_prefix("helm_session=").map(str::to_string)
+            });
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let detail = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v["error"].as_str().map(str::to_string))
+                .unwrap_or(text);
+            return Err(anyhow!("Login failed (HTTP {}): {}", status.as_u16(), detail));
+        }
+        cookie_val.ok_or_else(|| anyhow!("Server did not return a helm_session cookie"))
     }
 
     fn endpoint(&self, segments: &[&str], query: &[(&str, String)]) -> Result<Url> {
@@ -246,22 +449,30 @@ impl HelmCtlClient {
         body: Option<Value>,
     ) -> Result<(reqwest::StatusCode, Value)> {
         let url = self.endpoint(segments, query)?;
-        let mut req = self.http.request(method, url.clone());
-        if segments == ["api", "v1", "jobs", "search-logs"] {
+        let mut req = self.http.request(method.clone(), url.clone());
+        if segments == ["api", "v1", "jobs", "search-logs"] && !self.explicit_timeout {
             // The server can finish a large individual report before paging.
             req = req.timeout(Duration::from_secs(300));
         }
-        if let Some(key) = &self.api_key {
-            req = req.header("X-API-Key", key);
-        }
+        req = self.apply_auth_headers(req, &method, false);
         if let Some(b) = body {
             req = req.json(&b);
         }
+        let started = Instant::now();
         let resp = req
             .send()
             .await
             .with_context(|| format!("Request to {} failed", url))?;
         let status = resp.status();
+        if self.verbose {
+            eprintln!(
+                "[helm:ctl] {} {} -> {} ({}ms)",
+                method,
+                url.path(),
+                status.as_u16(),
+                started.elapsed().as_millis()
+            );
+        }
         let text = resp.text().await.unwrap_or_default();
         let parsed = if text.trim().is_empty() {
             json!({ "ok": status.is_success() })
@@ -273,6 +484,62 @@ impl HelmCtlClient {
                 .unwrap_or_else(|_| json!({ "error": text.trim().to_string() }))
         };
         Ok((status, parsed))
+    }
+
+    pub(crate) async fn request_raw_path(
+        &self,
+        method: reqwest::Method,
+        path_and_query: &str,
+        body: Option<Value>,
+        prefer_token: bool,
+    ) -> Result<Value> {
+        let joined = format!(
+            "{}{}",
+            self.base.as_str().trim_end_matches('/'),
+            if path_and_query.starts_with('/') {
+                path_and_query.to_string()
+            } else {
+                format!("/{path_and_query}")
+            }
+        );
+        let url = Url::parse(&joined)
+            .with_context(|| format!("Invalid API call path '{path_and_query}'"))?;
+        let mut req = self.http.request(method.clone(), url.clone());
+        req = self.apply_auth_headers(req, &method, prefer_token);
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        let started = Instant::now();
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("Request to {} failed", url))?;
+        let status = resp.status();
+        if self.verbose {
+            eprintln!(
+                "[helm:ctl] {} {} -> {} ({}ms)",
+                method,
+                url.path(),
+                status.as_u16(),
+                started.elapsed().as_millis()
+            );
+        }
+        let text = resp.text().await.unwrap_or_default();
+        let parsed = if text.trim().is_empty() {
+            json!({ "ok": status.is_success() })
+        } else {
+            serde_json::from_str(&text)
+                .unwrap_or_else(|_| json!({ "raw": text.trim().to_string() }))
+        };
+        if !status.is_success() {
+            let detail = parsed
+                .get("error")
+                .and_then(|e| e.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| parsed.to_string());
+            return Err(anyhow!("HTTP {} from {}: {}", status.as_u16(), url.path(), detail));
+        }
+        Ok(parsed)
     }
 
     pub(crate) async fn request_json(
@@ -299,12 +566,18 @@ impl HelmCtlClient {
 }
 
 pub async fn run_ctl(args: CtlArgs) -> Result<()> {
-    let out = execute_ctl(args.clone()).await?;
-    if args.json {
-        println!("{}", serde_json::to_string_pretty(&out.json)?);
+    let conn = crate::ctl_config::resolve_connection(&args).ok();
+    let fmt = if args.json {
+        OutputFormat::Json
+    } else if let Some(o) = args.output {
+        o
+    } else if let Some(c) = conn {
+        c.output
     } else {
-        println!("{}", out.human);
-    }
+        OutputFormat::Human
+    };
+    let out = execute_ctl(args).await?;
+    println!("{}", crate::ctl_config::format_output(&out, fmt)?);
     Ok(())
 }
 
@@ -314,9 +587,35 @@ pub struct CtlOutput {
 }
 
 pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
-    let client = HelmCtlClient::new(&args.server, args.api_key)?;
+    // Commands that do not require an active server connection up front
+    match &args.action {
+        CtlAction::Config { cmd } => {
+            return crate::ctl_config::run_config_cmd(&args, cmd.clone()).await;
+        }
+        CtlAction::Completions { shell } => {
+            return Ok(crate::ctl_platform::generate_completions(*shell));
+        }
+        _ => {}
+    }
+
+    let conn = crate::ctl_config::resolve_connection(&args)?;
+    let client = HelmCtlClient::from_connection(&conn)?;
 
     match args.action {
+        CtlAction::Config { .. } | CtlAction::Completions { .. } => unreachable!(),
+        CtlAction::Notify { cmd } => crate::ctl_platform::run_notify(&client, cmd).await,
+        CtlAction::Server { cmd } => crate::ctl_platform::run_server(&client, cmd).await,
+        CtlAction::Settings { cmd } => crate::ctl_platform::run_settings(&client, cmd).await,
+        CtlAction::Db {
+            collection,
+            id,
+            limit,
+            offset,
+        } => crate::ctl_platform::run_db(&client, collection, id, limit, offset).await,
+        CtlAction::ToolHelp { tool, topic } => {
+            crate::ctl_platform::run_tool_help(&client, tool, topic).await
+        }
+        CtlAction::Api { cmd } => crate::ctl_platform::run_api(&client, cmd).await,
         CtlAction::User { cmd } => crate::ctl_access::user(&client, cmd).await,
         CtlAction::ApiKey { cmd } => crate::ctl_access::key(&client, cmd).await,
         CtlAction::Sso { cmd } => crate::ctl_access::sso(&client, cmd).await,
@@ -400,7 +699,7 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
                 .unwrap_or("unknown");
 
             let mut lines = vec![
-                format!("Helm Server {} ({})", version, args.server),
+                format!("Helm Server {} ({})", version, conn.server),
                 format!("  Online Nodes : {}", dashboard.online_nodes),
                 format!("  Active Jobs  : {}", dashboard.active_jobs.len()),
                 format!(
@@ -823,6 +1122,23 @@ mod tests {
 
     use super::*;
 
+    fn mk_args(server: impl Into<String>, api_key: Option<String>, action: CtlAction) -> CtlArgs {
+        CtlArgs {
+            server: Some(server.into()),
+            api_key,
+            token: None,
+            profile: None,
+            config_file: None,
+            timeout: None,
+            verbose: false,
+            output: None,
+            json: true,
+            yes: true,
+            no_input: true,
+            action,
+        }
+    }
+
     #[tokio::test]
     async fn ctl_commands_work_end_to_end_with_scoped_api_key() {
         let tmp = tempfile::tempdir().unwrap();
@@ -887,31 +1203,31 @@ mod tests {
         });
 
         // Without API key -> 401 on protected endpoint
-        let unauth = execute_ctl(CtlArgs {
-            server: base.clone(),
-            api_key: None,
-            json: true,
-            action: CtlAction::Libraries {
+        let unauth = execute_ctl(mk_args(
+            base.clone(),
+            None,
+            CtlAction::Libraries {
                 cmd: LibrariesCmd::List { full: false },
             },
-        })
+        ))
         .await;
         assert!(unauth.is_err(), "unauthenticated ctl call must fail when auth is enabled");
 
-        let search = |api_key| CtlArgs {
-            server: base.clone(),
-            api_key,
-            json: true,
-            action: CtlAction::Jobs {
-                cmd: JobsCmd::Search {
-                    query: "encode error & detail".into(),
-                    status: None,
-                    library: None,
-                    job_type: None,
-                    limit: 1,
-                    cursor: None,
+        let search = |api_key| {
+            mk_args(
+                base.clone(),
+                api_key,
+                CtlAction::Jobs {
+                    cmd: JobsCmd::Search {
+                        query: "encode error & detail".into(),
+                        status: None,
+                        library: None,
+                        job_type: None,
+                        limit: 1,
+                        cursor: None,
+                    },
                 },
-            },
+            )
         };
         let err = execute_ctl(search(None)).await.err().unwrap();
         assert!(err.to_string().contains("401"));
@@ -932,52 +1248,48 @@ mod tests {
         assert!(out.human.contains("0 matching jobs"));
 
         // With Admin API key -> status, libraries, backups create/list, jobs wait all succeed
-        let status = execute_ctl(CtlArgs {
-            server: base.clone(),
-            api_key: Some(created_key.api_key.clone()),
-            json: true,
-            action: CtlAction::Status,
-        })
+        let status = execute_ctl(mk_args(
+            base.clone(),
+            Some(created_key.api_key.clone()),
+            CtlAction::Status,
+        ))
         .await
         .unwrap();
         assert_eq!(status.json["health"]["version"], "test-ctl");
 
-        let wait_out = execute_ctl(CtlArgs {
-            server: base.clone(),
-            api_key: Some(created_key.api_key.clone()),
-            json: true,
-            action: CtlAction::Jobs {
+        let wait_out = execute_ctl(mk_args(
+            base.clone(),
+            Some(created_key.api_key.clone()),
+            CtlAction::Jobs {
                 cmd: JobsCmd::Wait {
                     timeout: 5,
                     poll: 1,
                     ignore_errors: false,
                 },
             },
-        })
+        ))
         .await
         .unwrap();
         assert_eq!(wait_out.json["drained"], true);
 
-        let b_create = execute_ctl(CtlArgs {
-            server: base.clone(),
-            api_key: Some(created_key.api_key.clone()),
-            json: false,
-            action: CtlAction::Backups {
+        let b_create = execute_ctl(mk_args(
+            base.clone(),
+            Some(created_key.api_key.clone()),
+            CtlAction::Backups {
                 cmd: BackupsCmd::Create { background: false },
             },
-        })
+        ))
         .await
         .unwrap();
         assert!(b_create.human.contains("Created hot database backup"));
 
-        let b_list = execute_ctl(CtlArgs {
-            server: base.clone(),
-            api_key: Some(created_key.api_key.clone()),
-            json: true,
-            action: CtlAction::Backups {
+        let b_list = execute_ctl(mk_args(
+            base.clone(),
+            Some(created_key.api_key.clone()),
+            CtlAction::Backups {
                 cmd: BackupsCmd::List { full: false },
             },
-        })
+        ))
         .await
         .unwrap();
         assert_eq!(b_list.json.as_array().unwrap().len(), 1);
@@ -1026,18 +1338,17 @@ mod tests {
         .await
         .unwrap();
 
-        let busy_wait = execute_ctl(CtlArgs {
-            server: base.clone(),
-            api_key: Some(created_key.api_key.clone()),
-            json: true,
-            action: CtlAction::Jobs {
+        let busy_wait = execute_ctl(mk_args(
+            base.clone(),
+            Some(created_key.api_key.clone()),
+            CtlAction::Jobs {
                 cmd: JobsCmd::Wait {
                     timeout: 1,
                     poll: 1,
                     ignore_errors: false,
                 },
             },
-        })
+        ))
         .await;
         assert!(
             busy_wait.is_err(),
@@ -1086,17 +1397,16 @@ mod tests {
         .await
         .unwrap();
 
-        let jobs_out = execute_ctl(CtlArgs {
-            server: base.clone(),
-            api_key: Some(created_key.api_key.clone()),
-            json: false,
-            action: CtlAction::Jobs {
+        let jobs_out = execute_ctl(mk_args(
+            base.clone(),
+            Some(created_key.api_key.clone()),
+            CtlAction::Jobs {
                 cmd: JobsCmd::List {
                     status: Some("failed".into()),
                     limit: 10,
                 },
             },
-        })
+        ))
         .await
         .unwrap();
         assert!(
@@ -1135,18 +1445,17 @@ mod tests {
             )
             .await
             .unwrap();
-        let auto_wait = execute_ctl(CtlArgs {
-            server: base.clone(),
-            api_key: Some(created_key.api_key.clone()),
-            json: true,
-            action: CtlAction::Jobs {
+        let auto_wait = execute_ctl(mk_args(
+            base.clone(),
+            Some(created_key.api_key.clone()),
+            CtlAction::Jobs {
                 cmd: JobsCmd::Wait {
                     timeout: 1,
                     poll: 1,
                     ignore_errors: false,
                 },
             },
-        })
+        ))
         .await;
         assert!(
             auto_wait.is_err(),
@@ -1194,23 +1503,364 @@ mod tests {
                 .finish_automation_run(&run_id_bg, "ok", "done")
                 .await;
         });
-        let net_zero_wait = execute_ctl(CtlArgs {
-            server: base.clone(),
-            api_key: Some(created_key.api_key.clone()),
-            json: true,
-            action: CtlAction::Jobs {
+        let net_zero_wait = execute_ctl(mk_args(
+            base.clone(),
+            Some(created_key.api_key.clone()),
+            CtlAction::Jobs {
                 cmd: JobsCmd::Wait {
                     timeout: 5,
                     poll: 1,
                     ignore_errors: false,
                 },
             },
-        })
+        ))
         .await;
         assert!(
             net_zero_wait.is_err(),
             "jobs wait must detect newly failed job IDs even when net error file count did not increase"
         );
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn ctl_profiles_token_timeout_formatting_platform_and_completions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Database::connect(&tmp.path().join("helm.db")).await.unwrap();
+        let pw_hash = helm_server::auth::hash_password("CliProfilePass123!".into())
+            .await
+            .unwrap();
+        let _admin = db
+            .create_initial_admin_user("profadmin", &pw_hash)
+            .await
+            .unwrap()
+            .expect("admin user");
+
+        let (events_tx, _) = broadcast::channel(64);
+        let workers = WorkerManager::new(
+            db.clone(),
+            events_tx.clone(),
+            tmp.path().to_path_buf(),
+            "0.1.0-cli".into(),
+        )
+        .await
+        .unwrap();
+        let watchers = FolderWatchManager::new(
+            db.clone(),
+            events_tx.clone(),
+            Arc::new(|| {}),
+            workers.clone(),
+        );
+        let state = AppState {
+            db: db.clone(),
+            workers,
+            watchers,
+            events: events_tx,
+            data_dir: tmp.path().to_path_buf(),
+            web_dir: None,
+            started_at: Instant::now(),
+            version: "0.1.0-cli".into(),
+            login_limiter: LoginRateLimiter::default(),
+            backups: BackupCoordinator::default(),
+            oidc_states: OidcStateStore::default(),
+            auth_runtime: helm_server::auth::AuthRuntime::default(),
+        };
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let cfg_file = tmp.path().join("client-config.json");
+        let prof_args = |profile: Option<&str>, action: CtlAction| CtlArgs {
+            server: None,
+            api_key: None,
+            token: None,
+            profile: profile.map(str::to_string),
+            config_file: Some(cfg_file.clone()),
+            timeout: None,
+            verbose: false,
+            output: None,
+            json: false,
+            yes: true,
+            no_input: true,
+            action,
+        };
+
+        // 1. config init, list, use, set, unset, show
+        let init_out = execute_ctl(prof_args(
+            None,
+            CtlAction::Config {
+                cmd: ConfigCmd::Init {
+                    name: "prod".into(),
+                    server_url: Some(base.clone()),
+                    key: None,
+                    activate: true,
+                },
+            },
+        ))
+        .await
+        .unwrap();
+        assert_eq!(init_out.json["profile"], "prod");
+
+        execute_ctl(prof_args(
+            None,
+            CtlAction::Config {
+                cmd: ConfigCmd::Use {
+                    name: "staging".into(),
+                    create: true,
+                    server_url: Some("http://127.0.0.1:1".into()),
+                },
+            },
+        ))
+        .await
+        .unwrap();
+        let list_out = execute_ctl(prof_args(
+            None,
+            CtlAction::Config {
+                cmd: ConfigCmd::List,
+            },
+        ))
+        .await
+        .unwrap();
+        assert_eq!(list_out.json["profiles"].as_array().unwrap().len(), 2);
+
+        execute_ctl(prof_args(
+            Some("prod"),
+            CtlAction::Config {
+                cmd: ConfigCmd::Set {
+                    key: "timeout".into(),
+                    value: "15".into(),
+                },
+            },
+        ))
+        .await
+        .unwrap();
+
+        // 2. config login -> stores session token; subsequent calls work via --profile prod alone
+        let login_out = execute_ctl(prof_args(
+            Some("prod"),
+            CtlAction::Config {
+                cmd: ConfigCmd::Login {
+                    username: "profadmin".into(),
+                    password: Some("CliProfilePass123!".into()),
+                    password_stdin: false,
+                },
+            },
+        ))
+        .await
+        .unwrap();
+        assert_eq!(login_out.json["loggedIn"], true);
+
+        // Read raw stored token and verify --token works standalone without config file!
+        let saved_cfg = crate::ctl_config::load_config_file(&cfg_file).unwrap();
+        let raw_tok = saved_cfg.profiles["prod"]
+            .session_token
+            .clone()
+            .expect("session_token saved");
+
+        let show_out = execute_ctl(prof_args(
+            Some("prod"),
+            CtlAction::Config {
+                cmd: ConfigCmd::Show,
+            },
+        ))
+        .await
+        .unwrap();
+        assert_eq!(show_out.json["hasSessionToken"], true);
+        assert!(!show_out.human.contains(&raw_tok), "config show must redact token");
+
+        // Standalone --token auth on server time & db-status & settings & api & db
+        let token_only = |action: CtlAction| CtlArgs {
+            server: Some(base.clone()),
+            api_key: None,
+            token: Some(raw_tok.clone()),
+            profile: None,
+            config_file: None,
+            timeout: None,
+            verbose: true,
+            output: None,
+            json: false,
+            yes: true,
+            no_input: true,
+            action,
+        };
+
+        let time_out = execute_ctl(token_only(CtlAction::Server {
+            cmd: ServerCmd::Time,
+        }))
+        .await
+        .unwrap();
+        assert!(time_out.json["utc"].as_str().is_some());
+        // Verify all output formatters (table, yaml, json, human)
+        for fmt in [
+            OutputFormat::Human,
+            OutputFormat::Table,
+            OutputFormat::Json,
+            OutputFormat::Yaml,
+        ] {
+            let rendered = crate::ctl_config::format_output(&time_out, fmt).unwrap();
+            assert!(!rendered.trim().is_empty());
+        }
+
+        let db_st = execute_ctl(token_only(CtlAction::Server {
+            cmd: ServerCmd::DbStatus,
+        }))
+        .await
+        .unwrap();
+        assert_eq!(db_st.json["ok"], true);
+
+        let ready_out = execute_ctl(token_only(CtlAction::Server {
+            cmd: ServerCmd::Ready { nodes: 1 },
+        }))
+        .await
+        .unwrap();
+        assert_eq!(ready_out.json["ready"], true);
+
+        let set_res = execute_ctl(token_only(CtlAction::Settings {
+            cmd: SettingsCmd::Set {
+                key: "queue_order".into(),
+                value: "largest_first".into(),
+                force: false,
+            },
+        }))
+        .await
+        .unwrap();
+        assert_eq!(set_res.json["value"], "largest_first");
+
+        let desc_res = execute_ctl(token_only(CtlAction::Settings {
+            cmd: SettingsCmd::Describe {
+                group: Some("queue".into()),
+            },
+        }))
+        .await
+        .unwrap();
+        assert_eq!(desc_res.json["settings"][0]["key"], "queue_order");
+
+        let api_list = execute_ctl(token_only(CtlAction::Api {
+            cmd: ApiCmd::List {
+                tag: None,
+                all: false,
+                compact: true,
+            },
+        }))
+        .await
+        .unwrap();
+        assert!(api_list.json["count"].as_u64().unwrap() > 10);
+
+        let api_call = execute_ctl(token_only(CtlAction::Api {
+            cmd: ApiCmd::Call {
+                path: "/system/time".into(),
+                method: Some("GET".into()),
+                data: None,
+                use_token: true,
+            },
+        }))
+        .await
+        .unwrap();
+        assert!(api_call.json["unixMs"].as_i64().is_some());
+
+        let db_out = execute_ctl(token_only(CtlAction::Db {
+            collection: "libraries".into(),
+            id: None,
+            limit: 10,
+            offset: 0,
+        }))
+        .await
+        .unwrap();
+        assert_eq!(db_out.json["readOnly"], true);
+
+        // 3. --no-input without --yes must reject destructive config delete; --yes succeeds
+        let no_yes = execute_ctl(CtlArgs {
+            server: None,
+            api_key: None,
+            token: None,
+            profile: None,
+            config_file: Some(cfg_file.clone()),
+            timeout: None,
+            verbose: false,
+            output: None,
+            json: false,
+            yes: false,
+            no_input: true,
+            action: CtlAction::Config {
+                cmd: ConfigCmd::Delete {
+                    name: "staging".into(),
+                },
+            },
+        })
+        .await;
+        assert!(no_yes.is_err());
+
+        let with_yes = execute_ctl(prof_args(
+            None,
+            CtlAction::Config {
+                cmd: ConfigCmd::Delete {
+                    name: "staging".into(),
+                },
+            },
+        ))
+        .await
+        .unwrap();
+        assert_eq!(with_yes.json["deleted"], true);
+
+        // 4. --timeout 1 against slow handler fails promptly
+        let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        let slow_srv = tokio::spawn(async move {
+            let Ok((_sock, _)) = slow_listener.accept().await else {
+                return;
+            };
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let started = Instant::now();
+        let timed_out = execute_ctl(CtlArgs {
+            server: Some(format!("http://{slow_addr}")),
+            api_key: None,
+            token: None,
+            profile: None,
+            config_file: None,
+            timeout: Some(1),
+            verbose: false,
+            output: None,
+            json: false,
+            yes: true,
+            no_input: true,
+            action: CtlAction::Server {
+                cmd: ServerCmd::Time,
+            },
+        })
+        .await;
+        assert!(timed_out.is_err());
+        assert!(started.elapsed() < Duration::from_secs(4));
+        slow_srv.abort();
+
+        // 5. completions for all 4 shells
+        for shell in [
+            CompletionShell::Bash,
+            CompletionShell::Zsh,
+            CompletionShell::Fish,
+            CompletionShell::Powershell,
+        ] {
+            let comp = execute_ctl(prof_args(None, CtlAction::Completions { shell }))
+                .await
+                .unwrap();
+            assert!(comp.human.contains("helm"));
+        }
+
+        // 6. config logout clears session token
+        execute_ctl(prof_args(
+            Some("prod"),
+            CtlAction::Config {
+                cmd: ConfigCmd::Logout,
+            },
+        ))
+        .await
+        .unwrap();
+        let after_logout = crate::ctl_config::load_config_file(&cfg_file).unwrap();
+        assert!(after_logout.profiles["prod"].session_token.is_none());
 
         server_task.abort();
     }

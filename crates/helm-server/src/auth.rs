@@ -654,6 +654,19 @@ fn is_admin_only_path(path: &str, method: &Method) -> bool {
     if p == "/system/backup" || p == "/system/backups" || p.starts_with("/system/backups/") {
         return true;
     }
+    // System diagnostics, DB status/smoke/export, and process listings are strictly admin-only.
+    if p == "/system/debug"
+        || p.starts_with("/system/debug/")
+        || p == "/system/db-status"
+        || p == "/system/db-smoke"
+        || p == "/system/db-export"
+        || p == "/system/processes"
+        || p == "/api/v2/get-db-statuses"
+        || p == "/api/v2/rust/db-smoke"
+        || p == "/api/v2/cruddb"
+    {
+        return true;
+    }
     if p == "/stats/space-saved" && *method == Method::POST {
         return true;
     }
@@ -677,13 +690,17 @@ fn scope_permits(scope: ApiKeyScope, method: &Method, path: &str) -> bool {
         ApiKeyScope::Admin => true,
         ApiKeyScope::Write => !is_admin_only_path(p, method),
         ApiKeyScope::Read => {
-            if p == "/api/v2/is-server-alive" && *method == Method::POST {
+            if matches!(
+                p,
+                "/api/v2/is-server-alive" | "/api/v2/get-time-now" | "/system/time"
+            ) && *method == Method::POST
+            {
                 return true;
             }
             if *method != Method::GET && *method != Method::HEAD {
                 return false;
             }
-            // Read-scoped keys/viewers cannot read admin-only user/api-key/SSO/OIDC/node-token/backup
+            // Read-scoped keys/viewers cannot read admin-only user/api-key/SSO/OIDC/node-token/backup/diagnostics
             // endpoints or enumerate host filesystem paths.
             !(p.starts_with("/auth/users")
                 || p.starts_with("/auth/api-keys")
@@ -693,7 +710,13 @@ fn scope_permits(scope: ApiKeyScope, method: &Method, path: &str) -> bool {
                 || p.starts_with("/nodes/tokens/")
                 || p == "/fs/list"
                 || p == "/fs/check"
-                || p.starts_with("/system/backups"))
+                || p.starts_with("/system/backups")
+                || p == "/system/debug"
+                || p.starts_with("/system/debug/")
+                || p == "/system/db-status"
+                || p == "/system/db-smoke"
+                || p == "/system/processes"
+                || p == "/api/v2/rust/db-smoke")
         }
     }
 }
