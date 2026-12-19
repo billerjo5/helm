@@ -1043,6 +1043,166 @@ impl FolderWatchManager {
         Ok(file)
     }
 
+    /// Scan ONLY a specific file or subdirectory belonging to `library_id` (used by external
+    /// `inform` and `autoscan` connectors without triggering a full unrelated library walk).
+    pub async fn scan_specific_path(
+        &self,
+        library_id: &str,
+        target: &Path,
+        fresh: bool,
+    ) -> Result<(ScanResult, Vec<String>)> {
+        let _lock = self.library_lock(library_id).await.lock_owned().await;
+        let _scan_guard = self.scan_barrier.read().await;
+        let all_libs = self.db.list_libraries().await?;
+        let lib = all_libs
+            .iter()
+            .find(|l| l.id == library_id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Library not found"))?;
+        let filter = ScanFilter::new(&all_libs, &lib).await;
+
+        let target_canon = tokio::fs::canonicalize(target)
+            .await
+            .unwrap_or_else(|_| target.to_path_buf());
+
+        // Find the owning source root for relative path calculation
+        let mut matched_root: Option<PathBuf> = None;
+        for root_str in &lib.source_paths {
+            let root_p = PathBuf::from(root_str);
+            let root_canon = tokio::fs::canonicalize(&root_p)
+                .await
+                .unwrap_or_else(|_| root_p.clone());
+            if target_canon == root_canon || target_canon.starts_with(&root_canon) {
+                matched_root = Some(root_canon);
+                break;
+            }
+            if target == root_p || target.starts_with(&root_p) {
+                matched_root = Some(root_p);
+                break;
+            }
+        }
+        let root = matched_root.ok_or_else(|| {
+            anyhow::anyhow!(
+                "Path '{}' is outside library '{}' source paths",
+                target.display(),
+                lib.name
+            )
+        })?;
+
+        let mut candidates: Vec<(PathBuf, String)> = Vec::new();
+        let meta = tokio::fs::metadata(&target_canon)
+            .await
+            .with_context(|| format!("Target path '{}' does not exist", target.display()))?;
+        if meta.is_file() {
+            if filter.includes(&target_canon) {
+                let rel = target_canon
+                    .strip_prefix(&root)
+                    .unwrap_or(&target_canon)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                candidates.push((target_canon.clone(), rel));
+            }
+        } else if meta.is_dir() {
+            for entry in WalkDir::new(&target_canon).into_iter().filter_map(|e| e.ok()) {
+                let p = entry.path().to_path_buf();
+                if p.is_file() && filter.includes(&p) {
+                    let rel = p
+                        .strip_prefix(&root)
+                        .unwrap_or(&p)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    candidates.push((p, rel));
+                }
+            }
+        }
+
+        let mut res = ScanResult {
+            library_id: lib.id.clone(),
+            scanned: 0,
+            added: 0,
+            updated: 0,
+            removed: 0,
+            errors: 0,
+        };
+        let mut indexed_paths = Vec::new();
+        for (abs_p, rel) in candidates {
+            res.scanned += 1;
+            match scan_one(
+                &self.db,
+                Some(&self.workers),
+                &lib,
+                &abs_p,
+                &rel,
+                ScanMode::Library { fresh },
+            )
+            .await
+            {
+                Ok((file, created, changed, _)) => {
+                    if created {
+                        res.added += 1;
+                    } else if changed {
+                        res.updated += 1;
+                    }
+                    indexed_paths.push(file.abs_path.clone());
+                    let _ = self.events.send(LiveEvent::FileUpdated {
+                        file_id: file.id,
+                        library_id: file.library_id,
+                    });
+                }
+                Err(err) => {
+                    warn!(path = %abs_p.display(), %err, "Targeted scan failed");
+                    res.errors += 1;
+                }
+            }
+        }
+        if res.added > 0 || res.updated > 0 {
+            (self.on_scan_done)();
+        }
+        Ok((res, indexed_paths))
+    }
+
+    /// Remove a deleted media file path from library inventory cleanly (for external `inform`
+    /// delete events). Does NOT touch disk.
+    pub async fn remove_path_from_inventory(
+        &self,
+        library_id: &str,
+        abs_path: &Path,
+    ) -> Result<bool> {
+        let _lock = self.library_lock(library_id).await.lock_owned().await;
+        let _scan_guard = self.scan_barrier.read().await;
+        let path_str = abs_path.to_string_lossy().to_string();
+        let existing = match self.db.get_file_by_path(&path_str).await? {
+            Some(f) => Some(f),
+            None => {
+                // Also try canonicalized parent + filename
+                if let (Some(parent), Some(fname)) = (abs_path.parent(), abs_path.file_name()) {
+                    if let Ok(cp) = tokio::fs::canonicalize(parent).await {
+                        let alt = cp.join(fname).to_string_lossy().to_string();
+                        self.db.get_file_by_path(&alt).await?
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+        let Some(file) = existing else {
+            return Ok(false);
+        };
+        if file.library_id != library_id {
+            return Ok(false);
+        }
+        let deleted = self.db.delete_file_if_idle(&file.id, &file.abs_path).await?;
+        if deleted {
+            let _ = self.events.send(LiveEvent::FileUpdated {
+                file_id: file.id,
+                library_id: file.library_id,
+            });
+        }
+        Ok(deleted)
+    }
+
     /// Stop all active folder watchers and acquire the exclusive scan barrier so every in-flight
     /// scan (including watcher-triggered probes) drains to completion and no new scan can start
     /// until the returned guard is dropped.

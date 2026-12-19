@@ -53,4 +53,17 @@ pub enum LiveEvent {
         level: String,
         message: String,
     },
+    ServerStarted {
+        version: String,
+    },
+    CacheFull {
+        used_bytes: u64,
+        limit_bytes: u64,
+        message: String,
+    },
+    UpdateReady {
+        current_version: String,
+        latest_version: String,
+        message: String,
+    },
 }

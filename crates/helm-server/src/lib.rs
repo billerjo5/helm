@@ -2,6 +2,7 @@ pub mod auth;
 pub mod automations;
 pub mod backup_status;
 pub mod cron;
+pub mod external;
 pub mod nodes_ws;
 pub mod oidc;
 pub mod openapi;
@@ -171,6 +172,14 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
     spawn_automation_loops(state.clone());
     phase4_routes::spawn_integration_event_loop(state.clone());
     phase4_routes::spawn_backup_scheduler_loop(state.clone());
+
+    // Emit server startup event shortly after boot so Startup notification rules receive it
+    let start_events = state.events.clone();
+    let start_ver = state.version.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _ = start_events.send(LiveEvent::ServerStarted { version: start_ver });
+    });
 
     let intake = state.watchers.clone();
     tokio::spawn(async move {
@@ -404,6 +413,18 @@ pub fn build_router(state: AppState) -> Router {
             "/integrations/{id}/test",
             post(phase4_routes::test_integration_handler),
         )
+        .route("/notifications", get(phase4_routes::get_notifications_config))
+        .route(
+            "/notifications/discord",
+            put(phase4_routes::update_discord_notification),
+        )
+        .route(
+            "/notifications/test",
+            post(phase4_routes::test_notification_handler),
+        )
+        .route("/external/inform", post(external::external_inform))
+        .route("/external/autoscan", post(external::external_autoscan))
+        .route("/external/status", get(external::external_widget_status))
         .route("/auth/status", get(auth::get_auth_status))
         .route("/auth/verify", get(auth::verify_auth_token))
         .route("/openapi.json", get(openapi::get_openapi_spec))
@@ -482,9 +503,18 @@ pub fn build_router(state: AppState) -> Router {
             auth::auth_middleware,
         ));
 
+    let api_v2 = Router::new()
+        .route("/status", get(external::external_widget_status))
+        .route("/is-server-alive", post(external::is_server_alive))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::auth_middleware,
+        ));
+
     Router::new()
         .route("/health", get(health))
         .nest("/api/v1", api)
+        .nest("/api/v2", api_v2)
         .fallback(serve_web_asset)
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())

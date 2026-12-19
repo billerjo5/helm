@@ -364,6 +364,177 @@ pub async fn test_integration_handler(
     }
 }
 
+/// Map a `LiveEvent` into one or more `(event_name, dedupe_id, summary, payload)` tuples for
+/// notification dispatch.
+async fn classify_live_event_notifications(
+    state: &AppState,
+    ev: &LiveEvent,
+) -> Vec<(&'static str, String, String, serde_json::Value)> {
+    match ev {
+        LiveEvent::ServerStarted { version } => vec![(
+            "on_server_started",
+            format!("server-start-{version}"),
+            format!("Helm server v{version} started"),
+            json!({
+                "version": version,
+                "status": "started",
+            }),
+        )],
+        LiveEvent::NodeStatusChanged { node_id, status } => {
+            let lower = status.trim().to_ascii_lowercase();
+            let ev_name = if lower == "online" || lower == "connected" {
+                "on_worker_connected"
+            } else if lower == "offline" || lower == "disconnected" {
+                "on_worker_disconnected"
+            } else {
+                return Vec::new();
+            };
+            vec![(
+                ev_name,
+                format!("node-{node_id}-{lower}"),
+                format!("Worker node '{node_id}' is now {lower}"),
+                json!({
+                    "nodeId": node_id,
+                    "status": lower,
+                }),
+            )]
+        }
+        LiveEvent::CacheFull {
+            used_bytes,
+            limit_bytes,
+            message,
+        } => vec![(
+            "on_cache_full",
+            "cache-full".to_string(),
+            message.clone(),
+            json!({
+                "usedBytes": used_bytes,
+                "limitBytes": limit_bytes,
+                "status": "cache_full",
+            }),
+        )],
+        LiveEvent::UpdateReady {
+            current_version,
+            latest_version,
+            message,
+        } => vec![(
+            "on_update_ready",
+            format!("update-{latest_version}"),
+            message.clone(),
+            json!({
+                "currentVersion": current_version,
+                "latestVersion": latest_version,
+                "status": "update_ready",
+            }),
+        )],
+        LiveEvent::JobFinished {
+            job_id,
+            file_id,
+            status,
+            error_summary,
+            ..
+        } => {
+            let job_opt = state.db.get_job(job_id).await.ok().flatten();
+            let is_health = job_opt
+                .as_ref()
+                .is_some_and(|j| j.job_type == JobType::HealthCheck);
+            let file_opt = state.db.get_file(file_id).await.ok().flatten();
+            let file_name = file_opt
+                .as_ref()
+                .map(|f| f.file_name.clone())
+                .unwrap_or_else(|| file_id.clone());
+            let file_path = file_opt
+                .as_ref()
+                .map(|f| f.abs_path.clone())
+                .unwrap_or_default();
+
+            let (events, label): (Vec<&'static str>, &'static str) = match (is_health, status) {
+                (false, JobStatus::Completed) => (
+                    vec!["on_transcode_success", "on_job_completed"],
+                    "transcode completed",
+                ),
+                (false, JobStatus::Failed) => (
+                    vec!["on_transcode_failed", "on_job_failed"],
+                    "transcode failed",
+                ),
+                (false, JobStatus::Cancelled) => {
+                    (vec!["on_transcode_cancelled"], "transcode cancelled")
+                }
+                (true, JobStatus::Completed) => (
+                    vec!["on_health_success", "on_job_completed"],
+                    "health check passed",
+                ),
+                (true, JobStatus::Failed) => (
+                    vec!["on_health_failed", "on_job_failed", "on_health_corrupted"],
+                    "health check failed",
+                ),
+                (true, JobStatus::Cancelled) => {
+                    (vec!["on_health_cancelled"], "health check cancelled")
+                }
+                (_, JobStatus::Staged) => (vec!["on_staged"], "staged for review"),
+                (_, JobStatus::Running | JobStatus::Queued) => return Vec::new(),
+            };
+
+            let summary = match error_summary.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(err) => format!("Job for {file_name} {label}: {err}"),
+                None => format!("Job for {file_name} {label}"),
+            };
+            let payload = json!({
+                "jobId": job_id,
+                "jobType": if is_health { "health_check" } else { "transcode" },
+                "fileId": file_id,
+                "fileName": file_name,
+                "filePath": file_path,
+                "status": label,
+                "error": error_summary,
+            });
+            events
+                .into_iter()
+                .map(|ev_name| (ev_name, job_id.clone(), summary.clone(), payload.clone()))
+                .collect()
+        }
+        LiveEvent::ScanStatus {
+            library_id,
+            running,
+            added,
+            scanned,
+            ..
+        } if !*running && *added > 0 => vec![(
+            "on_scan_added",
+            library_id.clone(),
+            format!("Library scan discovered {added} new file(s) ({scanned} scanned)"),
+            json!({
+                "libraryId": library_id,
+                "added": added,
+                "scanned": scanned,
+            }),
+        )],
+        LiveEvent::FileUpdated {
+            file_id,
+            library_id,
+        } => {
+            if let Ok(Some(f)) = state.db.get_file(file_id).await {
+                if f.health_status == HealthStatus::Corrupted {
+                    return vec![(
+                        "on_health_corrupted",
+                        file_id.clone(),
+                        format!("Health check flagged corrupted media: {}", f.file_name),
+                        json!({
+                            "fileId": file_id,
+                            "libraryId": library_id,
+                            "fileName": f.file_name,
+                            "filePath": f.abs_path,
+                            "status": "corrupted",
+                        }),
+                    )];
+                }
+            }
+            Vec::new()
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// Subscribe to Helm's live event bus and dispatch notifications to all enabled integrations
 /// subscribed to matching events. Deduplicates per `(integration_id, event_name, target_id)` so
 /// distinct files completing back-to-back are never dropped while duplicate bursts on the same
@@ -380,90 +551,10 @@ pub fn spawn_integration_event_loop(state: AppState) {
                 continue;
             };
 
-            let matched: Option<(&'static str, String, String, serde_json::Value)> = match &ev {
-                LiveEvent::JobFinished {
-                    job_id,
-                    file_id,
-                    status,
-                    ..
-                } => {
-                    let (ev_name, label) = match status {
-                        JobStatus::Completed => ("on_job_completed", "completed"),
-                        JobStatus::Staged => ("on_staged", "staged for review"),
-                        JobStatus::Failed => ("on_job_failed", "failed"),
-                        JobStatus::Cancelled | JobStatus::Running | JobStatus::Queued => continue,
-                    };
-                    let file_opt = state.db.get_file(file_id).await.ok().flatten();
-                    let file_name = file_opt
-                        .as_ref()
-                        .map(|f| f.file_name.clone())
-                        .unwrap_or_else(|| file_id.clone());
-                    let file_path = file_opt
-                        .as_ref()
-                        .map(|f| f.abs_path.clone())
-                        .unwrap_or_default();
-                    let summary = format!("Job for {file_name} {label}");
-                    Some((
-                        ev_name,
-                        job_id.clone(),
-                        summary,
-                        json!({
-                            "jobId": job_id,
-                            "fileId": file_id,
-                            "fileName": file_name,
-                            "filePath": file_path,
-                            "status": label,
-                        }),
-                    ))
-                }
-                LiveEvent::ScanStatus {
-                    library_id,
-                    running,
-                    added,
-                    scanned,
-                    ..
-                } if !*running && *added > 0 => Some((
-                    "on_scan_added",
-                    library_id.clone(),
-                    format!("Library scan discovered {added} new file(s) ({scanned} scanned)"),
-                    json!({
-                        "libraryId": library_id,
-                        "added": added,
-                        "scanned": scanned,
-                    }),
-                )),
-                LiveEvent::FileUpdated {
-                    file_id,
-                    library_id,
-                } => {
-                    // Check if a file just transitioned to corrupted health status
-                    if let Ok(Some(f)) = state.db.get_file(file_id).await {
-                        if f.health_status == HealthStatus::Corrupted {
-                            Some((
-                                "on_health_corrupted",
-                                file_id.clone(),
-                                format!("Health check flagged corrupted media: {}", f.file_name),
-                                json!({
-                                    "fileId": file_id,
-                                    "libraryId": library_id,
-                                    "fileName": f.file_name,
-                                    "filePath": f.abs_path,
-                                    "status": "corrupted",
-                                }),
-                            ))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
-
-            let Some((ev_name, dedupe_id, summary, payload)) = matched else {
+            let notifications = classify_live_event_notifications(&state, &ev).await;
+            if notifications.is_empty() {
                 continue;
-            };
+            }
 
             // Keep deduplication cache strictly bounded
             if last_fired.len() > 512 {
@@ -478,9 +569,13 @@ pub fn spawn_integration_event_loop(state: AppState) {
                 if !integ.record.enabled {
                     continue;
                 }
-                if !integ.record.events.iter().any(|e| e == ev_name) {
+                // Deliver at most once per LiveEvent per integration (first matching subscribed event)
+                let Some((ev_name, dedupe_id, summary, payload)) = notifications
+                    .iter()
+                    .find(|(ev_name, _, _, _)| integ.record.events.iter().any(|e| e == ev_name))
+                else {
                     continue;
-                }
+                };
                 let key = (
                     integ.record.id.clone(),
                     ev_name.to_string(),
@@ -495,7 +590,7 @@ pub fn spawn_integration_event_loop(state: AppState) {
                 last_fired.insert(key, Instant::now());
 
                 let db = state.db.clone();
-                let ev_owned = ev_name.to_string();
+                let ev_owned = (*ev_name).to_string();
                 let summary_owned = summary.clone();
                 let payload_owned = payload.clone();
                 tokio::spawn(async move {
@@ -524,6 +619,371 @@ pub fn spawn_integration_event_loop(state: AppState) {
             }
         }
     });
+}
+
+// ─── Notifications Convenience API (Discord Rules + Event Testing) ───────────
+
+pub async fn get_notifications_config(
+    State(state): State<AppState>,
+) -> ApiResult<serde_json::Value> {
+    let items = state.db.list_integrations().await?;
+    let notification_items: Vec<serde_json::Value> = items
+        .iter()
+        .filter(|i| {
+            matches!(
+                i.kind,
+                IntegrationKind::Discord
+                    | IntegrationKind::Slack
+                    | IntegrationKind::Webhook
+                    | IntegrationKind::Apprise
+            )
+        })
+        .map(|i| {
+            json!({
+                "id": i.id,
+                "name": i.name,
+                "kind": i.kind.as_str(),
+                "enabled": i.enabled,
+                "urlMasked": redact_integration_url(&i.url, i.kind),
+                "hasApiKey": i.has_api_key,
+                "apiKeyHint": i.api_key_hint,
+                "events": i.events,
+                "customText": i.config.get("customText").and_then(|v| v.as_str()).unwrap_or(""),
+                "lastStatus": i.last_status,
+                "lastMessage": i.last_message,
+                "lastTriggeredAt": i.last_triggered_at,
+            })
+        })
+        .collect();
+
+    let discord = items
+        .iter()
+        .find(|i| i.kind == IntegrationKind::Discord)
+        .map(|d| {
+            json!({
+                "id": d.id,
+                "name": d.name,
+                "enabled": d.enabled,
+                "configured": !d.url.trim().is_empty(),
+                "urlMasked": redact_integration_url(&d.url, d.kind),
+                "customText": d.config.get("customText").and_then(|v| v.as_str()).unwrap_or(""),
+                "events": d.events,
+                "lastStatus": d.last_status,
+                "lastMessage": d.last_message,
+                "lastTriggeredAt": d.last_triggered_at,
+            })
+        });
+
+    let available_events: Vec<serde_json::Value> = NOTIFICATION_EVENTS
+        .iter()
+        .map(|(id, label, group)| {
+            json!({
+                "id": id,
+                "label": label,
+                "group": group,
+            })
+        })
+        .collect();
+
+    Ok(Json(json!({
+        "discord": discord,
+        "integrations": notification_items,
+        "availableEvents": available_events,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateDiscordNotificationPayload {
+    pub name: Option<String>,
+    pub webhook_url: Option<String>,
+    pub enabled: Option<bool>,
+    pub custom_text: Option<String>,
+    pub events: Option<Vec<String>>,
+    #[serde(default)]
+    pub enable_events: Vec<String>,
+    #[serde(default)]
+    pub disable_events: Vec<String>,
+}
+
+pub async fn update_discord_notification(
+    State(state): State<AppState>,
+    Json(req): Json<UpdateDiscordNotificationPayload>,
+) -> ApiResult<serde_json::Value> {
+    let normalize_list = |raw: &[String]| -> Result<Vec<String>, ApiError> {
+        let mut out = Vec::new();
+        for ev in raw {
+            let norm = normalize_notification_event(ev).ok_or_else(|| {
+                ApiError::bad_request(format!(
+                    "Unknown notification event '{ev}'. Valid events: {}",
+                    NOTIFICATION_EVENTS
+                        .iter()
+                        .map(|(id, _, _)| *id)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))
+            })?;
+            if !out.iter().any(|x| x == norm) {
+                out.push(norm.to_string());
+            }
+        }
+        Ok(out)
+    };
+
+    let existing = state
+        .db
+        .list_integrations()
+        .await?
+        .into_iter()
+        .find(|i| i.kind == IntegrationKind::Discord);
+
+    let enable_ev = normalize_list(&req.enable_events)?;
+    let disable_ev = normalize_list(&req.disable_events)?;
+
+    let saved = if let Some(curr) = existing {
+        let mut next_events = match req.events {
+            Some(explicit) => normalize_list(&explicit)?,
+            None => curr.events.clone(),
+        };
+        for ev in enable_ev {
+            if !next_events.contains(&ev) {
+                next_events.push(ev);
+            }
+        }
+        next_events.retain(|e| !disable_ev.contains(e));
+
+        let mut cfg = curr.config.clone();
+        if !cfg.is_object() {
+            cfg = json!({});
+        }
+        if let Some(ct) = req.custom_text {
+            if let Some(obj) = cfg.as_object_mut() {
+                if ct.trim().is_empty() {
+                    obj.remove("customText");
+                } else {
+                    obj.insert("customText".into(), json!(ct));
+                }
+            }
+        }
+
+        state
+            .db
+            .update_integration(
+                &curr.id,
+                UpdateIntegrationRequest {
+                    name: req.name,
+                    kind: Some(IntegrationKind::Discord),
+                    enabled: req.enabled,
+                    url: req.webhook_url,
+                    api_key: None,
+                    clear_api_key: None,
+                    events: Some(next_events),
+                    config: Some(cfg),
+                },
+            )
+            .await
+            .map_err(|e| ApiError::bad_request(e.to_string()))?
+            .ok_or_else(|| ApiError::not_found("Discord integration disappeared"))?
+    } else {
+        let url = req
+            .webhook_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ApiError::bad_request(
+                    "webhookUrl is required when creating the initial Discord notification rule",
+                )
+            })?
+            .to_string();
+        let mut next_events = match req.events {
+            Some(explicit) => normalize_list(&explicit)?,
+            None => vec![
+                "on_transcode_success".to_string(),
+                "on_transcode_failed".to_string(),
+                "on_staged".to_string(),
+            ],
+        };
+        for ev in enable_ev {
+            if !next_events.contains(&ev) {
+                next_events.push(ev);
+            }
+        }
+        next_events.retain(|e| !disable_ev.contains(e));
+
+        let mut cfg = json!({});
+        if let Some(ct) = req.custom_text.filter(|s| !s.trim().is_empty()) {
+            cfg["customText"] = json!(ct);
+        }
+
+        state
+            .db
+            .create_integration(CreateIntegrationRequest {
+                name: req.name.unwrap_or_else(|| "Discord Alerts".into()),
+                kind: IntegrationKind::Discord,
+                enabled: req.enabled.unwrap_or(true),
+                url,
+                api_key: String::new(),
+                events: next_events,
+                config: cfg,
+            })
+            .await
+            .map_err(|e| ApiError::bad_request(e.to_string()))?
+    };
+
+    Ok(Json(json!({
+        "id": saved.id,
+        "name": saved.name,
+        "enabled": saved.enabled,
+        "urlMasked": redact_integration_url(&saved.url, saved.kind),
+        "customText": saved.config.get("customText").and_then(|v| v.as_str()).unwrap_or(""),
+        "events": saved.events,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestNotificationPayload {
+    pub event: Option<String>,
+    pub integration: Option<String>,
+    pub message: Option<String>,
+    #[serde(default)]
+    pub force: bool,
+}
+
+pub async fn test_notification_handler(
+    State(state): State<AppState>,
+    body: Option<Json<TestNotificationPayload>>,
+) -> ApiResult<serde_json::Value> {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let event_name = match req.event.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => normalize_notification_event(raw)
+            .map(str::to_string)
+            .unwrap_or_else(|| raw.to_string()),
+        None => "helm.notification.test".to_string(),
+    };
+    let summary = req
+        .message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Helm test notification for event '{event_name}'"));
+
+    let all = state.db.list_integrations_with_secrets().await?;
+    let targets: Vec<IntegrationWithSecret> = all
+        .into_iter()
+        .filter(|i| {
+            matches!(
+                i.record.kind,
+                IntegrationKind::Discord
+                    | IntegrationKind::Slack
+                    | IntegrationKind::Webhook
+                    | IntegrationKind::Apprise
+            )
+        })
+        .filter(|i| {
+            if let Some(sel) = req
+                .integration
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                i.record.id == sel || i.record.name.eq_ignore_ascii_case(sel)
+            } else {
+                true
+            }
+        })
+        .collect();
+
+    let mut delivered = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = 0usize;
+    let mut results = Vec::new();
+
+    for integ in targets {
+        if !integ.record.enabled {
+            skipped += 1;
+            results.push(json!({
+                "id": integ.record.id,
+                "name": integ.record.name,
+                "kind": integ.record.kind.as_str(),
+                "status": "skipped",
+                "reason": "integration disabled",
+            }));
+            continue;
+        }
+        let subscribed = req.force
+            || event_name == "helm.notification.test"
+            || integ.record.events.iter().any(|e| e == &event_name);
+        if !subscribed {
+            skipped += 1;
+            results.push(json!({
+                "id": integ.record.id,
+                "name": integ.record.name,
+                "kind": integ.record.kind.as_str(),
+                "status": "skipped",
+                "reason": format!("not subscribed to '{event_name}'"),
+            }));
+            continue;
+        }
+        match dispatch_integration(
+            &integ,
+            &event_name,
+            &summary,
+            json!({
+                "test": true,
+                "event": event_name,
+                "integrationName": integ.record.name,
+                "status": "test",
+            }),
+        )
+        .await
+        {
+            Ok(msg) => {
+                delivered += 1;
+                let _ = state
+                    .db
+                    .record_integration_result(&integ.record.id, "ok", &msg)
+                    .await;
+                results.push(json!({
+                    "id": integ.record.id,
+                    "name": integ.record.name,
+                    "kind": integ.record.kind.as_str(),
+                    "status": "ok",
+                    "message": msg,
+                }));
+            }
+            Err(err) => {
+                failed += 1;
+                let msg = sanitize_integration_error(
+                    &err.to_string(),
+                    &integ.record.url,
+                    &integ.api_key,
+                );
+                let _ = state
+                    .db
+                    .record_integration_result(&integ.record.id, "error", &msg)
+                    .await;
+                results.push(json!({
+                    "id": integ.record.id,
+                    "name": integ.record.name,
+                    "kind": integ.record.kind.as_str(),
+                    "status": "error",
+                    "message": msg,
+                }));
+            }
+        }
+    }
+
+    Ok(Json(json!({
+        "ok": failed == 0,
+        "event": event_name,
+        "delivered": delivered,
+        "skipped": skipped,
+        "failed": failed,
+        "results": results,
+    })))
 }
 
 // ─── Database Backups & Live Restore API ─────────────────────────────────────

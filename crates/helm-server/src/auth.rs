@@ -665,7 +665,7 @@ fn is_admin_only_path(path: &str, method: &Method) -> bool {
     }
     // Credential-bearing integration edits/tests are admin-only so write/operator roles cannot
     // retarget an existing integration URL to harvest masked secrets.
-    if p.starts_with("/integrations") && *method != Method::GET {
+    if (p.starts_with("/integrations") || p.starts_with("/notifications")) && *method != Method::GET {
         return true;
     }
     false
@@ -677,6 +677,9 @@ fn scope_permits(scope: ApiKeyScope, method: &Method, path: &str) -> bool {
         ApiKeyScope::Admin => true,
         ApiKeyScope::Write => !is_admin_only_path(p, method),
         ApiKeyScope::Read => {
+            if p == "/api/v2/is-server-alive" && *method == Method::POST {
+                return true;
+            }
             if *method != Method::GET && *method != Method::HEAD {
                 return false;
             }

@@ -714,8 +714,10 @@ export type IntegrationKind =
   | 'radarr'
   | 'plex'
   | 'jellyfin'
+  | 'autoscan'
   | 'discord'
   | 'slack'
+  | 'apprise'
   | 'webhook';
 
 export interface IntegrationRecord {
