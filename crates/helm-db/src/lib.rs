@@ -5,6 +5,7 @@ use std::str::FromStr;
 
 mod library_maintenance;
 mod library_status;
+mod access;
 mod phase4;
 mod storage;
 pub use library_maintenance::*;

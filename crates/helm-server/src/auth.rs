@@ -741,3 +741,66 @@ pub async fn delete_api_key(
     }
     Ok(Json(json!({ "deleted": true })))
 }
+
+#[derive(Deserialize)]
+pub struct RoleUpdate {
+    role: UserRole,
+}
+
+pub async fn set_user_role(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<RoleUpdate>,
+) -> ApiResult<UserRecord> {
+    let user = state
+        .db
+        .set_user_role(&id, body.role)
+        .await
+        .map_err(ApiError::conflict)?
+        .ok_or_else(|| ApiError::not_found("User not found"))?;
+    Ok(Json(user))
+}
+
+pub async fn get_user(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<UserRecord> {
+    let user = state
+        .db
+        .get_user_by_id_with_password(&id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("User not found"))?;
+    Ok(Json(user.user))
+}
+
+pub async fn login_methods(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<serde_json::Value> {
+    Ok(Json(
+        state
+            .db
+            .login_methods(&id)
+            .await?
+            .ok_or_else(|| ApiError::not_found("User not found"))?,
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct KeyLabel {
+    name: String,
+}
+
+pub async fn rename_api_key(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<KeyLabel>,
+) -> ApiResult<ApiKeyRecord> {
+    let key = state
+        .db
+        .rename_api_key(&id, &body.name)
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?
+        .ok_or_else(|| ApiError::not_found("API key not found"))?;
+    Ok(Json(key))
+}

@@ -546,6 +546,16 @@ export const helmApi = {
       method: 'POST',
       body: JSON.stringify({ username, password, role }),
     }),
+  setUserRole: (id: string, role: UserRole) =>
+    apiFetch<UserRecord>(`/api/v1/auth/users/${encodeURIComponent(id)}`, {
+      method: 'PATCH', body: JSON.stringify({ role }),
+    }),
+  loginMethods: (id: string) =>
+    apiFetch<{password: boolean; providers: {issuer: string; email: string | null}[]}>(`/api/v1/auth/users/${encodeURIComponent(id)}/login-methods`),
+  renameApiKey: (id: string, name: string) =>
+    apiFetch<ApiKeyRecord>(`/api/v1/auth/api-keys/${encodeURIComponent(id)}`, {
+      method: 'PATCH', body: JSON.stringify({ name }),
+    }),
   deleteUser: (id: string) =>
     apiFetch<{ deleted: boolean }>(`/api/v1/auth/users/${encodeURIComponent(id)}`, {
       method: 'DELETE',

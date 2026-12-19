@@ -31,6 +31,21 @@ pub struct CtlArgs {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum CtlAction {
+    /// Manage accounts, roles and sign-in methods
+    User {
+        #[command(subcommand)]
+        cmd: crate::ctl_access::User,
+    },
+    /// Manage scoped credentials
+    ApiKey {
+        #[command(subcommand)]
+        cmd: crate::ctl_access::Key,
+    },
+    /// Inspect and configure OpenID Connect
+    Sso {
+        #[command(subcommand)]
+        cmd: crate::ctl_access::Sso,
+    },
     /// Show server health, queue metrics, node status, and waiting reasons
     Status,
     /// Inspect committed storage history
@@ -294,6 +309,9 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
     let client = HelmCtlClient::new(&args.server, args.api_key)?;
 
     match args.action {
+        CtlAction::User { cmd } => crate::ctl_access::user(&client, cmd).await,
+        CtlAction::ApiKey { cmd } => crate::ctl_access::key(&client, cmd).await,
+        CtlAction::Sso { cmd } => crate::ctl_access::sso(&client, cmd).await,
         CtlAction::Stats {
             cmd:
                 StatsCmd::SpaceSaved {

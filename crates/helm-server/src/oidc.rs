@@ -392,10 +392,36 @@ pub async fn update_oidc_config(
         default_role: req.default_role,
         auto_provision_users: req.auto_provision_users,
         sync_role_on_login: req.sync_role_on_login,
+        require_verified_email: req.require_verified_email.unwrap_or(existing.require_verified_email),
     };
 
     state.db.set_oidc_config(&stored).await?;
     Ok(Json(stored.to_view()))
+}
+
+fn verified_email(claims: &serde_json::Value) -> bool {
+    claims
+        .get("email")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty())
+        && claims.get("email_verified").and_then(|v| v.as_bool()) == Some(true)
+}
+
+#[test]
+fn verified_email_requires_boolean_claim_and_address() {
+    use serde_json::json;
+    for claims in [
+        json!({}),
+        json!({"email":"test"}),
+        json!({"email":"test","email_verified":"true"}),
+        json!({"email_verified":true,"email":" "}),
+        json!({"email":"test","email_verified":false}),
+    ] {
+        assert!(!verified_email(&claims));
+    }
+    assert!(verified_email(
+        &json!({"email":"person@example.test","email_verified":true})
+    ));
 }
 
 pub async fn oidc_login(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -640,6 +666,9 @@ pub async fn oidc_callback(
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    if cfg.require_verified_email && !verified_email(&claims) {
+        return redirect_with_error("A verified provider email is required", secure);
+    }
     let preferred_username = claims
         .get("preferred_username")
         .and_then(|v| v.as_str())

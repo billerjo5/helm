@@ -407,12 +407,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/auth/change-password", post(auth::change_password))
         .route("/auth/mode", post(auth::set_auth_mode))
         .route("/auth/users", get(auth::list_users).post(auth::create_user))
-        .route("/auth/users/{id}", delete(auth::delete_user))
+        .route("/auth/users/{id}", delete(auth::delete_user).patch(auth::set_user_role).get(auth::get_user))
+        .route("/auth/users/{id}/login-methods", get(auth::login_methods))
         .route(
             "/auth/api-keys",
             get(auth::list_api_keys).post(auth::create_api_key),
         )
-        .route("/auth/api-keys/{id}", delete(auth::delete_api_key))
+        .route("/auth/api-keys/{id}", delete(auth::delete_api_key).patch(auth::rename_api_key))
         .route("/fs/list", get(list_directory))
         .merge(library_maintenance::routes())
         .layer(middleware::from_fn_with_state(
@@ -3020,6 +3021,9 @@ async fn put_settings(
     Json(mut body): Json<serde_json::Map<String, serde_json::Value>>,
 ) -> ApiResult<serde_json::Map<String, serde_json::Value>> {
     let mut notify_workers = false;
+    if body.contains_key("auth_enabled") {
+        return Err(ApiError::bad_request("Use the authentication mode endpoint"));
+    }
     if body.contains_key("oidc_config") {
         return Err(ApiError::bad_request(
             "OIDC configuration must be managed via /api/v1/auth/oidc/config",
@@ -7813,6 +7817,7 @@ mod tests {
                                 // Intentionally collide with local 'admin' username to verify anti-hijack
                                 "preferred_username": "admin",
                                 "email": "ops@example.test",
+                                "email_verified": true,
                                 "groups": ["media-operators"],
                             }))
                             .unwrap(),
@@ -7921,6 +7926,7 @@ mod tests {
                 "defaultRole": "viewer",
                 "autoProvisionUsers": true,
                 "syncRoleOnLogin": true,
+                "requireVerifiedEmail": true,
             }))
             .send()
             .await
@@ -7929,6 +7935,7 @@ mod tests {
         let cfg_view: OidcConfigView = cfg_resp.json().await.unwrap();
         assert!(cfg_view.enabled);
         assert!(cfg_view.has_client_secret);
+        assert!(cfg_view.require_verified_email);
         assert_eq!(cfg_view.provider_name, "Authentik");
 
         // Public /auth/status advertises OIDC without revealing secrets

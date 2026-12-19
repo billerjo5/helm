@@ -82,3 +82,28 @@ helm ctl backups delete --kind scheduled --keep 5 --dry-run
 ```
 
 A named deletion removes one file. Bulk deletion processes matches individually, so a failure can leave some files already removed. Omit `--kind` only if manual, scheduled and pre-restore snapshots should all be eligible. A dry run shows the current selection. A later invocation evaluates the available backups again.
+
+## Managing access
+
+With authentication enabled, account changes and API key management require an administrator. In System settings, choose **Sign-in methods** to inspect an account’s local password availability and provider bindings. Changing a role signs that account out on all devices. The server protects the last local administrator. If provider group synchronization is enabled, the next provider sign-in can change the role again.
+
+The optional **Require a verified email** setting checks for a nonempty email and a Boolean `email_verified` claim in the provider’s ID token. Test the provider with a separate account and retain a local administrator. Existing configurations keep the option off until enabled. The provider issuer and subject still determine the identity.
+
+Use `helm ctl` with your configured server and administrator key. Add `--json` for scripts.
+
+```sh
+helm ctl user list
+helm ctl user create reviewer --role viewer < /path/to/password-file
+helm ctl user get USER_ID
+helm ctl user login-methods USER_ID
+helm ctl user set-role USER_ID operator
+helm ctl api-key list
+helm ctl api-key create reporting --scope read --expires-in-days 30
+helm ctl api-key rename KEY_ID weekly-reports
+helm ctl sso providers
+helm ctl sso list
+```
+
+The CLI reads a new password from redirected input. Protect the file and delete it when finished. The CLI defaults new users to viewer and new keys to read. Only key creation returns the secret. Renaming changes the label alone. Labels are trimmed and must be unique ignoring ASCII case. The delete commands take the user ID or key ID.
+
+Use `helm ctl sso set < provider.json` to replace the OIDC configuration. The JSON follows `PUT /api/v1/auth/oidc/config`. Omitted secrets are retained only for the same issuer and client ID. Configuration reads redact secrets.

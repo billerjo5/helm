@@ -2725,6 +2725,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn account_access_respects_scope_and_revokes_sessions() {
+        use helm_core::{ApiKeyScope, CreateApiKeyRequest, UserRole};
+        let (_dir, state, base, handle) = spawn_disposable_server().await;
+        let db = &state.db;
+        let admin = db
+            .create_initial_admin_user("owner", "test")
+            .await
+            .unwrap()
+            .unwrap();
+        let other = db
+            .create_user("test", "test", UserRole::Viewer)
+            .await
+            .unwrap();
+        let session = db.create_session(&other.id, 1).await.unwrap();
+        let root = db
+            .create_api_key(
+                CreateApiKeyRequest {
+                    name: "root".into(),
+                    scope: ApiKeyScope::Admin,
+                    expires_in_days: None,
+                },
+                Some(&admin.id),
+            )
+            .await
+            .unwrap();
+        async fn call(base: &str, key: &str, args: &[&str]) -> Result<Value> {
+            let mut words = vec!["--server", base, "--api-key", key];
+            words.extend_from_slice(args);
+            Ok(run_cli(&words).await?.json)
+        }
+        let token = &root.api_key;
+        let k = call(
+            &base,
+            token,
+            &["api-key", "create", "Read", "--expires-in-days", "2"],
+        )
+        .await
+        .unwrap();
+        let read = k["apiKey"].as_str().unwrap();
+        let id = k["record"]["id"].as_str().unwrap();
+        for args in [
+            vec!["user", "list"],
+            vec!["api-key", "rename", id, "new"],
+            vec!["user", "set-role", &other.id, "admin"],
+            vec!["sso", "list"],
+        ] {
+            assert!(call(&base, read, &args)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("403"));
+        }
+        assert!(call(&base, token, &["api-key", "create", " read "])
+            .await
+            .is_err());
+        assert!(call(&base, token, &["api-key", "rename", id, "ROOT"])
+            .await
+            .is_err());
+        let renamed = call(&base, token, &["api-key", "rename", id, "backup"])
+            .await
+            .unwrap();
+        assert_eq!(renamed["scope"], "read");
+        assert_eq!(renamed["expiresAt"], k["record"]["expiresAt"]);
+        assert!(!renamed.to_string().contains(read));
+        assert_eq!(
+            db.validate_api_key(read).await.unwrap().unwrap().name,
+            "backup"
+        );
+        assert!(
+            call(&base, token, &["user", "set-role", &admin.id, "viewer"])
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            call(&base, token, &["user", "set-role", &other.id, "operator"])
+                .await
+                .unwrap()["role"],
+            "operator"
+        );
+        assert!(db.validate_session(&session).await.unwrap().is_none());
+        assert_eq!(
+            call(&base, token, &["user", "login-methods", &other.id])
+                .await
+                .unwrap()["password"],
+            true
+        );
+        call(&base, token, &["api-key", "delete", id])
+            .await
+            .unwrap();
+        assert!(db.validate_api_key(read).await.unwrap().is_none());
+        handle.abort();
+    }
+
+    #[tokio::test]
     async fn cli_library_lifecycle_status_forget_and_move() {
         let (dir, state, base, handle) = spawn_disposable_server().await;
         let mk = |name: &str| {
