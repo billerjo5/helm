@@ -98,10 +98,14 @@ Read `affected` and `results` even on HTTP 200. Each distinct ID returns `fileId
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/api/v1/jobs` | List recent jobs (`limit`, `status`, `fileId`). |
+| `GET` | `/api/v1/jobs` | List paginated jobs (`limit`, `offset`, `status`, `fileId`, `libraryId`, `jobType`, `nodeId`); includes `X-Total-Count` response header. |
+| `GET` | `/api/v1/jobs/storage` | Report retained `.log` file count, total bytes on disk, and hidden-report statistics count. |
 | `GET` | `/api/v1/jobs/search-logs` | Search retained filenames, error summaries, command previews and log lines (`q`, `status`, `libraryId`, `jobType`, `limit`, `cursor`). |
 | `GET` | `/api/v1/jobs/{id}` | Get a single job record including `qualityMetrics` and `commandPreview`. |
+| `DELETE` | `/api/v1/jobs/{id}` | Delete a single non-running job report (`?removeStats=true\|false`; HTTP 409 if running). |
+| `POST` | `/api/v1/jobs/delete` | Bulk-delete non-running job reports by `jobIds`, filter (`status`, `libraryId`, `jobType`, `before`), or `all: true`, optionally removing statistical contribution (`removeStats`). |
 | `GET` | `/api/v1/jobs/{id}/log` | Read persisted job log output. |
+| `GET` | `/api/v1/jobs/{id}/download` | Export a complete plain-text job report including metadata header and execution log (`?anonymize=true` redacts filenames). |
 | `POST` | `/api/v1/jobs/{id}/cancel` | Cancel a running embedded or remote job immediately. |
 
 ### Searching retained reports

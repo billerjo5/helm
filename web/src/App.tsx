@@ -36,6 +36,7 @@ import { AnalyticsPage } from './pages/AnalyticsPage';
 import { SettingsPage } from './pages/SettingsPage';
 import type { AuthStatusResponse, Job } from './types/helm';
 import { Badge, Button, Panel } from './components/ui';
+import { parseJobHash } from './lib/reports';
 
 type NavKey =
   | 'dashboard'
@@ -121,18 +122,31 @@ function HelmShell({
   authStatus?: AuthStatusResponse;
   onAuthChanged: () => void;
 }) {
-  const [activeTab, setActiveTab] = useState<NavKey>(() =>
-    location.hash.startsWith('#performance?') ? 'analytics' : 'dashboard');
+  const [activeTab, setActiveTab] = useState<NavKey>(() => {
+    if (location.hash.startsWith('#performance?')) return 'analytics';
+    if (parseJobHash(location.hash)) return 'reports';
+    return 'dashboard';
+  });
   const [reportHash, setReportHash] = useState(location.hash);
+  const [selectedJob, setSelectedJob] = useState<Job | null>(null);
   const [collapsed, setCollapsed] = useState(() => {
     try { return localStorage.getItem('helm.nav.compact') === 'true'; } catch { return false; }
   });
   const [fullScreen, setFullScreen] = useState(false);
   const isAdmin = !authStatus?.authEnabled || authStatus?.user?.role === 'admin';
   useEffect(() => {
+    const openFromHash = (hash: string) => {
+      const jobId = parseJobHash(hash);
+      if (jobId) {
+        setActiveTab('reports');
+        void helmApi.getJob(jobId).then(setSelectedJob).catch(() => {});
+      }
+    };
+    openFromHash(location.hash);
     const navigate = () => {
       setReportHash(location.hash);
       if (location.hash.startsWith('#performance?')) setActiveTab('analytics');
+      openFromHash(location.hash);
     };
     window.addEventListener('hashchange', navigate);
     return () => window.removeEventListener('hashchange', navigate);
@@ -141,7 +155,6 @@ function HelmShell({
     setCollapsed(!collapsed);
     try { localStorage.setItem('helm.nav.compact', String(!collapsed)); } catch { /* session only */ }
   };
-  const [selectedJob, setSelectedJob] = useState<Job | null>(null);
   const { connected } = useLiveEvents();
 
   const handleLogout = async () => {

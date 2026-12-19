@@ -298,9 +298,18 @@ pub fn build_router_with_metrics(
             post(restore_quarantined_file_handler),
         )
         .route("/jobs", get(list_jobs))
+        .route("/jobs/storage", get(report_search::job_reports_storage))
+        .route("/jobs/delete", post(report_search::delete_bulk_job_reports))
         .route("/jobs/search-logs", get(report_search::search_job_logs))
-        .route("/jobs/{id}", get(get_job))
+        .route(
+            "/jobs/{id}",
+            get(get_job).delete(report_search::delete_single_job_report),
+        )
         .route("/jobs/{id}/log", get(get_job_log))
+        .route(
+            "/jobs/{id}/download",
+            get(report_search::download_job_report),
+        )
         .route("/jobs/{id}/cancel", post(cancel_job))
         .route("/blocks", get(list_blocks))
         .route("/flows", get(list_flows).post(create_flow))
@@ -2085,8 +2094,13 @@ async fn bulk_file_action(
 struct JobsQueryParams {
     #[serde(default = "default_job_limit")]
     limit: i64,
+    #[serde(default)]
+    offset: i64,
     status: Option<String>,
     file_id: Option<String>,
+    library_id: Option<String>,
+    job_type: Option<String>,
+    node_id: Option<String>,
 }
 
 fn default_job_limit() -> i64 {
@@ -2096,12 +2110,25 @@ fn default_job_limit() -> i64 {
 async fn list_jobs(
     State(state): State<AppState>,
     Query(q): Query<JobsQueryParams>,
-) -> ApiResult<Vec<Job>> {
-    let jobs = state
+) -> Result<Response, ApiError> {
+    let (jobs, total) = state
         .db
-        .list_jobs(q.limit, q.status.as_deref(), q.file_id.as_deref())
+        .list_jobs_filtered(&helm_db::JobListFilter {
+            limit: q.limit,
+            offset: q.offset,
+            status: q.status,
+            file_id: q.file_id,
+            library_id: q.library_id,
+            job_type: q.job_type,
+            node_id: q.node_id,
+            include_hidden: false,
+        })
         .await?;
-    Ok(Json(jobs))
+    let mut resp = Json(jobs).into_response();
+    if let Ok(val) = axum::http::HeaderValue::from_str(&total.to_string()) {
+        resp.headers_mut().insert("X-Total-Count", val);
+    }
+    Ok(resp)
 }
 
 async fn get_job(

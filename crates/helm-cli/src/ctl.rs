@@ -72,7 +72,8 @@ pub enum CtlAction {
         #[command(subcommand)]
         cmd: crate::ctl_recovery::CacheCmd,
     },
-    /// Inspect, cancel, or wait for active transcode/health jobs
+    /// Inspect, search, export, delete, cancel, or wait for jobs
+    #[command(alias = "job")]
     Jobs {
         #[command(subcommand)]
         cmd: JobsCmd,
@@ -199,13 +200,56 @@ pub enum FilesCmd {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum JobsCmd {
-    /// List recent or active jobs
+    /// List recent or active jobs (supports filtering and pagination past 200 rows)
     List {
         #[arg(long)]
         status: Option<String>,
+        #[arg(long)]
+        library: Option<String>,
+        #[arg(long)]
+        job_type: Option<String>,
+        #[arg(long)]
+        node: Option<String>,
         #[arg(long, default_value_t = 50)]
         limit: u32,
+        #[arg(long, default_value_t = 0)]
+        offset: u32,
     },
+    /// Inspect a single job report and optionally print full or tailed log lines
+    Get {
+        id: String,
+        /// Include persisted execution log text
+        #[arg(long)]
+        log: bool,
+        /// Limit log output to the last N lines
+        #[arg(long)]
+        lines: Option<usize>,
+        /// Download the formatted report with filenames anonymized
+        #[arg(long)]
+        anonymize: bool,
+    },
+    /// Delete a single job report or bulk-delete filtered reports
+    Delete {
+        /// One or more job IDs to delete
+        ids: Vec<String>,
+        /// Delete all non-running jobs matching this status (e.g. failed, cancelled, completed)
+        #[arg(long)]
+        status: Option<String>,
+        /// Delete non-running jobs in this library
+        #[arg(long)]
+        library: Option<String>,
+        /// Delete non-running jobs of this type (transcode, health_check)
+        #[arg(long)]
+        job_type: Option<String>,
+        /// Delete all non-running reports
+        #[arg(long)]
+        all: bool,
+        /// Also remove statistical contribution from performance and annual summaries
+        #[arg(long)]
+        remove_stats: bool,
+    },
+    /// Show disk storage used by retained job report log files
+    Storage,
     /// Search retained filenames, errors, commands and log lines
     Search {
         /// Literal text, ASCII case insensitive
@@ -799,10 +843,27 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
                     human: lines.join("\n"),
                 })
             }
-            JobsCmd::List { status, limit } => {
-                let mut query = vec![("limit", limit.clamp(1, 500).to_string())];
-                if let Some(s) = status {
-                    query.push(("status", s));
+            JobsCmd::List {
+                status,
+                library,
+                job_type,
+                node,
+                limit,
+                offset,
+            } => {
+                let mut query = vec![
+                    ("limit", limit.clamp(1, 500).to_string()),
+                    ("offset", offset.to_string()),
+                ];
+                for (k, v) in [
+                    ("status", status),
+                    ("libraryId", library),
+                    ("jobType", job_type),
+                    ("nodeId", node),
+                ] {
+                    if let Some(val) = v {
+                        query.push((k, val));
+                    }
                 }
                 let res = client
                     .request_json(reqwest::Method::GET, &["api", "v1", "jobs"], &query, None)
@@ -819,17 +880,161 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
                                 .get("jobType")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("");
-                            let pct = j
-                                .get("progressPct")
-                                .and_then(|v| v.as_f64())
-                                .unwrap_or(0.0);
-                            lines.push(format!("{id}  [{st}]  {job_type}  {pct:.1}%"));
+                            let node_id = j.get("nodeId").and_then(|v| v.as_str()).unwrap_or("");
+                            let slot = j.get("workerSlot").and_then(|v| v.as_str()).unwrap_or("");
+                            let fname = j.get("fileName").and_then(|v| v.as_str()).unwrap_or("");
+                            lines.push(format!(
+                                "{id}  [{st}]  {job_type}  {node_id}/{slot}  {fname}"
+                            ));
                         }
                     }
                 }
                 Ok(CtlOutput {
                     json: res,
                     human: lines.join("\n"),
+                })
+            }
+            JobsCmd::Get {
+                id,
+                log,
+                lines: tail_lines,
+                anonymize,
+            } => {
+                if anonymize {
+                    let resp = client
+                        .transfer(
+                            reqwest::Method::GET,
+                            &["api", "v1", "jobs", &id, "download"],
+                            &[("anonymize", "true".into())],
+                        )?
+                        .send()
+                        .await?
+                        .error_for_status()?;
+                    let text = resp.text().await?;
+                    let body = if let Some(n) = tail_lines {
+                        let all: Vec<&str> = text.lines().collect();
+                        let start = all.len().saturating_sub(n);
+                        all[start..].join("\n")
+                    } else {
+                        text
+                    };
+                    return Ok(CtlOutput {
+                        json: json!({ "jobId": id, "anonymized": true, "report": body }),
+                        human: body,
+                    });
+                }
+                let job = client
+                    .request_json(reqwest::Method::GET, &["api", "v1", "jobs", &id], &[], None)
+                    .await?;
+                let mut log_text = None;
+                if log || tail_lines.is_some() {
+                    let lr = client
+                        .request_json(
+                            reqwest::Method::GET,
+                            &["api", "v1", "jobs", &id, "log"],
+                            &[],
+                            None,
+                        )
+                        .await?;
+                    let raw = lr["log"].as_str().unwrap_or("").to_string();
+                    log_text = Some(if let Some(n) = tail_lines {
+                        let all: Vec<&str> = raw.lines().collect();
+                        let start = all.len().saturating_sub(n);
+                        all[start..].join("\n")
+                    } else {
+                        raw
+                    });
+                }
+                let mut human = format!(
+                    "Job {} · {} · {} ({}) · node {} [{}]\nStarted: {} · Finished: {}",
+                    job["id"].as_str().unwrap_or(&id),
+                    job["fileName"].as_str().unwrap_or("?"),
+                    job["status"].as_str().unwrap_or("?"),
+                    job["jobType"].as_str().unwrap_or("?"),
+                    job["nodeId"].as_str().unwrap_or("?"),
+                    job["workerSlot"].as_str().unwrap_or("?"),
+                    job["startedAt"].as_str().unwrap_or("?"),
+                    job["finishedAt"].as_str().unwrap_or("—"),
+                );
+                if let Some(text) = &log_text {
+                    human.push_str("\n---\n");
+                    human.push_str(text);
+                }
+                let mut payload = job;
+                if let Some(text) = log_text {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("log".into(), json!(text));
+                    }
+                }
+                Ok(CtlOutput {
+                    json: payload,
+                    human,
+                })
+            }
+            JobsCmd::Delete {
+                ids,
+                status,
+                library,
+                job_type,
+                all,
+                remove_stats,
+            } => {
+                if ids.len() == 1 && status.is_none() && library.is_none() && job_type.is_none() && !all {
+                    let id = &ids[0];
+                    let res = client
+                        .request_json(
+                            reqwest::Method::DELETE,
+                            &["api", "v1", "jobs", id],
+                            &[("removeStats", remove_stats.to_string())],
+                            None,
+                        )
+                        .await?;
+                    return Ok(CtlOutput {
+                        human: format!(
+                            "Deleted report {} (freed {} B, removeStats={})",
+                            id, res["freedBytes"], remove_stats
+                        ),
+                        json: res,
+                    });
+                }
+                let res = client
+                    .request_json(
+                        reqwest::Method::POST,
+                        &["api", "v1", "jobs", "delete"],
+                        &[],
+                        Some(json!({
+                            "jobIds": if ids.is_empty() { None } else { Some(ids) },
+                            "status": status,
+                            "libraryId": library,
+                            "jobType": job_type,
+                            "all": all,
+                            "removeStats": remove_stats,
+                        })),
+                    )
+                    .await?;
+                Ok(CtlOutput {
+                    human: format!(
+                        "Deleted {} report(s), skipped {} running (freed {} B)",
+                        res["deleted"], res["skippedRunning"], res["freedBytes"]
+                    ),
+                    json: res,
+                })
+            }
+            JobsCmd::Storage => {
+                let res = client
+                    .request_json(
+                        reqwest::Method::GET,
+                        &["api", "v1", "jobs", "storage"],
+                        &[],
+                        None,
+                    )
+                    .await?;
+                Ok(CtlOutput {
+                    human: format!(
+                        "{} report log file(s) · {} B on disk · {} hidden-report job(s) still counted in stats",
+                        res["reportCount"], res["totalBytes"], res["hiddenStatsCount"]
+                    ),
+                    json: res,
                 })
             }
             JobsCmd::Cancel { id } => {

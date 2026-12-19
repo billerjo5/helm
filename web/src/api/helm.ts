@@ -357,13 +357,73 @@ export const helmApi = {
     }),
 
   // Jobs
-  listJobs: (params?: { limit?: number; status?: string; fileId?: string }) => {
+  listJobs: (params?: {
+    limit?: number;
+    offset?: number;
+    status?: string;
+    fileId?: string;
+    libraryId?: string;
+    jobType?: string;
+    nodeId?: string;
+  }) => {
     const qs = new URLSearchParams();
     if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.offset) qs.set('offset', String(params.offset));
     if (params?.status && params.status !== 'all') qs.set('status', params.status);
     if (params?.fileId) qs.set('fileId', params.fileId);
+    if (params?.libraryId && params.libraryId !== 'all') qs.set('libraryId', params.libraryId);
+    if (params?.jobType && params.jobType !== 'all') qs.set('jobType', params.jobType);
+    if (params?.nodeId && params.nodeId !== 'all') qs.set('nodeId', params.nodeId);
     return apiFetch<Job[]>(`/api/v1/jobs?${qs.toString()}`);
   },
+  listJobsPaged: async (params?: {
+    limit?: number;
+    offset?: number;
+    status?: string;
+    libraryId?: string;
+    jobType?: string;
+    nodeId?: string;
+  }): Promise<{ items: Job[]; total: number }> => {
+    const qs = new URLSearchParams();
+    if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.offset) qs.set('offset', String(params.offset));
+    if (params?.status && params.status !== 'all') qs.set('status', params.status);
+    if (params?.libraryId && params.libraryId !== 'all') qs.set('libraryId', params.libraryId);
+    if (params?.jobType && params.jobType !== 'all') qs.set('jobType', params.jobType);
+    if (params?.nodeId && params.nodeId !== 'all') qs.set('nodeId', params.nodeId);
+    const res = await fetch(`/api/v1/jobs?${qs.toString()}`, { credentials: 'same-origin' });
+    const text = await res.text();
+    if (!res.ok) {
+      if (res.status === 401 && unauthorizedHandler) unauthorizedHandler();
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const items = text ? (JSON.parse(text) as Job[]) : [];
+    const totalHdr = Number(res.headers.get('X-Total-Count'));
+    return { items, total: Number.isFinite(totalHdr) ? totalHdr : items.length };
+  },
+  getJobStorage: () =>
+    apiFetch<{ reportCount: number; totalBytes: number; hiddenStatsCount: number }>(
+      '/api/v1/jobs/storage',
+    ),
+  jobReportDownloadUrl: (id: string, anonymize = false) =>
+    `/api/v1/jobs/${encodeURIComponent(id)}/download${anonymize ? '?anonymize=true' : ''}`,
+  deleteJobReport: (id: string, removeStats = false) =>
+    apiFetch<{ deleted: boolean; jobId: string; freedBytes: number }>(
+      `/api/v1/jobs/${encodeURIComponent(id)}?removeStats=${removeStats ? 'true' : 'false'}`,
+      { method: 'DELETE' },
+    ),
+  deleteJobReportsBulk: (body: {
+    jobIds?: string[];
+    status?: string;
+    libraryId?: string;
+    jobType?: string;
+    all?: boolean;
+    removeStats?: boolean;
+  }) =>
+    apiFetch<{ deleted: number; skippedRunning: number; freedBytes: number }>(
+      '/api/v1/jobs/delete',
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
   getJob: (id: string) => apiFetch<Job>(`/api/v1/jobs/${encodeURIComponent(id)}`),
   getJobLog: (id: string) =>
     apiFetch<{ jobId: string; log: string }>(`/api/v1/jobs/${encodeURIComponent(id)}/log`),
