@@ -8,6 +8,7 @@ import {
   GitBranch,
   Layers,
   LogOut,
+  PanelLeft,
   Plug,
   Puzzle,
   Server,
@@ -81,16 +82,36 @@ class ViewErrorBoundary extends React.Component<
     if (this.state.error) {
       return (
         <Panel className="p-6 text-center space-y-3">
-          <div className="text-sm font-semibold text-rose-300">View crashed</div>
+          <div role="alert" className="text-sm font-semibold text-rose-300">This page could not load</div>
           <div className="text-xs font-mono text-slate-400">{this.state.error.message}</div>
           <Button variant="secondary" onClick={() => this.setState({ error: null })}>
             Retry View
           </Button>
+          <Button variant="ghost" onClick={() => window.location.reload()}>Reload Helm</Button>
         </Panel>
       );
     }
     return this.props.children;
   }
+}
+
+function ServerClock() {
+  const { data, dataUpdatedAt, isError } = useQuery({
+    queryKey: ['health'], queryFn: helmApi.health, refetchInterval: 60_000,
+  });
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  if (isError || !data?.serverTime) return null;
+  // Render the server wall time independently of the browser's time zone.
+  const wall = Date.parse(data.serverTime.slice(0, 19) + 'Z');
+  if (!Number.isFinite(wall)) return null;
+  const time = new Date(wall + Math.max(0, now - dataUpdatedAt)).toISOString().slice(11, 19);
+  return <span className="hidden lg:inline tabular-nums" title={data.serverTimezone}>
+    Server {time} {data.serverTimezone}
+  </span>;
 }
 
 function HelmShell({
@@ -100,7 +121,24 @@ function HelmShell({
   authStatus?: AuthStatusResponse;
   onAuthChanged: () => void;
 }) {
-  const [activeTab, setActiveTab] = useState<NavKey>('dashboard');
+  const [activeTab, setActiveTab] = useState<NavKey>(() =>
+    location.hash.startsWith('#performance?') ? 'analytics' : 'dashboard');
+  const [reportHash, setReportHash] = useState(location.hash);
+  const [collapsed, setCollapsed] = useState(() => {
+    try { return localStorage.getItem('helm.nav.compact') === 'true'; } catch { return false; }
+  });
+  useEffect(() => {
+    const navigate = () => {
+      setReportHash(location.hash);
+      if (location.hash.startsWith('#performance?')) setActiveTab('analytics');
+    };
+    window.addEventListener('hashchange', navigate);
+    return () => window.removeEventListener('hashchange', navigate);
+  }, []);
+  const toggleSidebar = () => {
+    setCollapsed(!collapsed);
+    try { localStorage.setItem('helm.nav.compact', String(!collapsed)); } catch { /* session only */ }
+  };
   const [selectedJob, setSelectedJob] = useState<Job | null>(null);
   const { connected } = useLiveEvents();
 
@@ -114,25 +152,32 @@ function HelmShell({
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-canvas text-slate-100">
+      <a href="#main-content" className="sr-only focus:not-sr-only focus:absolute focus:z-50 focus:rounded focus:bg-cyan-200 focus:p-3 focus:text-slate-950"
+         onClick={e => { e.preventDefault(); document.getElementById('main-content')?.focus(); }}>
+        Skip to main content
+      </a>
       {/* Sidebar */}
-      <aside className="w-56 shrink-0 border-r border-slate-800/80 bg-shell flex flex-col">
+      <aside id="primary-navigation" className={`${collapsed ? 'w-16' : 'w-56'} shrink-0 border-r border-slate-800/80 bg-shell flex flex-col`}>
         <div className="flex items-center gap-2.5 border-b border-slate-800/80 px-4 py-3.5">
           <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-brand to-brand-end text-on-brand shadow-lg shadow-cyan-950/50">
             <Compass className="h-5 w-5" />
           </div>
-          <div className="min-w-0">
+          <div hidden={collapsed} className="min-w-0">
             <div className="text-sm font-bold tracking-tight text-slate-100">Helm</div>
             <div className="text-[10px] font-mono text-slate-400">Media Ops Engine</div>
           </div>
         </div>
 
-        <nav className="flex-1 p-2.5 space-y-1 overflow-y-auto">
+        <nav aria-label="Main" className="flex-1 p-2.5 space-y-1 overflow-y-auto">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.key;
             return (
               <button
                 key={item.key}
+                aria-current={active ? 'page' : undefined}
+                aria-label={item.label}
+                title={collapsed ? item.label : undefined}
                 onClick={() => setActiveTab(item.key)}
                 className={`w-full flex items-center justify-between rounded-lg px-3 py-2 text-xs font-medium transition-colors cursor-pointer ${
                   active
@@ -142,14 +187,14 @@ function HelmShell({
               >
                 <span className="flex items-center gap-2.5">
                   <Icon className={`h-4 w-4 ${active ? 'text-cyan-400' : 'text-slate-500'}`} />
-                  {item.label}
+                  {!collapsed && item.label}
                 </span>
               </button>
             );
           })}
         </nav>
 
-        <div className="border-t border-slate-800/80 px-3.5 py-2.5 flex items-center justify-between text-[11px]">
+        <div className={collapsed ? "sr-only" : "border-t border-slate-800/80 px-3.5 py-2.5 flex items-center justify-between text-[11px]"}>
           <span className="flex items-center gap-1.5 text-slate-400">
             {connected ? (
               <>
@@ -170,11 +215,17 @@ function HelmShell({
       {/* Main Content */}
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
         <header className="h-12 shrink-0 border-b border-slate-800/80 bg-shell/80 backdrop-blur px-5 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+          <Button size="xs" variant="ghost" aria-expanded={!collapsed} aria-controls="primary-navigation"
+            aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'} onClick={toggleSidebar}>
+            <PanelLeft className="size-4" />
+          </Button>
           <h1 className="text-sm font-semibold text-slate-100 capitalize">
             {NAV_ITEMS.find((i) => i.key === activeTab)?.label}
           </h1>
+          </div>
           <div className="flex items-center gap-2 text-xs text-slate-400">
-            <Badge variant="cyan">Standalone Engine</Badge>
+            <ServerClock />
             <ThemeToggle />
             {authStatus?.authEnabled && authStatus.user && (
               <>
@@ -189,7 +240,7 @@ function HelmShell({
           </div>
         </header>
 
-        <main className="flex-1 overflow-y-auto p-5">
+        <main id="main-content" tabIndex={-1} className="flex-1 overflow-y-auto p-5">
           <div className={activeTab === 'flows' ? 'h-full' : 'mx-auto max-w-7xl'}>
             <ViewErrorBoundary key={activeTab}>
               {activeTab === 'dashboard' && (
@@ -206,7 +257,7 @@ function HelmShell({
               {activeTab === 'plugins' && <PluginsPage />}
               {activeTab === 'integrations' && <IntegrationsPage />}
               {activeTab === 'reports' && <ReportsPage onOpenJobLog={setSelectedJob} />}
-              {activeTab === 'analytics' && <AnalyticsPage />}
+              {activeTab === 'analytics' && <AnalyticsPage key={reportHash} />}
               {activeTab === 'settings' && <SettingsPage onAuthChanged={onAuthChanged} />}
             </ViewErrorBoundary>
           </div>

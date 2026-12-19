@@ -10,13 +10,51 @@ interface ToastItem {
   detail?: string;
 }
 
+const positions = {
+  'Bottom right': 'bottom-4 right-4',
+  'Bottom left': 'bottom-4 left-4',
+  'Top right': 'top-4 right-4',
+  'Top left': 'top-4 left-4',
+};
+type ToastPosition = keyof typeof positions;
+const defaultPosition = 'Bottom right';
+
 interface ToastCtx {
+  position: ToastPosition;
+  move: (position: ToastPosition) => void;
   notify: (kind: ToastKind, title: string, detail?: string) => void;
 }
 
-const Ctx = createContext<ToastCtx>({ notify: () => {} });
+const Ctx = createContext<ToastCtx>({ position: defaultPosition, move: () => {}, notify: () => {} });
+
+export function ToastPositionPicker() {
+  const {position, move, notify} = useToast();
+  return (
+    <label className="flex flex-wrap gap-3 items-center justify-between text-xs p-4">
+      <span>Notification position on this browser</span>
+      <select className="rounded-lg border border-slate-700 bg-field px-3 py-2 text-slate-100"
+        value={position} onChange={e => {
+          move(e.target.value as ToastPosition);
+          notify('info', 'Notifications will appear here');
+        }}>
+        {Object.keys(positions).map(label => <option key={label}>{label}</option>)}
+      </select>
+    </label>
+  );
+}
 
 export function ToastProvider({ children }: { children: React.ReactNode }) {
+  const [position, setPosition] = useState<ToastPosition>(() => {
+    try {
+      const saved = localStorage.getItem('helm.notifications.position');
+      if (saved && Object.prototype.hasOwnProperty.call(positions, saved)) return saved as ToastPosition;
+    } catch { /* storage disabled */ }
+    return defaultPosition;
+  });
+  const move = (next: ToastPosition) => {
+    setPosition(next);
+    try { localStorage.setItem('helm.notifications.position', next); } catch { /* session only */ }
+  };
   const [items, setItems] = useState<ToastItem[]>([]);
 
   const notify = useCallback((kind: ToastKind, title: string, detail?: string) => {
@@ -30,9 +68,9 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
   const dismiss = (id: number) => setItems((prev) => prev.filter((x) => x.id !== id));
 
   return (
-    <Ctx.Provider value={{ notify }}>
+    <Ctx.Provider value={{ notify, position, move }}>
       {children}
-      <div className="fixed bottom-4 right-4 z-50 flex flex-col gap-2 w-88 max-w-[calc(100vw-2rem)] pointer-events-none">
+      <div className={`fixed ${positions[position]} z-50 flex flex-col gap-2 w-88 max-w-[calc(100vw-2rem)] pointer-events-none`}>
         {items.map((t) => {
           const Icon =
             t.kind === 'success'
@@ -62,6 +100,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
           return (
             <div
               key={t.id}
+              role={t.kind === 'error' ? 'alert' : 'status'}
               className={`pointer-events-auto flex items-start gap-2.5 rounded-xl border ${border} bg-raised/95 backdrop-blur px-3.5 py-2.5 shadow-xl`}
             >
               <Icon className={`h-4 w-4 shrink-0 mt-0.5 ${color}`} />
@@ -72,6 +111,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
                 )}
               </div>
               <button
+                aria-label="Dismiss notification"
                 onClick={() => dismiss(t.id)}
                 className="text-slate-500 hover:text-slate-300 cursor-pointer"
               >
