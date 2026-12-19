@@ -22,6 +22,9 @@ pub struct CtlArgs {
     /// Optional API key (hlm_key_...) for authenticated Helm instances
     #[arg(long, env = "HELM_API_KEY", global = true)]
     pub api_key: Option<String>,
+    /// Optional path to private CA PEM bundle for HTTPS server verification
+    #[arg(long, env = "HELM_CA_CERT", global = true)]
+    pub ca_cert: Option<std::path::PathBuf>,
     /// Output raw JSON suitable for scripts and jq
     #[arg(long, global = true)]
     pub json: bool,
@@ -191,17 +194,28 @@ pub struct HelmCtlClient {
 }
 
 impl HelmCtlClient {
+    #[allow(dead_code)]
     pub fn new(server: &str, api_key: Option<String>) -> Result<Self> {
+        Self::new_with_ca(server, api_key, None)
+    }
+
+    pub fn new_with_ca(
+        server: &str,
+        api_key: Option<String>,
+        ca_cert: Option<&std::path::Path>,
+    ) -> Result<Self> {
         let trimmed = server.trim().trim_end_matches('/');
         let base = Url::parse(trimmed)
             .with_context(|| format!("Invalid Helm server URL '{server}'"))?;
         if !matches!(base.scheme(), "http" | "https") || base.host_str().is_none() {
             return Err(anyhow!("Helm server URL must use http:// or https://"));
         }
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+        let http = helm_worker::tls::build_http_client(
+            ca_cert,
+            Some(Duration::from_secs(30)),
+            None,
+            true,
+        )?;
         Ok(Self {
             base,
             api_key: api_key.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
@@ -325,7 +339,7 @@ pub struct CtlOutput {
 }
 
 pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
-    let client = HelmCtlClient::new(&args.server, args.api_key)?;
+    let client = HelmCtlClient::new_with_ca(&args.server, args.api_key, args.ca_cert.as_deref())?;
 
     match args.action {
         CtlAction::Node { cmd } => crate::ctl_workers::node(&client, cmd).await,
@@ -841,6 +855,7 @@ mod tests {
             login_limiter: LoginRateLimiter::default(),
             backups: BackupCoordinator::default(),
             oidc_states: OidcStateStore::default(),
+            runtime: helm_server::runtime::RuntimeContext::for_tests(tmp.path()),
         };
         let app = build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -854,6 +869,7 @@ mod tests {
         let unauth = execute_ctl(CtlArgs {
             server: base.clone(),
             api_key: None,
+            ca_cert: None,
             json: true,
             action: CtlAction::Libraries {
                 cmd: LibrariesCmd::List { full: false },
@@ -865,6 +881,7 @@ mod tests {
         let search = |api_key| CtlArgs {
             server: base.clone(),
             api_key,
+            ca_cert: None,
             json: true,
             action: CtlAction::Jobs {
                 cmd: JobsCmd::Search {
@@ -899,6 +916,7 @@ mod tests {
         let status = execute_ctl(CtlArgs {
             server: base.clone(),
             api_key: Some(created_key.api_key.clone()),
+            ca_cert: None,
             json: true,
             action: CtlAction::Status,
         })
@@ -909,6 +927,7 @@ mod tests {
         let wait_out = execute_ctl(CtlArgs {
             server: base.clone(),
             api_key: Some(created_key.api_key.clone()),
+            ca_cert: None,
             json: true,
             action: CtlAction::Jobs {
                 cmd: JobsCmd::Wait {
@@ -925,6 +944,7 @@ mod tests {
         let b_create = execute_ctl(CtlArgs {
             server: base.clone(),
             api_key: Some(created_key.api_key.clone()),
+            ca_cert: None,
             json: false,
             action: CtlAction::Backups {
                 cmd: BackupsCmd::Create { background: false },
@@ -937,6 +957,7 @@ mod tests {
         let b_list = execute_ctl(CtlArgs {
             server: base.clone(),
             api_key: Some(created_key.api_key.clone()),
+            ca_cert: None,
             json: true,
             action: CtlAction::Backups {
                 cmd: BackupsCmd::List { full: false },
@@ -993,6 +1014,7 @@ mod tests {
         let busy_wait = execute_ctl(CtlArgs {
             server: base.clone(),
             api_key: Some(created_key.api_key.clone()),
+            ca_cert: None,
             json: true,
             action: CtlAction::Jobs {
                 cmd: JobsCmd::Wait {
@@ -1053,6 +1075,7 @@ mod tests {
         let jobs_out = execute_ctl(CtlArgs {
             server: base.clone(),
             api_key: Some(created_key.api_key.clone()),
+            ca_cert: None,
             json: false,
             action: CtlAction::Jobs {
                 cmd: JobsCmd::List {
@@ -1102,6 +1125,7 @@ mod tests {
         let auto_wait = execute_ctl(CtlArgs {
             server: base.clone(),
             api_key: Some(created_key.api_key.clone()),
+            ca_cert: None,
             json: true,
             action: CtlAction::Jobs {
                 cmd: JobsCmd::Wait {
@@ -1161,6 +1185,7 @@ mod tests {
         let net_zero_wait = execute_ctl(CtlArgs {
             server: base.clone(),
             api_key: Some(created_key.api_key.clone()),
+            ca_cert: None,
             json: true,
             action: CtlAction::Jobs {
                 cmd: JobsCmd::Wait {

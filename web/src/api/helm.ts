@@ -61,6 +61,7 @@ import type {
   ValidateProfileResponse,
   WorkerLimits,
 } from '../types/helm';
+import { apiUrl } from '../lib/runtime';
 
 let unauthorizedHandler: (() => void) | null = null;
 
@@ -69,7 +70,7 @@ export function setUnauthorizedHandler(fn: (() => void) | null) {
 }
 
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
+  const res = await fetch(apiUrl(path), {
     credentials: 'same-origin',
     ...init,
     headers: {
@@ -171,7 +172,7 @@ export const helmApi = {
   analyticsCsvUrl: (range: string, libraryId?: string) => {
     const qs = new URLSearchParams({ range });
     if (libraryId) qs.set('libraryId', libraryId);
-    return `/api/v1/analytics/export.csv?${qs.toString()}`;
+    return apiUrl(`/api/v1/analytics/export.csv?${qs.toString()}`);
   },
   getDuplicates: (libraryId?: string) => {
     const q = libraryId ? `?libraryId=${encodeURIComponent(libraryId)}` : '';
@@ -232,7 +233,7 @@ export const helmApi = {
   // Files
   listFiles: (params: FileFilters) =>
     apiFetch<PagedResult<MediaFile>>(`/api/v1/files?${fileSearch(params)}`),
-  exportFilesUrl: (params: FileFilters) => `/api/v1/files/export.csv?${fileSearch(params)}`,
+  exportFilesUrl: (params: FileFilters) => apiUrl(`/api/v1/files/export.csv?${fileSearch(params)}`),
   fileSelection: (filters: FileFilters, action: SelectionAction, previewToken?: string) =>
     apiFetch<FileSelection>('/api/v1/files/selection', {
       method: 'POST',
@@ -271,7 +272,7 @@ export const helmApi = {
       method: 'POST',
       body: JSON.stringify({ fileIds: Object.keys(expectedStagedAt), action, expectedStagedAt }),
     }),
-  downloadFileUrl: (id: string) => `/api/v1/files/${encodeURIComponent(id)}/download`,
+  downloadFileUrl: (id: string) => apiUrl(`/api/v1/files/${encodeURIComponent(id)}/download`),
   moveFile: (file: MediaFile, relativePath: string) =>
     apiFetch<MediaFile>(`/api/v1/files/${encodeURIComponent(file.id)}/move`, {
       method: 'POST', body: JSON.stringify({relativePath, expectedUpdatedAt: file.updatedAt}),
@@ -443,7 +444,7 @@ export const helmApi = {
       body: JSON.stringify({ includeAuth }),
     }),
   backupDownloadUrl: (name: string) =>
-    `/api/v1/system/backups/${encodeURIComponent(name)}/download`,
+    apiUrl(`/api/v1/system/backups/${encodeURIComponent(name)}/download`),
 
   // Plugins
   listPlugins: () => apiFetch<PluginRecord[]>('/api/v1/plugins'),

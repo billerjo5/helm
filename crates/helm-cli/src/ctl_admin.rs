@@ -2706,6 +2706,7 @@ mod tests {
             workers,
             watchers,
             events: events_tx,
+            runtime: helm_server::runtime::RuntimeContext::for_tests(&data_dir),
             data_dir,
             web_dir: None,
             started_at: Instant::now(),

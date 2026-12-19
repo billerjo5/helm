@@ -14,6 +14,7 @@ pub mod library_maintenance;
 mod node_controls;
 mod library_status;
 mod report_search;
+pub mod runtime;
 pub mod scanner;
 
 use std::collections::{HashMap, HashSet};
@@ -58,8 +59,45 @@ use crate::scanner::FolderWatchManager;
 pub struct ServerConfig {
     pub host: String,
     pub port: u16,
+    pub ui_port: Option<u16>,
+    pub base_path: String,
+    pub home_dir: Option<PathBuf>,
+    pub config_file: Option<PathBuf>,
     pub data_dir: PathBuf,
+    pub logs_dir: Option<PathBuf>,
+    pub cache_dir: Option<PathBuf>,
+    pub updates_dir: Option<PathBuf>,
     pub web_dir: Option<PathBuf>,
+    pub internal_worker: bool,
+    pub in_container: bool,
+    pub container_role: Option<String>,
+    pub open_browser: bool,
+    pub update_index_url: Option<String>,
+    pub tools: ToolOverrides,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            host: "0.0.0.0".to_string(),
+            port: 8484,
+            ui_port: None,
+            base_path: String::new(),
+            home_dir: None,
+            config_file: None,
+            data_dir: PathBuf::from("./data"),
+            logs_dir: None,
+            cache_dir: None,
+            updates_dir: None,
+            web_dir: None,
+            internal_worker: true,
+            in_container: false,
+            container_role: None,
+            open_browser: false,
+            update_index_url: None,
+            tools: ToolOverrides::default(),
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -82,6 +120,7 @@ pub struct AppState {
     pub login_limiter: auth::LoginRateLimiter,
     pub backups: BackupCoordinator,
     pub oidc_states: oidc::OidcStateStore,
+    pub runtime: Arc<runtime::RuntimeContext>,
 }
 
 async fn seed_initial_starter_templates(db: &Database) -> Result<usize> {
@@ -114,7 +153,28 @@ async fn seed_initial_starter_templates(db: &Database) -> Result<usize> {
 }
 
 pub async fn run_server(cfg: ServerConfig) -> Result<()> {
+    let base_path = runtime::normalize_base_path(&cfg.base_path)?;
+    helm_media::tools::set_tool_overrides(cfg.tools.clone());
+
+    let home_dir = cfg.home_dir.clone().unwrap_or_else(|| cfg.data_dir.clone());
+    let logs_dir = cfg
+        .logs_dir
+        .clone()
+        .unwrap_or_else(|| home_dir.join("logs"));
+    let cache_dir = cfg
+        .cache_dir
+        .clone()
+        .unwrap_or_else(|| home_dir.join("cache"));
+    let updates_dir = cfg
+        .updates_dir
+        .clone()
+        .unwrap_or_else(|| home_dir.join("updates"));
+
     fs::create_dir_all(&cfg.data_dir).await?;
+    fs::create_dir_all(&logs_dir).await?;
+    fs::create_dir_all(&cache_dir).await?;
+    fs::create_dir_all(&updates_dir).await?;
+
     let db_path = cfg.data_dir.join("helm.db");
     let db = Database::connect(&db_path).await?;
     let recovered = db.recover_stale_processing().await?;
@@ -129,13 +189,18 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
     }
 
     let (events_tx, _) = broadcast::channel::<LiveEvent>(512);
-    let version = env!("CARGO_PKG_VERSION").to_string();
+    let version = std::env::var("HELM_VERSION_OVERRIDE")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
 
-    let workers = WorkerManager::new(
+    let workers = WorkerManager::new_with_options(
         db.clone(),
         events_tx.clone(),
         cfg.data_dir.clone(),
         version.clone(),
+        cfg.internal_worker,
     )
     .await?;
     workers.start_background_loops();
@@ -149,6 +214,29 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
     );
     let _ = watchers.sync_watchers().await;
 
+    let (restart_tx, restart_rx) = tokio::sync::watch::channel(None);
+    let ui_port = cfg.ui_port.filter(|p| *p != cfg.port);
+    let runtime_ctx = Arc::new(runtime::RuntimeContext {
+        host: cfg.host.clone(),
+        port: cfg.port,
+        ui_port,
+        base_path: base_path.clone(),
+        home_dir,
+        config_file: cfg.config_file.clone(),
+        data_dir: cfg.data_dir.clone(),
+        logs_dir,
+        cache_dir,
+        updates_dir,
+        internal_worker: cfg.internal_worker,
+        in_container: cfg.in_container,
+        container_role: cfg.container_role.clone(),
+        update_index_url: cfg.update_index_url.clone(),
+        tools: cfg.tools.clone(),
+        restart_tx,
+        ui_restart_notify: Arc::new(tokio::sync::Notify::new()),
+        ui_restart_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    });
+
     let state = AppState {
         db,
         workers,
@@ -161,6 +249,7 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
         login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        runtime: runtime_ctx.clone(),
     };
 
     spawn_automation_loops(state.clone());
@@ -222,16 +311,155 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
         }
     });
 
-    let app = build_router(state);
-    let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port).parse()?;
-    info!(%addr, data_dir = %cfg.data_dir.display(), "Helm server listening");
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
+    let app = build_router(state.clone());
+    let listener = runtime::bind_tcp_listener(&cfg.host, cfg.port).await?;
+    let local_addr = listener.local_addr()?;
+    info!(
+        addr = %local_addr,
+        base_path = %base_path,
+        ui_port = ?ui_port,
+        internal_worker = cfg.internal_worker,
+        in_container = cfg.in_container,
+        data_dir = %cfg.data_dir.display(),
+        "Helm server listening"
+    );
+
+    // Optional dedicated UI listener port (`WRK-026`, `API-GET-restart-ui`)
+    let mut ui_task_handle = None;
+    if let Some(uport) = ui_port {
+        let ui_state = state.clone();
+        let ui_host = cfg.host.clone();
+        let ui_shutdown_rx = runtime_ctx.subscribe_restart();
+        // Bind initially before returning so any bind conflict fails startup immediately.
+        let initial_ui_listener = runtime::bind_tcp_listener(&ui_host, uport).await?;
+        let bound_ui_addr = initial_ui_listener.local_addr()?;
+        info!(addr = %bound_ui_addr, "Helm dedicated UI listener bound");
+        ui_task_handle = Some(tokio::spawn(async move {
+            let mut next_listener = Some(initial_ui_listener);
+            loop {
+                if ui_shutdown_rx.borrow().is_some() {
+                    break;
+                }
+                let listener = match next_listener.take() {
+                    Some(l) => l,
+                    None => match runtime::bind_tcp_listener(&ui_host, uport).await {
+                        Ok(l) => {
+                            info!(port = uport, "Helm dedicated UI listener rebound after restart");
+                            l
+                        }
+                        Err(err) => {
+                            warn!(%err, port = uport, "Failed to rebind dedicated UI listener; retrying");
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            continue;
+                        }
+                    },
+                };
+                let ui_app = build_ui_router(ui_state.clone());
+                let notify = ui_state.runtime.ui_restart_notify.clone();
+                let mut stop_rx = ui_shutdown_rx.clone();
+                let serve_res = axum::serve(
+                    listener,
+                    ui_app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(async move {
+                    tokio::select! {
+                        _ = notify.notified() => {}
+                        _ = async {
+                            while stop_rx.changed().await.is_ok() {
+                                if stop_rx.borrow().is_some() {
+                                    break;
+                                }
+                            }
+                        } => {}
+                    }
+                })
+                .await;
+                if let Err(err) = serve_res {
+                    warn!(%err, "Dedicated UI listener exited with error");
+                }
+                if ui_shutdown_rx.borrow().is_some() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    // Opt-in browser launch once after listener(s) are ready (`WRK-029`)
+    if cfg.open_browser {
+        let launch_port = ui_port.unwrap_or(local_addr.port());
+        let url = runtime::build_local_access_url(&cfg.host, launch_port, &base_path);
+        match runtime::launch_browser_once(&url) {
+            Ok(_) => info!(%url, "Launched browser at startup"),
+            Err(err) => warn!(%err, %url, "Failed to launch browser at startup"),
+        }
+    }
+
+    let mut shutdown_rx = runtime_ctx.subscribe_restart();
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        while shutdown_rx.changed().await.is_ok() {
+            if shutdown_rx.borrow().is_some() {
+                break;
+            }
+        }
+    })
+    .await?;
+
+    if let Some(handle) = ui_task_handle {
+        let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
+    }
+
+    // Ensure helper child processes are cleanly terminated on managed restart (`CON-225`).
+    let _ = state.workers.cancel_all_embedded_jobs().await;
+    let terminated = helm_media::process_registry::terminate_tracked_processes();
+    if terminated > 0 {
+        info!(terminated, "Terminated active media helper processes before restart");
+    }
+
+    if let Some(req) = restart_rx.borrow().clone() {
+        let restart_mode = std::env::var("HELM_RESTART_MODE").unwrap_or_default();
+        if cfg.in_container || restart_mode.eq_ignore_ascii_case("exit") {
+            info!(
+                reason = %req.reason,
+                "Exiting cleanly for container/supervisor restart"
+            );
+            return Ok(());
+        }
+        let target_exe = match req.target_binary {
+            Some(path) if path.is_file() => path,
+            _ => std::env::current_exe()?,
+        };
+        info!(
+            reason = %req.reason,
+            executable = %target_exe.display(),
+            "Re-executing Helm server binary for managed restart"
+        );
+        let mut cmd = std::process::Command::new(&target_exe);
+        cmd.args(std::env::args_os().skip(1));
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            let err = cmd.exec();
+            return Err(anyhow::anyhow!(
+                "Failed to exec '{}' during managed restart: {err}",
+                target_exe.display()
+            ));
+        }
+        #[cfg(not(unix))]
+        {
+            cmd.spawn()?;
+            return Ok(());
+        }
+    }
+
     Ok(())
 }
 
-pub fn build_router(state: AppState) -> Router {
-    let api = Router::new()
+fn build_api_router(state: AppState, include_worker_endpoints: bool) -> Router<AppState> {
+    let mut api = Router::new()
         .route("/events", get(sse_events))
         .route("/dashboard", get(get_dashboard))
         .route("/analytics", get(get_analytics))
@@ -319,7 +547,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/automations/{id}/run", post(run_automation_now))
         .route("/automations/{id}/runs", get(list_automation_runs_by_id))
         .route("/nodes", get(list_nodes))
-        .route("/nodes/ws", get(nodes_ws::node_ws_upgrade))
         .route(
             "/nodes/tokens",
             get(list_enrollment_tokens).post(create_enrollment_token),
@@ -335,15 +562,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/nodes/{id}", patch(update_node).delete(delete_node))
         .route("/nodes/{id}/redetect", post(redetect_node))
         .route("/nodes/{id}/test-mappings", post(test_node_mappings))
-        .route(
-            "/relay/jobs/{job_id}/source",
-            get(nodes_ws::relay_download_source),
-        )
-        .route(
-            "/relay/jobs/{job_id}/output",
-            put(nodes_ws::relay_upload_output).layer(DefaultBodyLimit::disable()),
-        )
         .route("/system/capabilities", get(get_capabilities))
+        .route("/system/runtime", get(runtime::get_runtime_info))
         .route("/system/settings", get(get_settings).put(put_settings))
         .route(
             "/system/variables",
@@ -428,19 +648,130 @@ pub fn build_router(state: AppState) -> Router {
         .route("/auth/api-keys/{id}", delete(auth::delete_api_key))
         .route("/fs/list", get(list_directory))
         .merge(library_maintenance::routes())
-        .merge(node_controls::routes())
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            auth::auth_middleware,
-        ));
+        .merge(node_controls::routes());
 
-    Router::new()
+    if include_worker_endpoints {
+        api = api
+            .route("/nodes/ws", get(nodes_ws::node_ws_upgrade))
+            .route(
+                "/relay/jobs/{job_id}/source",
+                get(nodes_ws::relay_download_source),
+            )
+            .route(
+                "/relay/jobs/{job_id}/output",
+                put(nodes_ws::relay_upload_output).layer(DefaultBodyLimit::disable()),
+            );
+    } else {
+        api = api
+            .route("/nodes/ws", get(serve_worker_port_only))
+            .route("/relay/jobs/{job_id}/source", get(serve_worker_port_only))
+            .route("/relay/jobs/{job_id}/output", put(serve_worker_port_only));
+    }
+
+    api.layer(middleware::from_fn_with_state(
+        state,
+        auth::auth_middleware,
+    ))
+}
+
+pub fn build_router(state: AppState) -> Router {
+    let api = build_api_router(state.clone(), true);
+    let base_path = state.runtime.base_path.clone();
+    let separate_ui = state.runtime.ui_port.is_some();
+
+    let mut inner = Router::new()
         .route("/health", get(health))
-        .nest("/api/v1", api)
-        .fallback(serve_web_asset)
+        .nest("/api/v1", api);
+
+    if separate_ui {
+        inner = inner
+            .route("/", get(serve_api_port_notice))
+            .fallback(serve_api_port_notice);
+    } else {
+        inner = inner
+            .route("/", get(serve_web_asset))
+            .fallback(serve_web_asset);
+    }
+
+    let router = if base_path.is_empty() {
+        inner
+    } else {
+        let trailing = format!("{base_path}/");
+        let base_root = if separate_ui {
+            get(serve_api_port_notice)
+        } else {
+            get(serve_web_asset)
+        };
+        Router::new()
+            .route("/health", get(health))
+            .route(&trailing, base_root)
+            .nest(&base_path, inner)
+    };
+
+    router
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+/// Router for the optional dedicated UI listener port (`--ui-port`). Serves the Web UI,
+/// `/health`, and console `/api/v1/*` routes while keeping remote worker WebSocket and relay
+/// endpoints isolated on the main server port.
+pub fn build_ui_router(state: AppState) -> Router {
+    let api = build_api_router(state.clone(), false);
+    let base_path = state.runtime.base_path.clone();
+    let combined = Router::new()
+        .route("/", get(serve_web_asset))
+        .route("/health", get(health))
+        .nest("/api/v1", api)
+        .fallback(serve_web_asset);
+
+    let router = if base_path.is_empty() {
+        combined
+    } else {
+        let trailing = format!("{base_path}/");
+        Router::new()
+            .route("/health", get(health))
+            .route(&trailing, get(serve_web_asset))
+            .nest(&base_path, combined)
+    };
+
+    router
+        .layer(CorsLayer::permissive())
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+async fn serve_worker_port_only(State(state): State<AppState>) -> Response {
+    (
+        StatusCode::MISDIRECTED_REQUEST,
+        Json(json!({
+            "error": format!(
+                "Worker signaling and relay traffic must connect to the main server port ({}), not the dedicated UI port.",
+                state.runtime.port
+            ),
+            "serverPort": state.runtime.port,
+        })),
+    )
+        .into_response()
+}
+
+async fn serve_api_port_notice(State(state): State<AppState>, uri: Uri) -> Response {
+    if uri.path().starts_with("/api/") {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "Not found" }))).into_response();
+    }
+    let ui_port = state.runtime.ui_port.unwrap_or(state.runtime.port);
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({
+            "error": format!(
+                "Web UI is served on dedicated UI port {ui_port} (this port serves API and worker traffic)."
+            ),
+            "uiPort": ui_port,
+            "basePath": state.runtime.base_path,
+        })),
+    )
+        .into_response()
 }
 
 // ─── Error helper ────────────────────────────────────────────────────────────
@@ -513,9 +844,15 @@ async fn health(State(state): State<AppState>, headers: HeaderMap) -> Json<serde
         "version": state.version,
         "uptimeSecs": state.started_at.elapsed().as_secs(),
         "authEnabled": auth_enabled,
+        "internalWorker": state.runtime.internal_worker,
+        "inContainer": state.runtime.in_container,
+        "basePath": state.runtime.base_path,
+        "uiPort": state.runtime.ui_port,
     });
     if show_data_dir {
         obj["dataDir"] = json!(state.data_dir.to_string_lossy());
+        obj["homeDir"] = json!(state.runtime.home_dir.to_string_lossy());
+        obj["logsDir"] = json!(state.runtime.logs_dir.to_string_lossy());
     }
     Json(obj)
 }
@@ -3395,7 +3732,16 @@ async fn serve_web_asset(State(state): State<AppState>, uri: Uri) -> Response {
             .into_response();
     };
 
-    let req_path = uri.path();
+    let raw_path = uri.path();
+    let req_path = if !state.runtime.base_path.is_empty() {
+        raw_path
+            .strip_prefix(&state.runtime.base_path)
+            .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+            .map(|rest| if rest.is_empty() { "/" } else { rest })
+            .unwrap_or(raw_path)
+    } else {
+        raw_path
+    };
     if req_path.starts_with("/api/") {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "Not found" }))).into_response();
     }
@@ -3410,6 +3756,20 @@ async fn serve_web_asset(State(state): State<AppState>, uri: Uri) -> Response {
     match fs::read(&target).await {
         Ok(bytes) => {
             let mime = mime_guess::from_path(&target).first_or_octet_stream();
+            if target.file_name().and_then(|n| n.to_str()) == Some("index.html") {
+                if let Ok(html) = String::from_utf8(bytes.clone()) {
+                    let injected =
+                        runtime::inject_base_path_into_index_html(&html, &state.runtime.base_path);
+                    return (
+                        [
+                            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                            (header::CACHE_CONTROL, "no-store"),
+                        ],
+                        injected,
+                    )
+                        .into_response();
+                }
+            }
             ([(header::CONTENT_TYPE, mime.as_ref())], bytes).into_response()
         }
         Err(_) => (
@@ -3591,6 +3951,7 @@ mod tests {
             login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        runtime: runtime::RuntimeContext::for_tests(&data_dir),
         };
 
         let app = build_router(state.clone());
@@ -3621,6 +3982,8 @@ mod tests {
                 data_dir: node_data.clone(),
                 cache_dir: node_cache.clone(),
                 version: "0.1.0-test".into(),
+                ca_cert: None,
+                in_container: false,
             },
         ));
 
@@ -4539,6 +4902,7 @@ mod tests {
             login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        runtime: runtime::RuntimeContext::for_tests(&data_dir),
         };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4824,6 +5188,7 @@ mod tests {
             login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        runtime: runtime::RuntimeContext::for_tests(dir.path()),
         };
         let app = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4961,6 +5326,7 @@ mod tests {
             login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        runtime: runtime::RuntimeContext::for_tests(dir.path()),
         };
         let app = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5163,6 +5529,7 @@ mod tests {
             login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        runtime: runtime::RuntimeContext::for_tests(dir.path()),
         };
         let app = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5476,6 +5843,7 @@ mod tests {
             login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        runtime: runtime::RuntimeContext::for_tests(dir.path()),
         };
         let app = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6124,6 +6492,7 @@ mod tests {
             login_limiter: auth::LoginRateLimiter::default(),
             backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        runtime: runtime::RuntimeContext::for_tests(dir.path()),
         };
         let app = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6864,6 +7233,7 @@ mod tests {
             login_limiter: auth::LoginRateLimiter::default(),
             backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        runtime: runtime::RuntimeContext::for_tests(dir.path()),
         };
         let app = build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7271,6 +7641,7 @@ mod tests {
             login_limiter: auth::LoginRateLimiter::default(),
             backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        runtime: runtime::RuntimeContext::for_tests(tmp.path()),
         };
         let app = build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7552,6 +7923,7 @@ mod tests {
             login_limiter: auth::LoginRateLimiter::default(),
             backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        runtime: runtime::RuntimeContext::for_tests(tmp.path()),
         };
         let app = build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7767,6 +8139,7 @@ mod tests {
             login_limiter: auth::LoginRateLimiter::default(),
             backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        runtime: runtime::RuntimeContext::for_tests(tmp.path()),
         };
         let app = build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -8153,6 +8526,7 @@ mod tests {
             login_limiter: auth::LoginRateLimiter::default(),
             backups: BackupCoordinator::default(),
             oidc_states: oidc::OidcStateStore::default(),
+            runtime: runtime::RuntimeContext::for_tests(tmp.path()),
         };
         let app = build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -768,6 +768,7 @@ pub async fn detect_black_bars_crop(
             .stderr(Stdio::piped())
             .spawn()
             .context("failed to spawn ffmpeg for cropdetect")?;
+        let _tracked = crate::process_registry::track_child(child.id(), "ffmpeg", "ffmpeg cropdetect");
         let stderr = child.stderr.take().expect("stderr piped");
         let stderr_task = tokio::spawn(async move {
             let mut found = Vec::new();
@@ -948,6 +949,7 @@ pub async fn measure_loudnorm_pass1_stream(
         .stderr(Stdio::piped())
         .spawn()
         .context("failed to spawn ffmpeg for loudnorm pass-1")?;
+    let _tracked = crate::process_registry::track_child(child.id(), "ffmpeg", "ffmpeg loudnorm pass-1");
     let stderr = child.stderr.take().expect("stderr piped");
     let stderr_task = tokio::spawn(async move {
         let mut buf = String::new();
@@ -1043,6 +1045,7 @@ pub async fn run_transcode_with_guard(
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("failed to spawn {}", built.binary))?;
+    let _tracked = crate::process_registry::track_child(child.id(), &built.binary, &built.preview);
 
     let stdout = child.stdout.take().expect("stdout piped");
     let stderr = child.stderr.take().expect("stderr piped");
@@ -1396,6 +1399,7 @@ async fn run_thorough_decode_pass(
                 "failed to spawn ffmpeg for thorough health check: {e}"
             )))
         })?;
+    let _tracked = crate::process_registry::track_child(child.id(), "ffmpeg", format!("ffmpeg health-check {}", input.display()));
 
     let stdout = child.stdout.take().expect("stdout piped");
     let stderr = child.stderr.take().expect("stderr piped");

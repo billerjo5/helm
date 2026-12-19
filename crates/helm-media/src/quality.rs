@@ -576,7 +576,8 @@ async fn extract_y4m_clip(
     window: &SampleWindow,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<()> {
-    let mut cmd = Command::new("ffmpeg");
+    let ffmpeg_bin = crate::tools::resolve_tool(crate::tools::ToolKind::Ffmpeg);
+    let mut cmd = Command::new(&ffmpeg_bin);
     cmd.args(["-v", "error", "-nostdin", "-y"]);
     if let Some(ss) = window.start_secs {
         cmd.args(["-ss", &format!("{ss:.6}")]);
@@ -787,7 +788,8 @@ async fn run_ffmpeg_ssim_on_y4m(
 ) -> Result<Vec<f64>> {
     // Run inside work_dir with simple relative filenames so FFmpeg's filtergraph & filter-option
     // parsers never encounter special characters (colons, commas, brackets, quotes, backslashes).
-    let mut cmd = Command::new("ffmpeg");
+    let ffmpeg_bin = crate::tools::resolve_tool(crate::tools::ToolKind::Ffmpeg);
+    let mut cmd = Command::new(&ffmpeg_bin);
     cmd.current_dir(work_dir)
         .args(["-v", "error", "-nostdin"])
         .arg("-i")

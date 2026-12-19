@@ -825,6 +825,7 @@ dependencies = [
  "helm-server",
  "helm-worker",
  "reqwest",
+ "serde",
  "serde_json",
  "sha2",
  "tempfile",
@@ -886,7 +887,9 @@ name = "helm-media"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "helm-core",
+ "libc",
  "rustix",
  "serde",
  "serde_json",
@@ -926,6 +929,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "socket2",
  "subtle",
  "sysinfo",
  "tempfile",
@@ -956,6 +960,8 @@ dependencies = [
  "helm-media",
  "hex",
  "reqwest",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2",
@@ -963,10 +969,13 @@ dependencies = [
  "sysinfo",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite 0.26.2",
  "tokio-util",
  "tracing",
+ "url",
  "uuid",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

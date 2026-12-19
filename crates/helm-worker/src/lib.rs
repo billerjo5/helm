@@ -6,6 +6,7 @@ pub mod capacity;
 pub mod intake;
 pub mod staged_identity;
 pub mod telemetry;
+pub mod tls;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -155,6 +156,7 @@ pub struct WorkerManager {
     events: broadcast::Sender<LiveEvent>,
     data_dir: PathBuf,
     version: String,
+    internal_worker: bool,
     active_jobs: Arc<RwLock<HashMap<String, ActiveJob>>>,
     remote_nodes: Arc<RwLock<HashMap<String, RemoteNodeSession>>>,
     // Keep old heartbeat writes out of session replacement without waiting on dispatch I/O.
@@ -174,6 +176,16 @@ impl WorkerManager {
         data_dir: PathBuf,
         version: String,
     ) -> Result<Self> {
+        Self::new_with_options(db, events, data_dir, version, true).await
+    }
+
+    pub async fn new_with_options(
+        db: Database,
+        events: broadcast::Sender<LiveEvent>,
+        data_dir: PathBuf,
+        version: String,
+        internal_worker: bool,
+    ) -> Result<Self> {
         fs::create_dir_all(data_dir.join("reports")).await?;
         let _ = db.mark_all_remote_nodes_offline().await;
 
@@ -185,51 +197,60 @@ impl WorkerManager {
         let existing = db.get_node(EMBEDDED_NODE_ID).await?;
         let hostname = System::host_name().unwrap_or_else(|| "local-host".to_string());
 
-        let node = NodeRecord {
-            id: EMBEDDED_NODE_ID.to_string(),
-            name: std::env::var("HELM_EMBEDDED_NODE_NAME").ok().filter(|s| !s.trim().is_empty())
-                .or_else(|| existing.as_ref().map(|n| n.name.clone()))
-                .unwrap_or_else(|| format!("{hostname} (Embedded)")),
-            is_embedded: true,
-            status: "online".to_string(),
-            os: std::env::consts::OS.to_string(),
-            arch: std::env::consts::ARCH.to_string(),
-            version: version.clone(),
-            storage_mode: StorageMode::Direct,
-            capabilities: caps.clone(),
-            worker_limits: existing
-                .as_ref()
-                .map(|n| n.worker_limits.clone())
-                .unwrap_or_default(),
-            path_mappings: existing
-                .as_ref()
-                .map(|n| n.path_mappings.clone())
-                .unwrap_or_default(),
-            allowed_library_ids: existing
-                .as_ref()
-                .map(|n| n.allowed_library_ids.clone())
-                .unwrap_or_default(),
-            tags: existing
-                .as_ref()
-                .map(|n| n.tags.clone())
-                .unwrap_or_default(),
-            paused: existing.as_ref().map(|n| n.paused).unwrap_or(false),
-            schedule: existing
-                .as_ref()
-                .map(|n| n.schedule.clone())
-                .unwrap_or_else(default_schedule),
-            priority: existing.as_ref().map(|n| n.priority).unwrap_or(10),
-            last_seen_at: Utc::now().to_rfc3339(),
-            metrics: NodeMetrics::default(),
-        };
-        db.upsert_node(&node).await?;
+        if internal_worker {
+            let node = NodeRecord {
+                id: EMBEDDED_NODE_ID.to_string(),
+                name: std::env::var("HELM_EMBEDDED_NODE_NAME").ok().filter(|s| !s.trim().is_empty())
+                    .or_else(|| existing.as_ref().map(|n| n.name.clone()))
+                    .unwrap_or_else(|| format!("{hostname} (Embedded)")),
+                is_embedded: true,
+                status: "online".to_string(),
+                os: std::env::consts::OS.to_string(),
+                arch: std::env::consts::ARCH.to_string(),
+                version: version.clone(),
+                storage_mode: StorageMode::Direct,
+                capabilities: caps.clone(),
+                worker_limits: existing
+                    .as_ref()
+                    .map(|n| n.worker_limits.clone())
+                    .unwrap_or_default(),
+                path_mappings: existing
+                    .as_ref()
+                    .map(|n| n.path_mappings.clone())
+                    .unwrap_or_default(),
+                allowed_library_ids: existing
+                    .as_ref()
+                    .map(|n| n.allowed_library_ids.clone())
+                    .unwrap_or_default(),
+                tags: existing
+                    .as_ref()
+                    .map(|n| n.tags.clone())
+                    .unwrap_or_default(),
+                paused: existing.as_ref().map(|n| n.paused).unwrap_or(false),
+                schedule: existing
+                    .as_ref()
+                    .map(|n| n.schedule.clone())
+                    .unwrap_or_else(default_schedule),
+                priority: existing.as_ref().map(|n| n.priority).unwrap_or(10),
+                last_seen_at: Utc::now().to_rfc3339(),
+                metrics: NodeMetrics::default(),
+            };
+            db.upsert_node(&node).await?;
 
-        info!(
-            node = %node.name,
-            hw_encoders = ?caps.hw_encoders,
-            gpus = ?caps.gpus,
-            "Embedded worker initialized"
-        );
+            info!(
+                node = %node.name,
+                hw_encoders = ?caps.hw_encoders,
+                gpus = ?caps.gpus,
+                "Embedded worker initialized"
+            );
+        } else {
+            if let Some(mut old) = existing {
+                old.status = "offline".to_string();
+                old.metrics = NodeMetrics::default();
+                db.upsert_node(&old).await?;
+            }
+            info!("Starting in server-only mode (--no-internal-worker); embedded worker disabled");
+        }
 
         let priority = db.get_setting("media_priority").await?.and_then(|v| v.as_u64()).unwrap_or(0);
         helm_media::process_priority::set_media_priority(priority.min(2) as u8);
@@ -238,6 +259,7 @@ impl WorkerManager {
             events,
             data_dir,
             version,
+            internal_worker,
             active_jobs: Arc::new(RwLock::new(HashMap::new())),
             remote_nodes: Arc::new(RwLock::new(HashMap::new())),
             session_metrics: Arc::new(RwLock::new(())),
@@ -250,6 +272,80 @@ impl WorkerManager {
         };
         manager.recover_quarantine_moves().await?;
         Ok(manager)
+    }
+
+    pub fn internal_worker_enabled(&self) -> bool {
+        self.internal_worker
+    }
+
+    pub async fn active_job_ids(&self) -> Vec<(String, String)> {
+        self.active_jobs
+            .read()
+            .await
+            .iter()
+            .map(|(jid, job)| (jid.clone(), job.node_id.clone()))
+            .collect()
+    }
+
+    pub async fn cancel_all_embedded_jobs(&self) -> usize {
+        let embedded_ids: Vec<String> = self
+            .active_jobs
+            .read()
+            .await
+            .iter()
+            .filter(|(_, job)| job.node_id == EMBEDDED_NODE_ID)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut count = 0usize;
+        for id in embedded_ids {
+            if self.cancel_job(&id).await {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Pause all currently unpaused nodes (returning IDs that were paused by this call so the
+    /// caller can restore them if drain fails or is aborted).
+    pub async fn pause_all_nodes_for_drain(&self) -> Result<Vec<String>> {
+        let mut paused_ids = Vec::new();
+        for node in self.db.list_nodes().await? {
+            if !node.paused {
+                if let Some(updated) = self
+                    .db
+                    .update_node(
+                        &node.id,
+                        UpdateNodeRequest {
+                            paused: Some(true),
+                            ..Default::default()
+                        },
+                    )
+                    .await?
+                {
+                    self.push_node_config_update(&updated).await;
+                    paused_ids.push(node.id);
+                }
+            }
+        }
+        Ok(paused_ids)
+    }
+
+    pub async fn restore_paused_nodes(&self, node_ids: &[String]) {
+        for id in node_ids {
+            if let Ok(Some(updated)) = self
+                .db
+                .update_node(
+                    id,
+                    UpdateNodeRequest {
+                        paused: Some(false),
+                        ..Default::default()
+                    },
+                )
+                .await
+            {
+                self.push_node_config_update(&updated).await;
+            }
+        }
     }
 
     pub fn notify_work(&self) {
@@ -611,10 +707,12 @@ impl WorkerManager {
     pub fn start_background_loops(&self) {
         let watchdog = self.clone();
         tokio::spawn(async move { watchdog.stall_watchdog().await; });
-        let mgr_tel = self.clone();
-        tokio::spawn(async move {
-            mgr_tel.telemetry_loop().await;
-        });
+        if self.internal_worker {
+            let mgr_tel = self.clone();
+            tokio::spawn(async move {
+                mgr_tel.telemetry_loop().await;
+            });
+        }
 
         let mgr_disp = self.clone();
         tokio::spawn(async move {
