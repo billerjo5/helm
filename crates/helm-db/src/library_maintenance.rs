@@ -734,6 +734,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn performance_windows_percentiles_filters_and_reset() {
+        use crate::PerformanceQuery;
+        use chrono::Duration;
+        let (_tmp, db) = setup_db().await;
+        let lib = create_lib(&db, "Movies", "/movies").await;
+        insert_file(
+            &db,
+            "clip",
+            &lib.id,
+            "/movies/a.mkv",
+            "completed",
+            "healthy",
+            None,
+        )
+        .await;
+        let end = DateTime::parse_from_rfc3339("2025-07-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        for (i, (ago, secs, status, node)) in [
+            (60, 10, "completed", "A"),
+            (30, 20, "failed", "A"),
+            (15, 40, "staged", "B"),
+            (1, 30, "cancelled", "B"),
+            (61, 5, "completed", "A"),
+            (0, 90, "failed", "C"),
+            (121, 1, "completed", "C"),
+            (1, 70, "running", "C"),
+            (3, 80, "completed", "C"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ts = end - Duration::minutes(ago);
+            sqlx::query("INSERT INTO jobs (id,file_id,library_id,file_name,job_type,engine,
+                    node_id,worker_slot,status,input_size_bytes,output_size_bytes,started_at,finished_at,automation_item_id)
+                    VALUES (?,'clip',?,'a.mkv','transcode','ffmpeg',?,'cpu',?,500,600,?,?,?)")
+                    .bind(i.to_string()).bind(&lib.id).bind(node).bind(status)
+                    .bind((ts-Duration::seconds(secs)).to_rfc3339()).bind(ts.to_rfc3339())
+                    .bind((i==8).then_some("automation")).execute(&db.pool).await.unwrap();
+        }
+        let mut q = PerformanceQuery {
+            range: Some("1h".into()),
+            limit: Some(1),
+            ..Default::default()
+        };
+        let report = db.performance(&q, end).await.unwrap();
+        assert_eq!(report.previous.jobs, 1);
+        assert_eq!(report.current.jobs, 4);
+        assert_eq!(report.current.input_bytes, 1000);
+        assert_eq!(report.current.grew, 2);
+        assert_eq!(report.current.cancelled, 1);
+        assert_eq!(report.current.mean_secs, Some(25.));
+        assert_eq!(report.current.median_secs, Some(25.));
+        assert_eq!(report.current.p95_secs, Some(40.));
+        assert!(report.truncated);
+        assert_eq!(report.groups[0].id, "A");
+        q.group_by = Some("hour".into());
+        q.node_id = Some("A".into());
+        let report = db.performance(&q, end).await.unwrap();
+        assert_eq!(report.groups[0].metrics.failure_pct, Some(50.));
+        assert_eq!(report.groups[0].metrics.jobs_per_hour, 2.);
+        q.node_id = None;
+        q.group_by = Some("library".into());
+        assert_eq!(
+            db.performance(&q, end).await.unwrap().groups[0].name,
+            "Movies"
+        );
+        db.reset_library_stats(&lib.id).await.unwrap();
+        assert_eq!(db.performance(&q, end).await.unwrap().current.jobs, 0);
+        q.limit = Some(0);
+        assert!(db.performance(&q, end).await.is_err());
+    }
+
+    #[tokio::test]
     async fn requeue_transcode_and_health_span_multiple_pages_and_protect_busy_rows() {
         let (_tmp, db) = setup_db().await;
         let lib = create_lib(&db, "Movies", "/media/movies").await;

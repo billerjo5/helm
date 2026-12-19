@@ -97,6 +97,21 @@ pub enum CtlAction {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum StatsCmd {
+    /// Compare finished job attempts with the preceding window.
+    Query {
+        #[arg(long,default_value="24h",value_parser=["1h","24h","7d","30d","90d","180d","365d"])]
+        range: String,
+        #[arg(long,default_value="node",value_parser=["node","library","jobType","day","hour"])]
+        group_by: String,
+        #[arg(long)]
+        library: Option<String>,
+        #[arg(long)]
+        node: Option<String>,
+        #[arg(long,value_parser=["transcode","health_check"])]
+        job_type: Option<String>,
+        #[arg(long,default_value_t=20,value_parser=clap::value_parser!(u16).range(1..=200))]
+        limit: u16,
+    },
     /// Show signed net savings and gross growth in bytes
     SpaceSaved {
         #[arg(long, default_value = "all", value_parser = ["7d", "30d", "90d", "all"])]
@@ -328,6 +343,58 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
     let client = HelmCtlClient::new(&args.server, args.api_key)?;
 
     match args.action {
+        CtlAction::Stats {
+            cmd:
+                StatsCmd::Query {
+                    range,
+                    group_by,
+                    library,
+                    node,
+                    job_type,
+                    limit,
+                },
+        } => {
+            let mut query = vec![
+                ("range", range),
+                ("groupBy", group_by),
+                ("limit", limit.to_string()),
+            ];
+            for (key, value) in [
+                ("libraryId", library),
+                ("nodeId", node),
+                ("jobType", job_type),
+            ] {
+                if let Some(v) = value {
+                    query.push((key, v));
+                }
+            }
+            let data = client
+                .request_json(
+                    reqwest::Method::GET,
+                    &["api", "v1", "stats", "query"],
+                    &query,
+                    None,
+                )
+                .await?;
+            let mut human = format!(
+                "{} attempts, {} failed, {} in previous window\n",
+                data["current"]["jobs"], data["current"]["failed"], data["previous"]["jobs"]
+            );
+            for group in data["groups"].as_array().into_iter().flatten() {
+                let m = &group["metrics"];
+                human.push_str(&format!(
+                    "{}  {} attempts  {} failed  p95 {}s\n",
+                    group["name"].as_str().unwrap_or("?"),
+                    m["jobs"],
+                    m["failed"],
+                    m["p95Secs"]
+                ));
+            }
+            if data["truncated"] == true {
+                human.push_str("Additional groups omitted. Increase --limit.");
+            }
+            Ok(CtlOutput { json: data, human })
+        }
         CtlAction::Node { cmd } => crate::ctl_workers::node(&client, cmd).await,
         CtlAction::Worker { cmd } => crate::ctl_workers::worker(&client, cmd).await,
         CtlAction::Cache { cmd } => crate::ctl_recovery::execute_cache(&client, cmd).await,

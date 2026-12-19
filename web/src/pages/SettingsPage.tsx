@@ -22,7 +22,7 @@ import {
 import { helmApi } from '../api/helm';
 import type { ApiKeyScope, BackupScheduleConfig, QueueOrder, UserRole } from '../types/helm';
 import { Badge, Button, Input, Panel, PanelHeader, Select, Switch } from '../components/ui';
-import { useToast } from '../components/Toast';
+import { ToastPositionPicker, useToast } from '../components/Toast';
 import { formatBytes, formatRelativeTime, formatUptime } from '../lib/format';
 
 export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) {
@@ -541,6 +541,8 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
           </div>
         </div>
       </Panel>
+
+      <Panel><ToastPositionPicker /></Panel>
 
       {/* Queue & Scheduling Defaults */}
       <Panel>

@@ -159,7 +159,10 @@ export const helmApi = {
       authEnabled?: boolean;
       serverScheduleSlot?: number;
       serverTimezone?: string;
+      serverTime?: string;
     }>('/health'),
+  performance: (query: string) =>
+    apiFetch<import('../lib/performance').PerformanceReport>(`/api/v1/stats/query?${query}`),
   dashboard: () => apiFetch<DashboardSummary>('/api/v1/dashboard'),
   analytics: (params?: { range?: string; libraryId?: string }) => {
     const qs = new URLSearchParams();

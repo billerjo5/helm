@@ -235,6 +235,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/events", get(sse_events))
         .route("/dashboard", get(get_dashboard))
         .route("/analytics", get(get_analytics))
+        .route("/stats/query", get(query_performance))
         .route(
             "/stats/space-saved",
             get(storage_history).post(add_storage_change),
@@ -507,6 +508,7 @@ async fn health(State(state): State<AppState>, headers: HeaderMap) -> Json<serde
     let (slot, timezone) = helm_worker::current_schedule_slot_and_tz();
     let mut obj = json!({
         "serverScheduleSlot": slot,
+        "serverTime": chrono::Local::now().to_rfc3339(),
         "serverTimezone": timezone,
         "ok": true,
         "name": "helm",
@@ -564,6 +566,16 @@ async fn list_active_handoffs(
 struct AnalyticsQuery {
     range: Option<String>,
     library_id: Option<String>,
+}
+
+async fn query_performance(
+    State(state): State<AppState>,
+    Query(q): Query<helm_db::PerformanceQuery>,
+) -> ApiResult<helm_db::Performance> {
+    if q.window().is_none() {
+        return Err(ApiError::bad_request("Invalid range, grouping, job type or row limit"));
+    }
+    Ok(Json(state.db.performance(&q, chrono::Utc::now()).await?))
 }
 
 async fn get_analytics(
