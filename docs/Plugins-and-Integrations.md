@@ -8,7 +8,7 @@ Manage plugins in the **Plugins** tab: browse and install official plugins in 1 
 
 ### Curated Plugin Registry & Portable Plugin Bundles
 
-Helm ships an offline-ready **Curated Plugin Registry** (`GET /api/v1/plugins/registry`, admin install via `POST /api/v1/plugins/registry/{slug}/install`) with 8 verified v1 plugins:
+Helm ships an offline-ready **Curated Plugin Registry** (`GET /api/v1/plugins/registry`, admin install via `POST /api/v1/plugins/registry/{slug}/install`) with 9 built-in plugins:
 
 | Slug | Runtime | Category | Purpose |
 |---|---|---|---|
@@ -20,6 +20,7 @@ Helm ships an offline-ready **Curated Plugin Registry** (`GET /api/v1/plugins/re
 | `subtitle-count-audit` | `python3` | Subtitles | Flags files with too many subtitle tracks or bitmap subtitles (PGS/VobSub/DVB). |
 | `aspect-ratio-crop-detect` | `python3` | Quality | Samples video with FFmpeg `cropdetect` to detect letterbox black bars and emit `detectedCrop`. |
 | `duration-episode-classifier` | `python3` | Routing | Separates feature-length movies from TV episodes and short clips via `mediaClass`. |
+| `hevc-recipes` | `python3` | Transcode | Encode one primary video to 10-bit HEVC while copying other streams into MKV. |
 
 Inspect any registry plugin's full source code and sample `configJson` before installing, reset a customized plugin back to the official registry script, or export/import any plugin as a versioned `.helm-plugin.json` (`schemaVersion: 1`, `kind: "helm.plugin"`).
 
@@ -44,6 +45,20 @@ Positions start at one. Confirm replacement before assigning a stack over a hand
 Import a JSON array of registry entries or configure `HELM_PLUGIN_CATALOG_URL` with a direct HTTPS URL. Redirects are refused. The limit is 1,000 entries and 4 MiB. Set `HELM_PLUGIN_REFRESH_HOURS` to 1–8760 for periodic metadata refresh. The built-in entries are protected.
 
 Use `helm ctl plugin sync` to refresh metadata and `helm ctl plugin repo-versions` to see revisions. Use `pin REVISION` or `unpin` to select a snapshot or track the latest. Refresh and pinning leave installed scripts alone. Inspect source before using `helm ctl plugin update SLUG`. Overwriting local edits requires explicit approval.
+
+### HEVC recipes
+
+The `hevc-recipes` sample uses `"preview": true` to list modes without encoding. Remove that flag to encode. Use a staging destination. The encoder needs FFmpeg with 10-bit libx265 and ffprobe. For longer jobs that may exceed the 600-second plugin timeout, run the batch script from the project root.
+
+```sh
+python3 scripts/hevc_recipes.py medium-18 manifest.json output
+```
+
+Supply a JSON array such as `["episode-01.mkv", "episode-02.mkv"]`. Relative paths start at the manifest directory. Use unique file stems and one writer per output directory. The script checks stream layout, attachments, chapters and duration. It records hashes, output bytes and measured video bitrate in `episodes.csv`. Repeat the command to resume. Existing destinations must match a recorded input and output hash.
+
+- `medium-12`, `medium-15`, `medium-18`, `slow-15` and `slow-16` select preset and constant rate factor.
+- `medium-2330k` requests 2,330 kb/s video.
+- `fast-800mb` and `medium-600mb` budget for copied packets and reserve muxing space. Outputs above 800,000,000 or 600,000,000 bytes respectively fail verification.
 
 ### Protocol Contract (JSON over `stdin` / `stdout`)
 

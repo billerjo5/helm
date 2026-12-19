@@ -5002,7 +5002,7 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(reg.len(), 8);
+        assert_eq!(reg.len(), 9);
         assert!(reg.iter().all(|r| !r.installed));
 
         let inst_resp = client

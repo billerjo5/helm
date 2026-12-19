@@ -439,6 +439,19 @@ print(json.dumps({
 }))
 "#.into(),
         },
+        RegistryPluginEntry {
+            slug: "hevc-recipes".into(),
+            name: "10-bit HEVC · quality, size or bitrate".into(),
+            version: "1.0.0".into(),
+            category: "transcode".into(),
+            tags: vec!["ffmpeg".into(), "video".into(), "hevc".into(), "mkv".into()],
+            description: "Copy streams, chapters and fonts. Set recipe to medium-18, medium-12, medium-15, slow-15, slow-16, fast-800mb, medium-600mb or medium-2330k. Remove preview to encode.".into(),
+            author: "Helm".into(),
+            runtime: PluginRuntime::Python3,
+            timeout_secs: 600,
+            sample_config: json!({"recipe":"medium-18","preview":true}),
+            script: include_str!("../../../scripts/hevc_recipes.py").into(),
+        },
     ]
 }
 
@@ -574,7 +587,7 @@ mod tests {
     #[test]
     fn curated_registry_entries_and_profile_presets_are_valid() {
         let entries = curated_plugin_registry();
-        assert_eq!(entries.len(), 8);
+        assert_eq!(entries.len(), 9);
         let mut slugs = HashSet::new();
         for e in &entries {
             validate_plugin_slug(&e.slug).unwrap();
