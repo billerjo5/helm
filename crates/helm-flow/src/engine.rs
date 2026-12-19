@@ -52,7 +52,7 @@ use crate::media_ops::{
     lookup_original_language, run_transcode_with_size_band, validate_and_tokenize_handbrake_args,
     LiveSizeBandGuard,
 };
-use crate::plugins::{run_external_plugin, PluginExecutionInput, PluginFileContext};
+use crate::plugins::{run_hosted_plugin, PluginExecutionInput, PluginFileContext, PluginHost};
 
 const MAX_FLOW_STEPS: usize = 400;
 
@@ -4032,6 +4032,8 @@ struct ExecState {
     post_webhooks: Vec<PendingWebhook>,
     post_integrations: Vec<PendingIntegration>,
     flow_variables: serde_json::Map<String, serde_json::Value>,
+    last_plugin: Option<String>,
+    plugin_cycle: usize,
     error_message: Option<String>,
     steps: usize,
     call_stack: Vec<String>,
@@ -4120,6 +4122,8 @@ pub async fn execute_flow_with_context(
         post_webhooks: Vec::new(),
         post_integrations: Vec::new(),
         flow_variables: runtime_ctx.initial_flow_variables.clone(),
+        last_plugin: None,
+        plugin_cycle: 0,
         error_message: runtime_ctx.initial_error_message.clone(),
         steps: 0,
         call_stack: Vec::new(),
@@ -4613,6 +4617,8 @@ fn execute_graph_inner<'a>(
                         post_webhooks: Vec::new(),
                         post_integrations: Vec::new(),
                         flow_variables: child_vars,
+                        last_plugin: state.last_plugin.clone(),
+                        plugin_cycle: state.plugin_cycle,
                         steps: state.steps,
                         call_stack: state.call_stack.clone(),
                         in_place_mutation: state.in_place_mutation.clone(),
@@ -4848,6 +4854,8 @@ fn execute_graph_inner<'a>(
                             post_webhooks: Vec::new(),
                             post_integrations: Vec::new(),
                             flow_variables: attempt_vars,
+                            last_plugin: state.last_plugin.clone(),
+                            plugin_cycle: state.plugin_cycle,
                             steps: state.steps,
                             call_stack: state.call_stack.clone(),
                             in_place_mutation: state.in_place_mutation.clone(),
@@ -7111,7 +7119,44 @@ fn execute_graph_inner<'a>(
                         "[helm:plugin] Running plugin '{}' ({:?})",
                         plugin.slug, plugin.runtime
                     ));
-                    match run_external_plugin(plugin, plugins_root, &input, timeout_override, cancel_rx)
+                    state.plugin_cycle += 1;
+                    let host = if plugin.runtime.is_commonjs() {
+                        let current = &state.st;
+                        PluginHost {
+                            describe: false,
+                            log: Some(ltx.clone()),
+                            progress: Some(ptx.clone()),
+                            context: json!({
+                                "library": lib,
+                                "globalVariables": runtime_ctx.global_variables,
+                                "jobId": job_id,
+                                "node": {
+                                    "tags": runtime_ctx.node_tags,
+                                    "isEmbedded": runtime_ctx.is_embedded,
+                                    "capabilities": caps,
+                                },
+                                "nodeType": if runtime_ctx.is_embedded { "embedded" } else { "remote" },
+                                "cycle": state.plugin_cycle,
+                                "lastSuccessfulPlugin": state.last_plugin,
+                                "workingFile": {
+                                    "extension": current.extension,
+                                    "sizeBytes": current.size_bytes,
+                                    "videoCodec": current.video_codec,
+                                    "videoWidth": current.video_width,
+                                    "videoHeight": current.video_height,
+                                    "videoBitDepth": current.video_bit_depth,
+                                    "audioCodecs": current.audio_codecs,
+                                    "subtitleCodecs": current.subtitle_codecs,
+                                    "ffProbeData": current.current_probe_json,
+                                    "durationSecs": current.duration_secs,
+                                    "bitrateBps": current.bitrate_bps,
+                                },
+                            }),
+                        }
+                    } else {
+                        PluginHost::default()
+                    };
+                    match run_hosted_plugin(plugin, plugins_root, &input, timeout_override, cancel_rx, host)
                         .await
                     {
                         Ok(res) => {
@@ -7119,19 +7164,30 @@ fn execute_graph_inner<'a>(
                                 "[helm:plugin] '{}' -> {} ({}ms): {}",
                                 plugin.slug, res.branch, res.duration_ms, res.message
                             ));
-                            if !res.stderr.is_empty() {
+                            if !plugin.runtime.is_commonjs() && !res.stderr.is_empty() {
                                 let _ = ltx.send(format!("[helm:plugin:stderr] {}", res.stderr));
                             }
-                            let mut port: &'static str = if !res.ok {
+                            let mut port = if !res.ok {
                                 "fail"
                             } else {
                                 match res.branch.as_str() {
-                                    "pass" => "pass",
-                                    "alt" => "alt",
-                                    _ => "fail",
+                                    "1" if next_node_id(&edges_by_src, nid, "1").is_none() => "pass",
+                                    "2" if next_node_id(&edges_by_src, nid, "2").is_none() => "alt",
+                                    value => ["pass", "alt", "1", "2", "3", "4", "5", "6", "7", "8"]
+                                        .into_iter().find(|port| *port == value).unwrap_or("fail"),
                                 }
                             };
                             let mut failure_reason = res.message.clone();
+                            if res.ok && plugin.runtime == helm_core::PluginRuntime::FlowJs
+                                && next_node_id(&edges_by_src, nid, port).is_none()
+                            {
+                                if let Some(path) = res.new_working_path.as_ref() {
+                                    state.created_cache_files.push(PathBuf::from(path));
+                                }
+                                failure_reason = format!("Flow plugin output {} has no connection", res.branch);
+                                let _ = ltx.send(format!("[helm:plugin] '{}' {failure_reason}", plugin.slug));
+                                port = "fail";
+                            }
                             if res.ok && port != "fail" {
                                 if let Some(new_path) = res.new_working_path {
                                     let pb = PathBuf::from(&new_path);
@@ -7191,6 +7247,9 @@ fn execute_graph_inner<'a>(
                                         }
                                     }
                                 }
+                            }
+                            if port != "fail" {
+                                state.last_plugin = Some(plugin.slug.clone());
                             }
                             if port == "fail" && next_node_id(&edges_by_src, nid, "fail").is_none() {
                                 return Err(anyhow!(
@@ -8150,6 +8209,189 @@ mod tests {
         );
     }
 
+    fn fixture_library(dir: &TempDir, cache_dir: &Path) -> Library {
+        Library {
+            id: "l1".into(),
+            name: "Test".into(),
+            source_paths: vec![dir.path().to_string_lossy().into()],
+            cache_dir: cache_dir.to_string_lossy().into(),
+            output_dir: None,
+            container_filter: vec!["mp4".into(), "mkv".into()],
+            exclude_patterns: vec![],
+            folder_watch: false,
+            scan_interval_secs: 0,
+            intake_delay_secs: 0,
+            skip_hardlinks: false,
+            scan_on_start: false,
+            scanner_threads: 4,
+            paused: false,
+            staging_mode: true,
+            max_staged_files: 0,
+            min_cache_free_mib: 0,
+            staging_auto_expire_hours: 0,
+            staging_expire_action: StagingExpireAction::Reject,
+            quarantine_dir: None,
+            auto_quarantine_corrupted: false,
+            schedule: vec![true; 168],
+            health_check_mode: HealthCheckMode::Quick,
+            health_check_gpu: false,
+            health_check_policy: None,
+            transcode_profile: TranscodeProfile::default(),
+            flow_id: None,
+            priority: 0,
+            queue_order: None,
+            required_node_tags: vec![],
+            variables: BTreeMap::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn commonjs_flow_routes_fourth_output_and_stages_verified_classic_encoding() -> Result<()> {
+        if Command::new("node")
+            .arg("--version")
+            .output()
+            .await
+            .is_err()
+            || Command::new("ffmpeg")
+                .arg("-version")
+                .output()
+                .await
+                .is_err()
+        {
+            return Ok(());
+        }
+        let dir = TempDir::new()?;
+        let src = dir.path().join("sample.mp4");
+        let cache_dir = dir.path().join("cache");
+        assert!(Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x90:rate=10:duration=1",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&src)
+            .status()
+            .await?
+            .success());
+        let original = fs::read(&src).await?;
+        let mut file = sample_file("h264", src.to_str().unwrap());
+        file.duration_secs = Some(1.0);
+        file.size_bytes = original.len() as i64;
+        file.probe_json = Some(probe_file(&src).await?.raw_json);
+        let mut lib = fixture_library(&dir, &cache_dir);
+        lib.variables.insert("scope".into(), "library".into());
+        let module = |slug: &str, runtime, script: &str| PluginRecord {
+            id: slug.into(),
+            slug: slug.into(),
+            name: slug.into(),
+            description: String::new(),
+            runtime,
+            script_content: script.into(),
+            entrypoint: None,
+            timeout_secs: 20,
+            enabled: true,
+            last_run_at: None,
+            last_status: None,
+            last_message: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let transcode = module(
+            "encode",
+            helm_core::PluginRuntime::Classic,
+            r#"
+              exports.details = () => ({ Operation:'Transcode', Inputs:[{name:'quality', defaultValue:18}] });
+              exports.plugin = (file,library,inputs,other) => ({
+                processFile: library.variables.scope === 'library' && other.globalVariables.scope === 'global',
+                container:'.mkv', FFmpegMode:true, preset:'<io>-map 0 -c:v libx264 -crf ' + inputs.quality,
+              });
+            "#,
+        );
+        let router = module(
+            "router",
+            helm_core::PluginRuntime::FlowJs,
+            r#"
+              exports.details = () => ({ outputs:[{number:4}] });
+              exports.plugin = async args => {
+                if (args.inputFileObj.container !== 'mkv' || args.originalLibraryFile.container !== 'mp4'
+                    || args.node.tags[0] !== 'test' || args.lastSuccessfulPlugin !== 'encode'
+                    || args.jobId !== 'test-plugin-host') throw Error('Incorrect runtime context');
+                const rescanned = await args.scanIndividualFile(args.inputFileObj.file);
+                args.jobLog('ready');
+                args.updateWorker({ percentage:42 });
+                return { outputNumber:4, outputFileObj:args.inputFileObj, variables:{ codec:rescanned.ffProbeData.streams[0].codec_name } };
+              };
+            "#,
+        );
+        let ctx = FlowRuntimeContext {
+            plugins_dir: Some(dir.path().join("plugins")),
+            plugins: HashMap::from([
+                ("encode".to_string(), transcode),
+                ("router".to_string(), router),
+            ]),
+            node_tags: vec!["test".into()],
+            global_variables: BTreeMap::from([("scope".to_string(), "global".to_string())]),
+            is_embedded: true,
+            ..Default::default()
+        };
+        let graph = FlowGraph {
+            nodes: vec![
+                mk_node("start", "input_file", json!({})),
+                mk_node("encode", "external_plugin", json!({"pluginSlug":"encode"})),
+                mk_node("router", "external_plugin", json!({"pluginSlug":"router"})),
+                mk_node(
+                    "check",
+                    "check_variable",
+                    json!({"key":"codec","operator":"equals","value":"h264"}),
+                ),
+                mk_node("stage", "stage_for_approval", json!({})),
+            ],
+            edges: vec![
+                mk_edge("a", "start", "out", "encode"),
+                mk_edge("b", "encode", "pass", "router"),
+                mk_edge("c", "router", "4", "check"),
+                mk_edge("d", "check", "true", "stage"),
+            ],
+        };
+        let (ptx, mut progress) = mpsc::unbounded_channel();
+        let (ltx, mut log) = mpsc::unbounded_channel();
+        let (_tx, rx) = watch::channel(false);
+        let result = execute_flow_with_context(
+            "test-plugin-host",
+            &graph,
+            &file,
+            &lib,
+            file.size_bytes,
+            &NodeCapabilities::default(),
+            &ctx,
+            ptx,
+            ltx,
+            rx,
+        )
+        .await?;
+        let mut logs = Vec::new();
+        while let Ok(line) = log.try_recv() {
+            logs.push(line);
+        }
+        let FlowExecutionOutcome::Stage { cache_file, .. } = result else {
+            panic!("Expected verified staging: {logs:?}");
+        };
+        assert!(logs.iter().any(|line| line.contains("ready")));
+        assert!(std::iter::from_fn(|| progress.try_recv().ok()).any(|p| p.progress_pct == 42.0));
+        assert!(cache_file.starts_with(cache_dir));
+        assert_eq!(fs::read(&src).await?, original);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn end_to_end_quality_gated_flow_executes_and_attaches_metrics() {
         if Command::new("ffmpeg").arg("-version").output().await.is_err() {
@@ -8187,41 +8429,7 @@ mod tests {
         mf.duration_secs = Some(1.0);
         mf.video_width = Some(320);
         mf.video_height = Some(180);
-        let lib = Library {
-            id: "l1".into(),
-            name: "Test".into(),
-            source_paths: vec![dir.path().to_string_lossy().into()],
-            cache_dir: cache_dir.to_string_lossy().into(),
-            output_dir: None,
-            container_filter: vec!["mp4".into(), "mkv".into()],
-            exclude_patterns: vec![],
-            folder_watch: false,
-            scan_interval_secs: 0,
-            intake_delay_secs: 0,
-            skip_hardlinks: false,
-            scan_on_start: false,
-            scanner_threads: 4,
-            paused: false,
-            staging_mode: true,
-            max_staged_files: 0,
-            min_cache_free_mib: 0,
-            staging_auto_expire_hours: 0,
-            staging_expire_action: StagingExpireAction::Reject,
-            quarantine_dir: None,
-            auto_quarantine_corrupted: false,
-            schedule: vec![true; 168],
-            health_check_mode: HealthCheckMode::Quick,
-            health_check_gpu: false,
-            health_check_policy: None,
-            transcode_profile: TranscodeProfile::default(),
-            flow_id: None,
-            priority: 0,
-            queue_order: None,
-            required_node_tags: vec![],
-            variables: BTreeMap::new(),
-            created_at: String::new(),
-            updated_at: String::new(),
-        };
+        let lib = fixture_library(&dir, &cache_dir);
 
         let has_vmaf = helm_media::resolve_vmaf_binary().is_some();
         let mut tpl = default_flow_templates()

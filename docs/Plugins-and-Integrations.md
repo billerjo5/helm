@@ -23,6 +23,28 @@ Helm ships an offline-ready **Curated Plugin Registry** (`GET /api/v1/plugins/re
 
 Inspect any registry plugin's full source code and sample `configJson` before installing, reset a customized plugin back to the official registry script, or export/import any plugin as a versioned `.helm-plugin.json` (`schemaVersion: 1`, `kind: "helm.plugin"`).
 
+### CommonJS modules and library stacks
+
+Only install code you trust. Reading installed module details executes JavaScript with the server account's permissions. Process timeouts and output checks do not sandbox code. The embedded worker handles external plugins. Remote nodes receive no plugin scripts.
+
+Use **Build plugin** to combine filters with an action or install a CommonJS module with `details()` and `plugin()` exports. The `classic` runtime reads `Inputs` defaults and expects a Boolean `processFile`. Filters route to pass or alternate. Transcodes and remuxes can request supported FFmpeg or HandBrake options. The host supplies the input and cache destination. Unsupported options and requeue requests fail. The `flowjs` runtime supports numbered outputs 1–8 and returned variables. Modules that require automatic package installation or direct host database callbacks need adaptation.
+
+Use **Build stack** to add installed plugins or paste an array of steps. Map unknown identifiers to installed slugs. Pasting JSON never installs code. A repeated step may have its own inputs. Disabled steps stay in the stack and are omitted during compilation. Saving an assignment creates a staged Flow for the selected library and leaves shared Flows intact. Reload after a revision conflict.
+
+```sh
+helm ctl library plugin list LIBRARY_ID
+helm ctl library plugin add LIBRARY_ID PLUGIN_SLUG
+helm ctl library plugin set LIBRARY_ID 1 false
+```
+
+Positions start at one. Confirm replacement before assigning a stack over a hand-written Flow.
+
+### Catalog revisions
+
+Import a JSON array of registry entries or configure `HELM_PLUGIN_CATALOG_URL` with a direct HTTPS URL. Redirects are refused. The limit is 1,000 entries and 4 MiB. Set `HELM_PLUGIN_REFRESH_HOURS` to 1–8760 for periodic metadata refresh. The built-in entries are protected.
+
+Use `helm ctl plugin sync` to refresh metadata and `helm ctl plugin repo-versions` to see revisions. Use `pin REVISION` or `unpin` to select a snapshot or track the latest. Refresh and pinning leave installed scripts alone. Inspect source before using `helm ctl plugin update SLUG`. Overwriting local edits requires explicit approval.
+
 ### Protocol Contract (JSON over `stdin` / `stdout`)
 
 Helm writes one JSON object to the plugin's `stdin` and expects one JSON object on `stdout`:

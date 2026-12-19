@@ -404,11 +404,27 @@ export const helmApi = {
     `/api/v1/system/backups/${encodeURIComponent(name)}/download`,
 
   // Plugins
+  libraryStack: (id: string) => apiFetch<{
+    revision: string; requiresReplacement: boolean; steps: { id: string; enabled: boolean; inputs: Record<string, unknown> }[];
+  }>(`/api/v1/plugins/stacks/${encodeURIComponent(id)}`),
+  saveLibraryStack: (id: string, body: { revision: string; replaceFlow: boolean; steps: unknown[] }) =>
+    apiFetch<{ revision: string }>(`/api/v1/plugins/stacks/${encodeURIComponent(id)}`, {
+      method: 'PUT', body: JSON.stringify(body),
+    }),
+  pluginDetails: (id: string) =>
+    apiFetch<Record<string, unknown>>(`/api/v1/plugins/${encodeURIComponent(id)}/details`, { method: 'POST' }),
   listPlugins: () => apiFetch<PluginRecord[]>('/api/v1/plugins'),
+  repository: () => apiFetch<{
+    pinned: string | null; current: string | null; latest: string | null; remote: boolean;
+    changes: { slug: string; version?: string; removed?: boolean }[];
+    revisions: { revision: string; count: number }[];
+  }>('/api/v1/plugins/repository'),
+  updateRepository: (data: Record<string, unknown>) =>
+    apiFetch('/api/v1/plugins/repository', {method: 'POST', body: JSON.stringify(data)}),
   listPluginRegistry: () => apiFetch<RegistryPluginStatus[]>('/api/v1/plugins/registry'),
   installRegistryPlugin: (
     slug: string,
-    body: { overwrite?: boolean; enabled?: boolean } = {},
+    body: { overwrite?: boolean; enabled?: boolean; expectedDigest?: string } = {},
   ) =>
     apiFetch<InstallRegistryPluginResponse>(
       `/api/v1/plugins/registry/${encodeURIComponent(slug)}/install`,

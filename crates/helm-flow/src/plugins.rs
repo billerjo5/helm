@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use tokio::fs;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 const MAX_PLUGIN_STREAM_BYTES: usize = 256 * 1024;
 
@@ -161,7 +161,7 @@ fn extract_plugin_streams(
 impl PluginFileContext {
     pub fn for_runtime(file: &MediaFile, runtime: PluginRuntime) -> Self {
         let mut context = Self::from(file);
-        if runtime == PluginRuntime::Classic {
+        if runtime.is_commonjs() {
             context.ff_probe_data = file.probe_json.clone();
         }
         context
@@ -225,7 +225,26 @@ struct RawPluginOutput {
     variables: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
-async fn read_bounded<R: AsyncRead + Unpin>(mut reader: R, limit: usize) -> Vec<u8> {
+type EventSink = (
+    Option<mpsc::UnboundedSender<String>>,
+    Option<mpsc::UnboundedSender<helm_media::RunProgress>>,
+    String,
+);
+
+async fn read_bounded<R: AsyncRead + Unpin>(reader: R, limit: usize) -> Vec<u8> {
+    read_stream(reader, limit, None).await
+}
+
+async fn read_plugin_events<R: AsyncRead + Unpin>(reader: R, events: Option<EventSink>) -> Vec<u8> {
+    read_stream(reader, MAX_PLUGIN_STREAM_BYTES, events).await
+}
+
+async fn read_stream<R: AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+    events: Option<EventSink>,
+) -> Vec<u8> {
+    let mut consumed = 0;
     let mut out = Vec::new();
     let mut buf = [0u8; 4096];
     let mut truncated = false;
@@ -236,6 +255,30 @@ async fn read_bounded<R: AsyncRead + Unpin>(mut reader: R, limit: usize) -> Vec<
                 if out.len() < limit {
                     let take = (limit - out.len()).min(n);
                     out.extend_from_slice(&buf[..take]);
+                    // Parse only the bounded copy so a verbose script cannot flood live channels.
+                    if let Some((log, progress, slug)) = &events {
+                        if let Some(last) = buf[..take].iter().rposition(|&b| b == b'\n') {
+                            let end = out.len() - take + last + 1;
+                            for line in String::from_utf8_lossy(&out[consumed..end]).lines() {
+                                if let Some(num) = line.strip_prefix("HELM_PROGRESS ") {
+                                    if let (Some(tx), Ok(pct)) = (progress, num.parse::<f64>()) {
+                                        if (0.0..=100.0).contains(&pct) {
+                                            let _ = tx.send(helm_media::RunProgress {
+                                                progress_pct: pct,
+                                                fps: 0.0,
+                                                speed: 0.0,
+                                                eta_secs: None,
+                                                step: format!("Plugin {slug}"),
+                                            });
+                                        }
+                                    }
+                                } else if let Some(tx) = log {
+                                    let _ = tx.send(format!("[helm:plugin:{slug}] {line}"));
+                                }
+                            }
+                            consumed = end;
+                        }
+                    }
                     if take < n {
                         truncated = true;
                     }
@@ -257,7 +300,7 @@ async fn read_bounded<R: AsyncRead + Unpin>(mut reader: R, limit: usize) -> Vec<
 async fn prepare_plugin_command(
     plugin: &PluginRecord,
     plugins_root: &Path,
-) -> Result<(String, Vec<String>, PathBuf)> {
+) -> Result<(String, Vec<String>, PathBuf, Option<tempfile::TempPath>)> {
     validate_plugin_slug(&plugin.slug).map_err(|e| anyhow!(e))?;
     fs::create_dir_all(plugins_root).await?;
     let canon_root = std::fs::canonicalize(plugins_root)
@@ -291,7 +334,10 @@ async fn prepare_plugin_command(
             }
             let target = canon_plugin_dir.join(entry);
             let canon_target = std::fs::canonicalize(&target).with_context(|| {
-                format!("Executable plugin entrypoint not found: {}", target.display())
+                format!(
+                    "Executable plugin entrypoint not found: {}",
+                    target.display()
+                )
             })?;
             if !canon_target.starts_with(&canon_plugin_dir) || !canon_target.is_file() {
                 return Err(anyhow!(
@@ -303,25 +349,29 @@ async fn prepare_plugin_command(
                 canon_target.to_string_lossy().to_string(),
                 Vec::new(),
                 canon_plugin_dir,
+                None,
             ))
         }
-        PluginRuntime::Python3 | PluginRuntime::Bash | PluginRuntime::Node | PluginRuntime::Classic => {
+        PluginRuntime::Python3
+        | PluginRuntime::Bash
+        | PluginRuntime::Node
+        | PluginRuntime::Classic
+        | PluginRuntime::FlowJs => {
             if plugin.script_content.trim().is_empty() {
                 return Err(anyhow!("Plugin '{}' has empty script content", plugin.slug));
             }
             let ext = plugin.runtime.script_extension();
-            let script_path = canon_plugin_dir.join(format!("run.{ext}"));
-            let tmp_path = canon_plugin_dir.join(format!(".run.{ext}.tmp.{}", uuid::Uuid::new_v4()));
-            fs::write(&tmp_path, plugin.script_content.as_bytes()).await?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o700)).await;
-            }
-            if let Err(e) = fs::rename(&tmp_path, &script_path).await {
-                let _ = fs::remove_file(&tmp_path).await;
-                return Err(e.into());
-            }
+            // Concurrent jobs can hold different revisions of the same slug. An
+            // interpreter must open the exact script from this job's snapshot.
+            let (script_file, script_path) = tempfile::Builder::new()
+                .prefix(".run-")
+                .suffix(&format!(".{ext}"))
+                .tempfile_in(&canon_plugin_dir)?
+                .into_parts();
+            let mut script = fs::File::from_std(script_file);
+            script.write_all(plugin.script_content.as_bytes()).await?;
+            script.flush().await?;
+            drop(script);
             let interpreter = match plugin.runtime {
                 PluginRuntime::Python3 => {
                     if cfg!(windows) {
@@ -331,34 +381,50 @@ async fn prepare_plugin_command(
                     }
                 }
                 PluginRuntime::Bash => "bash",
-                PluginRuntime::Node | PluginRuntime::Classic => "node",
+                PluginRuntime::Node | PluginRuntime::Classic | PluginRuntime::FlowJs => "node",
                 PluginRuntime::Executable => unreachable!(),
             };
             let mut args = Vec::new();
-            if plugin.runtime == PluginRuntime::Classic {
-                args.extend(["-e".to_owned(), include_str!("classic_filter.cjs").to_owned()]);
+            if plugin.runtime.is_commonjs() {
+                args.extend(["-e".to_owned(), include_str!("commonjs.cjs").to_owned()]);
             }
             args.push(script_path.to_string_lossy().to_string());
-            Ok((interpreter.to_string(), args, canon_plugin_dir))
+            Ok((
+                interpreter.to_string(),
+                args,
+                canon_plugin_dir,
+                Some(script_path),
+            ))
         }
     }
 }
 
-async fn kill_process_tree(child: &mut tokio::process::Child, pid: Option<u32>) {
-    #[cfg(unix)]
-    if let Some(p) = pid {
-        if let Ok(pgid) = i32::try_from(p) {
-            if pgid > 0 {
-                // SAFETY: sending SIGKILL to the dedicated process group we created with
-                // `process_group(0)` cleanly terminates both the plugin and any descendants.
-                unsafe {
-                    libc::kill(-pgid, libc::SIGKILL);
+// An HTTP request or job future can be dropped before either select branch
+// completes. kill_on_drop covers the child, this guard also covers Unix encoders.
+struct PluginGroup(Option<u32>);
+
+impl Drop for PluginGroup {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(p) = self.0.take() {
+            if let Ok(pgid) = i32::try_from(p) {
+                if pgid > 0 {
+                    // SAFETY: sending SIGKILL to the dedicated process group we created with
+                    // `process_group(0)` cleanly terminates both the plugin and any descendants.
+                    unsafe {
+                        libc::kill(-pgid, libc::SIGKILL);
+                    }
                 }
             }
         }
     }
+}
+
+async fn kill_process_tree(child: &mut tokio::process::Child, group: &mut PluginGroup) {
+    #[cfg(unix)]
+    drop(PluginGroup(group.0.take()));
     #[cfg(windows)]
-    if let Some(p) = pid {
+    if let Some(p) = group.0.take() {
         let _ = Command::new("taskkill")
             .args(["/F", "/T", "/PID", &p.to_string()])
             .stdout(Stdio::null())
@@ -395,11 +461,38 @@ pub async fn run_external_plugin(
     timeout_override_secs: Option<u64>,
     cancel_rx: &watch::Receiver<bool>,
 ) -> Result<PluginTestResult> {
+    run_hosted_plugin(
+        plugin,
+        plugins_root,
+        input,
+        timeout_override_secs,
+        cancel_rx,
+        PluginHost::default(),
+    )
+    .await
+}
+
+#[derive(Default)]
+pub struct PluginHost {
+    pub context: serde_json::Value,
+    pub log: Option<mpsc::UnboundedSender<String>>,
+    pub progress: Option<mpsc::UnboundedSender<helm_media::RunProgress>>,
+    pub describe: bool,
+}
+
+pub async fn run_hosted_plugin(
+    plugin: &PluginRecord,
+    plugins_root: &Path,
+    input: &PluginExecutionInput,
+    timeout_override_secs: Option<u64>,
+    cancel_rx: &watch::Receiver<bool>,
+    host: PluginHost,
+) -> Result<PluginTestResult> {
     if *cancel_rx.borrow() {
         return Err(anyhow!("Job cancelled by user"));
     }
 
-    let (program, args, work_dir) = prepare_plugin_command(plugin, plugins_root).await?;
+    let (program, args, work_dir, _script_guard) = prepare_plugin_command(plugin, plugins_root).await?;
     let timeout_secs = timeout_override_secs
         .unwrap_or(plugin.timeout_secs)
         .clamp(1, 600);
@@ -415,7 +508,26 @@ pub async fn run_external_plugin(
     normalized_input.working_path = abs_working_path.to_string_lossy().to_string();
     normalized_input.file.abs_path = abs_file_path.to_string_lossy().to_string();
 
-    let payload_bytes = serde_json::to_vec(&normalized_input)?;
+    // Each CommonJS invocation can return only new outputs from its own workspace.
+    // Drop the entire workspace (including partial encoder output) on every exit path.
+    let workspace = if plugin.runtime.is_commonjs() {
+        let dir = tempfile::Builder::new()
+            .prefix(".helm-plugin-")
+            .tempdir_in(&abs_cache_dir)?;
+        normalized_input.cache_dir = dir.path().to_string_lossy().into_owned();
+        Some(dir)
+    } else {
+        None
+    };
+    let payload_bytes = if workspace.is_some() {
+        let mut payload = serde_json::to_value(&normalized_input)?;
+        payload["runtime"] = serde_json::json!(plugin.runtime);
+        payload["describe"] = serde_json::json!(host.describe);
+        payload["host"] = host.context;
+        serde_json::to_vec(&payload)?
+    } else {
+        serde_json::to_vec(&normalized_input)?
+    };
 
     let started = Instant::now();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
@@ -437,7 +549,7 @@ pub async fn run_external_plugin(
     let mut child = cmd
         .spawn()
         .with_context(|| format!("spawning plugin '{}' via '{}'", plugin.slug, program))?;
-    let child_pid = child.id();
+    let mut group = PluginGroup(child.id());
 
     let stdin_pipe = child.stdin.take();
     let stdout_pipe = child
@@ -458,10 +570,15 @@ pub async fn run_external_plugin(
             let _ = stdin.shutdown().await;
         }
     });
+    let live = if workspace.is_some() {
+        Some((host.log, host.progress, plugin.slug.clone()))
+    } else {
+        None
+    };
     let mut io_task = tokio::spawn(async move {
         tokio::join!(
             read_bounded(stdout_pipe, MAX_PLUGIN_STREAM_BYTES),
-            read_bounded(stderr_pipe, MAX_PLUGIN_STREAM_BYTES),
+            read_plugin_events(stderr_pipe, live),
         )
     });
 
@@ -469,7 +586,7 @@ pub async fn run_external_plugin(
     let wait_status = tokio::select! {
         res = child.wait() => Ok(res?),
         _ = tokio::time::sleep_until(deadline) => {
-            kill_process_tree(&mut child, child_pid).await;
+            kill_process_tree(&mut child, &mut group).await;
             let _ = child.wait().await;
             Err(anyhow!("Plugin '{}' timed out after {timeout_secs}s", plugin.slug))
         }
@@ -483,7 +600,7 @@ pub async fn run_external_plugin(
                 }
             }
         } => {
-            kill_process_tree(&mut child, child_pid).await;
+            kill_process_tree(&mut child, &mut group).await;
             let _ = child.wait().await;
             Err(anyhow!("Job cancelled by user"))
         }
@@ -502,22 +619,21 @@ pub async fn run_external_plugin(
     // the dedicated process group so detached background children (even those that redirected
     // stdout/stderr to /dev/null) cannot linger after the plugin completes.
     stdin_task.abort();
-    let pipe_grace = Duration::from_millis(500).min(
-        deadline.saturating_duration_since(tokio::time::Instant::now()),
-    );
+    let pipe_grace = Duration::from_millis(500)
+        .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
     let (stdout_raw, stderr_raw) = match tokio::time::timeout(pipe_grace, &mut io_task).await {
         Ok(Ok(pair)) => {
-            kill_process_tree(&mut child, child_pid).await;
+            kill_process_tree(&mut child, &mut group).await;
             pair
         }
         Ok(Err(_)) => {
-            kill_process_tree(&mut child, child_pid).await;
+            kill_process_tree(&mut child, &mut group).await;
             (Vec::new(), Vec::new())
         }
         Err(_) => {
             // `io_task` has not completed yet (at least one pipe is held open by a descendant).
             // Kill the process group so pipes hit EOF, then await `io_task` once more.
-            kill_process_tree(&mut child, child_pid).await;
+            kill_process_tree(&mut child, &mut group).await;
             match tokio::time::timeout(Duration::from_millis(500), &mut io_task).await {
                 Ok(Ok(pair)) => pair,
                 _ => {
@@ -533,10 +649,15 @@ pub async fn run_external_plugin(
     let exit_code = status.code();
     let duration_ms = started.elapsed().as_millis() as u64;
 
-    // Parse full stdout as JSON, or fall back to the last non-empty JSON line
+    // CommonJS must emit exactly one complete protocol frame. Only legacy
+    // scripts support mixed stdout containing a JSON line amid other text.
     let parsed: Option<RawPluginOutput> = serde_json::from_str::<RawPluginOutput>(&stdout)
         .ok()
+        .filter(|output| workspace.is_none() || output.branch.is_some())
         .or_else(|| {
+            if workspace.is_some() {
+                return None;
+            }
             stdout
                 .lines()
                 .rev()
@@ -561,7 +682,10 @@ pub async fn run_external_plugin(
                         .take(240)
                         .collect()
                 } else {
-                    format!("Plugin '{}' failed with exit code {:?}", plugin.slug, exit_code)
+                    format!(
+                        "Plugin '{}' failed with exit code {:?}",
+                        plugin.slug, exit_code
+                    )
                 }
             });
         ("fail".to_string(), msg, None, serde_json::Map::new())
@@ -576,8 +700,14 @@ pub async fn run_external_plugin(
         {
             "pass" | "ok" | "true" | "yes" | "out" => "pass",
             "alt" | "false" | "no" | "skip" => "alt",
+            number @ ("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8")
+                if plugin.runtime == PluginRuntime::FlowJs =>
+            {
+                number
+            }
             _ => "fail",
-        };
+        }
+        .to_string();
         let msg = out
             .message
             .unwrap_or_else(|| format!("Plugin '{}' finished ({b})", plugin.slug));
@@ -591,13 +721,24 @@ pub async fn run_external_plugin(
                 out.variables.unwrap_or_default(),
             )
         }
+    } else if workspace.is_some() {
+        return Err(anyhow!(
+            "Plugin '{}' returned malformed or oversized output",
+            plugin.slug
+        ));
     } else {
         (
             "pass".to_string(),
             if stdout.is_empty() {
                 format!("Plugin '{}' exited 0 (no JSON output)", plugin.slug)
             } else {
-                stdout.lines().last().unwrap_or("ok").chars().take(240).collect()
+                stdout
+                    .lines()
+                    .last()
+                    .unwrap_or("ok")
+                    .chars()
+                    .take(240)
+                    .collect()
             },
             None,
             serde_json::Map::new(),
@@ -623,7 +764,36 @@ pub async fn run_external_plugin(
                 candidate
             ));
         }
-        Some(canon_cand.to_string_lossy().to_string())
+        if let Some(dir) = &workspace {
+            let canon_dir = fs::canonicalize(dir.path()).await?;
+            if canon_dir != dir.path()
+                || !canon_cand.starts_with(&canon_dir)
+                || !fs::symlink_metadata(&cand_path).await?.is_file()
+            {
+                return Err(anyhow!(
+                    "Returned file must be created in this invocation's cache"
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if fs::metadata(&canon_cand).await?.nlink() != 1 {
+                    return Err(anyhow!("Returned file may not be a hard link"));
+                }
+            }
+            let ext = canon_cand
+                .extension()
+                .and_then(|e| e.to_str())
+                .filter(|e| {
+                    !e.is_empty() && e.len() <= 10 && e.bytes().all(|b| b.is_ascii_alphanumeric())
+                })
+                .ok_or_else(|| anyhow!("Returned file requires a container extension"))?;
+            let dest = canon_cache.join(format!("helm-plugin-{}.{ext}", uuid::Uuid::new_v4()));
+            fs::rename(&canon_cand, &dest).await?;
+            Some(dest.to_string_lossy().into_owned())
+        } else {
+            Some(canon_cand.to_string_lossy().to_string())
+        }
     } else {
         None
     };
@@ -1018,5 +1188,91 @@ fi
             assert!(!res.ok);
             assert_eq!(res.branch, "fail");
         }
+    }
+
+    #[tokio::test]
+    async fn commonjs_details_and_failed_outputs_do_not_leave_files() -> Result<()> {
+        if Command::new("node")
+            .arg("--version")
+            .output()
+            .await
+            .is_err()
+        {
+            return Ok(());
+        }
+        let dir = TempDir::new()?;
+        let plugins_root = dir.path().join("plugins");
+        let cache_dir = dir.path().join("cache");
+        let mut plugin = PluginRecord {
+                id: "p1".into(), slug: "invalid-output".into(), name:"Temporary test".into(),
+                description:String::new(),runtime:PluginRuntime::FlowJs,
+                script_content:r#"
+                  exports.details = () => ({outputs:[{number:1}],inputs:[{name:'format', defaultValue:'mkv', required:true,inputUI:{options:['mkv','mp4']}}]});
+                  exports.plugin = async args => {
+                    args.deps.fs.writeFileSync(args.cacheDir + '/partial.mkv','data');
+                    return {outputNumber: args.inputs.port};
+                  }
+                "#.into(),
+                entrypoint: None,timeout_secs: 15,enabled:true,last_run_at:None,last_status:None,last_message:None,
+                created_at:String::new(),updated_at:String::new(),
+            };
+        let mut input = PluginExecutionInput {
+            protocol_version: 1,
+            plugin_id: plugin.id.clone(),
+            plugin_slug: plugin.slug.clone(),
+            config: serde_json::json!({}),
+            file: PluginFileContext::from(&sample_media_file(1024)),
+            working_path: "/media/Movie.mkv".into(),
+            cache_dir: cache_dir.to_string_lossy().into_owned(),
+            variables: serde_json::Map::new(),
+        };
+        let (_tx, rx) = watch::channel(false);
+        let result = run_hosted_plugin(
+            &plugin,
+            &plugins_root,
+            &input,
+            None,
+            &rx,
+            PluginHost {
+                describe: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+        assert_eq!(
+            result.variables["metadata"]["inputs"][0]["defaultValue"],
+            "mkv"
+        );
+        for (cfg, success) in [
+            (serde_json::json!({"port":1}), true),
+            (serde_json::json!({"port":2}), false),
+            (serde_json::json!({"port":1,"format":"invalid"}), false),
+            (serde_json::json!({}), false),
+        ] {
+            input.config = cfg;
+            let res = run_external_plugin(&plugin, &plugins_root, &input, None, &rx).await?;
+            assert_eq!(res.ok, success, "{}", res.message);
+            assert!(std::fs::read_dir(&cache_dir)?.next().is_none());
+        }
+        plugin.runtime = PluginRuntime::Classic;
+        plugin.script_content=r#"
+              exports.details = () => ({ Operation:'Transcode' });
+              exports.plugin = (file,lib,inputs,host) => {
+                host.deps.fs.writeFileSync(host.workDir+'/partial.mkv','data');
+                return {processFile:true,container:'.mp4', FFmpegMode:!inputs.hb, handBrakeMode:inputs.hb, preset:inputs.preset};
+              };
+            "#.into();
+        for (hb, preset) in [
+            (false, "-i outside.mkv"),
+            (false, "-map 0 outside.mkv"),
+            (true, "-Z 'Fast 1080p30' -o outside.mp4"),
+        ] {
+            input.config = serde_json::json!({"hb":hb,"preset":preset});
+            let res = run_external_plugin(&plugin, &plugins_root, &input, None, &rx).await?;
+            assert!(!res.ok);
+            assert!(res.message.contains("Unsupported"), "{}", res.message);
+            assert!(std::fs::read_dir(&cache_dir)?.next().is_none());
+        }
+        Ok(())
     }
 }
