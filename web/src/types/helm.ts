@@ -751,7 +751,7 @@ export type LiveEvent =
 
 // ─── Phase 4: Plugins, Integrations, Auth & Backups ──────────────────────────
 
-export type PluginRuntime = 'python3' | 'bash' | 'node' | 'executable';
+export type PluginRuntime = 'python3' | 'bash' | 'node' | 'classic' | 'flowjs' | 'executable';
 
 export interface PluginRecord {
   id: string;
@@ -922,6 +922,7 @@ export interface RunScheduledBackupResponse {
 }
 
 export interface RegistryPluginStatus {
+  digest: string;
   slug: string;
   name: string;
   version: string;

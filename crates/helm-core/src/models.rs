@@ -1694,15 +1694,23 @@ pub enum PluginRuntime {
     Python3,
     Bash,
     Node,
+    Classic,
+    FlowJs,
     Executable,
 }
 
 impl PluginRuntime {
+    pub fn is_commonjs(self) -> bool {
+        matches!(self, Self::Classic | Self::FlowJs)
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Python3 => "python3",
             Self::Bash => "bash",
             Self::Node => "node",
+            Self::Classic => "classic",
+            Self::FlowJs => "flowjs",
             Self::Executable => "executable",
         }
     }
@@ -1712,6 +1720,8 @@ impl PluginRuntime {
             "python" | "python3" => Self::Python3,
             "sh" | "bash" => Self::Bash,
             "node" | "nodejs" | "javascript" => Self::Node,
+            "classic" => Self::Classic,
+            "flowjs" => Self::FlowJs,
             "executable" | "binary" => Self::Executable,
             _ => Self::Python3,
         }
@@ -1722,6 +1732,7 @@ impl PluginRuntime {
             Self::Python3 => "py",
             Self::Bash => "sh",
             Self::Node => "mjs",
+            Self::Classic | Self::FlowJs => "cjs",
             Self::Executable => "bin",
         }
     }
@@ -2400,6 +2411,8 @@ pub struct RegistryPluginEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RegistryPluginStatus {
+    #[serde(default)]
+    pub digest: String,
     #[serde(flatten)]
     pub entry: RegistryPluginEntry,
     pub installed: bool,
@@ -2411,6 +2424,7 @@ pub struct RegistryPluginStatus {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallRegistryPluginRequest {
+    pub expected_digest: Option<String>,
     #[serde(default)]
     pub overwrite: bool,
     pub enabled: Option<bool>,

@@ -19,6 +19,9 @@ import {
   Upload,
   XCircle,
 } from 'lucide-react';
+import { PluginBuilder } from '../components/PluginBuilder';
+import { PluginRepository } from '../components/PluginRepository';
+import { PluginStack } from '../components/PluginStack';
 import { helmApi } from '../api/helm';
 import type {
   PluginRecord,
@@ -116,6 +119,42 @@ console.log(JSON.stringify({
   variables: { hasLossless },
 }));
 `,
+  },
+  {
+    id: 'classic-codec-filter',
+    label: 'Classic codec filter',
+    slug: 'classic-codec-filter',
+    name: 'Classic codec filter',
+    description: 'Pass files with the selected video codec.',
+    runtime: 'classic',
+    script: `exports.details = () => ({
+  Operation: 'Filter',
+  Inputs: [{ name: 'codec', defaultValue: 'h264' }],
+});
+exports.plugin = (file, library, inputs) => ({
+  processFile: file.video_codec_name === inputs.codec,
+  infoLog: 'Detected ' + file.video_codec_name,
+});`,
+  },
+  {
+    id: 'flow-js-router',
+    label: 'Flow JS router',
+    slug: 'flow-js-router',
+    name: 'Flow JavaScript router',
+    description: 'Route files by codec and keep the selected codec in Flow variables.',
+    runtime: 'flowjs',
+    script: `exports.details = () => ({
+  inputs: [{ name: 'codec', type: 'string', defaultValue: 'h264' }],
+  outputs: [{ number: 1 }, { number: 2 }],
+});
+exports.plugin = async ({ inputFileObj, inputs, variables, jobLog }) => {
+  jobLog('Checking codec ' + inputs.codec);
+  return {
+    outputNumber: inputFileObj.video_codec_name === inputs.codec ? 1 : 2,
+    outputFileObj: inputFileObj,
+    variables: { ...variables, codec: inputs.codec },
+  };
+};`,
   },
 ];
 
@@ -243,14 +282,14 @@ export function PluginsPage() {
     if (
       overwrite &&
       !window.confirm(
-        `Overwrite installed plugin "${entry.slug}" with the official registry v${entry.version} script? Any local script edits will be replaced.`,
+        `Overwrite installed plugin "${entry.slug}" with the registry v${entry.version} script? Any local script edits will be replaced.`,
       )
     ) {
       return;
     }
     setInstallingSlug(entry.slug);
     try {
-      const res = await helmApi.installRegistryPlugin(entry.slug, { overwrite });
+      const res = await helmApi.installRegistryPlugin(entry.slug, { overwrite, expectedDigest: entry.digest });
       notify(
         'success',
         res.action === 'updated' ? 'Plugin updated from registry' : 'Plugin installed from registry',
@@ -337,8 +376,8 @@ export function PluginsPage() {
       setImportError('Plugin JSON must include non-empty "slug" and "name" fields.');
       return;
     }
-    if (!['python3', 'bash', 'node', 'executable'].includes(pRuntime)) {
-      setImportError(`Unsupported runtime "${pRuntime}" (expected python3, bash, node, or executable).`);
+    if (!['python3', 'bash', 'node', 'classic', 'flowjs', 'executable'].includes(pRuntime)) {
+      setImportError(`Unsupported runtime "${pRuntime}" (expected python3, bash, node, classic, flowjs, or executable).`);
       return;
     }
 
@@ -451,7 +490,17 @@ export function PluginsPage() {
           icon={<Puzzle className="h-4 w-4 text-fuchsia-400" />}
           action={
             isAdmin ? (
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <PluginBuilder review={(script, summary) => {
+                  openCreate(0);
+                  setRuntime('classic');
+                  setSlug('');
+                  setName('');
+                  setDescription(summary);
+                  setScriptContent(script);
+                  setTimeoutSecs(600);
+                }} />
+                <PluginStack plugins={plugins} />
                 <Button
                   variant="secondary"
                   size="xs"
@@ -496,7 +545,7 @@ export function PluginsPage() {
               }`}
             >
               <Sparkles className="h-3.5 w-3.5" />
-              Curated Registry ({registry.length})
+              Registry ({registry.length})
             </button>
           </div>
           <div className="font-mono text-[11px] text-slate-400">
@@ -508,15 +557,16 @@ export function PluginsPage() {
         </div>
       </Panel>
 
-      {/* Curated Plugin Registry */}
+      {/* Plugin Registry */}
       {activeTab === 'registry' && (
         <Panel>
           <PanelHeader
-            title={`Curated Plugin Registry (${filteredRegistry.length})`}
-            subtitle="Official offline-ready v1 plugins verified by Helm — inspect full source code and install in 1 click"
+            title={`Plugin Registry (${filteredRegistry.length})`}
+            subtitle="Review built-in and community code before installing it on the server."
             icon={<Sparkles className="h-4 w-4 text-cyan-400" />}
           />
           <div className="p-4 space-y-4">
+            {isAdmin && <PluginRepository />}
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="relative w-full sm:w-80">
                 <Search className="h-3.5 w-3.5 text-slate-500 absolute left-2.5 top-2.5" />
@@ -610,7 +660,20 @@ export function PluginsPage() {
                         </div>
                       </div>
 
-                      <div className="flex items-center justify-end gap-1.5 border-t border-slate-800/80 pt-2.5">
+                      <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-slate-800/80 pt-2.5">
+                        <Button variant="ghost" size="xs" onClick={async () => {
+                          try { await navigator.clipboard.writeText(entry.slug); notify('success', 'Plugin ID copied'); }
+                          catch { notify('info', 'Plugin ID', entry.slug); }
+                        }}>Copy ID</Button>
+                        {isAdmin && <Button variant="ghost" size="xs" onClick={() => {
+                          openCreate(0);
+                          setName(entry.name + ' (local)');
+                          setSlug((entry.slug.slice(0, 42) + '-local'));
+                          setRuntime(entry.runtime);
+                          setScriptContent(entry.script);
+                          setTimeoutSecs(entry.timeoutSecs);
+                          setDescription(entry.description);
+                        }}>Local copy</Button>}
                         <Button
                           variant="secondary"
                           size="xs"
@@ -683,11 +746,11 @@ export function PluginsPage() {
             <EmptyState
               icon={<Puzzle className="h-7 w-7 text-slate-500" />}
               title="No external plugins installed"
-              description="Install an official plugin in 1 click from the Curated Registry, import a .helm-plugin.json file, or write a custom Python/Bash/Node script."
+              description="Review and install a trusted plugin from the registry, import a .helm-plugin.json file, or write a custom Python/Bash/Node script."
               action={
                 <div className="flex items-center gap-2">
                   <Button variant="primary" size="sm" onClick={() => setActiveTab('registry')}>
-                    <Sparkles className="h-3.5 w-3.5" /> Browse Curated Registry ({registry.length})
+                    <Sparkles className="h-3.5 w-3.5" /> Browse Registry ({registry.length})
                   </Button>
                   {isAdmin && (
                     <Button variant="secondary" size="sm" onClick={() => openCreate(0)}>
@@ -823,6 +886,8 @@ export function PluginsPage() {
                   <option value="python3">python3</option>
                   <option value="bash">bash</option>
                   <option value="node">node</option>
+                  <option value="classic">Classic (Node CommonJS)</option>
+                  <option value="flowjs">Flow JavaScript (Node CommonJS)</option>
                   <option value="executable">executable</option>
                 </Select>
               </div>
@@ -866,12 +931,22 @@ export function PluginsPage() {
             <div>
               <div className="flex items-center justify-between mb-1">
                 <label className="text-[11px] text-slate-400">
-                  Script Source (reads JSON on stdin, writes JSON to stdout)
+                  {runtime === 'classic' || runtime === 'flowjs' ? 'Trusted CommonJS source · runs with server permissions' :
+                    'Script Source (reads JSON on stdin, writes JSON to stdout)'}
                 </label>
                 <span className="text-[10px] font-mono text-slate-500">
-                  output: {'{"branch":"pass"|"alt"|"fail","message":"...","variables":{}}'}
+                  {runtime === 'flowjs' ? 'Return outputNumber (1–8), outputFileObj and variables.' :
+                    runtime === 'classic' ? 'Export details() and plugin(). Return a boolean processFile.' :
+                    'output: {"branch":"pass"|"alt"|"fail","message":"...","variables":{}}'}
                 </span>
               </div>
+              {runtime === 'classic' && (
+                <p className="mb-2 text-xs text-slate-400">
+                  Declare Filter, Transcode or Remux in details().Operation. Set one encoder mode
+                  and provide a preset for processing. Helm manages input and output paths and
+                  rejects unsupported encoder arguments and requeue requests.
+                </p>
+              )}
               <Textarea
                 rows={14}
                 value={scriptContent}

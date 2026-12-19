@@ -1,5 +1,6 @@
 mod library_basic;
 mod local_media;
+mod plugins;
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -32,6 +33,12 @@ pub struct CtlArgs {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum CtlAction {
+    /// Search, inspect and manage trusted plugins and repository revisions
+    #[command(visible_alias = "plugins")]
+    Plugin {
+        #[command(subcommand)]
+        cmd: plugins::PluginCmd,
+    },
     /// Show server health, queue metrics, node status, and waiting reasons
     Status,
     /// Inspect committed storage history
@@ -90,6 +97,11 @@ pub enum StatsCmd {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum LibrariesCmd {
+    /// Edit the ordered stack for a library. Positions start at 1.
+    Plugin {
+        #[command(subcommand)]
+        cmd: plugins::StackCmd,
+    },
     /// List configured libraries
     List,
     /// Trigger an immediate scan of a library by ID
@@ -312,6 +324,7 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
     let client = HelmCtlClient::new(&args.server, args.api_key)?;
 
     match args.action {
+        CtlAction::Plugin { cmd } => plugins::plugin(&client, cmd).await,
         CtlAction::Stats {
             cmd:
                 StatsCmd::SpaceSaved {
@@ -422,6 +435,7 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
             })
         }
         CtlAction::Libraries { cmd } => match cmd {
+            LibrariesCmd::Plugin { cmd } => plugins::stack(&client, cmd).await,
             LibrariesCmd::List => {
                 let libs = client
                     .request_json(reqwest::Method::GET, &["api", "v1", "libraries"], &[], None)
