@@ -1962,6 +1962,8 @@ pub struct OidcStoredConfig {
     pub auto_provision_users: bool,
     #[serde(default = "default_true")]
     pub sync_role_on_login: bool,
+    #[serde(default)]
+    pub require_verified_email: bool,
 }
 
 fn default_oidc_provider_name() -> String {
@@ -1996,6 +1998,7 @@ impl Default for OidcStoredConfig {
             default_role: default_oidc_default_role(),
             auto_provision_users: true,
             sync_role_on_login: true,
+            require_verified_email: false,
         }
     }
 }
@@ -2016,6 +2019,7 @@ impl OidcStoredConfig {
             default_role: self.default_role,
             auto_provision_users: self.auto_provision_users,
             sync_role_on_login: self.sync_role_on_login,
+            require_verified_email: self.require_verified_email,
         }
     }
 }
@@ -2036,6 +2040,8 @@ pub struct OidcConfigView {
     pub default_role: UserRole,
     pub auto_provision_users: bool,
     pub sync_role_on_login: bool,
+    #[serde(default)]
+    pub require_verified_email: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2068,6 +2074,8 @@ pub struct UpdateOidcConfigRequest {
     pub auto_provision_users: bool,
     #[serde(default = "default_true")]
     pub sync_role_on_login: bool,
+    #[serde(default)]
+    pub require_verified_email: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]

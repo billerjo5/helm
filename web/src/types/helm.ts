@@ -795,6 +795,7 @@ export interface OidcConfigView {
   defaultRole: UserRole;
   autoProvisionUsers: boolean;
   syncRoleOnLogin: boolean;
+  requireVerifiedEmail: boolean;
 }
 
 export interface UpdateOidcConfigRequest {
@@ -812,6 +813,7 @@ export interface UpdateOidcConfigRequest {
   defaultRole: UserRole;
   autoProvisionUsers: boolean;
   syncRoleOnLogin: boolean;
+  requireVerifiedEmail: boolean;
 }
 
 export type BackupKind = 'manual' | 'scheduled' | 'pre_restore';

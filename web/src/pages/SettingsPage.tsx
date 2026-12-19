@@ -59,6 +59,9 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
   const [oidcOperatorGroups, setOidcOperatorGroups] = useState('');
   const [oidcDefaultRole, setOidcDefaultRole] = useState<UserRole>('viewer');
   const [oidcAutoProvision, setOidcAutoProvision] = useState(true);
+  const [oidcVerified, setOidcVerified] = useState(false);
+  const [inspectedUser, setInspectedUser] = useState('');
+  const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
   const [oidcSyncRole, setOidcSyncRole] = useState(true);
   const [oidcDirty, setOidcDirty] = useState(false);
   const [savingOidc, setSavingOidc] = useState(false);
@@ -251,6 +254,12 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
     enabled: Boolean(authStatus?.hasUsers && isAdmin),
   });
 
+  const methods = useQuery({
+    queryKey: ['login-methods', inspectedUser],
+    queryFn: () => helmApi.loginMethods(inspectedUser),
+    enabled: isAdmin && Boolean(inspectedUser),
+  });
+
   const { data: apiKeys = [] } = useQuery({
     queryKey: ['auth-api-keys'],
     queryFn: helmApi.listApiKeys,
@@ -279,6 +288,7 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
     setOidcDefaultRole(oidcConfig.defaultRole ?? 'viewer');
     setOidcAutoProvision(oidcConfig.autoProvisionUsers ?? true);
     setOidcSyncRole(oidcConfig.syncRoleOnLogin ?? true);
+    setOidcVerified(oidcConfig.requireVerifiedEmail ?? false);
   }, [oidcConfig, oidcDirty]);
 
   const handleSaveOidc = async () => {
@@ -304,6 +314,7 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
         defaultRole: oidcDefaultRole,
         autoProvisionUsers: oidcAutoProvision,
         syncRoleOnLogin: oidcSyncRole,
+        requireVerifiedEmail: oidcVerified,
       });
       setOidcClientSecret('');
       setOidcClearSecret(false);
@@ -473,6 +484,30 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
     }
   };
 
+  const changeRole = async (id: string, username: string, role: UserRole) => {
+    if (!window.confirm(`Change ${username} to ${role}? This signs them out on every device. Provider group sync may change the role on their next sign-in.`)) return;
+    try {
+      await helmApi.setUserRole(id, role);
+      await qc.invalidateQueries({ queryKey: ['auth-users'] });
+      if (id === authStatus?.user?.id) onAuthChanged?.();
+      notify('success', 'Role updated', username);
+    } catch (e) {
+      notify('error', 'Role change failed', e instanceof Error ? e.message : undefined);
+    }
+  };
+
+  const saveKeyName = async () => {
+    if (!renaming) return;
+    try {
+      await helmApi.renameApiKey(renaming.id, renaming.name.trim());
+      setRenaming(null);
+      await qc.invalidateQueries({ queryKey: ['auth-api-keys'] });
+      notify('success', 'API key renamed');
+    } catch (e) {
+      notify('error', 'Rename failed', e instanceof Error ? e.message : undefined);
+    }
+  };
+
   const handleCreateApiKey = async () => {
     if (!keyName.trim()) {
       notify('error', 'API key label is required');
@@ -480,6 +515,10 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
     }
     try {
       const days = Number(keyDays);
+      if (!Number.isInteger(days) || days < 0 || days > 36500) {
+        notify('error', 'Enter a whole number of days from 0 to 36500');
+        return;
+      }
       const res = await helmApi.createApiKey({
         name: keyName.trim(),
         scope: keyScope,
@@ -691,11 +730,19 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
                           key={u.id}
                           className="flex items-center justify-between rounded-lg border border-slate-800/80 bg-panel px-2.5 py-1.5"
                         >
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
                             <span className="font-mono text-slate-100">{u.username}</span>
-                            <Badge variant={u.role === 'admin' ? 'cyan' : 'neutral'}>
-                              {u.role}
-                            </Badge>
+                            <Select value={u.role} aria-label={`Role for ${u.username}`}
+                              onChange={e => changeRole(u.id, u.username, e.target.value as UserRole)}>
+                              {['viewer', 'operator', 'admin'].map(role => <option key={role}>{role}</option>)}
+                            </Select>
+                            <Button size="xs" variant="ghost" aria-expanded={inspectedUser === u.id}
+                              onClick={() => setInspectedUser(inspectedUser === u.id ? '' : u.id)}>Sign-in methods</Button>
+                            {inspectedUser === u.id && <span role="status" className="break-all text-xs text-slate-400">
+                              {methods.isError ? 'Could not load sign-in methods' : !methods.data ? 'Loading…' :
+                                [methods.data.password && 'Password', ...methods.data.providers.map(p =>
+                                  [p.issuer, p.email].filter(Boolean).join(' · '))].filter(Boolean).join(', ') || 'None'}
+                            </span>}
                           </div>
                           <Button
                             variant="danger"
@@ -761,13 +808,18 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
                       <Button
                         variant="emerald"
                         size="xs"
-                        onClick={() => {
-                          navigator.clipboard?.writeText(revealedKey);
-                          notify('success', 'Copied API key');
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard.writeText(revealedKey);
+                            notify('success', 'Copied API key');
+                          } catch {
+                            notify('error', 'Clipboard unavailable', 'Select and copy the key manually.');
+                          }
                         }}
                       >
                         <Copy className="h-3.5 w-3.5" /> Copy
                       </Button>
+                      <Button variant="ghost" size="xs" onClick={() => setRevealedKey(null)}>Dismiss</Button>
                     </div>
                   )}
 
@@ -805,7 +857,17 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
                           className="flex items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-panel px-3 py-2"
                         >
                           <div className="flex items-center gap-2 flex-wrap">
-                            <span className="font-medium text-slate-100">{k.name}</span>
+                            {renaming?.id === k.id ? (
+                              <form className="flex items-center gap-2" onSubmit={e => { e.preventDefault(); void saveKeyName(); }}>
+                                <Input autoFocus required maxLength={100} aria-label="New key name" value={renaming.name}
+                                  onChange={e => setRenaming({id: k.id, name: e.target.value})} />
+                                <Button size="xs" type="submit">Save</Button>
+                                <Button size="xs" type="button" variant="ghost" onClick={() => setRenaming(null)}>Cancel</Button>
+                              </form>
+                            ) : <>
+                              <span className="font-medium text-slate-100">{k.name}</span>
+                              <Button size="xs" variant="ghost" onClick={() => setRenaming({id: k.id, name: k.name})}>Rename</Button>
+                            </>}
                             <Badge variant="neutral" className="font-mono">
                               {k.keyPrefix}…
                             </Badge>
@@ -1057,6 +1119,11 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
                         }}
                       />
                       Sync role from groups on every login
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300">
+                      <input type="checkbox" className="accent-cyan-500" checked={oidcVerified}
+                        onChange={e => { setOidcVerified(e.target.checked); setOidcDirty(true); }} />
+                      Require a verified email in the provider’s ID token
                     </label>
                   </div>
                 </div>

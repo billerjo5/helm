@@ -561,7 +561,10 @@ impl Database {
         };
         if role.eq_ignore_ascii_case("admin") {
             let admin_count: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE LOWER(role) = 'admin'")
+                sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE LOWER(role) = 'admin'
+                        AND (password_hash <> '!oidc-only' OR
+                        (SELECT password_hash FROM users WHERE id=?) = '!oidc-only')")
+                    .bind(user_id)
                     .fetch_one(&mut *tx)
                     .await?;
             if admin_count <= 1 {
@@ -877,9 +880,9 @@ impl Database {
         req: CreateApiKeyRequest,
         created_by: Option<&str>,
     ) -> Result<CreateApiKeyResponse> {
-        let name = req.name.trim().to_string();
-        if name.is_empty() {
-            return Err(anyhow!("API key name is required"));
+        let name = super::access::key_label(&req.name)?.to_owned();
+        if req.expires_in_days.is_some_and(|days| !(0..=36500).contains(&days)) {
+            return Err(anyhow!("Expiry must be between 0 and 36500 days or omitted"));
         }
         let raw_key = generate_secret_token("hlm_key");
         let key_prefix: String = raw_key.chars().take(14).collect();
@@ -892,12 +895,13 @@ impl Database {
             .map(|d| (now + ChronoDuration::days(d)).to_rfc3339());
         let id = Uuid::new_v4().to_string();
 
-        sqlx::query(
+        let inserted = sqlx::query(
             r#"
             INSERT INTO api_keys (
                 id, name, key_prefix, key_hash, scope, created_by,
                 expires_at, revoked, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+            ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8
+            WHERE NOT EXISTS (SELECT 1 FROM api_keys WHERE trim(name)=?2 COLLATE NOCASE)
             "#,
         )
         .bind(&id)
@@ -911,6 +915,9 @@ impl Database {
         .execute(&self.pool)
         .await?;
 
+        if inserted.rows_affected() == 0 {
+            return Err(anyhow!("An API key already has this name"));
+        }
         Ok(CreateApiKeyResponse {
             api_key: raw_key,
             record: ApiKeyRecord {
@@ -1219,7 +1226,7 @@ fn row_to_integration_with_secret(r: &sqlx::sqlite::SqliteRow) -> Result<Integra
     })
 }
 
-fn row_to_user_with_password(r: &sqlx::sqlite::SqliteRow) -> Result<UserWithPassword> {
+pub(super) fn row_to_user_with_password(r: &sqlx::sqlite::SqliteRow) -> Result<UserWithPassword> {
     Ok(UserWithPassword {
         user: UserRecord {
             id: r.get("id"),
@@ -1233,7 +1240,7 @@ fn row_to_user_with_password(r: &sqlx::sqlite::SqliteRow) -> Result<UserWithPass
     })
 }
 
-fn row_to_api_key(r: &sqlx::sqlite::SqliteRow) -> Result<ApiKeyRecord> {
+pub(super) fn row_to_api_key(r: &sqlx::sqlite::SqliteRow) -> Result<ApiKeyRecord> {
     Ok(ApiKeyRecord {
         id: r.get("id"),
         name: r.get("name"),
