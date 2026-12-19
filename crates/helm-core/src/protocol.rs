@@ -176,6 +176,8 @@ pub enum RemoteJobResult {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum NodeToServerMsg {
     Hello {
+        #[serde(default)]
+        provision: Option<NodeProvision>,
         node_id: Option<String>,
         name: String,
         token: String,
@@ -190,6 +192,8 @@ pub enum NodeToServerMsg {
         active_job_ids: Vec<String>,
     },
     JobProgress {
+        #[serde(default)]
+        written_bytes: Option<u64>,
         job_id: String,
         file_id: String,
         progress_pct: f64,
@@ -245,12 +249,27 @@ pub enum ServerToNodeMsg {
     CancelJob {
         job_id: String,
     },
+    StopAgent { restart: bool },
     RedetectCapabilities,
     TestPathMappings {
         request_id: String,
         server_paths: Vec<String>,
         path_mappings: Vec<PathMapping>,
     },
+}
+
+/// Enrollment preferences are only honored when consuming a new enrollment token.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct NodeProvision {
+    pub paused: bool,
+    pub priority: Option<i32>,
+    pub transcode_cpu: Option<u32>,
+    pub transcode_gpu: Option<u32>,
+    pub health_check: Option<u32>,
+    pub health_check_gpu: Option<u32>,
+    pub path_mappings: Vec<PathMapping>,
+    pub excluded_library_ids: Vec<String>,
 }
 
 /// Normalize a path prefix for segment-boundary prefix matching across POSIX and Windows.

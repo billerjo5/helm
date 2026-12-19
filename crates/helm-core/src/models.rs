@@ -838,7 +838,36 @@ pub struct NodeCapabilities {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct HourlySlots {
+    pub transcode_cpu: Option<u32>,
+    pub transcode_gpu: Option<u32>,
+    pub health_check: Option<u32>,
+    pub health_check_gpu: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorkerLimits {
+    #[serde(default)]
+    pub awake_working: bool,
+    #[serde(default)]
+    pub awake_connected: bool,
+    #[serde(default)]
+    pub awake_grace_secs: u64,
+    #[serde(default)]
+    pub media_priority: u8,
+    #[serde(default)]
+    pub excluded_library_ids: Vec<String>,
+    #[serde(default)]
+    pub gpu_accepts_cpu: bool,
+    /// Sunday first, in server local time. Empty means inherit all base counts.
+    #[serde(default)]
+    pub hourly_slots: Vec<HourlySlots>,
+    #[serde(default)]
+    pub schedule_disabled: bool,
+    /// Zero leaves the independent GPU limits in effect.
+    #[serde(default)]
+    pub max_gpu_jobs: u32,
     pub transcode_cpu: u32,
     pub transcode_gpu: u32,
     pub health_check: u32,
@@ -855,6 +884,15 @@ pub struct WorkerLimits {
 impl Default for WorkerLimits {
     fn default() -> Self {
         Self {
+            awake_working: false,
+            awake_connected: false,
+            awake_grace_secs: 0,
+            media_priority: 0,
+            excluded_library_ids: Vec::new(),
+            gpu_accepts_cpu: false,
+            hourly_slots: Vec::new(),
+            schedule_disabled: false,
+            max_gpu_jobs: 0,
             transcode_cpu: 1,
             transcode_gpu: 1,
             health_check: 2,
@@ -867,6 +905,31 @@ impl Default for WorkerLimits {
 }
 
 impl WorkerLimits {
+    /// Apply only to the scheduler's local snapshot. Never persist effective counts.
+    pub fn apply_hour(&mut self, schedule: &[bool], slot: usize) -> bool {
+        if self.schedule_disabled {
+            return true;
+        }
+        if schedule.len() == 168 && schedule.get(slot) == Some(&false) {
+            return false;
+        }
+        if let Some(hour) = self.hourly_slots.get(slot) {
+            self.transcode_cpu = hour.transcode_cpu.unwrap_or(self.transcode_cpu);
+            self.transcode_gpu = hour.transcode_gpu.unwrap_or(self.transcode_gpu);
+            self.health_check = hour.health_check.unwrap_or(self.health_check);
+            self.health_check_gpu = hour.health_check_gpu.unwrap_or(self.health_check_gpu);
+        }
+        true
+    }
+
+    pub fn gpu_slot_open(&self, transcodes: u32, checks: u32) -> bool {
+        self.max_gpu_jobs == 0 || transcodes.saturating_add(checks) < self.max_gpu_jobs
+    }
+
+    pub fn gpu_transcode_open(&self, transcodes: u32, checks: u32) -> bool {
+        transcodes < self.transcode_gpu && self.gpu_slot_open(transcodes, checks)
+    }
+
     pub fn gpu_dispatch_allowed(&self, metrics: &NodeMetrics) -> bool {
         self.min_free_vram_mb == 0
             || metrics.gpu_vram_total_mb.zip(metrics.gpu_vram_used_mb)
@@ -879,6 +942,14 @@ impl WorkerLimits {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkerLimitsPatch {
+    pub awake_working: Option<bool>,
+    pub awake_connected: Option<bool>,
+    pub awake_grace_secs: Option<u64>,
+    pub excluded_library_ids: Option<Vec<String>>,
+    pub gpu_accepts_cpu: Option<bool>,
+    pub hourly_slots: Option<Vec<HourlySlots>>,
+    pub schedule_disabled: Option<bool>,
+    pub max_gpu_jobs: Option<u32>,
     pub transcode_cpu: Option<u32>,
     pub transcode_gpu: Option<u32>,
     pub health_check: Option<u32>,
@@ -890,6 +961,18 @@ pub struct WorkerLimitsPatch {
 
 impl WorkerLimitsPatch {
     pub fn apply_to(self, limits: &mut WorkerLimits) {
+        limits.awake_working = self.awake_working.unwrap_or(limits.awake_working);
+        limits.awake_connected = self.awake_connected.unwrap_or(limits.awake_connected);
+        limits.awake_grace_secs = self.awake_grace_secs.unwrap_or(limits.awake_grace_secs);
+        if let Some(ids) = self.excluded_library_ids {
+            limits.excluded_library_ids = ids;
+        }
+        limits.gpu_accepts_cpu = self.gpu_accepts_cpu.unwrap_or(limits.gpu_accepts_cpu);
+        if let Some(hours) = self.hourly_slots {
+            limits.hourly_slots = hours;
+        }
+        limits.schedule_disabled = self.schedule_disabled.unwrap_or(limits.schedule_disabled);
+        limits.max_gpu_jobs = self.max_gpu_jobs.unwrap_or(limits.max_gpu_jobs);
         limits.transcode_cpu = self.transcode_cpu.unwrap_or(limits.transcode_cpu);
         limits.transcode_gpu = self.transcode_gpu.unwrap_or(limits.transcode_gpu);
         limits.health_check = self.health_check.unwrap_or(limits.health_check);
@@ -910,6 +993,14 @@ pub struct PathMapping {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeMetrics {
+    #[serde(default)]
+    pub inhibitor: String,
+    #[serde(default)]
+    pub process_memory_bytes: u64,
+    #[serde(default)]
+    pub peak_process_memory_bytes: u64,
+    #[serde(default)]
+    pub process_uptime_secs: u64,
     pub cpu_usage_pct: f32,
     pub memory_used_bytes: u64,
     pub memory_total_bytes: u64,
@@ -1251,6 +1342,11 @@ pub struct AutomationRunRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutomationRunItem {
+    /// 0 = normal, 1 = immediate, 2 = immediate with worker-count override.
+    #[serde(default)]
+    pub launch_priority: i64,
+    #[serde(default)]
+    pub bypass_staging: bool,
     pub id: String,
     pub run_id: String,
     pub automation_id: String,
@@ -2473,5 +2569,43 @@ mod tests {
             p.duration_tolerance_secs = invalid;
             assert!(p.validate().is_err(), "expected {:?} to fail validation", invalid);
         }
+    }
+}
+
+#[cfg(test)]
+mod worker_schedule_tests {
+    use super::*;
+
+    #[test]
+    fn weekly_limits_preserve_inheritance_and_bypass_without_erasing_entries() {
+        let mut base: WorkerLimits =
+            serde_json::from_str(r#"{"transcodeCpu":2,"transcodeGpu":3,"healthCheck":1}"#).unwrap();
+        assert!(base.gpu_transcode_open(2, 8));
+        let mut week = vec![true; 168];
+        week[0] = false;
+        let hours = vec![serde_json::json!({"transcodeCpu":0,"healthCheckGpu":2}); 168];
+        let patch: WorkerLimitsPatch =
+            serde_json::from_value(serde_json::json!({"hourlySlots":hours,"maxGpuJobs":3}))
+                .unwrap();
+        patch.apply_to(&mut base);
+        assert!(!base.clone().apply_hour(&week, 0));
+        let mut active = base.clone();
+        assert!(active.apply_hour(&week, 167));
+        assert_eq!(
+            (
+                active.transcode_cpu,
+                active.transcode_gpu,
+                active.health_check,
+                active.health_check_gpu
+            ),
+            (0, 3, 1, 2)
+        );
+        assert!(active.gpu_transcode_open(1, 1));
+        assert!(!active.gpu_transcode_open(1, 2));
+        assert!(!active.gpu_slot_open(3, 0));
+        base.schedule_disabled = true;
+        assert!(base.apply_hour(&week, 0));
+        assert_eq!(base.transcode_cpu, 2);
+        assert_eq!(base.hourly_slots.len(), 168);
     }
 }

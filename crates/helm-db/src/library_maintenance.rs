@@ -537,7 +537,7 @@ impl Database {
                     j.job_type, j.status, j.input_size_bytes, j.output_size_bytes,
                     COALESCE(j.finished_at, j.started_at) AS ts
              FROM jobs j LEFT JOIN nodes n ON n.id = j.node_id
-             WHERE j.status IN ('completed', 'staged', 'failed', 'cancelled')
+             WHERE j.automation_item_id IS NULL AND j.status IN ('completed', 'staged', 'failed', 'cancelled')
                AND (?1 IS NULL OR COALESCE(j.finished_at, j.started_at) >= ?1)
                AND (?2 IS NULL OR j.library_id = ?2)",
         )

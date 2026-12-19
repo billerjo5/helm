@@ -31,6 +31,12 @@ pub struct CtlArgs {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum CtlAction {
+    /// Inspect and configure local and remote nodes
+    #[command(alias="nodes")]
+    Node { #[command(subcommand)] cmd: crate::ctl_workers::NodeCmd },
+    /// Control worker slots and active jobs
+    #[command(alias="workers")]
+    Worker { #[command(subcommand)] cmd: crate::ctl_workers::WorkerCmd },
     /// Show server health, queue metrics, node status, and waiting reasons
     Status,
     /// Inspect committed storage history
@@ -66,6 +72,7 @@ pub enum CtlAction {
         cmd: JobsCmd,
     },
     /// List or trigger automations
+    #[command(visible_alias = "automation")]
     Automations {
         #[command(subcommand)]
         cmd: AutomationsCmd,
@@ -175,13 +182,7 @@ pub enum JobsCmd {
     },
 }
 
-#[derive(Subcommand, Debug, Clone)]
-pub enum AutomationsCmd {
-    /// List configured automations
-    List,
-    /// Trigger an automation immediately by ID
-    Run { id: String },
-}
+pub use crate::ctl_automation::AutomationsCmd;
 
 pub struct HelmCtlClient {
     base: Url,
@@ -327,6 +328,8 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
     let client = HelmCtlClient::new(&args.server, args.api_key)?;
 
     match args.action {
+        CtlAction::Node { cmd } => crate::ctl_workers::node(&client, cmd).await,
+        CtlAction::Worker { cmd } => crate::ctl_workers::worker(&client, cmd).await,
         CtlAction::Cache { cmd } => crate::ctl_recovery::execute_cache(&client, cmd).await,
         CtlAction::Staged { cmd } => crate::ctl_recovery::execute_staged(&client, cmd).await,
         CtlAction::Stats {
@@ -760,55 +763,7 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
                 }
             }
         },
-        CtlAction::Automations { cmd } => match cmd {
-            AutomationsCmd::List => {
-                let res = client
-                    .request_json(
-                        reqwest::Method::GET,
-                        &["api", "v1", "automations"],
-                        &[],
-                        None,
-                    )
-                    .await?;
-                let mut lines = Vec::new();
-                if let Some(arr) = res.as_array() {
-                    if arr.is_empty() {
-                        lines.push("No automations configured.".to_string());
-                    } else {
-                        for a in arr {
-                            let id = a.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                            let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                            let enabled = a
-                                .get("enabled")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false);
-                            lines.push(format!(
-                                "{id}  {name}  ({})",
-                                if enabled { "enabled" } else { "disabled" }
-                            ));
-                        }
-                    }
-                }
-                Ok(CtlOutput {
-                    json: res,
-                    human: lines.join("\n"),
-                })
-            }
-            AutomationsCmd::Run { id } => {
-                let res = client
-                    .request_json(
-                        reqwest::Method::POST,
-                        &["api", "v1", "automations", &id, "run"],
-                        &[],
-                        None,
-                    )
-                    .await?;
-                Ok(CtlOutput {
-                    json: res,
-                    human: format!("Triggered automation {id}"),
-                })
-            }
-        },
+        CtlAction::Automations { cmd } => crate::ctl_automation::execute(&client, cmd).await,
         CtlAction::Backups { cmd } => crate::ctl_admin::execute_backups(&client, cmd).await,
         CtlAction::ConfigHistory { cmd } => {
             crate::ctl_admin::execute_config_history(&client, cmd).await

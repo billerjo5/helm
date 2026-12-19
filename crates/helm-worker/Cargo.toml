@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+base64 = "0.22"
 anyhow.workspace = true
 bytes.workspace = true
 chrono.workspace = true

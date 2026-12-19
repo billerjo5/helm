@@ -98,6 +98,9 @@ pub fn validate_automation_request(
             "Action '{action_type}' requires at least one target library"
         ));
     }
+    if action_type == "run_flow" {
+        crate::automation_controls::validate_policy(action_config)?;
+    }
     if action_type == "run_flow" && flow_id.map(str::trim).unwrap_or("").is_empty() {
         return Err("Action 'run_flow' requires a flowId".to_string());
     }
@@ -257,6 +260,9 @@ async fn execute_run_flow_automation(
         return Err(anyhow!("No target libraries configured for run_flow automation"));
     }
 
+    if matches!(auto.action_config["executionMode"].as_str(), Some("per_library" | "per_node")) {
+        return crate::automation_notifications::launch(state, auto, trigger_source, libs, &flow).await;
+    }
     let scope = auto
         .action_config
         .get("fileScope")
@@ -297,7 +303,7 @@ async fn execute_run_flow_automation(
     );
     let run = state
         .db
-        .create_automation_run_with_items(
+        .enqueue_automation(
             &auto.id,
             trigger_source,
             &msg,
@@ -306,6 +312,7 @@ async fn execute_run_flow_automation(
             &auto.target_node_ids,
             scope,
             &files,
+            &auto.action_config,
         )
         .await?;
     let _ = state
@@ -494,7 +501,9 @@ pub fn spawn_automation_loops(state: AppState) {
             return;
         };
         for auto in list {
-            if !auto.enabled || auto.trigger_type != "startup" {
+            let startup = auto.trigger_type == "startup"
+                || (auto.trigger_type == "cron" && auto.trigger_config["runOnStartup"] == true);
+            if !auto.enabled || !startup {
                 continue;
             }
             let st = startup_state.clone();
@@ -511,6 +520,9 @@ pub fn spawn_automation_loops(state: AppState) {
         let mut last_cron_minute: HashMap<String, (i32, u32, u32, u32, u32)> = HashMap::new();
         loop {
             tokio::time::sleep(Duration::from_secs(15)).await;
+            if let Err(error) = sched_state.db.expire_automation_launches().await {
+                warn!(%error, "Failed to expire unclaimed automation launches");
+            }
             let Ok(list) = sched_state.db.list_automations().await else {
                 continue;
             };

@@ -248,6 +248,9 @@ fn is_admin_only_path(path: &str, method: &Method) -> bool {
     if p.starts_with("/files/") && (p.ends_with("/download") || p.ends_with("/move")) {
         return true;
     }
+    if p.starts_with("/nodes/") && (p.ends_with("/restart") || p.ends_with("/disconnect")) {
+        return true;
+    }
     if p.starts_with("/auth/users")
         || p.starts_with("/auth/api-keys")
         || p == "/auth/mode"

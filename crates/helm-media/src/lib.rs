@@ -5,6 +5,7 @@ pub mod preservation;
 pub mod probe;
 pub mod quality;
 pub mod runner;
+pub mod process_priority;
 pub mod safety;
 pub mod tracks;
 

@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 use std::str::FromStr;
 
+mod automation_history;
 mod cache;
 mod file_selection;
 pub use file_selection::*;
@@ -2519,6 +2520,10 @@ impl Database {
     // ─── Jobs ────────────────────────────────────────────────────────────────
 
     pub async fn insert_job(&self, job: &Job) -> Result<()> {
+        self.insert_dispatched_job(job, None).await
+    }
+
+    pub async fn insert_dispatched_job(&self, job: &Job, automation_item_id: Option<&str>) -> Result<()> {
         sqlx::query(
             r#"
             INSERT INTO jobs (
@@ -2526,8 +2531,8 @@ impl Database {
                 node_id, worker_slot, status, priority,
                 progress_pct, fps, speed, eta_secs, current_step,
                 input_size_bytes, output_size_bytes, command_preview,
-                started_at, finished_at, report_path, error_summary
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                started_at, finished_at, report_path, error_summary, automation_item_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&job.id)
@@ -2552,6 +2557,7 @@ impl Database {
         .bind(&job.finished_at)
         .bind(&job.report_path)
         .bind(&job.error_summary)
+        .bind(automation_item_id)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -3860,6 +3866,27 @@ impl Database {
         file_scope: &str,
         files: &[MediaFile],
     ) -> Result<AutomationRunRecord> {
+        self.enqueue_automation(automation_id, trigger_source, message, flow_id, target_library_ids,
+            allowed_node_ids, file_scope, files, &serde_json::Value::Null).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn enqueue_automation(
+        &self,
+        automation_id: &str,
+        trigger_source: &str,
+        message: &str,
+        flow_id: &str,
+        target_library_ids: &[String],
+        allowed_node_ids: &[String],
+        file_scope: &str,
+        files: &[MediaFile],
+        options: &serde_json::Value,
+    ) -> Result<AutomationRunRecord> {
+        let immediate = options["executeImmediately"] == true;
+        let priority = if !immediate { 0 } else if options["bypassWorkerLimits"] == true { 2 } else { 1 };
+        let skip_staging = immediate && options["bypassStagedFileLimit"] == true;
+        let payload = options.get("payload").map(|p| p.to_string()).unwrap_or_else(|| "{}".into());
         let now = Utc::now().to_rfc3339();
         let run_id = Uuid::new_v4().to_string();
         let nodes_json = serde_json::to_string(allowed_node_ids)?;
@@ -3872,8 +3899,8 @@ impl Database {
                 id, automation_id, trigger_source, status, message,
                 target_flow_id, target_library_ids_json, target_node_ids_json,
                 total_files, completed_files, failed_files, skipped_files,
-                started_at, finished_at
-            ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, 0, 0, 0, ?, NULL)
+                started_at, finished_at, payload_json
+            ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, 0, 0, 0, ?, NULL, ?)
             "#,
         )
         .bind(&run_id)
@@ -3885,6 +3912,7 @@ impl Database {
         .bind(&nodes_json)
         .bind(total_files)
         .bind(&now)
+        .bind(payload)
         .execute(&mut *tx)
         .await?;
 
@@ -3894,8 +3922,9 @@ impl Database {
                 r#"
                 INSERT INTO automation_run_items (
                     id, run_id, automation_id, file_id, library_id, flow_id,
-                    allowed_node_ids_json, seq, file_scope, status, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
+                    allowed_node_ids_json, seq, file_scope, status, created_at, updated_at,
+                    launch_priority, bypass_staging
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)
                 "#,
             )
             .bind(&item_id)
@@ -3909,6 +3938,8 @@ impl Database {
             .bind(file_scope)
             .bind(&now)
             .bind(&now)
+            .bind(priority)
+            .bind(skip_staging)
             .execute(&mut *tx)
             .await?;
         }
@@ -4106,27 +4137,22 @@ impl Database {
 
     pub async fn list_queued_automation_run_items_page(
         &self,
-        after: Option<(&str, i64, &str)>,
+        after: Option<(i64, &str, i64, &str)>,
         limit: i64,
     ) -> Result<Vec<AutomationRunItem>> {
         let clamped = limit.clamp(1, 5000);
-        let rows = if let Some((created_at, seq, id)) = after {
+        let rows = if let Some((priority, created_at, seq, id)) = after {
             sqlx::query(
                 r#"
                 SELECT * FROM automation_run_items
                 WHERE status = 'queued'
-                  AND (
-                      created_at > ?
-                      OR (created_at = ? AND seq > ?)
-                      OR (created_at = ? AND seq = ? AND id > ?)
-                  )
-                ORDER BY created_at ASC, seq ASC, id ASC
+                  AND (launch_priority < ? OR (launch_priority = ? AND (created_at, seq, id) > (?, ?, ?)))
+                ORDER BY launch_priority DESC, created_at ASC, seq ASC, id ASC
                 LIMIT ?
                 "#,
             )
-            .bind(created_at)
-            .bind(created_at)
-            .bind(seq)
+            .bind(priority)
+            .bind(priority)
             .bind(created_at)
             .bind(seq)
             .bind(id)
@@ -4135,7 +4161,7 @@ impl Database {
             .await?
         } else {
             sqlx::query(
-                "SELECT * FROM automation_run_items WHERE status = 'queued' ORDER BY created_at ASC, seq ASC, id ASC LIMIT ?",
+                "SELECT * FROM automation_run_items WHERE status = 'queued' ORDER BY launch_priority DESC, created_at ASC, seq ASC, id ASC LIMIT ?",
             )
             .bind(clamped)
             .fetch_all(&self.pool)
@@ -4457,7 +4483,7 @@ impl Database {
     }
 
     pub async fn delete_automation(&self, id: &str) -> Result<bool> {
-        let res = sqlx::query("DELETE FROM automations WHERE id = ?")
+        let res = sqlx::query("DELETE FROM automations WHERE id = ? AND NOT EXISTS (SELECT 1 FROM automation_runs WHERE automation_id=automations.id AND status='running')")
             .bind(id)
             .execute(&self.pool)
             .await?;
@@ -4727,7 +4753,7 @@ impl Database {
                                  AND j.output_size_bytes IS NOT NULL
                                  THEN j.input_size_bytes - j.output_size_bytes ELSE 0 END) AS attempted
                  FROM jobs j LEFT JOIN nodes n ON n.id = j.node_id
-                 WHERE j.status IN ('completed', 'staged', 'failed', 'cancelled')
+                 WHERE j.automation_item_id IS NULL AND j.status IN ('completed', 'staged', 'failed', 'cancelled')
                    AND (?1 IS NULL OR COALESCE(j.finished_at, j.started_at) >= ?1)
                    AND (?2 IS NULL OR j.library_id = ?2)
                  GROUP BY day, j.node_id",
@@ -5899,6 +5925,8 @@ fn row_to_automation_run_item(r: &sqlx::sqlite::SqliteRow) -> Result<AutomationR
     let allowed_node_ids: Vec<String> =
         serde_json::from_str(r.get("allowed_node_ids_json")).unwrap_or_default();
     Ok(AutomationRunItem {
+        launch_priority: r.get("launch_priority"),
+        bypass_staging: r.get("bypass_staging"),
         id: r.get("id"),
         run_id: r.get("run_id"),
         automation_id: r.get("automation_id"),
