@@ -1,4 +1,14 @@
 import { PerformancePanel } from '../components/PerformancePanel';
+import {
+  AnnualSummaryWidget,
+  InventoryDistributionsWidget,
+  LibraryEtaWidget,
+  NodeLibraryMatrixWidget,
+  RecentFailuresWidget,
+  ResourceHistoryWidget,
+  TargetCodecProgressWidget,
+  WorkerHistoryWidget,
+} from '../components/AnalyticsWidgets';
 import { readFilters } from '../lib/performance';
 import { DuplicateComparison } from '../components/DuplicateComparison';
 import { useState } from 'react';
@@ -27,7 +37,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { helmApi } from '../api/helm';
-import type { DuplicateGroup } from '../types/helm';
+import type { DuplicateGroup, Job } from '../types/helm';
 import {
   Badge,
   Button,
@@ -42,11 +52,13 @@ import { formatBytes } from '../lib/format';
 
 const COLORS = ['#22d3ee', '#34d399', '#a78bfa', '#fbbf24', '#fb7185', '#60a5fa', '#94a3b8'];
 
-export function AnalyticsPage() {
+export function AnalyticsPage({ onOpenJobLog }: { onOpenJobLog?: (job: Job) => void }) {
   const qc = useQueryClient();
   const { notify } = useToast();
 
-  const [tab, setTab] = useState<'analytics' | 'performance' | 'duplicates'>(() => location.hash.startsWith('#performance?') ? 'performance' : 'analytics');
+  const [tab, setTab] = useState<'analytics' | 'performance' | 'inventory' | 'resources' | 'annual' | 'duplicates'>(() =>
+    location.hash.startsWith('#performance?') ? 'performance' : 'analytics',
+  );
   const [range, setRange] = useState<'7d' | '30d' | '90d' | 'all'>('30d');
   const [libraryId, setLibraryId] = useState(() => readFilters(location.hash).libraryId);
   const [comparison, setComparison] = useState<DuplicateGroup | null>(null);
@@ -159,8 +171,17 @@ export function AnalyticsPage() {
           >
             <BarChart3 className="h-3.5 w-3.5" /> Historical Analytics
           </Button>
-          <Button variant={tab === 'performance' ? 'primary' : 'ghost'} onClick={() => setTab('performance')}>
-            Job performance
+          <Button variant={tab === 'performance' ? 'primary' : 'ghost'} size="sm" onClick={() => setTab('performance')}>
+            Job Performance
+          </Button>
+          <Button variant={tab === 'inventory' ? 'primary' : 'ghost'} size="sm" onClick={() => setTab('inventory')}>
+            Inventory &amp; Matrix
+          </Button>
+          <Button variant={tab === 'resources' ? 'primary' : 'ghost'} size="sm" onClick={() => setTab('resources')}>
+            Resources &amp; Workers
+          </Button>
+          <Button variant={tab === 'annual' ? 'primary' : 'ghost'} size="sm" onClick={() => setTab('annual')}>
+            Annual Recap
           </Button>
           <Button
             variant={tab === 'duplicates' ? 'primary' : 'ghost'}
@@ -218,7 +239,26 @@ export function AnalyticsPage() {
         </div>
       </div>
 
-      {tab === 'performance' ? <PerformancePanel libraryId={libraryId} /> : tab === 'analytics' ? (
+      {tab === 'performance' ? (
+        <PerformancePanel libraryId={libraryId} />
+      ) : tab === 'inventory' ? (
+        <div className="space-y-5">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            <TargetCodecProgressWidget libraryId={libraryId || undefined} />
+            <LibraryEtaWidget libraryId={libraryId || undefined} />
+          </div>
+          <InventoryDistributionsWidget libraryId={libraryId || undefined} />
+          <NodeLibraryMatrixWidget libraryId={libraryId || undefined} />
+          <RecentFailuresWidget libraryId={libraryId || undefined} onOpenJobLog={onOpenJobLog} />
+        </div>
+      ) : tab === 'resources' ? (
+        <div className="space-y-5">
+          <ResourceHistoryWidget />
+          <WorkerHistoryWidget />
+        </div>
+      ) : tab === 'annual' ? (
+        <AnnualSummaryWidget />
+      ) : tab === 'analytics' ? (
         !data || (data.totalFiles === 0 && !data.historySeries?.length && data.legacyEstimateBytes == null) ? (
           <Panel>
             <EmptyState

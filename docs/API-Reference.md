@@ -13,6 +13,13 @@ When local authentication is enabled, authenticate using either a session cookie
 | `GET` | `/health` | Unauthenticated server health check (`ok`, `version`, `uptimeSecs`, `authEnabled`, `serverScheduleSlot`, `serverTimezone`, and `dataDir` when permitted). |
 | `GET` | `/api/v1/events` | Server-Sent Events (SSE) stream of live `LiveEvent` updates. |
 | `GET` | `/api/v1/dashboard` | Summary counters, lifetime net savings since tracking began, online nodes, and active jobs. |
+| `GET` | `/api/v1/dashboards/workspace` | Fetch shared custom dashboard layouts, `hiddenNodes`, `adminOnly` lock, and optimistic `revision`. |
+| `PUT` | `/api/v1/dashboards/workspace` | Atomically save shared dashboard layouts, hidden nodes, and admin lock (HTTP 409 with `current` on stale revision; HTTP 403 when locked for non-admins). |
+| `GET` | `/api/v1/stats/resources` | Server CPU, host RAM, server RSS, process identity, API route latencies, active worker pool history, and worker verdict trends (`?range=1h\|24h\|3d\|7d\|30d\|180d` or `?minutes=...`). |
+| `GET` | `/api/v1/stats/inventory` | Codec, resolution, container, status, audio, language and stream distributions, target codec conversion progress (`?targetCodec=hevc`), per-library queue ETAs, node-by-library matrix, recent failures, and lifetime totals (`?libraryId=...`). |
+| `GET` | `/api/v1/stats/annual` | Calendar-year recap (`?year=YYYY`): job/transcode/check counts, duration & longest job, active days, busiest day & month, net bytes, biggest saving/growth, and top nodes/libraries. |
+| `POST` | `/api/v1/stats/reset-hidden` | Exclude statistical contribution of jobs whose reports were hidden (admin-only). |
+| `POST` | `/api/v1/stats/reset-range` | Exclude job statistics within a bounded RFC3339 interval `{ from, to, libraryId? }` without deleting job rows (admin-only). |
 | `GET` | `/api/v1/analytics` | Media distributions plus historical analytics (`?range=7d\|30d\|90d\|all&libraryId=...`), per-node throughput & success rates, per-library savings, and daily saved-space series. |
 | `GET` | `/api/v1/analytics/export.csv` | Download historical throughput, node stats, and library savings as CSV (`?range=...&libraryId=...`). |
 | `GET` | `/api/v1/stats/space-saved` | Committed totals and daily history by library, producing node and change kind. Optional filters include `range` (7d, 30d, 90d or all, default all), `libraryId`, `nodeId`, and `workerType` (cpu or gpu). |

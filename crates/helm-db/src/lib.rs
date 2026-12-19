@@ -9,6 +9,8 @@ mod file_selection;
 pub use file_selection::*;
 mod library_maintenance;
 mod library_status;
+mod dashboards;
+pub use dashboards::*;
 mod performance;
 pub use performance::*;
 mod phase4;

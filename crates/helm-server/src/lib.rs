@@ -4,6 +4,7 @@ mod automation_notifications;
 pub mod automations;
 pub mod backup_status;
 mod cache;
+pub mod dashboards;
 mod file_recovery;
 pub mod cron;
 pub mod nodes_ws;
@@ -222,7 +223,10 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
         }
     });
 
-    let app = build_router(state);
+    let endpoint_metrics = Arc::new(dashboards::EndpointMetrics::default());
+    dashboards::spawn_resource_sampler(state.clone(), endpoint_metrics.clone());
+
+    let app = build_router_with_metrics(state, endpoint_metrics);
     let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port).parse()?;
     info!(%addr, data_dir = %cfg.data_dir.display(), "Helm server listening");
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -231,6 +235,13 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
 }
 
 pub fn build_router(state: AppState) -> Router {
+    build_router_with_metrics(state, Arc::new(dashboards::EndpointMetrics::default()))
+}
+
+pub fn build_router_with_metrics(
+    state: AppState,
+    endpoint_metrics: Arc<dashboards::EndpointMetrics>,
+) -> Router {
     let api = Router::new()
         .route("/events", get(sse_events))
         .route("/dashboard", get(get_dashboard))
@@ -430,10 +441,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/fs/list", get(list_directory))
         .merge(library_maintenance::routes())
         .merge(node_controls::routes())
+        .merge(dashboards::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::auth_middleware,
-        ));
+        ))
+        .layer(middleware::from_fn(dashboards::track_endpoint_latency))
+        .layer(axum::Extension(endpoint_metrics));
 
     Router::new()
         .route("/health", get(health))

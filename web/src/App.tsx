@@ -127,6 +127,8 @@ function HelmShell({
   const [collapsed, setCollapsed] = useState(() => {
     try { return localStorage.getItem('helm.nav.compact') === 'true'; } catch { return false; }
   });
+  const [fullScreen, setFullScreen] = useState(false);
+  const isAdmin = !authStatus?.authEnabled || authStatus?.user?.role === 'admin';
   useEffect(() => {
     const navigate = () => {
       setReportHash(location.hash);
@@ -157,6 +159,7 @@ function HelmShell({
         Skip to main content
       </a>
       {/* Sidebar */}
+      {!fullScreen && (
       <aside id="primary-navigation" className={`${collapsed ? 'w-16' : 'w-56'} shrink-0 border-r border-slate-800/80 bg-shell flex flex-col`}>
         <div className="flex items-center gap-2.5 border-b border-slate-800/80 px-4 py-3.5">
           <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-brand to-brand-end text-on-brand shadow-lg shadow-cyan-950/50">
@@ -211,6 +214,7 @@ function HelmShell({
           <span className="font-mono text-slate-500">Rust v0.1</span>
         </div>
       </aside>
+      )}
 
       {/* Main Content */}
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
@@ -247,6 +251,9 @@ function HelmShell({
                 <DashboardPage
                   onNavigate={(t) => setActiveTab(t as NavKey)}
                   onOpenJobLog={setSelectedJob}
+                  isAdmin={isAdmin}
+                  fullScreen={fullScreen}
+                  onToggleFullScreen={() => setFullScreen((v) => !v)}
                 />
               )}
               {activeTab === 'files' && <FilesPage onOpenJobLog={setSelectedJob} />}
@@ -257,7 +264,7 @@ function HelmShell({
               {activeTab === 'plugins' && <PluginsPage />}
               {activeTab === 'integrations' && <IntegrationsPage />}
               {activeTab === 'reports' && <ReportsPage onOpenJobLog={setSelectedJob} />}
-              {activeTab === 'analytics' && <AnalyticsPage key={reportHash} />}
+              {activeTab === 'analytics' && <AnalyticsPage key={reportHash} onOpenJobLog={setSelectedJob} />}
               {activeTab === 'settings' && <SettingsPage onAuthChanged={onAuthChanged} />}
             </ViewErrorBoundary>
           </div>

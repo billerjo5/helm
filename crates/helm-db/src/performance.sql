@@ -12,7 +12,7 @@ WITH config AS (
            CASE ?7 WHEN 'node' THEN j.node_id WHEN 'library' THEN j.library_id
                 WHEN 'jobType' THEN j.job_type WHEN 'hour' THEN strftime('%Y-%m-%d %H:00',COALESCE(j.finished_at,j.started_at))
                 ELSE date(COALESCE(j.finished_at,j.started_at)) END AS dimension
-    FROM jobs j WHERE j.automation_item_id IS NULL
+    FROM jobs j WHERE j.automation_item_id IS NULL AND j.stats_hidden = 0
         AND status IN ('completed','staged','failed','cancelled')
         AND julianday(COALESCE(j.finished_at,j.started_at)) >= julianday(?1)
         AND julianday(COALESCE(j.finished_at,j.started_at)) < julianday(?3)
