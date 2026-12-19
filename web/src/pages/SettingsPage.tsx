@@ -78,6 +78,10 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
   const [keyScope, setKeyScope] = useState<ApiKeyScope>('read');
   const [keyDays, setKeyDays] = useState('90');
   const [revealedKey, setRevealedKey] = useState<string | null>(null);
+  const [revealedTempPassword, setRevealedTempPassword] = useState<{
+    username: string;
+    password: string;
+  } | null>(null);
 
   // Global Flow Variables state
   const [globalVarRows, setGlobalVarRows] = useState<Array<{ key: string; value: string }>>([]);
@@ -484,6 +488,28 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
     }
   };
 
+  const handleResetUserPassword = async (id: string, username: string) => {
+    if (
+      !window.confirm(
+        `Issue a one-time temporary password for "${username}"?\n\nThis revokes all active sessions for this user and requires them to set a new password on their next sign-in.`,
+      )
+    ) {
+      return;
+    }
+    try {
+      const res = await helmApi.resetUserPassword(id, { requireChange: true });
+      setRevealedTempPassword({ username: res.user.username, password: res.temporaryPassword });
+      qc.invalidateQueries({ queryKey: ['auth-users'] });
+      notify(
+        'success',
+        'Temporary password issued',
+        `Copy the password for ${username} now — it will not be shown again`,
+      );
+    } catch (e) {
+      notify('error', 'Password reset failed', e instanceof Error ? e.message : undefined);
+    }
+  };
+
   const changeRole = async (id: string, username: string, role: UserRole) => {
     if (!window.confirm(`Change ${username} to ${role}? This signs them out on every device. Provider group sync may change the role on their next sign-in.`)) return;
     try {
@@ -678,14 +704,21 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
                       {authStatus.authEnabled ? 'Protected' : 'Disabled'}
                     </Badge>
                   </div>
-                  <div className="text-slate-400">
-                    Signed in as:{' '}
+                  <div className="text-slate-400 flex flex-wrap items-center gap-1.5">
+                    <span>Signed in as:</span>
                     <span className="font-mono text-slate-100">
                       {authStatus.user?.username ?? 'Anonymous (auth paused)'}
                     </span>
                     {authStatus.user && (
-                      <Badge variant="cyan" className="ml-2">
-                        {authStatus.user.role}
+                      <Badge variant="cyan">{authStatus.user.role}</Badge>
+                    )}
+                    {authStatus.authMethod && (
+                      <Badge variant="neutral">
+                        {authStatus.authMethod === 'sso'
+                          ? `SSO · ${authStatus.authProviderName ?? authStatus.authProvider ?? 'provider'}`
+                          : authStatus.authMethod === 'api_key'
+                            ? 'API Key'
+                            : 'Local Password'}
                       </Badge>
                     )}
                   </div>
@@ -724,20 +757,73 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
                     <div className="font-semibold text-slate-200 flex items-center gap-1.5">
                       <Users className="h-3.5 w-3.5 text-cyan-400" /> Users ({users.length})
                     </div>
-                    <div className="space-y-1.5 max-h-36 overflow-y-auto">
+                    {revealedTempPassword && (
+                      <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="text-[11px] font-semibold text-amber-200">
+                            Temporary password for {revealedTempPassword.username} (shown once):
+                          </div>
+                          <div className="font-mono text-xs text-amber-100 break-all mt-0.5">
+                            {revealedTempPassword.password}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <Button
+                            variant="secondary"
+                            size="xs"
+                            onClick={async () => {
+                              try {
+                                await navigator.clipboard.writeText(revealedTempPassword.password);
+                                notify('success', 'Copied temporary password');
+                              } catch {
+                                notify(
+                                  'error',
+                                  'Clipboard unavailable',
+                                  'Select and copy the temporary password manually.',
+                                );
+                              }
+                            }}
+                          >
+                            <Copy className="h-3 w-3" /> Copy
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            onClick={() => setRevealedTempPassword(null)}
+                          >
+                            Dismiss
+                          </Button>
+                        </div>
+                      </div>
+                    )}
+                    <div className="space-y-1.5 max-h-48 overflow-y-auto">
                       {users.map((u) => (
                         <div
                           key={u.id}
-                          className="flex items-center justify-between rounded-lg border border-slate-800/80 bg-panel px-2.5 py-1.5"
+                          className="flex items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-panel px-2.5 py-1.5"
                         >
                           <div className="flex flex-wrap items-center gap-2">
                             <span className="font-mono text-slate-100">{u.username}</span>
+                            {u.mustChangePassword && (
+                              <Badge variant="amber">Temp Password</Badge>
+                            )}
+                            {u.ssoOnly && <Badge variant="violet">SSO-only</Badge>}
                             <Select value={u.role} aria-label={`Role for ${u.username}`}
+                              className="!w-28"
                               onChange={e => changeRole(u.id, u.username, e.target.value as UserRole)}>
                               {['viewer', 'operator', 'admin'].map(role => <option key={role}>{role}</option>)}
                             </Select>
                             <Button size="xs" variant="ghost" aria-expanded={inspectedUser === u.id}
                               onClick={() => setInspectedUser(inspectedUser === u.id ? '' : u.id)}>Sign-in methods</Button>
+                            {!u.ssoOnly && (
+                              <Button
+                                size="xs"
+                                variant="ghost"
+                                onClick={() => handleResetUserPassword(u.id, u.username)}
+                              >
+                                Reset Password
+                              </Button>
+                            )}
                             {inspectedUser === u.id && <span role="status" className="break-all text-xs text-slate-400">
                               {methods.isError ? 'Could not load sign-in methods' : !methods.data ? 'Loading…' :
                                 [methods.data.password && 'Password', ...methods.data.providers.map(p =>
@@ -866,7 +952,11 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
                               </form>
                             ) : <>
                               <span className="font-medium text-slate-100">{k.name}</span>
-                              <Button size="xs" variant="ghost" onClick={() => setRenaming({id: k.id, name: k.name})}>Rename</Button>
+                              {k.envManaged ? (
+                                <Badge variant="violet">Env-managed</Badge>
+                              ) : (
+                                <Button size="xs" variant="ghost" onClick={() => setRenaming({id: k.id, name: k.name})}>Rename</Button>
+                              )}
                             </>}
                             <Badge variant="neutral" className="font-mono">
                               {k.keyPrefix}…
@@ -888,13 +978,15 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
                               </span>
                             )}
                           </div>
-                          <Button
-                            variant="danger"
-                            size="xs"
-                            onClick={() => handleDeleteApiKey(k.id, k.name)}
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </Button>
+                          {!k.envManaged && (
+                            <Button
+                              variant="danger"
+                              size="xs"
+                              onClick={() => handleDeleteApiKey(k.id, k.name)}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </Button>
+                          )}
                         </div>
                       ))}
                     </div>

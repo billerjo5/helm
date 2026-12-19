@@ -51,6 +51,7 @@ import type {
   PluginRuntime,
   PluginTestResult,
   RegistryPluginStatus,
+  ResetUserPasswordResponse,
   RoutingWaitingReason,
   RunScheduledBackupResponse,
   ScanResult,
@@ -550,6 +551,14 @@ export const helmApi = {
     apiFetch<UserRecord>(`/api/v1/auth/users/${encodeURIComponent(id)}`, {
       method: 'PATCH', body: JSON.stringify({ role }),
     }),
+  resetUserPassword: (id: string, body?: { password?: string; requireChange?: boolean }) =>
+    apiFetch<ResetUserPasswordResponse>(
+      `/api/v1/auth/users/${encodeURIComponent(id)}/reset-password`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body ?? {}),
+      },
+    ),
   loginMethods: (id: string) =>
     apiFetch<{password: boolean; providers: {issuer: string; email: string | null}[]}>(`/api/v1/auth/users/${encodeURIComponent(id)}/login-methods`),
   renameApiKey: (id: string, name: string) =>

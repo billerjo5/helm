@@ -8,6 +8,7 @@ mod library_status;
 mod access;
 mod phase4;
 mod storage;
+pub use access::{is_reserved_internal_key_name, SessionAuthRecord};
 pub use library_maintenance::*;
 pub use library_status::*;
 pub use storage::*;

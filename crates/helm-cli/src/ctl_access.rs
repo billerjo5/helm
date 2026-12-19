@@ -1,5 +1,5 @@
 use crate::ctl::{CtlOutput, HelmCtlClient};
-use anyhow::{ensure, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use clap::Subcommand;
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -21,6 +21,22 @@ pub enum User {
         id: String,
         #[arg(value_parser=["viewer","operator","admin"])]
         role: String,
+    },
+    /// Administratively issue a one-time temporary password and revoke existing sessions.
+    ResetPassword {
+        id: String,
+        /// Read a custom replacement password from stdin instead of generating a temporary password
+        #[arg(long)]
+        from_stdin: bool,
+        /// Do not require the user to change the password on next sign-in
+        #[arg(long)]
+        no_require_change: bool,
+    },
+    /// Change your own password via a temporary login session (pipe JSON {"currentPassword","newPassword"} or two lines on stdin).
+    Passwd {
+        /// Account username to sign in and update
+        #[arg(long)]
+        username: String,
     },
     LoginMethods {
         id: String,
@@ -108,6 +124,118 @@ pub async fn user(c: &HelmCtlClient, cmd: User) -> Result<CtlOutput> {
                 Some(json!({"role":role})),
             )
             .await
+        }
+        User::ResetPassword {
+            id,
+            from_stdin,
+            no_require_change,
+        } => {
+            let mut body = json!({ "requireChange": !no_require_change });
+            if from_stdin {
+                body["password"] = json!(read_input()?);
+            }
+            request(c, Method::POST, &["users", &id, "reset-password"], Some(body)).await
+        }
+        User::Passwd { username } => {
+            let raw = read_input()?;
+            let (current_password, new_password) = if raw.trim_start().starts_with('{') {
+                let parsed: Value = serde_json::from_str(&raw)
+                    .context("Expected JSON {\"currentPassword\":\"...\",\"newPassword\":\"...\"}")?;
+                let curr = parsed
+                    .get("currentPassword")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("Missing currentPassword in JSON input"))?
+                    .to_string();
+                let next = parsed
+                    .get("newPassword")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("Missing newPassword in JSON input"))?
+                    .to_string();
+                (curr, next)
+            } else {
+                let mut lines = raw.lines();
+                let curr = lines
+                    .next()
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "Pipe currentPassword and newPassword on two lines (or JSON) via stdin"
+                        )
+                    })?
+                    .to_string();
+                let next = lines
+                    .next()
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "Pipe currentPassword and newPassword on two lines (or JSON) via stdin"
+                        )
+                    })?
+                    .to_string();
+                (curr, next)
+            };
+
+            let base = c.base_url().as_str().trim_end_matches('/');
+            let origin = c.base_url().origin().ascii_serialization();
+            let login_resp = c
+                .http_client()
+                .post(format!("{base}/api/v1/auth/login"))
+                .header("Origin", &origin)
+                .json(&json!({ "username": username, "password": current_password }))
+                .send()
+                .await
+                .context("Login request failed")?;
+            let login_status = login_resp.status();
+            let cookie = login_resp
+                .headers()
+                .get_all(reqwest::header::SET_COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .filter_map(|s| s.split(';').next())
+                .find(|kv| kv.trim_start().starts_with("helm_session="))
+                .map(|s| s.trim().to_string());
+            let login_text = login_resp.text().await.unwrap_or_default();
+            ensure!(
+                login_status.is_success(),
+                "Login failed (HTTP {}): {}",
+                login_status.as_u16(),
+                login_text.trim()
+            );
+            let session_cookie =
+                cookie.ok_or_else(|| anyhow!("Server did not return a session cookie on login"))?;
+
+            let change_resp = c
+                .http_client()
+                .post(format!("{base}/api/v1/auth/change-password"))
+                .header("Origin", &origin)
+                .header(reqwest::header::COOKIE, &session_cookie)
+                .json(&json!({
+                    "currentPassword": current_password,
+                    "newPassword": new_password
+                }))
+                .send()
+                .await
+                .context("Password change request failed")?;
+            let change_status = change_resp.status();
+            let change_text = change_resp.text().await.unwrap_or_default();
+            // Always clean up the temporary CLI session
+            let _ = c
+                .http_client()
+                .post(format!("{base}/api/v1/auth/logout"))
+                .header("Origin", &origin)
+                .header(reqwest::header::COOKIE, &session_cookie)
+                .send()
+                .await;
+            ensure!(
+                change_status.is_success(),
+                "Password change failed (HTTP {}): {}",
+                change_status.as_u16(),
+                change_text.trim()
+            );
+            let parsed: Value =
+                serde_json::from_str(&change_text).unwrap_or_else(|_| json!({ "ok": true }));
+            Ok(CtlOutput {
+                human: format!("Password updated for {username}"),
+                json: parsed,
+            })
         }
         User::LoginMethods { id } => {
             request(c, Method::GET, &["users", &id, "login-methods"], None).await

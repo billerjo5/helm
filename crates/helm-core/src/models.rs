@@ -1852,12 +1852,24 @@ pub struct UserRecord {
     pub created_at: String,
     pub updated_at: String,
     pub last_login_at: Option<String>,
+    #[serde(default)]
+    pub must_change_password: bool,
+    #[serde(default)]
+    pub sso_only: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct UserWithPassword {
     pub user: UserRecord,
     pub password_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetUserPasswordResponse {
+    pub user: UserRecord,
+    pub temporary_password: String,
+    pub must_change_password: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1898,6 +1910,8 @@ pub struct ApiKeyRecord {
     pub last_used_at: Option<String>,
     pub revoked: bool,
     pub created_at: String,
+    #[serde(default)]
+    pub env_managed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1920,6 +1934,15 @@ pub struct CreateApiKeyResponse {
     pub record: ApiKeyRecord,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicSsoProvider {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub login_url: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthStatusResponse {
@@ -1928,9 +1951,17 @@ pub struct AuthStatusResponse {
     pub authenticated: bool,
     pub user: Option<UserRecord>,
     #[serde(default)]
+    pub auth_method: Option<String>,
+    #[serde(default)]
+    pub auth_provider: Option<String>,
+    #[serde(default)]
+    pub auth_provider_name: Option<String>,
+    #[serde(default)]
     pub oidc_enabled: bool,
     #[serde(default)]
     pub oidc_provider_name: Option<String>,
+    #[serde(default)]
+    pub sso_providers: Vec<PublicSsoProvider>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

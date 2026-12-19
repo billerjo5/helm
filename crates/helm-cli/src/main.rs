@@ -35,6 +35,30 @@ enum Commands {
         data_dir: PathBuf,
         #[arg(long, env = "HELM_WEB_DIR")]
         web_dir: Option<PathBuf>,
+        /// Authentication mode at startup: "required" (enabled) or "open" (disabled)
+        #[arg(long, env = "HELM_AUTH_MODE")]
+        auth_mode: Option<String>,
+        /// Persistent HMAC signing secret for session cookies (min 16 chars; rotating revokes sessions)
+        #[arg(long, env = "HELM_AUTH_SECRET", hide_env_values = true)]
+        auth_secret: Option<String>,
+        /// Initial or recovery administrator username (default: admin)
+        #[arg(long, env = "HELM_ADMIN_USERNAME")]
+        admin_username: Option<String>,
+        /// Seed initial administrator password when zero users exist (never overwrites existing users)
+        #[arg(long, env = "HELM_ADMIN_PASSWORD", hide_env_values = true)]
+        admin_password: Option<String>,
+        /// Recover a forgotten administrator password at startup (pass the new password, or "true" with HELM_ADMIN_PASSWORD)
+        #[arg(long, env = "HELM_RESET_ADMIN_PASSWORD", hide_env_values = true)]
+        reset_admin_password: Option<String>,
+        /// Preconfigure an environment-managed server API key at startup (min 16 chars)
+        #[arg(long, env = "HELM_API_KEY", hide_env_values = true)]
+        api_key: Option<String>,
+        /// Label for the preconfigured startup API key (default: "Startup API Key")
+        #[arg(long, env = "HELM_API_KEY_NAME")]
+        api_key_name: Option<String>,
+        /// Scope for the preconfigured startup API key: read, write, or admin (default: admin)
+        #[arg(long, env = "HELM_API_KEY_SCOPE")]
+        api_key_scope: Option<String>,
     },
     /// Inspect local media tools (FFmpeg, HandBrakeCLI, MKVToolNix) and GPU encoders
     Doctor {
@@ -81,6 +105,14 @@ async fn main() -> Result<()> {
             port,
             data_dir,
             web_dir,
+            auth_mode,
+            auth_secret,
+            admin_username,
+            admin_password,
+            reset_admin_password,
+            api_key,
+            api_key_name,
+            api_key_scope,
         } => {
             let resolved_web_dir = web_dir.or_else(|| {
                 let mut candidates: Vec<PathBuf> = Vec::new();
@@ -100,6 +132,16 @@ async fn main() -> Result<()> {
                 port,
                 data_dir,
                 web_dir: resolved_web_dir,
+                auth: helm_server::auth::StartupAuthConfig {
+                    auth_mode,
+                    auth_secret,
+                    admin_username,
+                    admin_password,
+                    reset_admin_password,
+                    api_key,
+                    api_key_name,
+                    api_key_scope,
+                },
             })
             .await?;
         }

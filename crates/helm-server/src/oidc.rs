@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use url::Url;
 
-use crate::auth::{build_session_cookie, extract_cookie, is_https_request, SESSION_TTL_DAYS};
+use crate::auth::{build_signed_session_cookie, extract_cookie, is_https_request, SESSION_TTL_DAYS};
 use crate::{ApiError, ApiResult, AppState};
 
 const OIDC_STATE_COOKIE_NAME: &str = "helm_oidc_state";
@@ -710,7 +710,11 @@ pub async fn oidc_callback(
         }
     };
 
-    let session_token = match state.db.create_session(&user.id, SESSION_TTL_DAYS).await {
+    let session_token = match state
+        .db
+        .create_session_with_method(&user.id, SESSION_TTL_DAYS, "sso", Some("oidc"))
+        .await
+    {
         Ok(t) => t,
         Err(e) => return redirect_with_error(&format!("Failed to create session: {e}"), secure),
     };
@@ -720,7 +724,7 @@ pub async fn oidc_callback(
         .append(SET_COOKIE, build_oidc_state_cookie("", 0, secure));
     resp.headers_mut().append(
         SET_COOKIE,
-        build_session_cookie(&session_token, SESSION_TTL_DAYS * 86_400, secure),
+        build_signed_session_cookie(&state, &session_token, SESSION_TTL_DAYS * 86_400, secure),
     );
     resp
 }

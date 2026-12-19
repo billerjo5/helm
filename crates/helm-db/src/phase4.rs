@@ -381,12 +381,11 @@ impl Database {
     }
 
     pub async fn is_auth_enabled(&self) -> Result<bool> {
-        let user_count = self.count_users().await?;
-        if user_count == 0 {
-            return Ok(false);
-        }
         let val = self.get_setting("auth_enabled").await?;
-        Ok(val.and_then(|v| v.as_bool()).unwrap_or(true))
+        if let Some(explicit) = val.and_then(|v| v.as_bool()) {
+            return Ok(explicit);
+        }
+        Ok(self.count_users().await? > 0)
     }
 
     pub async fn set_auth_enabled(&self, enabled: bool) -> Result<()> {
@@ -443,6 +442,8 @@ impl Database {
             created_at: now.clone(),
             updated_at: now.clone(),
             last_login_at: Some(now),
+            must_change_password: false,
+            sso_only: false,
         }))
     }
 
@@ -476,6 +477,8 @@ impl Database {
             created_at: now.clone(),
             updated_at: now,
             last_login_at: None,
+            must_change_password: false,
+            sso_only: false,
         })
     }
 
@@ -515,7 +518,9 @@ impl Database {
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         let mut tx = self.pool.begin().await?;
-        sqlx::query("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
+        sqlx::query(
+            "UPDATE users SET password_hash = ?, must_change_password = 0, updated_at = ? WHERE id = ?",
+        )
             .bind(password_hash)
             .bind(&now)
             .bind(user_id)
@@ -581,6 +586,17 @@ impl Database {
     }
 
     pub async fn create_session(&self, user_id: &str, ttl_days: i64) -> Result<String> {
+        self.create_session_with_method(user_id, ttl_days, "password", None)
+            .await
+    }
+
+    pub async fn create_session_with_method(
+        &self,
+        user_id: &str,
+        ttl_days: i64,
+        auth_method: &str,
+        auth_provider: Option<&str>,
+    ) -> Result<String> {
         let raw_token = generate_secret_token("hlm_sess");
         let token_hash = hash_secret_token(&raw_token);
         let now = Utc::now();
@@ -595,8 +611,8 @@ impl Database {
 
         sqlx::query(
             r#"
-            INSERT INTO user_sessions (id, user_id, token_hash, expires_at, created_at)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO user_sessions (id, user_id, token_hash, expires_at, created_at, auth_method, auth_provider)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&id)
@@ -604,6 +620,8 @@ impl Database {
         .bind(&token_hash)
         .bind(&expires_at)
         .bind(now.to_rfc3339())
+        .bind(auth_method)
+        .bind(auth_provider)
         .execute(&self.pool)
         .await?;
 
@@ -785,6 +803,8 @@ impl Database {
             created_at: now.clone(),
             updated_at: now.clone(),
             last_login_at: Some(now),
+            must_change_password: false,
+            sso_only: false,
         }))
     }
 
@@ -821,8 +841,8 @@ impl Database {
 
         sqlx::query(
             r#"
-            INSERT INTO user_sessions (id, user_id, token_hash, expires_at, created_at)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO user_sessions (id, user_id, token_hash, expires_at, created_at, auth_method, auth_provider)
+            VALUES (?, ?, ?, ?, ?, 'password', NULL)
             "#,
         )
         .bind(&id)
@@ -844,6 +864,16 @@ impl Database {
     }
 
     pub async fn validate_session(&self, raw_token: &str) -> Result<Option<UserRecord>> {
+        Ok(self
+            .validate_session_with_meta(raw_token)
+            .await?
+            .map(|s| s.user))
+    }
+
+    pub async fn validate_session_with_meta(
+        &self,
+        raw_token: &str,
+    ) -> Result<Option<crate::access::SessionAuthRecord>> {
         let trimmed = raw_token.trim();
         if trimmed.is_empty() {
             return Ok(None);
@@ -852,7 +882,8 @@ impl Database {
         let now = Utc::now().to_rfc3339();
         let row = sqlx::query(
             r#"
-            SELECT u.* FROM user_sessions s
+            SELECT u.*, s.auth_method AS session_auth_method, s.auth_provider AS session_auth_provider
+            FROM user_sessions s
             JOIN users u ON u.id = s.user_id
             WHERE s.token_hash = ? AND s.expires_at > ?
             "#,
@@ -861,9 +892,19 @@ impl Database {
         .bind(&now)
         .fetch_optional(&self.pool)
         .await?;
-        row.as_ref()
-            .map(|r| row_to_user_with_password(r).map(|u| u.user))
-            .transpose()
+        let Some(r) = row else {
+            return Ok(None);
+        };
+        let user = row_to_user_with_password(&r)?.user;
+        let auth_method: String = r
+            .try_get("session_auth_method")
+            .unwrap_or_else(|_| "password".to_string());
+        let auth_provider: Option<String> = r.try_get("session_auth_provider").ok().flatten();
+        Ok(Some(crate::access::SessionAuthRecord {
+            user,
+            auth_method,
+            auth_provider,
+        }))
     }
 
     pub async fn delete_session_by_token(&self, raw_token: &str) -> Result<()> {
@@ -930,6 +971,7 @@ impl Database {
                 last_used_at: None,
                 revoked: false,
                 created_at,
+                env_managed: false,
             },
         })
     }
@@ -943,7 +985,7 @@ impl Database {
 
     pub async fn validate_api_key(&self, raw_key: &str) -> Result<Option<ApiKeyRecord>> {
         let trimmed = raw_key.trim();
-        if !trimmed.starts_with("hlm_key_") {
+        if trimmed.is_empty() {
             return Ok(None);
         }
         let key_hash = hash_secret_token(trimmed);
@@ -970,7 +1012,23 @@ impl Database {
     }
 
     pub async fn delete_api_key(&self, id: &str) -> Result<bool> {
-        let res = sqlx::query("DELETE FROM api_keys WHERE id = ?")
+        let existing = sqlx::query("SELECT name, env_managed FROM api_keys WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(row) = existing else {
+            return Ok(false);
+        };
+        let name: String = row.get("name");
+        if super::access::is_reserved_internal_key_name(&name) {
+            return Err(anyhow!("Internal node API keys cannot be deleted"));
+        }
+        if row.get::<i64, _>("env_managed") != 0 {
+            return Err(anyhow!(
+                "Environment-managed API keys cannot be deleted while configured via HELM_API_KEY"
+            ));
+        }
+        let res = sqlx::query("DELETE FROM api_keys WHERE id = ? AND env_managed = 0")
             .bind(id)
             .execute(&self.pool)
             .await?;
@@ -1083,16 +1141,21 @@ impl Database {
                         }
                         continue;
                     }
-                    // Preserve live users, API keys & OIDC identity bindings unless explicit auth rollback was requested
-                    if !include_auth && matches!(tbl.as_str(), "users" | "api_keys" | "oidc_identities") {
+                    // Preserve live users, API keys & OIDC/SSO identity bindings unless explicit auth rollback was requested
+                    if !include_auth
+                        && matches!(
+                            tbl.as_str(),
+                            "users" | "api_keys" | "oidc_identities" | "sso_pending_links"
+                        )
+                    {
                         continue;
                     }
 
                     let q_tbl = quote_ident(tbl);
                     if !include_auth && tbl == "settings" {
-                        // Preserve live auth/OIDC settings while restoring all other settings
+                        // Preserve live auth/OIDC/SSO settings while restoring all other settings
                         conn.execute(
-                            "DELETE FROM main.\"settings\" WHERE key NOT IN ('auth_enabled', 'oidc_config')",
+                            "DELETE FROM main.\"settings\" WHERE key NOT IN ('auth_enabled', 'oidc_config', 'sso_providers', 'auth_signing_secret_digest')",
                         )
                         .await?;
                         if let Some(cols) = table_cols.get(tbl) {
@@ -1102,7 +1165,7 @@ impl Database {
                                 .collect::<Vec<_>>()
                                 .join(", ");
                             let sql = format!(
-                                "INSERT INTO main.\"settings\" ({col_list}) SELECT {col_list} FROM restore_src.\"settings\" WHERE key NOT IN ('auth_enabled', 'oidc_config')"
+                                "INSERT INTO main.\"settings\" ({col_list}) SELECT {col_list} FROM restore_src.\"settings\" WHERE key NOT IN ('auth_enabled', 'oidc_config', 'sso_providers', 'auth_signing_secret_digest')"
                             );
                             conn.execute(sql.as_str()).await?;
                             restored_tables += 1;
@@ -1235,6 +1298,14 @@ pub(super) fn row_to_user_with_password(r: &sqlx::sqlite::SqliteRow) -> Result<U
             created_at: r.get("created_at"),
             updated_at: r.get("updated_at"),
             last_login_at: r.get("last_login_at"),
+            must_change_password: r
+                .try_get::<i64, _>("must_change_password")
+                .map(|v| v != 0)
+                .unwrap_or(false),
+            sso_only: r
+                .try_get::<i64, _>("sso_only")
+                .map(|v| v != 0)
+                .unwrap_or(false),
         },
         password_hash: r.get("password_hash"),
     })
@@ -1251,6 +1322,10 @@ pub(super) fn row_to_api_key(r: &sqlx::sqlite::SqliteRow) -> Result<ApiKeyRecord
         last_used_at: r.get("last_used_at"),
         revoked: r.get::<i64, _>("revoked") != 0,
         created_at: r.get("created_at"),
+        env_managed: r
+            .try_get::<i64, _>("env_managed")
+            .map(|v| v != 0)
+            .unwrap_or(false),
     })
 }
 

@@ -55,6 +55,7 @@ pub struct ServerConfig {
     pub port: u16,
     pub data_dir: PathBuf,
     pub web_dir: Option<PathBuf>,
+    pub auth: auth::StartupAuthConfig,
 }
 
 #[derive(Clone, Default)]
@@ -77,6 +78,7 @@ pub struct AppState {
     pub login_limiter: auth::LoginRateLimiter,
     pub backups: BackupCoordinator,
     pub oidc_states: oidc::OidcStateStore,
+    pub auth_runtime: auth::AuthRuntime,
 }
 
 async fn seed_initial_starter_templates(db: &Database) -> Result<usize> {
@@ -112,6 +114,7 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
     fs::create_dir_all(&cfg.data_dir).await?;
     let db_path = cfg.data_dir.join("helm.db");
     let db = Database::connect(&db_path).await?;
+    let active_auth_secret = auth::apply_startup_auth_config(&db, &cfg.auth).await?;
     let recovered = db.recover_stale_processing().await?;
     if recovered > 0 {
         warn!(recovered, "Recovered interrupted jobs back to queued");
@@ -156,6 +159,7 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
         login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        auth_runtime: auth::AuthRuntime::with_signing_secret(active_auth_secret),
     };
 
     spawn_automation_loops(state.clone());
@@ -409,6 +413,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/auth/users", get(auth::list_users).post(auth::create_user))
         .route("/auth/users/{id}", delete(auth::delete_user).patch(auth::set_user_role).get(auth::get_user))
         .route("/auth/users/{id}/login-methods", get(auth::login_methods))
+        .route("/auth/users/{id}/reset-password", post(auth::reset_user_password))
         .route(
             "/auth/api-keys",
             get(auth::list_api_keys).post(auth::create_api_key),
@@ -3005,6 +3010,8 @@ fn filter_public_settings(
 ) -> serde_json::Map<String, serde_json::Value> {
     // Never expose secret-bearing auth settings via the generic settings endpoint.
     map.remove("oidc_config");
+    map.remove("sso_providers");
+    map.remove("auth_signing_secret_digest");
     map
 }
 
@@ -3024,9 +3031,14 @@ async fn put_settings(
     if body.contains_key("auth_enabled") {
         return Err(ApiError::bad_request("Use the authentication mode endpoint"));
     }
-    if body.contains_key("oidc_config") {
+    if body.contains_key("oidc_config") || body.contains_key("sso_providers") {
         return Err(ApiError::bad_request(
-            "OIDC configuration must be managed via /api/v1/auth/oidc/config",
+            "SSO/OIDC configuration must be managed via /api/v1/auth/sso or /api/v1/auth/oidc/config",
+        ));
+    }
+    if body.contains_key("auth_signing_secret_digest") {
+        return Err(ApiError::bad_request(
+            "Internal authentication signing state is managed automatically by Helm",
         ));
     }
     if let Some(raw_order) = body.get("queue_order") {
@@ -3389,6 +3401,7 @@ mod tests {
             login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        auth_runtime: auth::AuthRuntime::default(),
         };
 
         let app = build_router(state.clone());
@@ -4337,6 +4350,7 @@ mod tests {
             login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        auth_runtime: auth::AuthRuntime::default(),
         };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4622,6 +4636,7 @@ mod tests {
             login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        auth_runtime: auth::AuthRuntime::default(),
         };
         let app = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4759,6 +4774,7 @@ mod tests {
             login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        auth_runtime: auth::AuthRuntime::default(),
         };
         let app = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4961,6 +4977,7 @@ mod tests {
             login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        auth_runtime: auth::AuthRuntime::default(),
         };
         let app = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5274,6 +5291,7 @@ mod tests {
             login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        auth_runtime: auth::AuthRuntime::default(),
         };
         let app = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5905,6 +5923,7 @@ mod tests {
             login_limiter: auth::LoginRateLimiter::default(),
             backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        auth_runtime: auth::AuthRuntime::default(),
         };
         let app = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6645,6 +6664,7 @@ mod tests {
             login_limiter: auth::LoginRateLimiter::default(),
             backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        auth_runtime: auth::AuthRuntime::default(),
         };
         let app = build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7052,6 +7072,7 @@ mod tests {
             login_limiter: auth::LoginRateLimiter::default(),
             backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        auth_runtime: auth::AuthRuntime::default(),
         };
         let app = build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7268,6 +7289,7 @@ mod tests {
             login_limiter: auth::LoginRateLimiter::default(),
             backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        auth_runtime: auth::AuthRuntime::default(),
         };
         let app = build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7483,6 +7505,7 @@ mod tests {
             login_limiter: auth::LoginRateLimiter::default(),
             backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        auth_runtime: auth::AuthRuntime::default(),
         };
         let app = build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7870,6 +7893,7 @@ mod tests {
             login_limiter: auth::LoginRateLimiter::default(),
             backups: BackupCoordinator::default(),
             oidc_states: oidc::OidcStateStore::default(),
+            auth_runtime: auth::AuthRuntime::default(),
         };
         let app = build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -8185,5 +8209,409 @@ mod tests {
 
         server_task.abort();
         idp_task.abort();
+    }
+
+    #[tokio::test]
+    async fn startup_auth_provisioning_recovery_temp_password_and_reserved_keys_end_to_end() {
+        let tmp = TempDir::new().unwrap();
+        let db = Database::connect(&tmp.path().join("helm.db")).await.unwrap();
+
+        // 1. HELM_AUTH_MODE=required on empty DB must lock down protected endpoints immediately
+        let secret1 = "test-signing-secret-alpha-0123456789";
+        let startup_key = "hlm_key_startup_preconfigured_1234567890";
+        let active_secret = auth::apply_startup_auth_config(
+            &db,
+            &auth::StartupAuthConfig {
+                auth_mode: Some("required".into()),
+                auth_secret: Some(secret1.into()),
+                api_key: Some(startup_key.into()),
+                api_key_name: Some("Deploy Key".into()),
+                api_key_scope: Some("read".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(db.is_auth_enabled().await.unwrap());
+        assert_eq!(db.count_users().await.unwrap(), 0);
+
+        let (events_tx, _) = broadcast::channel(64);
+        let workers = WorkerManager::new(
+            db.clone(),
+            events_tx.clone(),
+            tmp.path().to_path_buf(),
+            "0.1.0-test".into(),
+        )
+        .await
+        .unwrap();
+        let wake = workers.clone();
+        let watchers = FolderWatchManager::new(
+            db.clone(),
+            events_tx.clone(),
+            Arc::new(move || wake.notify_work()),
+            workers.clone(),
+        );
+        let state = AppState {
+            db: db.clone(),
+            workers: workers.clone(),
+            watchers: watchers.clone(),
+            events: events_tx.clone(),
+            data_dir: tmp.path().to_path_buf(),
+            web_dir: None,
+            started_at: Instant::now(),
+            version: "0.1.0-test".into(),
+            login_limiter: auth::LoginRateLimiter::default(),
+            backups: BackupCoordinator::default(),
+            oidc_states: oidc::OidcStateStore::default(),
+            auth_runtime: auth::AuthRuntime::with_signing_secret(active_secret),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, build_router(state)).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+
+        // Unauthenticated read is blocked even with 0 users when HELM_AUTH_MODE=required
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/dashboard"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        // Preconfigured startup read API key works immediately
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/dashboard"))
+                .header("X-Api-Key", startup_key)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        // Read-scoped startup key cannot mutate
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/auth/users"))
+                .header("X-Api-Key", startup_key)
+                .json(&json!({ "username": "nope", "password": "password123", "role": "viewer" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // 2. Seed initial admin password via startup config; verify signed cookie works & survives same secret
+        auth::apply_startup_auth_config(
+            &db,
+            &auth::StartupAuthConfig {
+                admin_username: Some("owner".into()),
+                admin_password: Some("InitialSeedPass123!".into()),
+                auth_secret: Some(secret1.into()),
+                api_key: Some(startup_key.into()),
+                api_key_name: Some("Deploy Key".into()),
+                api_key_scope: Some("read".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let login_resp = client
+            .post(format!("{base}/api/v1/auth/login"))
+            .header(header::ORIGIN, &base)
+            .json(&json!({ "username": "owner", "password": "InitialSeedPass123!" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login_resp.status(), StatusCode::OK);
+        let admin_cookie = login_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(
+            admin_cookie.contains('.'),
+            "signed session cookie must include HMAC signature suffix"
+        );
+
+        // Change owner password; re-applying startup seed must NOT overwrite the changed password
+        let ch_resp = client
+            .post(format!("{base}/api/v1/auth/change-password"))
+            .header(header::ORIGIN, &base)
+            .header(header::COOKIE, &admin_cookie)
+            .json(&json!({
+                "currentPassword": "InitialSeedPass123!",
+                "newPassword": "ChangedOwnerPass456!"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ch_resp.status(), StatusCode::OK);
+
+        auth::apply_startup_auth_config(
+            &db,
+            &auth::StartupAuthConfig {
+                admin_username: Some("owner".into()),
+                admin_password: Some("InitialSeedPass123!".into()),
+                auth_secret: Some(secret1.into()),
+                api_key: Some(startup_key.into()),
+                api_key_name: Some("Deploy Key".into()),
+                api_key_scope: Some("read".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        // Old seed password fails; changed password still works
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/auth/login"))
+                .header(header::ORIGIN, &base)
+                .json(&json!({ "username": "owner", "password": "InitialSeedPass123!" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/auth/login"))
+                .header(header::ORIGIN, &base)
+                .json(&json!({ "username": "owner", "password": "ChangedOwnerPass456!" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        // 3. Reserved internal node key names & env-managed key protection
+        for bad_name in ["internal-node", "Embedded-Node", "internal:worker", "system:root"] {
+            let bad_key = client
+                .post(format!("{base}/api/v1/auth/api-keys"))
+                .header(header::ORIGIN, &base)
+                .header(header::COOKIE, &admin_cookie)
+                .json(&json!({ "name": bad_name, "scope": "read" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                bad_key.status(),
+                StatusCode::BAD_REQUEST,
+                "reserved name '{bad_name}' must be rejected"
+            );
+        }
+        let keys: Vec<ApiKeyRecord> = client
+            .get(format!("{base}/api/v1/auth/api-keys"))
+            .header(header::COOKIE, &admin_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let env_key = keys.iter().find(|k| k.env_managed).expect("env-managed key");
+        assert_eq!(
+            client
+                .patch(format!("{base}/api/v1/auth/api-keys/{}", env_key.id))
+                .header(header::ORIGIN, &base)
+                .header(header::COOKIE, &admin_cookie)
+                .json(&json!({ "name": "Renamed Env Key" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            client
+                .delete(format!("{base}/api/v1/auth/api-keys/{}", env_key.id))
+                .header(header::ORIGIN, &base)
+                .header(header::COOKIE, &admin_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+
+        // 4. Create viewer, log in, issue admin temporary password -> revokes viewer session + forces password change
+        let viewer: UserRecord = client
+            .post(format!("{base}/api/v1/auth/users"))
+            .header(header::ORIGIN, &base)
+            .header(header::COOKIE, &admin_cookie)
+            .json(&json!({ "username": "alice", "password": "AliceOldPassword1!", "role": "viewer" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let alice_login = client
+            .post(format!("{base}/api/v1/auth/login"))
+            .header(header::ORIGIN, &base)
+            .json(&json!({ "username": "alice", "password": "AliceOldPassword1!" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(alice_login.status(), StatusCode::OK);
+        let alice_old_cookie = alice_login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        let reset_res: ResetUserPasswordResponse = client
+            .post(format!("{base}/api/v1/auth/users/{}/reset-password", viewer.id))
+            .header(header::ORIGIN, &base)
+            .header(header::COOKIE, &admin_cookie)
+            .json(&json!({ "requireChange": true }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(reset_res.must_change_password);
+        assert!(reset_res.temporary_password.len() >= 16);
+
+        // Old session revoked & old password rejected
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/dashboard"))
+                .header(header::COOKIE, &alice_old_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/auth/login"))
+                .header(header::ORIGIN, &base)
+                .json(&json!({ "username": "alice", "password": "AliceOldPassword1!" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Sign in with temp password -> blocked from /dashboard until password changed
+        let alice_temp_login = client
+            .post(format!("{base}/api/v1/auth/login"))
+            .header(header::ORIGIN, &base)
+            .json(&json!({ "username": "alice", "password": reset_res.temporary_password }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(alice_temp_login.status(), StatusCode::OK);
+        let alice_temp_cookie = alice_temp_login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/dashboard"))
+                .header(header::COOKIE, &alice_temp_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        // Self-service password change clears mustChangePassword and unlocks dashboard
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/auth/change-password"))
+                .header(header::ORIGIN, &base)
+                .header(header::COOKIE, &alice_temp_cookie)
+                .json(&json!({
+                    "currentPassword": reset_res.temporary_password,
+                    "newPassword": "AliceBrandNewPass99!"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/dashboard"))
+                .header(header::COOKIE, &alice_temp_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        // 5. Signing secret rotation revokes active sessions; HELM_RESET_ADMIN_PASSWORD recovers owner
+        auth::apply_startup_auth_config(
+            &db,
+            &auth::StartupAuthConfig {
+                auth_secret: Some("rotated-signing-secret-beta-9876543210".into()),
+                admin_username: Some("owner".into()),
+                reset_admin_password: Some("RecoveredAdminPass789!".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/dashboard"))
+                .header(header::COOKIE, &alice_temp_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/auth/login"))
+                .header(header::ORIGIN, &base)
+                .json(&json!({ "username": "owner", "password": "RecoveredAdminPass789!" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        // Generic /system/settings never leaks auth_signing_secret_digest
+        let settings_map = db.list_settings().await.unwrap();
+        let filtered = filter_public_settings(settings_map);
+        assert!(!filtered.contains_key("auth_signing_secret_digest"));
+        assert!(!filtered.contains_key("sso_providers"));
+
+        server_task.abort();
     }
 }

@@ -14,6 +14,22 @@ Out of the box, Helm starts in **open homelab mode** (`authEnabled: false`) with
   - `operator` — Manage libraries, files, staging verdicts, jobs, flows, automations, and scans.
   - `viewer` — Read-only access to dashboards, files, jobs, logs, flows, and analytics.
 
+### Startup Provisioning & Administrator Recovery
+
+You can configure authentication non-interactively via environment variables (or equivalent `helm server` flags):
+
+- `HELM_AUTH_MODE`: Set to `required` (`enabled`/`true`) to reject unauthenticated API requests immediately on a fresh installation, or `open` (`disabled`/`false`) to start with authentication paused.
+- `HELM_AUTH_SECRET`: Optional persistent HMAC-SHA256 signing secret (at least 16 characters) for session cookies. Keeping the same secret preserves sessions across restarts; rotating the secret automatically revokes all prior sessions.
+- `HELM_ADMIN_USERNAME` / `HELM_ADMIN_PASSWORD`: Seed an initial administrator account only when zero users exist. Subsequent password changes are preserved across restarts.
+- `HELM_RESET_ADMIN_PASSWORD`: Recover a forgotten administrator password at startup without modifying libraries or media. Supply the replacement password directly (min 8 characters) or set `HELM_RESET_ADMIN_PASSWORD=true` alongside `HELM_ADMIN_PASSWORD`. Recovery restores local administrator login and revokes existing sessions for that account.
+- `HELM_API_KEY` (with optional `HELM_API_KEY_NAME` and `HELM_API_KEY_SCOPE=read|write|admin`, default `admin`): Preconfigure an environment-managed server API key at startup (min 16 characters). Only the SHA-256 hash is stored; secrets are never logged.
+
+### Temporary Password Resets & Reserved Key Names
+
+- Administrators can issue a one-time temporary password for any local account via **System → Users → Reset Password**, `POST /api/v1/auth/users/{id}/reset-password`, or `helm ctl user reset-password <id>`.
+- Issuing a temporary password immediately revokes all existing sessions for that user and requires them to set a new personal password via `POST /api/v1/auth/change-password` (or `helm ctl user passwd --username <name>`) before accessing other endpoints.
+- Reserved internal node key names (`internal-node`, `embedded-node`, `helm-internal`, `helm-internal-node`, `node-internal`, `internal`, `system-internal`, or names prefixed with `internal:` / `system:`) cannot be used or renamed via API key management. Environment-managed API keys provisioned via `HELM_API_KEY` are read-only while configured in the environment.
+
 ### Scoped API Keys
 
 Generate scoped API keys under **System → API Keys** (`POST /api/v1/auth/api-keys`):

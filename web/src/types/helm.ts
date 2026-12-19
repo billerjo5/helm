@@ -751,6 +751,14 @@ export interface UserRecord {
   createdAt: string;
   updatedAt: string;
   lastLoginAt: string | null;
+  mustChangePassword?: boolean;
+  ssoOnly?: boolean;
+}
+
+export interface ResetUserPasswordResponse {
+  user: UserRecord;
+  temporaryPassword: string;
+  mustChangePassword: boolean;
 }
 
 export type ApiKeyScope = 'read' | 'write' | 'admin';
@@ -765,6 +773,7 @@ export interface ApiKeyRecord {
   lastUsedAt: string | null;
   revoked: boolean;
   createdAt: string;
+  envManaged?: boolean;
 }
 
 export interface CreateApiKeyResponse {
@@ -772,13 +781,24 @@ export interface CreateApiKeyResponse {
   record: ApiKeyRecord;
 }
 
+export interface PublicSsoProvider {
+  id: string;
+  kind: string;
+  name: string;
+  loginUrl: string;
+}
+
 export interface AuthStatusResponse {
   authEnabled: boolean;
   hasUsers: boolean;
   authenticated: boolean;
   user: UserRecord | null;
+  authMethod?: string | null;
+  authProvider?: string | null;
+  authProviderName?: string | null;
   oidcEnabled?: boolean;
   oidcProviderName?: string | null;
+  ssoProviders?: PublicSsoProvider[];
 }
 
 export interface OidcConfigView {

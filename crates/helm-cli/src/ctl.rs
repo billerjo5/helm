@@ -210,6 +210,14 @@ impl HelmCtlClient {
         })
     }
 
+    pub(crate) fn base_url(&self) -> &Url {
+        &self.base
+    }
+
+    pub(crate) fn http_client(&self) -> &reqwest::Client {
+        &self.http
+    }
+
     fn endpoint(&self, segments: &[&str], query: &[(&str, String)]) -> Result<Url> {
         let mut url = self.base.clone();
         {
@@ -868,6 +876,7 @@ mod tests {
             login_limiter: LoginRateLimiter::default(),
             backups: BackupCoordinator::default(),
             oidc_states: OidcStateStore::default(),
+            auth_runtime: helm_server::auth::AuthRuntime::default(),
         };
         let app = build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
