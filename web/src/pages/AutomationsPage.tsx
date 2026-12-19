@@ -2,7 +2,8 @@ import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Clock, History, Play, Plus, Trash2, Zap } from 'lucide-react';
 import { helmApi } from '../api/helm';
-import type { AutomationRecord, AutomationRunRecord } from '../types/helm';
+import { AutomationHistory } from '../components/AutomationHistory';
+import type { AutomationRecord } from '../types/helm';
 import {
   Badge,
   Button,
@@ -90,6 +91,51 @@ export function AutomationsPage() {
   const [targetIntegrationId, setTargetIntegrationId] = useState('');
   const [webhookUrl, setWebhookUrl] = useState('');
   const [creating, setCreating] = useState(false);
+  const [editing, setEditing] = useState<AutomationRecord>();
+  const [onStartup, setOnStartup] = useState(false);
+  const [immediate, setImmediate] = useState(false);
+  const [bypassSlots, setBypassSlots] = useState(false);
+  const [bypassStaging, setBypassStaging] = useState(false);
+  const [executionMode, setExecutionMode] = useState('files');
+  const [payload, setPayload] = useState('{}');
+  const [frequency, setFrequency] = useState(2);
+  const [unit, setUnit] = useState('hours');
+
+  function loadRule(rule?: AutomationRecord) {
+    const trigger = rule?.triggerConfig ?? {};
+    const config = rule?.actionConfig ?? {};
+    setEditing(rule);
+    setName(rule?.name ?? '');
+    setTriggerType(rule?.triggerType ?? 'cron');
+    setCronExpr(String(trigger.cron ?? trigger.expression ?? '0 2 * * *'));
+    setOnStartup(trigger.runOnStartup === true);
+    setEventName(String(trigger.event ?? 'on_job_completed'));
+    setIntervalMins(Number(trigger.intervalSecs ?? 3600) / 60);
+    setActionType(rule?.actionType ?? 'run_flow');
+    setSelectedFlowId(rule?.flowId ?? '');
+    setSelectedLibraryIds(Array.from(new Set([
+      ...(rule?.targetLibraryId ? [rule.targetLibraryId] : []), ...(rule?.targetLibraryIds ?? []),
+    ])));
+    setSelectedNodeIds(rule?.targetNodeIds ?? []);
+    setWebhookUrl(String(config.url ?? ''));
+    setTargetIntegrationId(String(config.integrationId ?? ''));
+    setFileScope((config.fileScope === 'all_eligible' ? 'all' : config.fileScope === 'error'
+      ? 'errors' : config.fileScope ?? 'queued') as typeof fileScope);
+    setAllowOverlap(rule?.allowOverlap ?? false);
+    setExecutionMode(String(config.executionMode ?? 'files'));
+    setPayload(JSON.stringify(config.payload ?? {}, null, 2));
+    setImmediate(config.executeImmediately === true);
+    setBypassSlots(config.bypassWorkerLimits === true);
+    setBypassStaging(config.bypassStagedFileLimit === true);
+    if (rule) document.getElementById('automation-editor')?.scrollIntoView({ block: 'start' });
+  }
+
+  async function copy(text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      notify('success', 'Copied');
+    } catch { window.prompt('Copy this text', text); }
+  }
 
   const toggleId = (list: string[], id: string, setter: (v: string[]) => void) => {
     setter(list.includes(id) ? list.filter((x) => x !== id) : [...list, id]);
@@ -106,7 +152,7 @@ export function AutomationsPage() {
         triggerType === 'interval'
           ? { intervalSecs: Math.max(60, intervalMins * 60) }
           : triggerType === 'cron'
-            ? { cron: cronExpr.trim() }
+            ? { cron: cronExpr.trim(), runOnStartup: onStartup }
             : triggerType === 'event'
               ? { event: eventName }
               : {};
@@ -116,35 +162,33 @@ export function AutomationsPage() {
           : actionType === 'notify_integration'
             ? { integrationId: targetIntegrationId, eventName: 'helm.automation.triggered' }
             : actionType === 'run_flow'
-              ? { fileScope }
+              ? { fileScope, executionMode, payload: JSON.parse(payload || '{}'), executeImmediately: immediate,
+                bypassWorkerLimits: immediate && bypassSlots, bypassStagedFileLimit: immediate && bypassStaging }
               : {};
       const needsLib =
         actionType === 'scan_library' ||
         actionType === 'requeue_errors' ||
         actionType === 'queue_health_checks' ||
         actionType === 'run_flow';
-      await helmApi.createAutomation({
+      const body = {
         name: name.trim(),
-        enabled: true,
         triggerType,
-        triggerConfig,
+        triggerConfig: { ...(editing?.triggerType === triggerType && editing.triggerConfig), ...triggerConfig },
         actionType,
         targetLibraryId: needsLib ? selectedLibraryIds[0] ?? null : null,
         targetLibraryIds: needsLib ? selectedLibraryIds : [],
         targetNodeIds: actionType === 'run_flow' ? selectedNodeIds : [],
         flowId: actionType === 'run_flow' ? selectedFlowId || null : null,
-        actionConfig,
+        actionConfig: { ...(editing?.actionType === actionType && editing.actionConfig), ...actionConfig },
         allowOverlap,
-      });
-      setName('');
-      setWebhookUrl('');
-      setTargetIntegrationId('');
-      setSelectedLibraryIds([]);
-      setSelectedNodeIds([]);
-      notify('success', 'Automation created');
+      };
+      if (editing) await helmApi.updateAutomation(editing.id, body);
+      else await helmApi.createAutomation(body);
+      notify('success', editing ? 'Automation updated' : 'Automation created');
+      loadRule();
       qc.invalidateQueries({ queryKey: ['automations'] });
     } catch (e) {
-      notify('error', 'Create failed', e instanceof Error ? e.message : undefined);
+      notify('error', 'Save failed', e instanceof Error ? e.message : undefined);
     } finally {
       setCreating(false);
     }
@@ -183,6 +227,7 @@ export function AutomationsPage() {
     try {
       await helmApi.deleteAutomation(a.id);
       notify('info', 'Automation deleted', a.name);
+      if (editing?.id === a.id) loadRule();
       if (selectedRunAutoId === a.id) setSelectedRunAutoId('');
       qc.invalidateQueries({ queryKey: ['automations'] });
       qc.invalidateQueries({ queryKey: ['automation-runs'] });
@@ -198,11 +243,11 @@ export function AutomationsPage() {
     actionType === 'run_flow';
 
   return (
-    <div className="space-y-5">
+    <div id="automation-editor" className="space-y-5">
       {/* Create Form */}
       <Panel>
         <PanelHeader
-          title="New Automation"
+          title={editing ? 'Edit automation' : 'New automation'}
           subtitle="Run a chosen Flow, scan libraries, retry errors, sweep health checks, or notify webhooks on cron, startup, interval, event, or API demand"
           icon={<Zap className="h-4 w-4 text-amber-400" />}
         />
@@ -241,6 +286,19 @@ export function AutomationsPage() {
                 onChange={(e) => setCronExpr(e.target.value)}
                 className="font-mono"
               />
+              <div className="my-2 flex flex-wrap items-center gap-1 text-xs">
+                Every
+                <div className="w-16"><Input type="number" aria-label="Cron frequency" min={1}
+                  max={unit === 'hours' ? 23 : 59} value={frequency} onChange={e => setFrequency(Number(e.target.value))} /></div>
+                <div><Select aria-label="Cron unit" value={unit} onChange={e => setUnit(e.target.value)}>
+                  <option value="minutes">minutes</option><option value="hours">hours</option>
+                </Select></div>
+                <Button variant="secondary" size="xs" disabled={!Number.isInteger(frequency) || frequency < 1 || frequency >= (unit === 'hours' ? 24 : 60)}
+                  onClick={() => setCronExpr(unit === 'minutes' ? `*/${frequency} * * * *` : `0 */${frequency} * * *`)}>Build cron</Button>
+              </div>
+              <label className="flex items-center gap-2 text-xs text-slate-300">
+                <Switch checked={onStartup} onChange={setOnStartup} /> Also run on startup
+              </label>
               <div className="mt-1 flex flex-wrap gap-1">
                 {['@hourly', '@daily', '0 2 * * *', '*/30 * * * *'].map((preset) => (
                   <button
@@ -307,7 +365,17 @@ export function AutomationsPage() {
                   ))}
                 </Select>
               </div>
-              <div>
+              <label className="block text-[11px] text-slate-400">Execution
+                <Select value={executionMode} onChange={e => {
+                  setExecutionMode(e.target.value);
+                  if (e.target.value !== 'files') setImmediate(false);
+                }}>
+                  <option value="files">Process files</option>
+                  <option value="per_library">Notify once per library</option>
+                  <option value="per_node">Notify per library and node</option>
+                </Select>
+              </label>
+              {executionMode === 'files' ? <div>
                 <label className="block text-[11px] text-slate-400 mb-1">File Scope</label>
                 <Select
                   value={fileScope}
@@ -320,7 +388,10 @@ export function AutomationsPage() {
                   <option value="errors">Error files only</option>
                   <option value="all">All eligible files (re-run completed/skipped)</option>
                 </Select>
-              </div>
+              </div> : <p className="text-xs text-slate-400">
+                Runs on the server with eligible node context, even for empty libraries.
+                Use variables, checks and notifications only. No media is processed.
+              </p>}
             </>
           )}
 
@@ -409,6 +480,34 @@ export function AutomationsPage() {
             </div>
           )}
 
+          {actionType === 'run_flow' && (
+            <div className="md:col-span-3 space-y-3 text-xs text-slate-300">
+              <label className="block">Default payload (JSON object)
+                <textarea className="mt-1 w-full rounded border border-slate-700 bg-inset p-2 font-mono"
+                  rows={3} value={payload} onChange={e => setPayload(e.target.value)} />
+              </label>
+              {executionMode === 'files' && <label className="flex items-center gap-2">
+                <Switch checked={immediate} onChange={setImmediate} />
+                Prioritize immediately · unclaimed items expire after five minutes
+              </label>}
+              {immediate && <div className="space-y-2 pl-4">
+                <label className="flex items-center gap-2">
+                  <Switch checked={bypassSlots} onChange={setBypassSlots} /> Allow one extra transcode slot per class
+                </label>
+                <label className="flex items-center gap-2">
+                  <Switch checked={bypassStaging} onChange={setBypassStaging} /> Bypass pending output count limits
+                </label>
+                <p className="text-amber-300">Disk reserves, shared GPU limits and paused workers still apply.</p>
+              </div>}
+            </div>
+          )}
+          <details className="md:col-span-3 text-xs text-slate-400">
+            <summary className="cursor-pointer text-cyan-300">Automation guide</summary>
+            <p className="mt-2">Cron uses server time. Leave the node selection empty to use any eligible node.
+              A Flow processes matching indexed files across the chosen libraries, including paused libraries.
+              Manual overrides narrow the saved targets for one run. Read a payload key such as mode with
+              <code>{' {{var.automation.payload.mode}}'}</code> in a Flow. Avoid storing credentials in payloads.</p>
+          </details>
           <div className="md:col-span-3 flex flex-wrap items-center justify-between gap-3 pt-1 border-t border-slate-800/70">
             <label className="flex items-center gap-2 text-xs text-slate-300">
               <Switch checked={allowOverlap} onChange={setAllowOverlap} />
@@ -419,8 +518,9 @@ export function AutomationsPage() {
                 </span>
               </span>
             </label>
+            {editing && <Button variant="secondary" disabled={creating} onClick={() => loadRule()}>Cancel edit</Button>}
             <Button variant="primary" disabled={creating} onClick={handleCreate}>
-              <Plus className="h-3.5 w-3.5" /> {creating ? 'Creating…' : 'Create Automation'}
+              <Plus className="h-3.5 w-3.5" /> {creating ? 'Saving…' : editing ? 'Save changes' : 'Create automation'}
             </Button>
           </div>
         </div>
@@ -514,6 +614,14 @@ export function AutomationsPage() {
                         <p className="mt-1 text-slate-400">Saved targets stay unchanged. Work waits for an eligible worker.</p>
                       </details>
                     )}
+                    <div className="flex flex-wrap items-center gap-1 text-xs text-slate-400">
+                      <span>Last run {a.lastRunAt ? new Date(a.lastRunAt).toLocaleString() : 'never'}</span>
+                      <Button size="xs" variant="ghost" disabled={creating} onClick={() => loadRule(a)}>Edit</Button>
+                      <Button size="xs" variant="ghost" onClick={() => copy(a.id)}>Copy ID</Button>
+                      <Button size="xs" variant="ghost" onClick={() => copy(
+                        `curl --fail -X POST -H "X-API-Key: $HELM_API_KEY" '${window.location.origin}/api/v1/automations/${encodeURIComponent(a.id)}/run'`
+                      )}>Copy API command</Button>
+                    </div>
                     {a.lastMessage && (
                       <div className="text-[11px] font-mono text-slate-400 truncate max-w-2xl">
                         {a.lastMessage}
@@ -565,52 +673,7 @@ export function AutomationsPage() {
           }
         />
         <div className="p-4">
-          {runs.length === 0 ? (
-            <div className="text-xs text-slate-500">No automation runs recorded yet.</div>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead>
-                  <tr className="border-b border-slate-800 text-[10px] uppercase tracking-wider text-slate-500">
-                    <th className="py-2 pr-3">Automation</th>
-                    <th className="py-2 pr-3">Trigger</th>
-                    <th className="py-2 pr-3">Status</th>
-                    <th className="py-2 pr-3">Files</th>
-                    <th className="py-2 pr-3">Started</th>
-                    <th className="py-2">Summary</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800/60">
-                  {runs.map((r: AutomationRunRecord) => {
-                    const autoName =
-                      automations.find((a) => a.id === r.automationId)?.name ?? r.automationId.slice(0, 8);
-                    return (
-                      <tr key={r.id} className="hover:bg-slate-900/40">
-                        <td className="py-2 pr-3 font-medium text-slate-200">{autoName}</td>
-                        <td className="py-2 pr-3">
-                          <Badge variant="neutral">{r.triggerSource}</Badge>
-                        </td>
-                        <td className="py-2 pr-3">
-                          <Badge variant={runStatusVariant(r.status)}>{r.status}</Badge>
-                        </td>
-                        <td className="py-2 pr-3 font-mono text-[11px] text-slate-300">
-                          {r.totalFiles > 0
-                            ? `${r.completedFiles} ok / ${r.skippedFiles} skip / ${r.failedFiles} err (${r.totalFiles})`
-                            : '—'}
-                        </td>
-                        <td className="py-2 pr-3 font-mono text-[11px] text-slate-400 whitespace-nowrap">
-                          {new Date(r.startedAt).toLocaleString()}
-                        </td>
-                        <td className="py-2 text-[11px] text-slate-300 max-w-md truncate">
-                          {r.message}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
+          <AutomationHistory rules={automations} runs={runs} />
         </div>
       </Panel>
     </div>

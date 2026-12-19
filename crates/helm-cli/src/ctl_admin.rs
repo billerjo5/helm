@@ -2725,6 +2725,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cli_automation_lifecycle_and_launch_scope() {
+        let (_dir, _state, base, handle) = spawn_disposable_server().await;
+        let rule = r#"{"name":"Sweep","triggerType":"cron","triggerConfig":{"cron":"0 2 * * *","runOnStartup":true},"actionType":"http_webhook","actionConfig":{"url":"http://127.0.0.1:1"}}"#;
+        async fn api(base: &str, args: &[&str]) -> Result<CtlOutput> {
+            let mut argv = vec!["--server", base, "--json", "automation"];
+            argv.extend_from_slice(args);
+            run_cli(&argv).await
+        }
+        let saved = api(&base, &["create", rule]).await.unwrap().json;
+        let id = saved["id"].as_str().unwrap();
+        assert_eq!(api(&base, &["get", id]).await.unwrap().json["triggerConfig"]["runOnStartup"], true);
+        assert_eq!(api(&base, &["rename", id, "Evening"]).await.unwrap().json["name"], "Evening");
+        assert_eq!(api(&base, &["update", id, r#"{"enabled":false}"#]).await.unwrap().json["enabled"], false);
+        assert!(api(&base, &["run", id, "--node", "missing"]).await.is_err());
+        assert_eq!(api(&base, &["runs", id]).await.unwrap().json, serde_json::json!([]));
+        assert_eq!(api(&base, &["delete", id]).await.unwrap().json["deleted"], true);
+        handle.abort();
+    }
+
+    #[tokio::test]
     async fn node_controls_and_cli_are_scoped_to_the_selected_agent() {
         use helm_core::{CreateEnrollmentTokenRequest,NodeProvision,NodeCapabilities,ServerToNodeMsg,StorageMode};
         let (_dir, state, base, handle) = spawn_disposable_server().await;

@@ -75,3 +75,20 @@ A global pause stops new assignments and lets running jobs finish. Resume preser
 Use `helm ctl node status ID` and `helm ctl worker list` to inspect assignments. Cancel ends the current job and keeps its slot. The `kill` alias uses this same cancellation path. Use `helm ctl worker retire JOB_ID` to lower base capacity by one while the job finishes. An hourly override can prevent retirement. For an idle remote agent, `helm ctl node restart ID` relaunches the agent and `helm ctl node disconnect ID` stops it. A service supervisor may start it again.
 
 Sleep prevention depends on the host helper and permissions. Inspect the reported error if it fails. A stall timeout of zero disables automatic cancellation. When enabled, use 60–86400 seconds and allow enough time for long steps without progress reports.
+
+## Targeted automations
+
+Use `helm ctl automation run ID --library LIBRARY_ID --node NODE_ID --payload '{"mode":"sample"}'` for a single run. Alternatively, POST to `/api/v1/automations/{id}/run` with a JSON body.
+
+```json
+{
+  "libraryIds": ["library-id"],
+  "targetNodeNames": ["worker-1"],
+  "payload": {"mode": "sample"},
+  "executeImmediately": true
+}
+```
+
+Targets narrow the saved scope. Use `targetNodeIds` for stable identities. Payload fields such as `{{var.automation.payload.mode}}` apply only to this run. Immediate launches expire after five minutes in the queue. Only immediate file runs can request `bypassWorkerLimits` or `bypassStagedFileLimit`. Resource checks still apply.
+
+The default `files` mode processes indexed media. For notifications, `per_library` and `per_node` run on the server, once per library or eligible library and node pair. These modes work with empty libraries and allow variables, conditions, webhooks and integration notifications. They cannot encode media. Removing completed automation history preserves ordinary job logs.

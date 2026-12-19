@@ -72,6 +72,7 @@ pub enum CtlAction {
         cmd: JobsCmd,
     },
     /// List or trigger automations
+    #[command(visible_alias = "automation")]
     Automations {
         #[command(subcommand)]
         cmd: AutomationsCmd,
@@ -181,13 +182,7 @@ pub enum JobsCmd {
     },
 }
 
-#[derive(Subcommand, Debug, Clone)]
-pub enum AutomationsCmd {
-    /// List configured automations
-    List,
-    /// Trigger an automation immediately by ID
-    Run { id: String },
-}
+pub use crate::ctl_automation::AutomationsCmd;
 
 pub struct HelmCtlClient {
     base: Url,
@@ -768,55 +763,7 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
                 }
             }
         },
-        CtlAction::Automations { cmd } => match cmd {
-            AutomationsCmd::List => {
-                let res = client
-                    .request_json(
-                        reqwest::Method::GET,
-                        &["api", "v1", "automations"],
-                        &[],
-                        None,
-                    )
-                    .await?;
-                let mut lines = Vec::new();
-                if let Some(arr) = res.as_array() {
-                    if arr.is_empty() {
-                        lines.push("No automations configured.".to_string());
-                    } else {
-                        for a in arr {
-                            let id = a.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                            let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                            let enabled = a
-                                .get("enabled")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false);
-                            lines.push(format!(
-                                "{id}  {name}  ({})",
-                                if enabled { "enabled" } else { "disabled" }
-                            ));
-                        }
-                    }
-                }
-                Ok(CtlOutput {
-                    json: res,
-                    human: lines.join("\n"),
-                })
-            }
-            AutomationsCmd::Run { id } => {
-                let res = client
-                    .request_json(
-                        reqwest::Method::POST,
-                        &["api", "v1", "automations", &id, "run"],
-                        &[],
-                        None,
-                    )
-                    .await?;
-                Ok(CtlOutput {
-                    json: res,
-                    human: format!("Triggered automation {id}"),
-                })
-            }
-        },
+        CtlAction::Automations { cmd } => crate::ctl_automation::execute(&client, cmd).await,
         CtlAction::Backups { cmd } => crate::ctl_admin::execute_backups(&client, cmd).await,
         CtlAction::ConfigHistory { cmd } => {
             crate::ctl_admin::execute_config_history(&client, cmd).await

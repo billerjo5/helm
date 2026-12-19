@@ -662,6 +662,15 @@ export const helmApi = {
     }),
 
   // Automations
+  automationItems: (id: string, after = -1) =>
+    apiFetch<Array<{
+      id: string; seq: number; status: string; file: string; library: string; node: string | null;
+      elapsedMs: number | null; jobId: string | null; error: string | null; startedAt: string | null;
+    }>>(`/api/v1/automation-runs/${encodeURIComponent(id)}/items?after=${after}`),
+  clearAutomationHistory: (scope: { runIds: string[] } | { allFinished: true }) =>
+    apiFetch<{ deleted: number }>('/api/v1/automation-runs/clear', {
+      method: 'POST', body: JSON.stringify(scope),
+    }),
   listAutomations: () => apiFetch<AutomationRecord[]>('/api/v1/automations'),
   listAutomationRuns: (automationId?: string, limit = 50) =>
     apiFetch<AutomationRunRecord[]>(
