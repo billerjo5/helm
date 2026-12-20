@@ -9,17 +9,17 @@ COPY web/ ./
 RUN npm run build
 
 # Stage 2: Build single Rust binary (`helm`)
-FROM rust:1.85-bookworm AS rust-builder
+FROM rust:1.89-bookworm AS rust-builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ ./crates/
-RUN cargo build --release --bin helm
+RUN cargo build --locked --release --bin helm
 
 # Stage 3: Runtime with FFmpeg, HandBrakeCLI, MKVToolNix, Python3, tzdata, gosu, and optional VAAPI
 FROM debian:bookworm-slim
 
 ARG INSTALL_VAAPI=true
-# Optional pinned FFmpeg build/version selection (WRK-247).
+# Optional pinned FFmpeg build/version selection.
 # Keep HELM_FFMPEG_VERSION=system to use Debian's ffmpeg, or pass FFMPEG_STATIC_URL + FFMPEG_STATIC_SHA256
 # with HELM_FFMPEG_VERSION=7 to install a verified FFmpeg tarball into /opt/helm/ffmpeg/<ver>/bin/.
 ARG HELM_FFMPEG_VERSION=system
@@ -47,15 +47,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Optional checksum-verified custom FFmpeg bundle installation (e.g. FFmpeg 7)
-RUN if [ -n "$FFMPEG_STATIC_URL" ]; then \
+RUN set -eu; if [ -n "$FFMPEG_STATIC_URL" ]; then \
       test -n "$FFMPEG_STATIC_SHA256" || { echo "FFMPEG_STATIC_SHA256 is required when FFMPEG_STATIC_URL is set" >&2; exit 1; }; \
       mkdir -p "/opt/helm/ffmpeg/${HELM_FFMPEG_VERSION}/bin" /tmp/ffmpeg-dl; \
       curl -fsSL "$FFMPEG_STATIC_URL" -o /tmp/ffmpeg-dl/ffmpeg.archive; \
-      printf '%s  %s\n' "$FFMPEG_STATIC_SHA256" /tmp/ffmpeg-dl/ffmpeg.archive | sha256sum -c -; \
+      printf '%s  %s\n' "$FFMPEG_STATIC_SHA256" /tmp/ffmpeg-dl/ffmpeg.archive | sha256sum -c --strict -; \
       tar -xf /tmp/ffmpeg-dl/ffmpeg.archive -C /tmp/ffmpeg-dl; \
       ff_bin="$(find /tmp/ffmpeg-dl -type f -name ffmpeg | head -n 1)"; \
       fp_bin="$(find /tmp/ffmpeg-dl -type f -name ffprobe | head -n 1)"; \
-      test -n "$ff_bin" && install -m 0755 "$ff_bin" "/opt/helm/ffmpeg/${HELM_FFMPEG_VERSION}/bin/ffmpeg"; \
+      test -n "$ff_bin"; install -m 0755 "$ff_bin" "/opt/helm/ffmpeg/${HELM_FFMPEG_VERSION}/bin/ffmpeg"; \
       if [ -n "$fp_bin" ]; then install -m 0755 "$fp_bin" "/opt/helm/ffmpeg/${HELM_FFMPEG_VERSION}/bin/ffprobe"; fi; \
       rm -rf /tmp/ffmpeg-dl; \
     fi
@@ -86,7 +86,7 @@ EXPOSE 8484
 VOLUME ["/data", "/media", "/cache"]
 
 # Real healthcheck: server/all probes HTTP /health (base-path aware);
-# node runs `helm node healthcheck` and fails when disconnected or stale (WRK-016).
+# node runs `helm node healthcheck` and fails when disconnected or stale.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD ["/usr/local/bin/helm-healthcheck.sh"]
 

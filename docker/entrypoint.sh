@@ -12,7 +12,7 @@ die() {
     exit 1
 }
 
-# 1. Optional UMASK for newly created media/state files (WRK-248 / WRK-249)
+# 1. Optional UMASK for newly created media/state files
 if [ -n "${UMASK:-}" ]; then
     if [[ "$UMASK" =~ ^[0-7]{3,4}$ ]]; then
         umask "$UMASK"
@@ -21,7 +21,7 @@ if [ -n "${UMASK:-}" ]; then
     fi
 fi
 
-# 2. Container schedule timezone (WRK-250)
+# 2. Container schedule timezone
 if [ -n "${TZ:-}" ]; then
     export TZ
     if [[ "$TZ" != *".."* && -f "/usr/share/zoneinfo/${TZ}" ]]; then
@@ -34,7 +34,7 @@ if [ -n "${TZ:-}" ]; then
     fi
 fi
 
-# 3. FFmpeg version selection (WRK-247)
+# 3. FFmpeg version selection
 if [ -z "${HELM_FFMPEG_PATH:-}" ] && [ -n "${HELM_FFMPEG_VERSION:-}" ]; then
     req_ver="${HELM_FFMPEG_VERSION}"
     req_lower="$(printf '%s' "$req_ver" | tr '[:upper:]' '[:lower:]')"
@@ -80,7 +80,7 @@ fi
 # 4. Declare container execution mode (disables self-exec binary replacement)
 export HELM_IN_CONTAINER="${HELM_IN_CONTAINER:-true}"
 
-# 5. Resolve container role mode: all | server | node (WRK-021, WRK-253)
+# 5. Resolve container role mode: all | server | node
 role="$(printf '%s' "${HELM_ROLE:-all}" | tr '[:upper:]' '[:lower:]')"
 if [ "$#" -gt 0 ] && [ "$1" = "helm" ]; then
     shift
@@ -122,7 +122,7 @@ elif [[ "$1" == -* ]]; then
     esac
 fi
 
-# 6. Non-root PUID/PGID ownership & privilege drop (WRK-248, WRK-249)
+# 6. Non-root PUID/PGID ownership & privilege drop
 validate_uint() {
     [[ "$1" =~ ^[0-9]+$ ]] || die "Invalid $2='${1}' (must be a non-negative integer)"
 }
