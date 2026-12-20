@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context, Result};
 use axum::extract::State;
 use axum::Json;
-use chrono::Utc;
+use chrono::{Local, Timelike, Utc};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -162,7 +162,7 @@ fn validate_version_token(raw: &str) -> Result<String> {
     if trimmed.is_empty() || trimmed.len() > 64 {
         return Err(anyhow!("Version must be between 1 and 64 characters"));
     }
-    if trimmed.contains("..")
+    if trimmed == "." || trimmed.contains("..")
         || !trimmed
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
@@ -547,6 +547,9 @@ pub async fn put_updater_policy(
 }
 
 pub async fn check_updates(State(state): State<AppState>) -> ApiResult<Value> {
+    let _operation = state.runtime.updater_lock.try_lock().map_err(|_| {
+        ApiError::conflict("Another updater operation is in progress")
+    })?;
     let mut st = load_updater_state(&state).await;
     st.status = "checking".to_string();
     st.last_error = None;
@@ -715,13 +718,19 @@ async fn download_and_verify_package(
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let bytes = chunk.context("Reading release package stream")?;
+        total_bytes += bytes.len() as u64;
+        if pkg.size_bytes != 0 && total_bytes > pkg.size_bytes {
+            return Err(anyhow!("Release package exceeds its advertised size"));
+        }
         hasher.update(&bytes);
         file.write_all(&bytes).await?;
-        total_bytes += bytes.len() as u64;
     }
     file.flush().await?;
     drop(file);
 
+    if pkg.size_bytes != 0 && total_bytes != pkg.size_bytes {
+        return Err(anyhow!("Release package size does not match the catalog"));
+    }
     let actual = hex::encode(hasher.finalize());
     if actual != expected {
         let _ = fs::remove_file(dest_part).await;
@@ -741,10 +750,7 @@ async fn stage_downloaded_package(
     downloaded_file: &Path,
     stage_dir: &Path,
 ) -> Result<(PathBuf, Option<PathBuf>)> {
-    if stage_dir.exists() {
-        let _ = fs::remove_dir_all(stage_dir).await;
-    }
-    fs::create_dir_all(stage_dir).await?;
+    fs::create_dir(stage_dir).await?;
 
     let bin_name = if cfg!(windows) { "helm.exe" } else { "helm" };
     let target_bin = stage_dir.join(bin_name);
@@ -780,6 +786,19 @@ async fn stage_downloaded_package(
                         "Unsafe entry '{entry}' rejected inside release archive"
                     ));
                 }
+            }
+            let types = tokio::process::Command::new("tar")
+                .arg("-tvzf")
+                .arg(downloaded_file)
+                .output()
+                .await
+                .context("Inspecting release archive entry types")?;
+            if !types.status.success()
+                || !types.stdout.split(|byte| *byte == b'\n')
+                    .filter(|line| !line.is_empty())
+                    .all(|line| matches!(line.first(), Some(b'-' | b'd')))
+            {
+                return Err(anyhow!("Release archives may contain only regular files and directories"));
             }
             let extract_out = tokio::process::Command::new("tar")
                 .args(["-xzf"])
@@ -822,6 +841,17 @@ pub async fn install_update(
     State(state): State<AppState>,
     Json(req): Json<InstallUpdateRequest>,
 ) -> ApiResult<Value> {
+    let _operation = state.runtime.updater_lock.try_lock().map_err(|_| {
+        ApiError::conflict("Another updater operation is in progress")
+    })?;
+    install_release(state.clone(), req, None).await
+}
+
+async fn install_release(
+    state: AppState,
+    req: InstallUpdateRequest,
+    catalog: Option<ReleaseCatalog>,
+) -> ApiResult<Value> {
     if state.runtime.in_container {
         return Err(ApiError::conflict(
             "Native binary updates are disabled inside containers (HELM_IN_CONTAINER=true). Update the pinned container image tag instead.",
@@ -843,7 +873,10 @@ pub async fn install_update(
     st.last_error = None;
     save_updater_state(&state, &st).await?;
 
-    let catalog = match fetch_release_catalog(&state).await {
+    let catalog = match match catalog {
+        Some(catalog) => Ok(catalog),
+        None => fetch_release_catalog(&state).await,
+    } {
         Ok(c) => c,
         Err(err) => {
             st.status = "failed".to_string();
@@ -893,12 +926,14 @@ pub async fn install_update(
     };
 
     let downloads_dir = state.runtime.updates_dir.join("downloads");
-    let part_file = downloads_dir.join(format!("{}-{}.part", target_version, pkg.file_name));
+    let generation = uuid::Uuid::new_v4().simple();
+    let part_file = downloads_dir.join(format!("{generation}.part"));
     let ua = format!("helm/{}", state.version);
     let (bytes_downloaded, verified_sha256) =
         match download_and_verify_package(pkg, &part_file, &ua).await {
             Ok(res) => res,
             Err(err) => {
+                let _ = fs::remove_file(&part_file).await;
                 st.status = "failed".to_string();
                 st.last_error = Some(err.to_string());
                 let _ = save_updater_state(&state, &st).await;
@@ -906,11 +941,12 @@ pub async fn install_update(
             }
         };
 
-    let stage_dir = state.runtime.updates_dir.join(&target_version);
+    let stage_dir = state.runtime.updates_dir.join(format!("{target_version}-{generation}"));
     let (staged_bin, staged_web) = match stage_downloaded_package(pkg, &part_file, &stage_dir).await {
         Ok(res) => res,
         Err(err) => {
             let _ = fs::remove_file(&part_file).await;
+            let _ = fs::remove_dir_all(&stage_dir).await;
             st.status = "failed".to_string();
             st.last_error = Some(err.to_string());
             let _ = save_updater_state(&state, &st).await;
@@ -1021,8 +1057,21 @@ pub async fn relaunch_update(
     State(state): State<AppState>,
     payload: Option<Json<RelaunchRequest>>,
 ) -> ApiResult<Value> {
-    let req = payload.map(|p| p.0).unwrap_or_default();
-    if state.runtime.in_container && !req.dry_run.unwrap_or(false) {
+    let _operation = state.runtime.updater_lock.try_lock().map_err(|_| {
+        ApiError::conflict("Another updater operation is in progress")
+    })?;
+    relaunch_release(state.clone(), payload.map(|p| p.0).unwrap_or_default()).await
+}
+
+async fn relaunch_release(state: AppState, req: RelaunchRequest) -> ApiResult<Value> {
+    let dry_run = req.dry_run.unwrap_or(false)
+        || std::env::var("HELM_UPDATER_NO_EXEC")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
+    if !dry_run && std::env::var("HELM_RESTART_MODE").is_ok_and(|mode| mode.eq_ignore_ascii_case("exit")) {
+        return Err(ApiError::conflict("This supervisor restarts the configured executable. Deploy the staged release through the supervisor."));
+    }
+    if state.runtime.in_container && !dry_run {
         return Err(ApiError::conflict(
             "Native binary relaunch is disabled inside containers (HELM_IN_CONTAINER=true). Recreate the container with the target image tag instead.",
         ));
@@ -1076,33 +1125,41 @@ pub async fn relaunch_update(
         )));
     }
 
-    // Drain active workers before switching versions (`CON-224`)
+    if dry_run {
+        return Ok(Json(json!({
+            "ok": true,
+            "relaunching": false,
+            "dryRun": true,
+            "rollback": is_rollback,
+            "fromVersion": state.version,
+            "targetVersion": target_version,
+            "targetBinary": target_binary.to_string_lossy(),
+            "drainedActiveJobs": false,
+            "alignedRemoteNodes": [],
+            "terminatedHelpers": 0,
+        })));
+    }
+
+    // Drain active workers before switching versions
     let drain_nodes = req.drain_nodes.unwrap_or(true);
     let force = req.force.unwrap_or(false);
     let drain_timeout = Duration::from_secs(req.drain_timeout_secs.unwrap_or(30).clamp(1, 3600));
     let mut drained_jobs_waited = false;
-    let mut paused_by_drain = Vec::new();
-
-    if drain_nodes && state.workers.active_job_count().await > 0 {
-        st.status = "draining".to_string();
-        paused_by_drain = state.workers.pause_all_nodes_for_drain().await?;
-        st.drain_paused_node_ids = paused_by_drain.clone();
-        save_updater_state(&state, &st).await?;
-
+    let drain = if drain_nodes {
+        let drain = state.workers.begin_dispatch_drain().await
+            .map_err(|err| ApiError::conflict(err.to_string()))?;
         let started = Instant::now();
         while state.workers.active_job_count().await > 0 {
+            drained_jobs_waited = true;
             if started.elapsed() >= drain_timeout {
                 if !force {
                     let active = state.workers.active_job_ids().await;
-                    state.workers.restore_paused_nodes(&paused_by_drain).await;
-                    st.drain_paused_node_ids.clear();
-                    st.status = "staged".to_string();
                     st.last_error = Some(format!(
                         "Drain timed out after {}s with {} active job(s)",
                         drain_timeout.as_secs(),
                         active.len()
                     ));
-                    let _ = save_updater_state(&state, &st).await;
+                    save_updater_state(&state, &st).await?;
                     return Err(ApiError::conflict(format!(
                         "Timed out waiting for {} active worker job(s) to drain before relaunch; retry once idle or pass force=true",
                         active.len()
@@ -1112,16 +1169,12 @@ pub async fn relaunch_update(
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        drained_jobs_waited = true;
-    }
+        Some(drain)
+    } else {
+        None
+    };
 
-    // Restore nodes paused solely for drain before handing off to the new process
-    if !paused_by_drain.is_empty() {
-        state.workers.restore_paused_nodes(&paused_by_drain).await;
-        st.drain_paused_node_ids.clear();
-    }
-
-    // Request idle remote nodes on mismatched versions to restart & align (`CON-224`, `WRK-019`)
+    // Restart control-capable idle remote nodes. Their supervisor owns binary deployment.
     let mut aligned_remote_nodes = Vec::new();
     if req.align_nodes.unwrap_or(true) {
         if let Ok(nodes) = state.db.list_nodes().await {
@@ -1196,23 +1249,12 @@ pub async fn relaunch_update(
         st.previous_version = Some(prior_version.clone());
         st.previous_binary_path = prior_binary.clone();
     }
-    st.status = if req.dry_run.unwrap_or(false) {
-        "staged".to_string()
-    } else {
-        "relaunching".to_string()
-    };
+    st.status = "relaunching".to_string();
     st.last_updated_at = Some(now_iso);
     st.last_error = None;
     save_updater_state(&state, &st).await?;
 
-    let dry_run = req.dry_run.unwrap_or(false)
-        || std::env::var("HELM_UPDATER_NO_EXEC")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
-
-    let terminated_helpers = if dry_run {
-        0
-    } else {
+    let terminated_helpers = {
         let _ = state.workers.cancel_all_embedded_jobs().await;
         let term = helm_media::process_registry::terminate_tracked_processes();
         let rt = state.runtime.clone();
@@ -1226,6 +1268,9 @@ pub async fn relaunch_update(
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(150)).await;
             let _ = rt.request_restart(reason, Some(bin), web);
+            if let Some(drain) = drain {
+                drain.keep_paused();
+            }
         });
         term
     };
@@ -1244,7 +1289,106 @@ pub async fn relaunch_update(
     })))
 }
 
+fn in_update_window(hour: u32, start: u8, end: u8) -> bool {
+    let (start, end) = (u32::from(start), u32::from(end));
+    if start < end {
+        (start..end).contains(&hour)
+    } else {
+        hour >= start || hour < end
+    }
+}
+
+pub fn spawn_auto_update_scheduler(state: AppState) {
+    if state.runtime.in_container {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(15 * 60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            if let Err(err) = run_scheduled_update(&state).await {
+                tracing::warn!(error = %err.1, "Scheduled update failed");
+            }
+        }
+    });
+}
+
+async fn run_scheduled_update(state: &AppState) -> Result<(), ApiError> {
+    let policy = load_updater_policy(state).await;
+    if !policy.enabled
+        || (!policy.auto_stage && !policy.auto_relaunch)
+        || !in_update_window(Local::now().hour(), policy.window_start_hour, policy.window_end_hour)
+        || state.runtime.restart_tx.borrow().is_some()
+    {
+        return Ok(());
+    }
+    let Ok(_operation) = state.runtime.updater_lock.try_lock() else {
+        return Ok(());
+    };
+    let index_url = resolve_index_url(state);
+    if !is_https_url(&index_url) {
+        return Err(ApiError::bad_request("Scheduled updates require an HTTPS release index"));
+    }
+    let catalog = fetch_release_catalog(state).await?;
+    let Some(current) = parse_semver_triplet(&state.version) else {
+        return Ok(());
+    };
+    let Some(release) = catalog.releases.iter().filter(|release| {
+        (policy.channel == "prerelease" || !release.prerelease)
+            && release.packages.iter().any(|pkg| matches_platform(pkg, std::env::consts::OS, std::env::consts::ARCH))
+    }).filter_map(|release| {
+        let version = parse_semver_triplet(&release.version)?;
+        (version > current).then_some((version, !release.prerelease, release))
+    }).max_by_key(|(version, stable, _)| (*version, *stable)).map(|(_, _, release)| release) else {
+        return Ok(());
+    };
+
+    let version = release.version.clone();
+    let package = release.packages.iter().find(|pkg| {
+        matches_platform(pkg, std::env::consts::OS, std::env::consts::ARCH)
+    }).expect("selected release has a matching package");
+    if !is_https_url(&package.url) {
+        return Err(ApiError::bad_request("Scheduled updates require HTTPS release packages"));
+    }
+
+    let staged = load_updater_state(state).await;
+    if staged.status == "relaunching" {
+        return Ok(());
+    }
+    let already_staged = staged.staged_version.as_deref() == Some(version.as_str())
+        && staged.staged_sha256.as_deref() == Some(package.sha256.as_str())
+        && staged.staged_binary_path.as_deref().is_some_and(|path| Path::new(path).is_file());
+    if !already_staged {
+        if staged.staged_version.is_some() || !policy.auto_stage {
+            return Ok(());
+        }
+        let _ = install_release(state.clone(), InstallUpdateRequest {
+            version: version.clone(),
+            os: None,
+            arch: None,
+            allow_downgrade: Some(false),
+        }, Some(catalog)).await?;
+    }
+
+    if policy.auto_relaunch && in_update_window(Local::now().hour(), policy.window_start_hour, policy.window_end_hour) {
+        let _ = relaunch_release(state.clone(), RelaunchRequest {
+            version: Some(version),
+            align_nodes: Some(policy.align_nodes_after_drain),
+            ..RelaunchRequest::default()
+        }).await?;
+    }
+    Ok(())
+}
+
+fn is_https_url(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|url| url.scheme() == "https")
+}
+
 pub async fn reset_updater_state(State(state): State<AppState>) -> ApiResult<Value> {
+    let _operation = state.runtime.updater_lock.try_lock().map_err(|_| {
+        ApiError::conflict("Another updater operation is in progress")
+    })?;
     let mut st = load_updater_state(&state).await;
     let previous_status = st.status.clone();
 
@@ -1342,6 +1486,7 @@ mod tests {
             container_role: None,
             update_index_url: index_url,
             tools: helm_core::ToolOverrides::default(),
+            updater_lock: tokio::sync::Mutex::new(()),
             restart_tx,
             ui_restart_notify: Arc::new(tokio::sync::Notify::new()),
             ui_restart_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1364,6 +1509,16 @@ mod tests {
             oidc_states: crate::oidc::OidcStateStore::default(),
             runtime,
         }
+    }
+
+    #[test]
+    fn scheduled_updates_use_local_hour_windows() {
+        assert!(in_update_window(2, 2, 4));
+        assert!(!in_update_window(4, 2, 4));
+        assert!(in_update_window(23, 22, 2));
+        assert!(in_update_window(1, 22, 2));
+        assert!(!in_update_window(2, 22, 2));
+        assert!(in_update_window(12, 3, 3));
     }
 
     #[tokio::test]
@@ -1460,7 +1615,7 @@ mod tests {
         let mut restart_rx = state.runtime.subscribe_restart();
         let app = crate::build_router(state.clone());
 
-        // 1. Version mismatch detection (`CON-220`)
+        // 1. Version mismatch detection
         let ver_resp = app
             .clone()
             .oneshot(Request::builder().uri("/api/v1/system/version").body(Body::empty()).unwrap())
@@ -1475,7 +1630,7 @@ mod tests {
         assert_eq!(ver_json["webBundleVersion"], "0.0.9");
         assert_eq!(ver_json["versionMismatch"], true);
 
-        // 2. Node version check (`API-POST-nodes-version-check`)
+        // 2. Node version check
         let vc_resp = app
             .clone()
             .oneshot(
@@ -1495,7 +1650,7 @@ mod tests {
         .unwrap();
         assert_eq!(vc_json["compatible"], false);
 
-        // 3. Check updates without installing (`CON-226`, `CON-219`)
+        // 3. Check updates without installing
         let chk_resp = app
             .clone()
             .oneshot(
@@ -1552,7 +1707,7 @@ mod tests {
             .unwrap();
         assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
 
-        // 6. Valid checksum installs and stages binary (`WRK-019`)
+        // 6. Valid checksum installs and stages binary
         let inst_resp = app
             .clone()
             .oneshot(
@@ -1595,7 +1750,10 @@ mod tests {
         let req_val = restart_rx.borrow().clone().unwrap();
         assert!(req_val.target_binary.unwrap().to_string_lossy().contains("0.2.0"));
 
-        // 8. Rollback to previous version (`WRK-020`)
+        let active_pointer = state.runtime.updates_dir.join("active-release.json");
+        let active_before_preview = fs::read(&active_pointer).await.unwrap();
+
+        // 8. Rollback preview leaves the pending activation intact
         let rb_resp = app
             .clone()
             .oneshot(
@@ -1615,8 +1773,12 @@ mod tests {
         .unwrap();
         assert_eq!(rb_json["rollback"], true);
         assert_eq!(rb_json["targetVersion"], "0.1.0");
+        assert_eq!(rb_json["dryRun"], true);
+        assert_eq!(fs::read(&active_pointer).await.unwrap(), active_before_preview);
+        assert_eq!(load_updater_state(&state).await.status, "relaunching");
+        assert!(!restart_rx.has_changed().unwrap());
 
-        // 9. Reset stalled update state (`CON-228`)
+        // 9. Reset stalled update state
         let mut stalled = load_updater_state(&state).await;
         stalled.status = "downloading".into();
         stalled.last_error = Some("simulated stall".into());
@@ -1640,7 +1802,7 @@ mod tests {
         assert_eq!(reset_json["previousStatus"], "downloading");
         assert_eq!(reset_json["status"], "staged");
 
-        // 10. Auto-update schedule policy (`PLAN-36`) + process info + UI restart
+        // 10. Auto-update schedule policy + process info + UI restart
         let pol_resp = app
             .clone()
             .oneshot(

@@ -36,6 +36,7 @@ use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
 use futures_util::stream::Stream;
+use futures_util::FutureExt;
 use helm_core::*;
 use helm_db::{AdjustmentOutcome, Database, FileQuery};
 use helm_flow::{
@@ -234,6 +235,7 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
         container_role: cfg.container_role.clone(),
         update_index_url: cfg.update_index_url.clone(),
         tools: cfg.tools.clone(),
+        updater_lock: tokio::sync::Mutex::new(()),
         restart_tx,
         ui_restart_notify: Arc::new(tokio::sync::Notify::new()),
         ui_restart_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -328,7 +330,7 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
         "Helm server listening"
     );
 
-    // Optional dedicated UI listener port (`WRK-026`, `API-GET-restart-ui`)
+    // Optional dedicated UI listener port
     let mut ui_task_handle = None;
     if let Some(uport) = ui_port {
         let ui_state = state.clone();
@@ -361,23 +363,30 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
                 let ui_app = build_ui_router(ui_state.clone());
                 let notify = ui_state.runtime.ui_restart_notify.clone();
                 let mut stop_rx = ui_shutdown_rx.clone();
-                let serve_res = axum::serve(
+                let stop = async move {
+                    tokio::select! {
+                        _ = notify.notified() => {}
+                        _ = stop_rx.wait_for(|request| request.is_some()) => {}
+                    }
+                }.shared();
+                let serve = std::future::IntoFuture::into_future(axum::serve(
                     listener,
                     ui_app.into_make_service_with_connect_info::<SocketAddr>(),
                 )
-                .with_graceful_shutdown(async move {
-                    tokio::select! {
-                        _ = notify.notified() => {}
-                        _ = async {
-                            while stop_rx.changed().await.is_ok() {
-                                if stop_rx.borrow().is_some() {
-                                    break;
-                                }
+                .with_graceful_shutdown(stop.clone()));
+                tokio::pin!(serve);
+                let serve_res = tokio::select! {
+                    result = &mut serve => result,
+                    _ = stop => {
+                        match tokio::time::timeout(Duration::from_secs(3), &mut serve).await {
+                            Ok(result) => result,
+                            Err(_) => {
+                                warn!("UI connections remained open after the managed restart deadline");
+                                Ok(())
                             }
-                        } => {}
+                        }
                     }
-                })
-                .await;
+                };
                 if let Err(err) = serve_res {
                     warn!(%err, "Dedicated UI listener exited with error");
                 }
@@ -388,7 +397,7 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
         }));
     }
 
-    // Opt-in browser launch once after listener(s) are ready (`WRK-029`)
+    // Opt-in browser launch once after listener(s) are ready
     if cfg.open_browser {
         let launch_port = ui_port.unwrap_or(local_addr.port());
         let url = runtime::build_local_access_url(&cfg.host, launch_port, &base_path);
@@ -398,25 +407,33 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
         }
     }
 
+    updater::spawn_auto_update_scheduler(state.clone());
+
     let mut shutdown_rx = runtime_ctx.subscribe_restart();
-    axum::serve(
+    let serve = std::future::IntoFuture::into_future(axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
-        while shutdown_rx.changed().await.is_ok() {
-            if shutdown_rx.borrow().is_some() {
-                break;
+        let _ = shutdown_rx.wait_for(|request| request.is_some()).await;
+    }));
+    tokio::pin!(serve);
+    let mut restart_waiter = restart_rx.clone();
+    tokio::select! {
+        result = &mut serve => result?,
+        _ = restart_waiter.wait_for(|request| request.is_some()) => {
+            match tokio::time::timeout(Duration::from_secs(3), &mut serve).await {
+                Ok(result) => result?,
+                Err(_) => warn!("HTTP connections remained open after the managed restart deadline"),
             }
         }
-    })
-    .await?;
+    }
 
     if let Some(handle) = ui_task_handle {
         let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
     }
 
-    // Ensure helper child processes are cleanly terminated on managed restart (`CON-225`).
+    // Ensure helper child processes are cleanly terminated on managed restart.
     let _ = state.workers.cancel_all_embedded_jobs().await;
     let terminated = helm_media::process_registry::terminate_tracked_processes();
     if terminated > 0 {

@@ -10,11 +10,11 @@ pub mod tls;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, ensure, Result};
 use chrono::{Datelike, Duration as ChronoDuration, Timelike, Utc};
 use helm_core::*;
 use helm_db::{generate_secret_token, hash_secret_token, Database, PublicationKind};
@@ -150,6 +150,25 @@ impl Drop for FileLeaseGuard {
     }
 }
 
+/// Pause job dispatch in this process until the drain fails or restart takes over.
+pub struct DispatchDrain {
+    paused: Option<Arc<AtomicBool>>,
+}
+
+impl DispatchDrain {
+    pub fn keep_paused(mut self) {
+        self.paused.take();
+    }
+}
+
+impl Drop for DispatchDrain {
+    fn drop(&mut self) {
+        if let Some(paused) = self.paused.take() {
+            paused.store(false, Ordering::Release);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct WorkerManager {
     db: Database,
@@ -164,6 +183,7 @@ pub struct WorkerManager {
     next_session_id: Arc<AtomicU64>,
     busy_files: Arc<StdMutex<HashMap<String, String>>>,
     state_lock: Arc<Mutex<()>>,
+    draining: Arc<AtomicBool>,
     cache_sampler: Arc<capacity::CacheSampler>,
     capabilities: Arc<RwLock<NodeCapabilities>>,
     wake: Arc<Notify>,
@@ -266,6 +286,7 @@ impl WorkerManager {
             next_session_id: Arc::new(AtomicU64::new(1)),
             busy_files: Arc::new(StdMutex::new(HashMap::new())),
             state_lock: Arc::new(Mutex::new(())),
+            draining: Arc::default(),
             cache_sampler: Arc::default(),
             capabilities: Arc::new(RwLock::new(caps)),
             wake: Arc::new(Notify::new()),
@@ -305,29 +326,12 @@ impl WorkerManager {
         count
     }
 
-    /// Pause all currently unpaused nodes (returning IDs that were paused by this call so the
-    /// caller can restore them if drain fails or is aborted).
-    pub async fn pause_all_nodes_for_drain(&self) -> Result<Vec<String>> {
-        let mut paused_ids = Vec::new();
-        for node in self.db.list_nodes().await? {
-            if !node.paused {
-                if let Some(updated) = self
-                    .db
-                    .update_node(
-                        &node.id,
-                        UpdateNodeRequest {
-                            paused: Some(true),
-                            ..Default::default()
-                        },
-                    )
-                    .await?
-                {
-                    self.push_node_config_update(&updated).await;
-                    paused_ids.push(node.id);
-                }
-            }
-        }
-        Ok(paused_ids)
+    pub async fn begin_dispatch_drain(&self) -> Result<DispatchDrain> {
+        let _guard = self.state_lock.lock().await;
+        ensure!(!self.draining.swap(true, Ordering::AcqRel), "Job dispatch is already draining");
+        Ok(DispatchDrain {
+            paused: Some(self.draining.clone()),
+        })
     }
 
     pub async fn restore_paused_nodes(&self, node_ids: &[String]) {
@@ -963,7 +967,9 @@ impl WorkerManager {
         // can NEVER race with a worker claiming a file or library.
         let _state_guard = self.state_lock.lock().await;
 
-        if self.db.get_setting("dispatch_paused").await? == Some(serde_json::Value::Bool(true)) {
+        if self.draining.load(Ordering::Acquire)
+            || self.db.get_setting("dispatch_paused").await? == Some(serde_json::Value::Bool(true))
+        {
             return Ok(());
         }
 

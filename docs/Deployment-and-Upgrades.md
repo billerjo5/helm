@@ -89,12 +89,12 @@ Verify effective paths and detected versions with `helm doctor` or `GET /api/v1/
 ## 2. Native Platform Notes (Linux x86_64, ARM64, Windows, macOS)
 
 ### Linux (x86_64 & ARM64)
-- Prebuilt archives (`helm-linux-x86_64.tar.gz`, `helm-linux-arm64.tar.gz`) bundle the `helm` binary and `web/` UI directory alongside `SHA256SUMS`.
+- The release recipe under `ci/workflows/release.yml` defines Linux x64 and ARM64 tarballs containing `helm` and `web/`, with a separate `SHA256SUMS` file.
 - Systemd unit templates live in `deploy/helm.service` and `deploy/helm-node.service`.
 - Use `--open-browser` (`HELM_OPEN_BROWSER=true`) for desktop workstations (customizable via `HELM_BROWSER_CMD`).
 
 ### Windows (x86_64)
-- Prebuilt archive (`helm-windows-x86_64.zip`) bundles `helm.exe` and `web/`.
+- The release recipe defines a Windows x64 ZIP containing `helm.exe` and `web/` for manual installation.
 - When `helm node` is given a wildcard bind address (`0.0.0.0` or `[::]`), Windows rejects connections with `WSAEADDRNOTAVAIL`. Helm automatically repairs wildcard connect hosts to loopback (`127.0.0.1` / `[::1]`) and logs a clear warning recommending an explicit LAN/loopback address.
 - Mapped storage (`--storage-mode direct`) translates POSIX server roots to Windows drive letters (`Z:\`) and UNC shares (`\\nas\media`) case-insensitively.
 
@@ -107,7 +107,7 @@ Verify effective paths and detected versions with `helm doctor` or `GET /api/v1/
   ```
 - `--open-browser` launches via `open` on macOS.
 
-> **Packaging scope note:** This repository's Linux x64 host builds and verifies the native Rust binary, Web UI bundle, Docker assets, and Linux/Windows CI archives. Platform-specific native installers and desktop wrappers — specifically **signed macOS `.pkg`/`.dmg` installers & Homebrew casks**, **Flatpak / AppImage bundles**, **Windows `.msi` installers**, and **native desktop system-tray apps** — are **not built or signed on this Linux x64 host**. Helm runs headlessly as a single binary, systemd service, or container with optional `--open-browser`.
+> Local validation covered the Linux x64 binary and Web UI bundle. The recipe defines archive layouts for other platforms. Package availability depends on the release build.
 
 ---
 
@@ -321,7 +321,7 @@ helm ctl updater packages --version 0.2.0
 # 3. Download, verify SHA-256 checksum (rejects tampered files), and stage release
 helm ctl updater install 0.2.0
 
-# 4. Drain active worker jobs, align idle mismatched remote nodes, and relaunch into 0.2.0
+# 4. Drain active worker jobs and relaunch into 0.2.0
 helm ctl updater relaunch --version 0.2.0
 
 # 5. Roll back to the previous recorded release binary if needed
@@ -335,3 +335,16 @@ helm ctl updater policy --enabled true --window-start 2 --window-end 4 --keep-pr
 ```
 
 The same controls — including multi-release release notes, fleet version alignment badges, process tree inspector, and rollback buttons — are available to administrators under **System** in the Web Console.
+
+Scheduled checks run every 15 minutes while enabled, during the configured local-time
+window. Overnight windows wrap across midnight. Equal start and end hours allow checks
+all day. Scheduled updates require HTTPS for the index and the package. Use an index
+you trust to publish the expected SHA-256 digest. Enable auto-relaunch explicitly to
+activate an eligible staged release after dispatch drains. Rollback is an administrator
+action. Service managers configured to restart a fixed executable need to deploy the
+staged package through their own deployment process.
+
+A server relaunch can request a restart from idle remote agents on a different version.
+Deploy the matching binary on each remote host through its service manager. The native
+updater accepts raw executables and tar.gz archives. A binary rollback reuses the current
+database.

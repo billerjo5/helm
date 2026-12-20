@@ -77,7 +77,7 @@ async fn write_node_health(data_dir: &Path, status: &NodeHealthStatus) {
     }
 }
 
-/// Validate that a running remote node is actively connected to its Helm server (`WRK-016`).
+/// Validate that a running remote node is actively connected to its Helm server.
 pub fn check_node_health(data_dir: &Path, max_age_secs: u64) -> Result<NodeHealthStatus> {
     let path = node_health_file_path(data_dir);
     let raw = std::fs::read_to_string(&path).with_context(|| {
@@ -126,7 +126,7 @@ pub fn check_node_health(data_dir: &Path, max_age_secs: u64) -> Result<NodeHealt
 
 /// On Windows, connecting to wildcard bind addresses (`0.0.0.0` or `[::]`) fails with
 /// `WSAEADDRNOTAVAIL`. Repair them to explicit loopback targets (`127.0.0.1` / `[::1]`) and
-/// emit a clear warning message (`WRK-036`).
+/// emit a clear warning message.
 pub fn repair_wildcard_connect_url(raw: &str, is_windows: bool) -> (String, Option<String>) {
     let trimmed = normalize_server_http_url(raw);
     let Ok(mut parsed) = url::Url::parse(&trimmed) else {

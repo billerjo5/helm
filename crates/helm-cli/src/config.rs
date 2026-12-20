@@ -455,7 +455,7 @@ mod tests {
             Some("/opt/file/ccextractor")
         );
 
-        // 2. CLI/env overrides beat config file cleanly (`WRK-024`)
+        // 2. CLI/env overrides beat config file cleanly
         let srv_overridden = resolve_server_config(ServerCliInput {
             home: Some(home.clone()),
             config: Some(cfg_path.clone()),
@@ -492,7 +492,7 @@ mod tests {
             Some("/opt/file/ccextractor")
         );
 
-        // 3. Node config file only (`WRK-023`) + env/CLI override (`WRK-024`)
+        // 3. Node config file only + env/CLI override
         let node_from_file = resolve_node_config(NodeCliInput {
             home: Some(home.clone()),
             config: None,

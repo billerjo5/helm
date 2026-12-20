@@ -42,6 +42,7 @@ pub struct RuntimeContext {
     pub update_index_url: Option<String>,
     pub tools: ToolOverrides,
     pub restart_tx: watch::Sender<Option<RestartRequest>>,
+    pub updater_lock: tokio::sync::Mutex<()>,
     pub ui_restart_notify: Arc<Notify>,
     pub ui_restart_count: Arc<AtomicU64>,
 }
@@ -65,6 +66,7 @@ impl RuntimeContext {
             container_role: None,
             update_index_url: None,
             tools: ToolOverrides::default(),
+            updater_lock: tokio::sync::Mutex::new(()),
             restart_tx,
             ui_restart_notify: Arc::new(Notify::new()),
             ui_restart_count: Arc::new(AtomicU64::new(0)),
@@ -194,7 +196,7 @@ pub fn build_local_access_url(host: &str, port: u16, base_path: &str) -> String 
 }
 
 /// Open the console URL once on startup when `--open-browser` / `HELM_OPEN_BROWSER` is enabled.
-/// Honors `HELM_BROWSER_CMD` as an explicit/testable opener hook (`WRK-029`).
+/// Honors `HELM_BROWSER_CMD` as an explicit/testable opener hook.
 pub fn launch_browser_once(url: &str) -> Result<bool> {
     if let Ok(custom) = std::env::var("HELM_BROWSER_CMD") {
         let trimmed = custom.trim();
@@ -411,7 +413,7 @@ mod tests {
             .await
             .unwrap();
         let (events_tx, _) = tokio::sync::broadcast::channel(16);
-        // Server-only mode: internal_worker = false (`WRK-014`)
+        // Server-only mode: internal_worker = false
         let workers = helm_worker::WorkerManager::new_with_options(
             db.clone(),
             events_tx.clone(),
@@ -452,6 +454,7 @@ mod tests {
             container_role: None,
             update_index_url: None,
             tools: ToolOverrides::default(),
+            updater_lock: tokio::sync::Mutex::new(()),
             restart_tx,
             ui_restart_notify: Arc::new(Notify::new()),
             ui_restart_count: Arc::new(AtomicU64::new(0)),

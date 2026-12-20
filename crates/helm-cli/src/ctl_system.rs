@@ -75,7 +75,7 @@ pub enum UpdaterCmd {
         /// Force relaunch even if active jobs remain after drain timeout
         #[arg(long)]
         force: bool,
-        /// Validate and switch release pointers without executing process restart
+        /// Preview the release target without changing updater state or restarting
         #[arg(long)]
         dry_run: bool,
     },
@@ -563,6 +563,7 @@ mod tests {
             container_role: None,
             update_index_url: Some(format!("http://{mock_addr}/manifest.json")),
             tools: helm_core::ToolOverrides::default(),
+            updater_lock: tokio::sync::Mutex::new(()),
             restart_tx,
             ui_restart_notify: Arc::new(tokio::sync::Notify::new()),
             ui_restart_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),

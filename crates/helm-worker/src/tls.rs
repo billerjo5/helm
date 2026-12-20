@@ -97,9 +97,19 @@ pub fn build_http_client(
     if let Some(ct) = connect_timeout {
         builder = builder.connect_timeout(ct);
     }
-    if no_redirect {
-        builder = builder.redirect(reqwest::redirect::Policy::none());
-    }
+    let redirects = if no_redirect {
+        reqwest::redirect::Policy::none()
+    } else {
+        reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().first().is_some_and(|url| url.scheme() == "https")
+                && attempt.url().scheme() != "https"
+            {
+                return attempt.error("HTTPS requests cannot redirect to an insecure URL");
+            }
+            reqwest::redirect::Policy::default().redirect(attempt)
+        })
+    };
+    builder = builder.redirect(redirects);
 
     if let Some(path) = ca_cert_path {
         let certs = load_pem_certificates(path)?;
@@ -238,7 +248,7 @@ mod tests {
 
         let url = format!("https://127.0.0.1:{}/health", addr.port());
 
-        // 1. Default client MUST reject private self-signed CA cert (WRK-040).
+        // 1. Default client MUST reject private self-signed CA cert.
         let default_client = build_http_client(None, Some(Duration::from_secs(5)), None, false).unwrap();
         let untrusted_err = default_client.get(&url).send().await;
         assert!(
@@ -246,7 +256,7 @@ mod tests {
             "Default client must reject untrusted self-signed certificate"
         );
 
-        // 2. Client configured with private CA MUST succeed (WRK-039).
+        // 2. Client configured with private CA MUST succeed.
         let trusted_client =
             build_http_client(Some(&ca_crt), Some(Duration::from_secs(5)), None, false).unwrap();
         let resp = trusted_client.get(&url).send().await.unwrap();

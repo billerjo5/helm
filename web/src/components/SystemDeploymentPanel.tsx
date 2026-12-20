@@ -141,7 +141,7 @@ export function SystemDeploymentPanel({ isAdmin }: { isAdmin: boolean }) {
         'success',
         rollback ? `Rolling back to v${res.targetVersion}` : `Relaunching into v${res.targetVersion}`,
         res.alignedRemoteNodes.length > 0
-          ? `Aligned ${res.alignedRemoteNodes.length} remote node(s)`
+          ? `Requested restart for ${res.alignedRemoteNodes.length} remote node(s)`
           : undefined,
       );
     });
@@ -556,6 +556,26 @@ export function SystemDeploymentPanel({ isAdmin }: { isAdmin: boolean }) {
                   <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
                     <input
                       type="checkbox"
+                      checked={policyDraft.autoStage}
+                      onChange={(e) =>
+                        setPolicyDraft({ ...policyDraft, autoStage: e.target.checked })
+                      }
+                    />
+                    Stage eligible releases automatically
+                  </label>
+                  <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={policyDraft.autoRelaunch}
+                      onChange={(e) =>
+                        setPolicyDraft({ ...policyDraft, autoRelaunch: e.target.checked })
+                      }
+                    />
+                    Relaunch automatically after jobs drain
+                  </label>
+                  <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
                       checked={policyDraft.alignNodesAfterDrain}
                       onChange={(e) =>
                         setPolicyDraft({
@@ -564,7 +584,7 @@ export function SystemDeploymentPanel({ isAdmin }: { isAdmin: boolean }) {
                         })
                       }
                     />
-                    Align nodes after drain
+                    Restart idle mismatched nodes
                   </label>
                   <div className="flex items-center gap-2">
                     <span className="text-slate-400">Window (hrs)</span>
