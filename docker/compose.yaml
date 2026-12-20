@@ -1,26 +1,62 @@
+# Helm Docker Compose — pinned image tags, PUID/PGID ownership, TZ schedules, and role modes.
+#
+# Upgrade / rollback containers by pinning HELM_IMAGE_TAG (never floating `:latest`):
+#   HELM_IMAGE_TAG=0.1.0 docker compose -f docker/compose.yaml up -d
+#
+# Build locally from source:
+#   docker compose -f docker/compose.yaml up -d --build
+#
+# Start a standalone remote worker container alongside the server:
+#   HELM_NODE_TOKEN=hlm_join_... docker compose -f docker/compose.yaml --profile worker up -d
+
 services:
   helm:
+    image: ghcr.io/billerjo5/helm:${HELM_IMAGE_TAG:-0.1.0}
     build:
       context: ..
       dockerfile: docker/Dockerfile
+      args:
+        INSTALL_VAAPI: "true"
+        HELM_FFMPEG_VERSION: "${HELM_FFMPEG_VERSION:-system}"
     container_name: helm
     restart: unless-stopped
     ports:
-      - "8484:8484"
+      - "${HELM_PORT:-8484}:${HELM_PORT:-8484}"
+      # Optional dedicated UI listener port (set HELM_UI_PORT=8485 below to enable):
+      # - "8485:8485"
     environment:
-      HELM_HOST: 0.0.0.0
-      HELM_PORT: 8484
+      # Role: "all" (server + embedded worker) or "server" (coordinator-only, no embedded worker)
+      HELM_ROLE: "${HELM_ROLE:-all}"
+      HELM_HOST: "${HELM_HOST:-0.0.0.0}"
+      HELM_PORT: "${HELM_PORT:-8484}"
+      # HELM_UI_PORT: "8485"
+      # HELM_BASE_PATH: "/media/tools"
       HELM_DATA_DIR: /data
-      RUST_LOG: info
+      HELM_CACHE_DIR: /cache
+      HELM_IN_CONTAINER: "true"
+      # FFmpeg version selector ("system" or a bundled/mounted slot under /opt/helm/ffmpeg/<ver>)
+      HELM_FFMPEG_VERSION: "${HELM_FFMPEG_VERSION:-system}"
+      # Non-root ownership & file creation mask (WRK-248 / WRK-249)
+      PUID: "${PUID:-1000}"
+      PGID: "${PGID:-1000}"
+      UMASK: "${UMASK:-002}"
+      # Schedule timezone for 7x24 library/node/backup schedules (WRK-250)
+      TZ: "${TZ:-UTC}"
+      # Optional private CA PEM bundle for HTTPS webhooks/OIDC/updater:
+      # HELM_CA_CERT: /certs/private-ca.pem
+      RUST_LOG: "${RUST_LOG:-info}"
     volumes:
       - ./data:/data
-      # Mount your media libraries & transcode cache:
+      - ./cache:/cache
+      # Mount your media libraries:
       # - /path/to/media:/media
-      # - /path/to/cache:/cache
+      # Optional read-only private CA bundle:
+      # - ./certs/private-ca.pem:/certs/private-ca.pem:ro
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8484/health"]
+      test: ["CMD", "/usr/local/bin/helm-healthcheck.sh"]
       interval: 30s
       timeout: 5s
+      start_period: 15s
       retries: 3
     # Uncomment for Linux VAAPI / Intel QSV / AMD AMF:
     # devices:
@@ -34,35 +70,40 @@ services:
     #           count: all
     #           capabilities: [gpu, video]
 
-  # Optional standalone remote worker node using the exact same image:
+  # Optional standalone remote worker node using the exact same pinned image (HELM_ROLE=node):
   # Run with: HELM_NODE_TOKEN=hlm_join_... docker compose -f docker/compose.yaml --profile worker up -d
   helm-node:
     profiles: ["worker"]
+    image: ghcr.io/billerjo5/helm:${HELM_IMAGE_TAG:-0.1.0}
     build:
       context: ..
       dockerfile: docker/Dockerfile
     container_name: helm-node
     restart: unless-stopped
-    command:
-      - "node"
-      - "--server"
-      - "http://helm:8484"
-      - "--storage-mode"
-      - "relay"
-      - "--data-dir"
-      - "/node-data"
-      - "--cache-dir"
-      - "/cache"
     environment:
+      HELM_ROLE: node
+      HELM_IN_CONTAINER: "true"
+      HELM_SERVER_URL: "${HELM_SERVER_URL:-http://helm:8484}"
       HELM_NODE_TOKEN: "${HELM_NODE_TOKEN:-}"
-      RUST_LOG: info
+      HELM_STORAGE_MODE: "${HELM_STORAGE_MODE:-relay}"
+      HELM_NODE_DATA_DIR: /node-data
+      HELM_NODE_CACHE_DIR: /cache
+      HELM_FFMPEG_VERSION: "${HELM_FFMPEG_VERSION:-system}"
+      PUID: "${PUID:-1000}"
+      PGID: "${PGID:-1000}"
+      UMASK: "${UMASK:-002}"
+      TZ: "${TZ:-UTC}"
+      # HELM_CA_CERT: /certs/private-ca.pem
+      RUST_LOG: "${RUST_LOG:-info}"
     volumes:
       - ./node-data:/node-data
       - ./node-cache:/cache
+      # - ./certs/private-ca.pem:/certs/private-ca.pem:ro
     healthcheck:
-      test: ["CMD-SHELL", "tr '\\0' ' ' < /proc/1/cmdline | grep -q ' node'"]
+      test: ["CMD", "/usr/local/bin/helm-healthcheck.sh"]
       interval: 30s
       timeout: 5s
+      start_period: 15s
       retries: 3
     depends_on:
       helm:

@@ -17,6 +17,7 @@ Helm is a standalone media transcoding, perceptual quality gating, health-checki
 - **[Audio, Subtitles & Metadata](Audio-Subtitle-and-Metadata.md)** — Track-level language/commentary/SDH/bitmap filtering, Stereo & 5.1 compatibility audio synthesis, disposition flags, and title cleanup.
 
 ### Cluster, Extensibility & Security
+- **[Deployment & Upgrades](Deployment-and-Upgrades.md)** — Configuration precedence (`HELM_HOME`, `config.json`), tool overrides, reverse proxies (`--base-path`), dedicated `--ui-port`, dual-stack IPv6, private CA TLS, hardened Docker (`PUID`/`PGID`/`TZ`/`HELM_ROLE`/`HELM_FFMPEG_VERSION`), managed restart, and SHA-256 verified native upgrades with rollback.
 - **[Distributed Nodes](Distributed-Nodes.md)** — Running standalone Linux & Windows `helm node` workers in Direct (SMB/NFS) or HTTP Relay mode with per-node 7×24 active schedules, GPU telemetry, and lease recovery.
 - **[Plugins & Integrations](Plugins-and-Integrations.md)** — Curated Plugin Registry, 1-click `.helm-plugin.json` export/import, process-isolated external plugins (v1 JSON protocol), and native Sonarr, Radarr, Plex, Jellyfin, Discord, Slack, and signed Webhooks.
 - **[Security & Backups](Security-and-Backups.md)** — Optional Argon2id authentication, RBAC roles, scoped API keys, hot SQLite snapshots, and live transactional restore.

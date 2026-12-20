@@ -109,6 +109,18 @@ pub fn check_node_health(data_dir: &Path, max_age_secs: u64) -> Result<NodeHealt
             status.node_name
         ));
     }
+    if status.pid > 0 {
+        let mut sys = System::new();
+        let target = sysinfo::Pid::from_u32(status.pid);
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[target]), true);
+        if sys.process(target).is_none() {
+            return Err(anyhow!(
+                "Node '{}' process (pid {}) is no longer running",
+                status.node_name,
+                status.pid
+            ));
+        }
+    }
     Ok(status)
 }
 
@@ -2360,6 +2372,40 @@ mod tests {
                 pid: std::process::id(),
                 updated_at: chrono::Utc::now().to_rfc3339(),
                 last_error: Some("server closed".into()),
+            },
+        )
+        .await;
+        assert!(check_node_health(dir.path(), 45).is_err());
+
+        // Stale heartbeat must fail even when connected=true
+        write_node_health(
+            dir.path(),
+            &NodeHealthStatus {
+                connected: true,
+                server_url: "http://127.0.0.1:8484".into(),
+                node_id: Some("node-1".into()),
+                node_name: "test-node".into(),
+                version: "0.1.0".into(),
+                pid: std::process::id(),
+                updated_at: (chrono::Utc::now() - chrono::Duration::seconds(120)).to_rfc3339(),
+                last_error: None,
+            },
+        )
+        .await;
+        assert!(check_node_health(dir.path(), 45).is_err());
+
+        // Non-existent PID must fail even with a fresh heartbeat
+        write_node_health(
+            dir.path(),
+            &NodeHealthStatus {
+                connected: true,
+                server_url: "http://127.0.0.1:8484".into(),
+                node_id: Some("node-1".into()),
+                node_name: "test-node".into(),
+                version: "0.1.0".into(),
+                pid: u32::MAX - 1,
+                updated_at: chrono::Utc::now().to_rfc3339(),
+                last_error: None,
             },
         )
         .await;

@@ -195,7 +195,20 @@ All three fields are nonnegative integers and default to zero (disabled). Relay 
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/api/v1/system/capabilities` | Host media binaries (`ffmpeg`, `ffprobe`, `vmaf`, `HandBrakeCLI`, `mkvmerge`) & verified hardware encoders. |
+| `GET` | `/api/v1/system/capabilities` | Host media binaries (`ffmpeg`, `ffprobe`, `vmaf`, `HandBrakeCLI`, `mkvmerge`, `ccextractor`) & verified hardware encoders. |
+| `GET` | `/api/v1/system/runtime` | Effective home/data/logs/cache/updates paths, host/port/`uiPort`/`basePath`, timezone, resolved tool paths, and TLS policy. |
+| `GET` | `/api/v1/system/version` | Server version, web bundle version (`version.json`), mismatch indicator, and minimum compatible node version. |
+| `GET` | `/api/v1/system/processes` | Server PID/memory/uptime and active descendant/tracked media encoder helper processes (admin only). |
+| `POST` | `/api/v1/system/restart` | Gracefully cancel embedded jobs, terminate tracked media helpers, and restart the Helm server (admin only). |
+| `POST` | `/api/v1/system/restart-ui` | Independently restart the dedicated `--ui-port` listener without interrupting worker jobs (admin only). |
+| `POST` | `/api/v1/nodes/version-check` | Evaluate fleet or candidate node version compatibility against the running server. |
+| `GET` | `/api/v1/updater/status` | Updater state, staged release, rollback history, fleet version alignments, and auto-update policy (admin only). |
+| `PUT` | `/api/v1/updater/policy` | Configure scheduled auto-update window, channel, drain alignment, and rollback retention plan (admin only). |
+| `POST` | `/api/v1/updater/check` | Query the configured release catalog (`HELM_UPDATE_INDEX_URL` or GitHub Releases) for available versions & release notes (admin only). |
+| `POST` | `/api/v1/updater/packages` | List platform-matched release packages and SHA-256 digests for a target version/OS/arch (admin only). |
+| `POST` | `/api/v1/updater/install` | Download, verify SHA-256 checksum, and stage a specific release binary/archive (admin only; disabled in containers). |
+| `POST` | `/api/v1/updater/relaunch` | Drain active workers, align idle mismatched remote nodes, and relaunch into a staged release or roll back (`rollback: true`) (admin only). |
+| `POST` | `/api/v1/updater/reset` | Reset stalled updater state, restore drain-paused nodes, and remove partial `.part` downloads (admin only). |
 | `GET` / `PUT` | `/api/v1/system/settings` | Get or update global settings (including `queue_order`: `oldest_first`, `newest_first`, `largest_first`, `smallest_first`, `path_asc`, `path_desc`, `bitrate_desc`, `modified_newest`; `PUT` requires admin). |
 | `POST` | `/api/v1/system/backup` | Create a manual hot SQLite backup (`helm-*.db`, admin only). |
 | `GET` | `/api/v1/system/backups` | List available backups with `kind` (`manual`, `scheduled`, `pre_restore`, admin only). |
