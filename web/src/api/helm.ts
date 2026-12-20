@@ -1,5 +1,10 @@
 import type {
+  AddRemoteServerRequest,
   AnalyticsSummary,
+  McpSettings,
+  McpSettingsPatch,
+  MultiServerSummary,
+  SampleClip,
   ApiKeyRecord,
   ApiKeyScope,
   AuthStatusResponse,
@@ -132,6 +137,27 @@ export const helmApi = {
     apiFetch<DuplicateScanResult>('/api/v1/duplicates/scan', {
       method: 'POST',
       body: JSON.stringify(body ?? {}),
+    }),
+
+  mcpSettings: () => apiFetch<McpSettings>('/api/v1/mcp/settings'),
+  updateMcpSettings: (settings: McpSettingsPatch) =>
+    apiFetch<McpSettings>('/api/v1/mcp/settings', {
+      method: 'PUT',
+      body: JSON.stringify(settings),
+    }),
+  serversSummary: () => apiFetch<MultiServerSummary>('/api/v1/servers/summary'),
+  addRemoteServer: async (body: AddRemoteServerRequest) => {
+    await apiFetch<unknown>('/api/v1/servers', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  },
+  removeRemoteServer: (id: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/v1/servers/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  createFileSample: (id: string, body: { durationSecs: number; startSecs: number }) =>
+    apiFetch<SampleClip>(`/api/v1/files/${encodeURIComponent(id)}/sample`, {
+      method: 'POST',
+      body: JSON.stringify(body),
     }),
 
   // Libraries

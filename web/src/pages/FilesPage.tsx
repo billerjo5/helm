@@ -23,6 +23,7 @@ import { helmApi } from '../api/helm';
 import type { Job, Library, MediaFile, QueueOrder } from '../types/helm';
 import { Badge, Button, EmptyState, Input, Panel, Select } from '../components/ui';
 import { QualityMetricBadges, QualityMetricsCard } from '../components/QualityMetricsCard';
+import { FileSamplePanel } from '../components/FileSamplePanel';
 import { TrackInventoryPanel } from '../components/TrackInventoryPanel';
 import { useToast } from '../components/Toast';
 import { formatBytes, formatRelativeTime, formatUptime } from '../lib/format';
@@ -1389,6 +1390,10 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
               </div>
 
               <TrackInventoryPanel probeJson={inspectFile.probeJson} />
+              {(authStatus?.authEnabled === false || authStatus?.user?.role === 'admin' ||
+                authStatus?.user?.role === 'operator') && (
+                <FileSamplePanel key={inspectFile.id} fileId={inspectFile.id} />
+              )}
 
               {/* Job History for file */}
               <div className="space-y-2">

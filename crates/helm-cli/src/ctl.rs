@@ -10,6 +10,7 @@ use url::Url;
 
 pub use crate::ctl_admin::{BackupsCmd, ConfigHistoryCmd, FsCmd, LibrariesCmd};
 pub use crate::ctl_config::{ConfigCmd, OutputFormat, ResolvedConnection};
+pub use crate::ctl_mcp::{McpCmd, ServersCmd};
 pub use crate::ctl_platform::{ApiCmd, CompletionShell, NotifyCmd, ServerCmd, SettingsCmd};
 
 #[derive(Args, Debug, Clone)]
@@ -99,6 +100,16 @@ pub enum CtlAction {
     Api {
         #[command(subcommand)]
         cmd: ApiCmd,
+    },
+    /// Assistant MCP tool discovery, calls, settings, config snippets, and local stdio bridge
+    Mcp {
+        #[command(subcommand)]
+        cmd: McpCmd,
+    },
+    /// Manage and monitor multiple Helm servers (local + remote fleet summary)
+    Servers {
+        #[command(subcommand)]
+        cmd: ServersCmd,
     },
     /// Generate shell completion script (bash, zsh, fish, powershell)
     Completions {
@@ -208,6 +219,16 @@ pub enum FilesCmd {
         #[arg(allow_hyphen_values = true)]
         priority: i32,
     },
+    /// Generate a short FFmpeg sample clip from a scanned file while leaving the original intact
+    Sample {
+        id: String,
+        /// Sample duration in seconds (default: 30, range 0.5..=300)
+        #[arg(long, default_value_t = 30.0)]
+        duration: f64,
+        /// Start offset in seconds (default: 0, range 0..=86400)
+        #[arg(long, default_value_t = 0.0)]
+        start: f64,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -308,12 +329,7 @@ impl HelmCtlClient {
         explicit_timeout: bool,
         verbose: bool,
     ) -> Result<Self> {
-        let trimmed = server.trim().trim_end_matches('/');
-        let base = Url::parse(trimmed)
-            .with_context(|| format!("Invalid Helm server URL '{server}'"))?;
-        if !matches!(base.scheme(), "http" | "https") || base.host_str().is_none() {
-            return Err(anyhow!("Helm server URL must use http:// or https://"));
-        }
+        let base = crate::ctl_config::parse_server_url(server)?;
         let secs = timeout_secs.max(1);
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(secs))
@@ -354,15 +370,7 @@ impl HelmCtlClient {
             if let Some(tok) = &self.session_token {
                 req = req.header("Cookie", format!("helm_session={tok}"));
                 if !matches!(*method, reqwest::Method::GET | reqwest::Method::HEAD) {
-                    let origin = format!(
-                        "{}://{}{}",
-                        self.base.scheme(),
-                        self.base.host_str().unwrap_or("127.0.0.1"),
-                        self.base
-                            .port()
-                            .map(|p| format!(":{p}"))
-                            .unwrap_or_default()
-                    );
+                    let origin = self.base.origin().ascii_serialization();
                     req = req.header("Origin", origin);
                 }
             }
@@ -448,9 +456,23 @@ impl HelmCtlClient {
         query: &[(&str, String)],
         body: Option<Value>,
     ) -> Result<(reqwest::StatusCode, Value)> {
+        self.request_json_status_with_timeout(method, segments, query, body, None)
+            .await
+    }
+
+    pub(crate) async fn request_json_status_with_timeout(
+        &self,
+        method: reqwest::Method,
+        segments: &[&str],
+        query: &[(&str, String)],
+        body: Option<Value>,
+        timeout: Option<Duration>,
+    ) -> Result<(reqwest::StatusCode, Value)> {
         let url = self.endpoint(segments, query)?;
         let mut req = self.http.request(method.clone(), url.clone());
-        if segments == ["api", "v1", "jobs", "search-logs"] && !self.explicit_timeout {
+        if let Some(timeout) = timeout {
+            req = req.timeout(timeout);
+        } else if segments == ["api", "v1", "jobs", "search-logs"] && !self.explicit_timeout {
             // The server can finish a large individual report before paging.
             req = req.timeout(Duration::from_secs(300));
         }
@@ -473,7 +495,7 @@ impl HelmCtlClient {
                 started.elapsed().as_millis()
             );
         }
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.text().await?;
         let parsed = if text.trim().is_empty() {
             json!({ "ok": status.is_success() })
         } else if status.is_success() {
@@ -577,7 +599,9 @@ pub async fn run_ctl(args: CtlArgs) -> Result<()> {
         OutputFormat::Human
     };
     let out = execute_ctl(args).await?;
-    println!("{}", crate::ctl_config::format_output(&out, fmt)?);
+    if !(out.json.is_null() && out.human.is_empty()) {
+        println!("{}", crate::ctl_config::format_output(&out, fmt)?);
+    }
     Ok(())
 }
 
@@ -616,6 +640,8 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
             crate::ctl_platform::run_tool_help(&client, tool, topic).await
         }
         CtlAction::Api { cmd } => crate::ctl_platform::run_api(&client, cmd).await,
+        CtlAction::Mcp { cmd } => crate::ctl_mcp::dispatch_mcp(&client, cmd).await,
+        CtlAction::Servers { cmd } => crate::ctl_mcp::dispatch_servers(&client, cmd).await,
         CtlAction::User { cmd } => crate::ctl_access::user(&client, cmd).await,
         CtlAction::ApiKey { cmd } => crate::ctl_access::key(&client, cmd).await,
         CtlAction::Sso { cmd } => crate::ctl_access::sso(&client, cmd).await,
@@ -797,6 +823,42 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
                 Ok(CtlOutput {
                     json: res,
                     human: format!("Updated queue priority for {id} to {priority}"),
+                })
+            }
+            FilesCmd::Sample {
+                id,
+                duration,
+                start,
+            } => {
+                if !(0.5..=300.0).contains(&duration) {
+                    return Err(anyhow!("--duration must be between 0.5 and 300 seconds"));
+                }
+                if !(0.0..=86_400.0).contains(&start) {
+                    return Err(anyhow!("--start must be between 0 and 86400 seconds"));
+                }
+                let res = client
+                    .request_json(
+                        reqwest::Method::POST,
+                        &["api", "v1", "files", &id, "sample"],
+                        &[],
+                        Some(json!({
+                            "durationSecs": duration,
+                            "startSecs": start,
+                        })),
+                    )
+                    .await?;
+                let actual = res["actualDurationSecs"]
+                    .as_f64()
+                    .map(|d| format!("{d:.2}s"))
+                    .unwrap_or_else(|| "unknown".into());
+                Ok(CtlOutput {
+                    json: res.clone(),
+                    human: format!(
+                        "Created sample clip {} ({actual}, {} B, sourceIntact={})",
+                        res["samplePath"].as_str().unwrap_or("?"),
+                        res["sizeBytes"].as_u64().unwrap_or(0),
+                        res["sourceIntact"].as_bool().unwrap_or(false),
+                    ),
                 })
             }
         },

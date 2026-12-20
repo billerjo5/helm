@@ -11,6 +11,7 @@ import {
   Plug,
   Puzzle,
   Server,
+  Network,
   Settings,
   Terminal,
   Wifi,
@@ -27,6 +28,7 @@ import { FilesPage } from './pages/FilesPage';
 import { LibrariesPage } from './pages/LibrariesPage';
 import { FlowsPage } from './pages/FlowsPage';
 import { AutomationsPage } from './pages/AutomationsPage';
+import { ServersPage } from './pages/ServersPage';
 import { NodesPage } from './pages/NodesPage';
 import { PluginsPage } from './pages/PluginsPage';
 import { IntegrationsPage } from './pages/IntegrationsPage';
@@ -43,6 +45,7 @@ type NavKey =
   | 'flows'
   | 'automations'
   | 'nodes'
+  | 'servers'
   | 'plugins'
   | 'integrations'
   | 'reports'
@@ -59,6 +62,7 @@ const NAV_ITEMS: {
   { key: 'libraries', label: 'Libraries', icon: Layers },
   { key: 'flows', label: 'Flows', icon: GitBranch },
   { key: 'automations', label: 'Automations', icon: Zap },
+  { key: 'servers', label: 'Servers', icon: Network },
   { key: 'nodes', label: 'Worker Nodes', icon: Server },
   { key: 'plugins', label: 'Plugins', icon: Puzzle },
   { key: 'integrations', label: 'Integrations', icon: Plug },
@@ -208,6 +212,9 @@ function HelmShell({
               {activeTab === 'flows' && <FlowsPage />}
               {activeTab === 'automations' && <AutomationsPage />}
               {activeTab === 'nodes' && <NodesPage />}
+              {activeTab === 'servers' && (
+                <ServersPage canManage={authStatus?.authEnabled === false || authStatus?.user?.role === 'admin'} />
+              )}
               {activeTab === 'plugins' && <PluginsPage />}
               {activeTab === 'integrations' && <IntegrationsPage />}
               {activeTab === 'reports' && <ReportsPage onOpenJobLog={setSelectedJob} />}

@@ -419,6 +419,127 @@ const OPENAPI_SPEC_JSON: &str = r#"{
         "responses": { "200": { "description": "NodeCapabilities" } }
       }
     },
+    "/files/{id}/sample": {
+      "post": {
+        "tags": ["Files & Queues"],
+        "summary": "Generate a short FFmpeg sample clip from a scanned file while leaving the original untouched",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": { "durationSecs": 30, "startSecs": 0 }
+            }
+          }
+        },
+        "responses": { "200": { "description": "SampleClipResponse with samplePath, actualDurationSecs, and sourceIntact" } }
+      }
+    },
+    "/mcp": {
+      "post": {
+        "tags": ["Assistant MCP"],
+        "summary": "JSON-RPC 2.0 MCP HTTP endpoint (initialize, tools/list, tools/call filtered by effective MCP policy)",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": { "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }
+            }
+          }
+        },
+        "responses": { "200": { "description": "JSON-RPC 2.0 response" }, "403": { "description": "MCP server is disabled" } }
+      }
+    },
+    "/mcp/settings": {
+      "get": {
+        "tags": ["Assistant MCP"],
+        "summary": "Read effective MCP settings, environment locks, and permitted tool catalog",
+        "responses": { "200": { "description": "McpSettingsView" } }
+      },
+      "put": {
+        "tags": ["Assistant MCP"],
+        "summary": "Update MCP availability and permission gates (admin only; returns 409 if environment-locked)",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": { "enabled": true, "allowRead": true, "allowWrite": false, "allowDestructive": false, "allowVariables": false, "allowRawApi": false }
+            }
+          }
+        },
+        "responses": { "200": { "description": "Updated McpSettingsView" }, "409": { "description": "Locked by HELM_MCP_ENABLED or HELM_MCP_PERMISSIONS" } }
+      }
+    },
+    "/servers": {
+      "get": {
+        "tags": ["Multi-Server Monitoring"],
+        "summary": "List configured remote Helm server connections (credentials masked)",
+        "responses": { "200": { "description": "Array of RemoteServerView" } }
+      },
+      "post": {
+        "tags": ["Multi-Server Monitoring"],
+        "summary": "Add a remote Helm server connection (admin only)",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": { "name": "Backup NAS", "url": "http://192.168.1.50:8484", "apiKey": "hlm_key_..." }
+            }
+          }
+        },
+        "responses": { "200": { "description": "Created RemoteServerView" } }
+      }
+    },
+    "/servers/{id}": {
+      "delete": {
+        "tags": ["Multi-Server Monitoring"],
+        "summary": "Remove a configured remote Helm server connection (admin only)",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "Deleted" } }
+      }
+    },
+    "/servers/summary": {
+      "get": {
+        "tags": ["Multi-Server Monitoring"],
+        "summary": "Aggregate live status, version, nodes, active jobs, and queues across local and remote Helm servers",
+        "responses": { "200": { "description": "MultiServerSummaryResponse" } }
+      }
+    },
+    "/system/time": {
+      "get": {
+        "tags": ["System & Backups"],
+        "summary": "Get server UTC/local clock, timezone, and active schedule slot",
+        "responses": { "200": { "description": "Server time payload" } }
+      }
+    },
+    "/system/db-status": {
+      "get": {
+        "tags": ["System & Backups"],
+        "summary": "Inspect SQLite database health and table counts (admin only)",
+        "responses": { "200": { "description": "Database status report" } }
+      }
+    },
+    "/system/db-export": {
+      "post": {
+        "tags": ["System & Backups"],
+        "summary": "Safe read-only database collection export (admin only; secrets excluded)",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": { "collection": "libraries", "limit": 100, "offset": 0 }
+            }
+          }
+        },
+        "responses": { "200": { "description": "Collection records" } }
+      }
+    },
+    "/system/debug": {
+      "get": {
+        "tags": ["System & Backups"],
+        "summary": "Consolidated system diagnostics report with secrets redacted (admin only)",
+        "responses": { "200": { "description": "Diagnostics report" } }
+      }
+    },
     "/system/backups": {
       "get": {
         "tags": ["System & Backups"],

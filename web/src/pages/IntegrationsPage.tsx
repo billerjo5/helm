@@ -25,6 +25,7 @@ import {
   Select,
   Switch,
 } from '../components/ui';
+import { McpSettingsPanel } from '../components/McpSettingsPanel';
 import { useToast } from '../components/Toast';
 import { formatRelativeTime } from '../lib/format';
 
@@ -118,7 +119,7 @@ const KIND_META: Record<
     secretLabel: 'HMAC-SHA256 Signing Secret (optional)',
     secretPlaceholder: 'Optional secret sent as X-Helm-Signature-256',
     secretRequired: false,
-    maskUrlByDefault: false,
+    maskUrlByDefault: true,
     badge: 'neutral',
   },
 };
@@ -163,14 +164,9 @@ const EVENT_GROUPS: { group: string; events: { id: string; label: string }[] }[]
 ];
 
 function maskWebhookUrl(raw: string): string {
-  const trimmed = raw.trim();
-  const idx = trimmed.indexOf('://');
-  if (idx === -1) return '••••••••';
-  const scheme = trimmed.slice(0, idx);
-  const rest = trimmed.slice(idx + 3);
-  const slashIdx = rest.indexOf('/');
-  const host = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
-  return `${scheme}://${host}/••••••••`;
+  if (!URL.canParse(raw)) return '••••••••';
+  const url = new URL(raw);
+  return ['http:', 'https:'].includes(url.protocol) ? `${url.origin}/••••••••` : '••••••••';
 }
 
 export function IntegrationsPage() {
@@ -182,12 +178,13 @@ export function IntegrationsPage() {
     queryFn: helmApi.authStatus,
   });
   const isAdmin =
-    !authStatus?.authEnabled || authStatus?.user?.role === 'admin' || !authStatus?.user;
+    authStatus?.authEnabled === false || authStatus?.user?.role === 'admin';
 
-  const { data: integrations = [] } = useQuery({
+  const integrationsQuery = useQuery({
     queryKey: ['integrations'],
     queryFn: helmApi.listIntegrations,
   });
+  const integrations = integrationsQuery.data ?? [];
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<IntegrationRecord | null>(null);
@@ -239,7 +236,7 @@ export function IntegrationsPage() {
     setName(item.name);
     setKind(item.kind);
     setUrl(item.url);
-    // Always re-mask secret webhook URLs on reopen (CON-556)
+    // Always re-mask secret webhook URLs on reopen
     setRevealModalUrl(!(KIND_META[item.kind]?.maskUrlByDefault ?? false));
     setShowInstructions(false);
     setApiKey('');
@@ -369,6 +366,7 @@ export function IntegrationsPage() {
 
   return (
     <div className="space-y-5">
+      <McpSettingsPanel canManage={isAdmin} />
       <Panel>
         <PanelHeader
           title="First-Class Integrations & Notifications"
@@ -413,11 +411,18 @@ export function IntegrationsPage() {
 
       <Panel>
         <PanelHeader
-          title={`Configured Integrations (${integrations.length})`}
-          subtitle="Webhook URLs for Discord/Slack/Apprise are masked by default; secrets are stored server-side and signed webhooks send X-Helm-Signature-256"
+          title={integrationsQuery.data ? `Configured Integrations (${integrations.length})` : 'Configured Integrations'}
+          subtitle="Webhook URLs are masked by default. Signed webhooks send X-Helm-Signature-256."
         />
         <div className="p-4">
-          {integrations.length === 0 ? (
+          {integrationsQuery.isPending ? (
+            <p role="status" className="text-xs text-slate-400">Loading integrations…</p>
+          ) : integrationsQuery.isError ? (
+            <div className="flex items-center gap-2 text-xs">
+              <p role="alert" className="text-rose-300">Could not load integrations. {integrationsQuery.error.message}</p>
+              <Button size="xs" onClick={() => void integrationsQuery.refetch()}>Retry</Button>
+            </div>
+          ) : integrations.length === 0 ? (
             <EmptyState
               icon={<Plug className="h-7 w-7 text-slate-500" />}
               title="No integrations configured"
@@ -434,7 +439,7 @@ export function IntegrationsPage() {
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
               {integrations.map((item) => {
                 const km = KIND_META[item.kind] ?? KIND_META.webhook;
-                const shouldMask = km.maskUrlByDefault && !revealedCardIds[item.id];
+                const shouldMask = km.maskUrlByDefault && (!isAdmin || !revealedCardIds[item.id]);
                 const shownUrl = shouldMask ? maskWebhookUrl(item.url) : item.url;
                 const itemCustomText =
                   typeof item.config?.customText === 'string' ? item.config.customText : '';
@@ -555,7 +560,7 @@ export function IntegrationsPage() {
       </Panel>
 
       <Modal
-        open={modalOpen}
+        open={modalOpen && isAdmin}
         onClose={() => setModalOpen(false)}
         title={editing ? `Edit Integration: ${editing.name}` : 'Add Integration'}
         maxWidth="max-w-2xl"

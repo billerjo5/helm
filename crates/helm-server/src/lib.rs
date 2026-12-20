@@ -11,8 +11,11 @@ pub mod phase4_routes;
 mod library_config;
 pub mod library_maintenance;
 mod library_status;
+pub mod mcp;
 mod report_search;
+pub mod sample;
 pub mod scanner;
+pub mod servers;
 
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
@@ -118,6 +121,17 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
     let db_path = cfg.data_dir.join("helm.db");
     let db = Database::connect(&db_path).await?;
     let active_auth_secret = auth::apply_startup_auth_config(&db, &cfg.auth).await?;
+    let (mcp_token_hash, mcp_env_locks) = auth::parse_startup_mcp_runtime(&cfg.auth)?;
+    if mcp_token_hash.is_some() {
+        info!("Configured independent startup MCP authentication token");
+    }
+    if mcp_env_locks.enabled.is_some() || mcp_env_locks.permissions.is_some() {
+        info!(
+            enabled_locked = mcp_env_locks.enabled.is_some(),
+            permissions_locked = mcp_env_locks.permissions.is_some(),
+            "Loaded environment-locked MCP policy"
+        );
+    }
     let env_sso_providers = oidc::load_env_sso_providers();
     if !env_sso_providers.is_empty() {
         let names: Vec<&str> = env_sso_providers.keys().map(String::as_str).collect();
@@ -167,7 +181,8 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
         login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
-        auth_runtime: auth::AuthRuntime::with_startup(active_auth_secret, env_sso_providers),
+        auth_runtime: auth::AuthRuntime::with_startup(active_auth_secret, env_sso_providers)
+            .with_startup_mcp(mcp_token_hash, mcp_env_locks),
     };
 
     spawn_automation_loops(state.clone());
@@ -283,6 +298,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/files/{id}/requeue", post(requeue_file))
         .route("/files/{id}/health-check", post(queue_health_check))
         .route("/files/{id}/rescan", post(rescan_file))
+        .route("/files/{id}/sample", post(sample::create_file_sample))
         .route("/files/{id}/release-intake", post(release_intake))
         .route("/files/{id}/priority", patch(update_file_priority))
         .route("/files/{id}/verdict", post(file_staging_verdict))
@@ -444,6 +460,17 @@ pub fn build_router(state: AppState) -> Router {
         .route("/external/inform", post(external::external_inform))
         .route("/external/autoscan", post(external::external_autoscan))
         .route("/external/status", get(external::external_widget_status))
+        .route("/mcp", post(mcp::handle_mcp_rpc))
+        .route(
+            "/mcp/settings",
+            get(mcp::get_mcp_settings).put(mcp::update_mcp_settings),
+        )
+        .route(
+            "/servers",
+            get(servers::list_remote_servers).post(servers::add_remote_server),
+        )
+        .route("/servers/summary", get(servers::get_servers_summary))
+        .route("/servers/{id}", delete(servers::delete_remote_server))
         .route("/auth/status", get(auth::get_auth_status))
         .route("/auth/verify", get(auth::verify_auth_token))
         .route("/openapi.json", get(openapi::get_openapi_spec))
@@ -526,9 +553,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/status", get(external::external_widget_status))
         .route("/is-server-alive", post(external::is_server_alive))
         .route("/get-time-now", post(diagnostics::get_server_time))
+        .route("/debug", get(diagnostics::get_system_debug))
+        .route(
+            "/debug-vars/{category}",
+            get(diagnostics::get_system_debug_category),
+        )
         .route("/get-db-statuses", post(diagnostics::get_db_statuses))
         .route("/rust/db-smoke", get(diagnostics::get_db_smoke))
         .route("/cruddb", post(diagnostics::db_export_readonly))
+        .route("/create-sample", post(sample::create_sample_v2))
+        .route("/mcp", post(mcp::handle_mcp_rpc))
+        .route("/mcp-settings", get(mcp::get_mcp_settings))
+        .route("/admin/mcp-settings", post(mcp::update_mcp_settings))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::auth_middleware,
@@ -3123,10 +3159,12 @@ async fn get_capabilities(State(state): State<AppState>) -> ApiResult<NodeCapabi
 fn filter_public_settings(
     mut map: serde_json::Map<String, serde_json::Value>,
 ) -> serde_json::Map<String, serde_json::Value> {
-    // Never expose secret-bearing auth settings via the generic settings endpoint.
+    // Never expose secret-bearing auth, MCP, or remote server settings via the generic settings endpoint.
     map.remove("oidc_config");
     map.remove("sso_providers");
     map.remove("auth_signing_secret_digest");
+    map.remove(mcp::MCP_SETTINGS_KEY);
+    map.remove(servers::REMOTE_SERVERS_SETTING_KEY);
     map
 }
 
@@ -3154,6 +3192,16 @@ async fn put_settings(
     if body.contains_key("auth_signing_secret_digest") {
         return Err(ApiError::bad_request(
             "Internal authentication signing state is managed automatically by Helm",
+        ));
+    }
+    if body.contains_key(mcp::MCP_SETTINGS_KEY) {
+        return Err(ApiError::bad_request(
+            "MCP settings must be managed via /api/v1/mcp/settings",
+        ));
+    }
+    if body.contains_key(servers::REMOTE_SERVERS_SETTING_KEY) {
+        return Err(ApiError::bad_request(
+            "Remote Helm server connections must be managed via /api/v1/servers",
         ));
     }
     if let Some(raw_order) = body.get("queue_order") {
