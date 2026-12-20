@@ -80,7 +80,7 @@ async fn resolve_library_for_path(
     })
 }
 
-/// External path-event intake compatible with `tdarr_inform` / Sonarr / Radarr custom scripts.
+/// External path-event intake for Sonarr and Radarr custom scripts.
 /// Handles `add`, `change` (update/modify), and `delete` (remove) events so inventory converges
 /// immediately without scanning unrelated libraries.
 pub async fn external_inform(
@@ -184,7 +184,7 @@ pub struct AutoscanBody {
     pub fresh: Option<bool>,
 }
 
-/// Targeted external scan endpoint compatible with `tdarr_autoscan` / Autoscan triggers.
+/// Targeted external scan endpoint for Autoscan triggers.
 /// Indexes ONLY the requested file or directory within its owning library.
 pub async fn external_autoscan(
     State(state): State<AppState>,
@@ -257,7 +257,7 @@ pub async fn external_widget_status(State(state): State<AppState>) -> ApiResult<
         "errorFiles": summary.transcode_errors,
         "stagedFiles": summary.staged,
         "spaceSavedBytes": summary.space_saved_bytes,
-        // Heimdall / Homer Tdarr-compatible widget fields
+        // Heimdall / Homer compatible widget fields
         "table1Count": queued,
         "table2Count": processed,
         "table3Count": summary.transcode_errors,
@@ -391,6 +391,19 @@ mod tests {
             .await
             .unwrap();
         let lib_id = lib["id"].as_str().unwrap().to_string();
+
+        // Reject escapes even when the caller supplies a valid library ID.
+        let outside = dir.path().join("outside.mkv");
+        std::fs::copy(&clip_a, &outside).unwrap();
+        assert!(state.watchers.scan_specific_path(
+            &lib_id, &media_root.join("../outside.mkv"), false
+        ).await.is_err());
+        #[cfg(unix)]
+        {
+            let shortcut = sub_a.join("shortcut.mkv");
+            std::os::unix::fs::symlink(&outside, &shortcut).unwrap();
+            assert!(state.watchers.scan_specific_path(&lib_id, &shortcut, false).await.is_err());
+        }
 
         // 2. external/autoscan scans ONLY dir_a (beta.mkv in dir_b must NOT be indexed)
         let auto_res: Value = client

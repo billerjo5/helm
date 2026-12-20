@@ -164,18 +164,19 @@ pub fn load_config_file(path: &Path) -> Result<ClientConfigFile> {
 }
 
 pub fn save_config_file(path: &Path, cfg: &ClientConfigFile) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("Failed creating config directory '{}'", parent.display()))?;
-    }
-    let content = serde_json::to_string_pretty(cfg)?;
-    std::fs::write(path, content)
-        .with_context(|| format!("Failed writing config file '{}'", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
+    use std::io::Write;
+
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("Failed creating config directory '{}'", parent.display()))?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer_pretty(&mut file, cfg)?;
+    file.flush()?;
+    file.persist(path)
+        .with_context(|| format!("Failed replacing config file '{}'", path.display()))?;
     Ok(())
 }
 
@@ -191,6 +192,45 @@ pub fn redact_secret(raw: Option<&str>) -> Option<String> {
         let tail: String = chars[chars.len() - 4..].iter().collect();
         Some(format!("••••{tail}"))
     }
+}
+
+const DEFAULT_SERVER: &str = "http://127.0.0.1:8484";
+
+fn supplied_secret(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+pub(crate) fn parse_server_url(server: &str) -> Result<url::Url> {
+    let url = url::Url::parse(server.trim().trim_end_matches('/'))
+        .map_err(|_| anyhow!("Invalid Helm server URL"))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err(anyhow!("Helm server URL must use http:// or https://"));
+    }
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(anyhow!(
+            "Helm server URL must omit credentials, query parameters and fragments"
+        ));
+    }
+    Ok(url)
+}
+
+fn set_profile_server(profile: &mut ProfileConfig, server: Option<String>) -> Result<()> {
+    let current = parse_server_url(profile.server.as_deref().unwrap_or(DEFAULT_SERVER));
+    let next = parse_server_url(server.as_deref().unwrap_or(DEFAULT_SERVER))?;
+    if current.is_err() || current.ok().as_ref() != Some(&next) {
+        profile.api_key = None;
+        profile.session_token = None;
+        profile.username = None;
+    }
+    profile.server = server.map(|_| next.to_string());
+    Ok(())
 }
 
 pub fn resolve_connection(args: &CtlArgs) -> Result<ResolvedConnection> {
@@ -218,30 +258,24 @@ pub fn resolve_connection(args: &CtlArgs) -> Result<ResolvedConnection> {
 
     let profile = cfg.profiles.get(&profile_name).cloned().unwrap_or_default();
 
-    let server = args
-        .server
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or(profile.server)
-        .unwrap_or_else(|| "http://127.0.0.1:8484".to_string());
-
-    let api_key = args
-        .api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or(profile.api_key);
-
-    let session_token = args
-        .token
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or(profile.session_token);
+    let profile_server = profile.server.as_deref().unwrap_or(DEFAULT_SERVER);
+    let server = args.server.as_deref().unwrap_or(profile_server);
+    let server = parse_server_url(server)?
+        .as_str()
+        .trim_end_matches('/')
+        .to_string();
+    let same_server = parse_server_url(profile_server)
+        .is_ok_and(|stored| stored.as_str().trim_end_matches('/') == server);
+    let explicit_key = supplied_secret(args.api_key.as_deref());
+    let explicit_token = supplied_secret(args.token.as_deref());
+    let use_saved_credentials = same_server && explicit_key.is_none() && explicit_token.is_none();
+    let api_key =
+        explicit_key.or_else(|| use_saved_credentials.then_some(profile.api_key).flatten());
+    let session_token = explicit_token.or_else(|| {
+        use_saved_credentials
+            .then_some(profile.session_token)
+            .flatten()
+    });
 
     let timeout_secs = args.timeout.or(profile.timeout_secs).unwrap_or(30).max(1);
 
@@ -310,6 +344,7 @@ pub async fn run_config_cmd(args: &CtlArgs, cmd: ConfigCmd) -> Result<CtlOutput>
             let server = server_url
                 .or_else(|| args.server.clone())
                 .unwrap_or_else(|| "http://127.0.0.1:8484".to_string());
+            let server = parse_server_url(&server)?.to_string();
             let api_key = key.or_else(|| args.api_key.clone());
             let entry = ProfileConfig {
                 server: Some(server.clone()),
@@ -425,15 +460,16 @@ pub async fn run_config_cmd(args: &CtlArgs, cmd: ConfigCmd) -> Result<CtlOutput>
                         "Profile '{pname}' does not exist (pass --create to create it)"
                     ));
                 }
-                cfg.profiles.insert(
-                    pname.to_string(),
-                    ProfileConfig {
-                        server: server_url
+                let mut profile = ProfileConfig::default();
+                set_profile_server(
+                    &mut profile,
+                    Some(
+                        server_url
                             .or_else(|| args.server.clone())
-                            .or_else(|| Some("http://127.0.0.1:8484".into())),
-                        ..Default::default()
-                    },
-                );
+                            .unwrap_or_else(|| DEFAULT_SERVER.into()),
+                    ),
+                )?;
+                cfg.profiles.insert(pname.to_string(), profile);
             }
             cfg.active_profile = Some(pname.to_string());
             save_config_file(&config_path, &cfg)?;
@@ -491,7 +527,7 @@ pub async fn run_config_cmd(args: &CtlArgs, cmd: ConfigCmd) -> Result<CtlOutput>
             let display_val: Value;
             match k.as_str() {
                 "server" | "server_url" | "url" => {
-                    entry.server = Some(value.trim().to_string());
+                    set_profile_server(entry, Some(value))?;
                     display_val = json!(entry.server);
                 }
                 "api-key" | "api_key" | "apikey" => {
@@ -553,7 +589,7 @@ pub async fn run_config_cmd(args: &CtlArgs, cmd: ConfigCmd) -> Result<CtlOutput>
                 .ok_or_else(|| anyhow!("Profile '{target_profile}' not found"))?;
             let k = key.trim().to_ascii_lowercase();
             match k.as_str() {
-                "server" | "server_url" | "url" => entry.server = None,
+                "server" | "server_url" | "url" => set_profile_server(entry, None)?,
                 "api-key" | "api_key" | "apikey" => entry.api_key = None,
                 "token" | "session-token" | "session_token" => entry.session_token = None,
                 "timeout" | "timeout-secs" | "timeout_secs" => entry.timeout_secs = None,
@@ -594,8 +630,9 @@ pub async fn run_config_cmd(args: &CtlArgs, cmd: ConfigCmd) -> Result<CtlOutput>
 
             let client = HelmCtlClient::from_connection(&conn)?;
             let session_tok = client.login_session(&username, &pw).await?;
+            let mut cfg = load_config_file(&config_path)?;
             let entry = cfg.profiles.entry(conn.profile_name.clone()).or_default();
-            entry.server = Some(conn.server.clone());
+            set_profile_server(entry, Some(conn.server.clone()))?;
             entry.username = Some(username.clone());
             entry.session_token = Some(session_tok.clone());
             if cfg.active_profile.is_none() {
@@ -618,28 +655,53 @@ pub async fn run_config_cmd(args: &CtlArgs, cmd: ConfigCmd) -> Result<CtlOutput>
         }
         ConfigCmd::Logout => {
             let conn = resolve_connection(args)?;
-            if conn.session_token.is_some() {
-                if let Ok(client) = HelmCtlClient::from_connection(&conn) {
-                    let _ = client
-                        .request_json_status(
-                            reqwest::Method::POST,
-                            &["api", "v1", "auth", "logout"],
-                            &[],
+            let mut revoked = None;
+            if let Some(entry) = cfg.profiles.get(&conn.profile_name) {
+                if let Some(token) = &entry.session_token {
+                    let stored_server = entry.server.as_deref().unwrap_or(DEFAULT_SERVER);
+                    let result = async {
+                        let client = HelmCtlClient::new_with_options(
+                            stored_server,
                             None,
-                        )
-                        .await;
+                            Some(token.clone()),
+                            conn.timeout_secs,
+                            true,
+                            conn.verbose,
+                        )?;
+                        client
+                            .request_json(
+                                reqwest::Method::POST,
+                                &["api", "v1", "auth", "logout"],
+                                &[],
+                                None,
+                            )
+                            .await
+                    }
+                    .await;
+                    revoked = Some(result.is_ok());
+
+                    let mut current = load_config_file(&config_path)?;
+                    if let Some(current_entry) = current.profiles.get_mut(&conn.profile_name) {
+                        if current_entry.server == entry.server
+                            && current_entry.session_token.as_deref() == Some(token)
+                        {
+                            current_entry.session_token = None;
+                            save_config_file(&config_path, &current)?;
+                        }
+                    }
                 }
-            }
-            if let Some(entry) = cfg.profiles.get_mut(&conn.profile_name) {
-                entry.session_token = None;
-                save_config_file(&config_path, &cfg)?;
             }
             Ok(CtlOutput {
                 json: json!({
                     "loggedOut": true,
                     "profile": conn.profile_name,
+                    "sessionRevoked": revoked,
                 }),
-                human: format!("Cleared stored session for profile '{}'", conn.profile_name),
+                human: format!(
+                    "Cleared stored session for profile '{}'{}",
+                    conn.profile_name,
+                    if revoked == Some(false) { " (server revocation could not be confirmed)" } else { "" },
+                ),
             })
         }
     }

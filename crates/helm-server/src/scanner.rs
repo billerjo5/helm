@@ -1063,58 +1063,33 @@ impl FolderWatchManager {
 
         let target_canon = tokio::fs::canonicalize(target)
             .await
-            .unwrap_or_else(|_| target.to_path_buf());
-
-        // Find the owning source root for relative path calculation
-        let mut matched_root: Option<PathBuf> = None;
-        for root_str in &lib.source_paths {
-            let root_p = PathBuf::from(root_str);
-            let root_canon = tokio::fs::canonicalize(&root_p)
-                .await
-                .unwrap_or_else(|_| root_p.clone());
-            if target_canon == root_canon || target_canon.starts_with(&root_canon) {
-                matched_root = Some(root_canon);
-                break;
-            }
-            if target == root_p || target.starts_with(&root_p) {
-                matched_root = Some(root_p);
-                break;
-            }
-        }
-        let root = matched_root.ok_or_else(|| {
-            anyhow::anyhow!(
-                "Path '{}' is outside library '{}' source paths",
-                target.display(),
-                lib.name
-            )
-        })?;
-
-        let mut candidates: Vec<(PathBuf, String)> = Vec::new();
-        let meta = tokio::fs::metadata(&target_canon)
-            .await
-            .with_context(|| format!("Target path '{}' does not exist", target.display()))?;
-        if meta.is_file() {
-            if filter.includes(&target_canon) {
-                let rel = target_canon
-                    .strip_prefix(&root)
-                    .unwrap_or(&target_canon)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                candidates.push((target_canon.clone(), rel));
-            }
-        } else if meta.is_dir() {
-            for entry in WalkDir::new(&target_canon).into_iter().filter_map(|e| e.ok()) {
-                let p = entry.path().to_path_buf();
-                if p.is_file() && filter.includes(&p) {
-                    let rel = p
-                        .strip_prefix(&root)
-                        .unwrap_or(&p)
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    candidates.push((p, rel));
+            .with_context(|| format!("Cannot resolve target '{}'", target.display()))?;
+        // A lexical prefix can point outside the library via symlinks or '..'.
+        let mut matched_root = None;
+        for root in &lib.source_paths {
+            if let Ok(canonical) = tokio::fs::canonicalize(root).await {
+                if target_canon.starts_with(&canonical) {
+                    matched_root = Some(canonical);
+                    break;
                 }
             }
         }
+        let root = matched_root.ok_or_else(|| {
+            anyhow::anyhow!("Target is outside library '{}' source paths", lib.name)
+        })?;
+        let candidates = tokio::task::spawn_blocking(move || -> Result<Vec<_>> {
+            let mut files = Vec::new();
+            for entry in WalkDir::new(target_canon).follow_root_links(false) {
+                let entry = entry?;
+                if !entry.file_type().is_file() || !filter.includes(entry.path()) {
+                    continue;
+                }
+                let relative = entry.path().strip_prefix(&root)?.to_string_lossy().replace('\\', "/");
+                files.push((entry.into_path(), relative));
+            }
+            Ok(files)
+        })
+        .await??;
 
         let mut res = ScanResult {
             library_id: lib.id.clone(),

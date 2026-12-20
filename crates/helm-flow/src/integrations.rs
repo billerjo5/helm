@@ -67,27 +67,26 @@ pub fn translate_path_prefix(path: &str, source_prefix: &str, target_prefix: &st
 /// Redact secret path/query/userinfo components from webhook URLs (e.g. Discord/Slack bearer
 /// URLs or URLs with query tokens) when presenting to non-admin users or persisting errors.
 pub fn redact_integration_url(raw: &str, kind: IntegrationKind) -> String {
-    let trimmed = raw.trim();
-    let Some((scheme, rest)) = trimmed.split_once("://") else {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
         return "•••".to_string();
     };
-    let (authority, path_and_query) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, ""),
-    };
-    // Strip any embedded userinfo (`user:pass@host`)
-    let host_only = authority.rsplit('@').next().unwrap_or(authority);
-    let has_userinfo = authority.contains('@');
-    let has_query = path_and_query.contains('?');
+    if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
+        return "•••".to_string();
+    }
     if matches!(
         kind,
-        IntegrationKind::Discord | IntegrationKind::Slack | IntegrationKind::Apprise
-    ) || has_userinfo
-        || has_query
+        IntegrationKind::Discord
+            | IntegrationKind::Slack
+            | IntegrationKind::Apprise
+            | IntegrationKind::Webhook
+    ) || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
     {
-        format!("{scheme}://{host_only}/•••")
+        format!("{}/•••", url.origin().ascii_serialization())
     } else {
-        format!("{scheme}://{host_only}{path_and_query}")
+        raw.trim().to_string()
     }
 }
 
@@ -122,6 +121,7 @@ fn validate_http_url(raw: &str) -> Result<String> {
 fn build_client(timeout_secs: u64) -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs.clamp(1, 300)))
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent("Helm-Media-Ops/0.1")
         .build()?)
 }
@@ -1512,6 +1512,42 @@ mod tests {
         let first_line = header_str.lines().next().unwrap_or("").to_string();
         let body = raw[end..].to_vec();
         (first_line, header_str, body)
+    }
+
+    #[test]
+    fn url_redaction_hides_query_only_urls_and_webhook_paths() {
+        assert_eq!(
+            redact_integration_url("https://example.invalid?key=secret", IntegrationKind::Sonarr),
+            "https://example.invalid/•••"
+        );
+        assert_eq!(
+            redact_integration_url("https://example.invalid/hooks/secret", IntegrationKind::Webhook),
+            "https://example.invalid/•••"
+        );
+    }
+
+    #[tokio::test]
+    async fn authenticated_integration_requests_do_not_follow_redirects() {
+        use tokio::io::AsyncWriteExt;
+
+        let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first_url = format!("http://{}", first.local_addr().unwrap());
+        let destination = second.local_addr().unwrap();
+        let mock = tokio::spawn(async move {
+            let (mut socket, _) = first.accept().await.unwrap();
+            let (_, headers, _) = read_http_request(&mut socket).await;
+            assert!(headers.to_ascii_lowercase().contains("x-api-key: test-key"));
+            socket.write_all(
+                format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{destination}/\r\nContent-Length: 0\r\n\r\n").as_bytes()
+            ).await.unwrap();
+        });
+
+        let response = build_client(1).unwrap().get(first_url)
+            .header("X-Api-Key", "test-key").send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
+        assert!(tokio::time::timeout(Duration::from_millis(100), second.accept()).await.is_err());
+        mock.await.unwrap();
     }
 
     #[tokio::test]

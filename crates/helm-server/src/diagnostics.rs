@@ -24,11 +24,20 @@ fn is_sensitive_env_key(key: &str) -> bool {
 
 pub fn collect_redacted_helm_env() -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    for (k, v) in std::env::vars() {
+    for (k, v) in std::env::vars_os() {
+        let k = k.to_string_lossy().into_owned();
+        let v = v.to_string_lossy().into_owned();
         if !k.starts_with("HELM_") {
             continue;
         }
-        if is_sensitive_env_key(&k) {
+        if is_sensitive_env_key(&k)
+            || reqwest::Url::parse(&v).is_ok_and(|url| {
+                !url.username().is_empty()
+                    || url.password().is_some()
+                    || url.query().is_some()
+                    || url.fragment().is_some()
+            })
+        {
             out.insert(k, "[REDACTED]".to_string());
         } else {
             out.insert(k, v);
@@ -339,6 +348,8 @@ pub async fn db_export_readonly(
 
     let limit = req.limit.unwrap_or(100).clamp(1, 500);
     let offset = req.offset.unwrap_or(0);
+    let query_offset = i64::try_from(offset)
+        .map_err(|_| ApiError::bad_request("Offset exceeds supported range"))?;
     let id_filter = req.id.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
     let col = req.collection.trim().to_ascii_lowercase();
@@ -352,49 +363,60 @@ pub async fn db_export_readonly(
                 .into_iter()
                 .skip(offset)
                 .take(limit)
-                .map(|x| serde_json::to_value(x).unwrap_or(Value::Null))
+                .map(|mut x| {
+                    x.variables.clear();
+                    serde_json::to_value(x).unwrap_or(Value::Null)
+                })
                 .collect()
         }
         "files" | "media_files" | "filejsondb" => {
-            if let Some(id) = id_filter {
-                state
-                    .db
-                    .get_file(id)
-                    .await?
-                    .map(|f| vec![serde_json::to_value(f).unwrap_or(Value::Null)])
-                    .unwrap_or_default()
+            let items = if let Some(id) = id_filter {
+                if offset == 0 {
+                    state.db.get_file(id).await?.into_iter().collect()
+                } else {
+                    Vec::new()
+                }
             } else {
-                let page = state
+                state
                     .db
                     .list_files(helm_db::FileQuery {
                         limit: limit as i64,
-                        offset: offset as i64,
+                        offset: query_offset,
                         ..Default::default()
                     })
-                    .await?;
-                page.items
-                    .into_iter()
-                    .map(|x| serde_json::to_value(x).unwrap_or(Value::Null))
-                    .collect()
-            }
+                    .await?
+                    .items
+            };
+            items
+                .into_iter()
+                .map(|mut file| {
+                    file.probe_json = None;
+                    file.last_error = None;
+                    serde_json::to_value(file).unwrap_or(Value::Null)
+                })
+                .collect()
         }
         "jobs" => {
-            if let Some(id) = id_filter {
+            let items = if let Some(id) = id_filter {
+                if offset == 0 {
+                    state.db.get_job(id).await?.into_iter().collect()
+                } else {
+                    Vec::new()
+                }
+            } else {
                 state
                     .db
-                    .get_job(id)
+                    .list_jobs_for_export(limit as i64, query_offset)
                     .await?
-                    .map(|j| vec![serde_json::to_value(j).unwrap_or(Value::Null)])
-                    .unwrap_or_default()
-            } else {
-                let items = state.db.list_jobs(limit as i64, None, None).await?;
-                items
-                    .into_iter()
-                    .skip(offset)
-                    .take(limit)
-                    .map(|x| serde_json::to_value(x).unwrap_or(Value::Null))
-                    .collect()
-            }
+            };
+            items
+                .into_iter()
+                .map(|mut job| {
+                    job.command_preview = None;
+                    job.error_summary = None;
+                    serde_json::to_value(job).unwrap_or(Value::Null)
+                })
+                .collect()
         }
         "nodes" => {
             let mut items = state.db.list_nodes().await?;
@@ -417,7 +439,12 @@ pub async fn db_export_readonly(
                 .into_iter()
                 .skip(offset)
                 .take(limit)
-                .map(|x| serde_json::to_value(x).unwrap_or(Value::Null))
+                .map(|mut x| {
+                    for node in &mut x.graph.nodes {
+                        node.config.clear();
+                    }
+                    serde_json::to_value(x).unwrap_or(Value::Null)
+                })
                 .collect()
         }
         "automations" => {
@@ -429,7 +456,12 @@ pub async fn db_export_readonly(
                 .into_iter()
                 .skip(offset)
                 .take(limit)
-                .map(|x| serde_json::to_value(x).unwrap_or(Value::Null))
+                .map(|mut x| {
+                    x.action_config = Value::Null;
+                    x.trigger_config = Value::Null;
+                    x.last_message = None;
+                    serde_json::to_value(x).unwrap_or(Value::Null)
+                })
                 .collect()
         }
         "plugins" => {
@@ -441,7 +473,11 @@ pub async fn db_export_readonly(
                 .into_iter()
                 .skip(offset)
                 .take(limit)
-                .map(|x| serde_json::to_value(x).unwrap_or(Value::Null))
+                .map(|mut x| {
+                    x.script_content.clear();
+                    x.last_message = None;
+                    serde_json::to_value(x).unwrap_or(Value::Null)
+                })
                 .collect()
         }
         "integrations" => {
@@ -455,6 +491,9 @@ pub async fn db_export_readonly(
                 .take(limit)
                 .map(|mut x| {
                     x.url = redact_integration_url(&x.url, x.kind);
+                    x.api_key_hint = None;
+                    x.config = Value::Null;
+                    x.last_message = None;
                     serde_json::to_value(x).unwrap_or(Value::Null)
                 })
                 .collect()
@@ -684,6 +723,8 @@ mod tests {
         for path in [
             "/api/v1/system/debug",
             "/api/v1/system/debug/server",
+            "/api/v2/debug",
+            "/api/v2/debug-vars/queues",
             "/api/v1/system/db-status",
             "/api/v1/system/db-smoke",
             "/api/v1/system/processes",
@@ -760,6 +801,33 @@ mod tests {
             .unwrap();
         assert_eq!(export["readOnly"], true);
         assert_eq!(export["collection"], "libraries");
+
+        db.create_integration(helm_core::CreateIntegrationRequest {
+            name: "Diagnostic test".into(),
+            kind: helm_core::IntegrationKind::Webhook,
+            enabled: true,
+            url: "https://example.invalid/hooks/private-path-secret".into(),
+            api_key: "diagnostic-key-9234".into(),
+            events: Vec::new(),
+            config: json!({"headers": {"Authorization": "opaque-config-secret"}}),
+        })
+        .await
+        .unwrap();
+        let integrations: Value = client
+            .post(format!("{base}/api/v1/system/db-export"))
+            .header("X-API-Key", &admin_key)
+            .json(&json!({ "collection": "integrations" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let record = integrations["records"].as_array().unwrap().first().unwrap();
+        assert_eq!(record["url"], "https://example.invalid/•••");
+        assert_eq!(record["hasApiKey"], true);
+        assert!(record["apiKeyHint"].is_null());
+        assert!(record["config"].is_null());
 
         // Verify settings schema works
         let schema: Value = client

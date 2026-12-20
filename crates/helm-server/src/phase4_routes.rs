@@ -287,6 +287,9 @@ pub async fn list_integrations(
     if !is_admin {
         for item in &mut items {
             item.url = redact_integration_url(&item.url, item.kind);
+            item.api_key_hint = None;
+            item.config = json!({ "customText": item.config.get("customText").and_then(|text| text.as_str()).unwrap_or("") });
+            item.last_message = None;
         }
     }
     Ok(Json(items))
@@ -625,7 +628,12 @@ pub fn spawn_integration_event_loop(state: AppState) {
 
 pub async fn get_notifications_config(
     State(state): State<AppState>,
+    identity: Option<Extension<AuthIdentity>>,
 ) -> ApiResult<serde_json::Value> {
+    let is_admin = !state.db.is_auth_enabled().await?
+        || identity
+            .as_ref()
+            .is_some_and(|Extension(id)| id.scope == ApiKeyScope::Admin);
     let items = state.db.list_integrations().await?;
     let notification_items: Vec<serde_json::Value> = items
         .iter()
@@ -646,11 +654,11 @@ pub async fn get_notifications_config(
                 "enabled": i.enabled,
                 "urlMasked": redact_integration_url(&i.url, i.kind),
                 "hasApiKey": i.has_api_key,
-                "apiKeyHint": i.api_key_hint,
+                "apiKeyHint": is_admin.then(|| i.api_key_hint.as_deref()).flatten(),
                 "events": i.events,
                 "customText": i.config.get("customText").and_then(|v| v.as_str()).unwrap_or(""),
                 "lastStatus": i.last_status,
-                "lastMessage": i.last_message,
+                "lastMessage": is_admin.then(|| i.last_message.as_deref()).flatten(),
                 "lastTriggeredAt": i.last_triggered_at,
             })
         })
@@ -669,7 +677,7 @@ pub async fn get_notifications_config(
                 "customText": d.config.get("customText").and_then(|v| v.as_str()).unwrap_or(""),
                 "events": d.events,
                 "lastStatus": d.last_status,
-                "lastMessage": d.last_message,
+                "lastMessage": is_admin.then(|| d.last_message.as_deref()).flatten(),
                 "lastTriggeredAt": d.last_triggered_at,
             })
         });

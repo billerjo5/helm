@@ -2720,6 +2720,15 @@ impl Database {
         Ok(rows.iter().map(row_to_job).collect())
     }
 
+    pub async fn list_jobs_for_export(&self, limit: i64, offset: i64) -> Result<Vec<Job>> {
+        let rows = sqlx::query("SELECT * FROM jobs ORDER BY started_at DESC, id DESC LIMIT ? OFFSET ?")
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows.iter().map(row_to_job).collect())
+    }
+
     pub async fn list_jobs_for_log_search(
         &self,
         status: Option<&str>,
