@@ -5,6 +5,7 @@ import type {
   AuthStatusResponse,
   AutomationRecord,
   AutomationRunRecord,
+  AutoUpdatePolicy,
   BackupRecord,
   BackupScheduleConfig,
   BackupScheduleStatus,
@@ -50,12 +51,18 @@ import type {
   PluginRecord,
   PluginRuntime,
   PluginTestResult,
+  ProcessInfoResponse,
   RegistryPluginStatus,
+  ReleaseEntry,
+  ReleasePackage,
   RoutingWaitingReason,
   RunScheduledBackupResponse,
+  RuntimeInfo,
   ScanResult,
   StorageMode,
+  SystemVersionInfo,
   TestPathMappingsResponse,
+  UpdaterStatusResponse,
   UserRecord,
   UserRole,
   ValidateProfileResponse,
@@ -398,6 +405,90 @@ export const helmApi = {
 
   // System
   capabilities: () => apiFetch<NodeCapabilities>('/api/v1/system/capabilities'),
+  runtimeInfo: () => apiFetch<RuntimeInfo>('/api/v1/system/runtime'),
+  systemVersion: () => apiFetch<SystemVersionInfo>('/api/v1/system/version'),
+  processInfo: () => apiFetch<ProcessInfoResponse>('/api/v1/system/processes'),
+  restartServer: (reason?: string) =>
+    apiFetch<{ ok: boolean; restarting: boolean; pid: number; terminatedHelpers: number }>(
+      '/api/v1/system/restart',
+      { method: 'POST', body: JSON.stringify(reason ? { reason } : {}) },
+    ),
+  restartUi: () =>
+    apiFetch<{ ok: boolean; restarted: boolean; uiPort: number; restartCount: number }>(
+      '/api/v1/system/restart-ui',
+      { method: 'POST' },
+    ),
+  updaterStatus: () => apiFetch<UpdaterStatusResponse>('/api/v1/updater/status'),
+  saveUpdaterPolicy: (policy: AutoUpdatePolicy) =>
+    apiFetch<AutoUpdatePolicy>('/api/v1/updater/policy', {
+      method: 'PUT',
+      body: JSON.stringify(policy),
+    }),
+  updaterCheck: () =>
+    apiFetch<{
+      currentVersion: string;
+      latestVersion: string | null;
+      updateAvailable: boolean;
+      checkedAt: string | null;
+      inContainer: boolean;
+      releases: ReleaseEntry[];
+    }>('/api/v1/updater/check', { method: 'POST' }),
+  updaterPackages: (body?: { version?: string; os?: string; arch?: string }) =>
+    apiFetch<{
+      version: string;
+      publishedAt: string | null;
+      notes: string;
+      os: string;
+      arch: string;
+      packages: ReleasePackage[];
+      allPackages: ReleasePackage[];
+    }>('/api/v1/updater/packages', {
+      method: 'POST',
+      body: JSON.stringify(body ?? {}),
+    }),
+  updaterInstall: (body: { version: string; os?: string; arch?: string; allowDowngrade?: boolean }) =>
+    apiFetch<{
+      ok: boolean;
+      staged: boolean;
+      version: string;
+      isDowngrade: boolean;
+      sha256Verified: boolean;
+      sha256: string;
+      bytesDownloaded: number;
+      binaryPath: string;
+      previousVersion: string | null;
+      rollbackAvailable: boolean;
+    }>('/api/v1/updater/install', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updaterRelaunch: (body?: {
+    version?: string;
+    rollback?: boolean;
+    drainNodes?: boolean;
+    drainTimeoutSecs?: number;
+    alignNodes?: boolean;
+    force?: boolean;
+    dryRun?: boolean;
+  }) =>
+    apiFetch<{
+      ok: boolean;
+      relaunching: boolean;
+      dryRun: boolean;
+      rollback: boolean;
+      fromVersion: string;
+      targetVersion: string;
+      targetBinary: string;
+      alignedRemoteNodes: string[];
+    }>('/api/v1/updater/relaunch', {
+      method: 'POST',
+      body: JSON.stringify(body ?? {}),
+    }),
+  updaterReset: () =>
+    apiFetch<{ ok: boolean; previousStatus: string; status: string; cleanedPartFiles: number }>(
+      '/api/v1/updater/reset',
+      { method: 'POST' },
+    ),
   settings: () => apiFetch<Record<string, unknown>>('/api/v1/system/settings'),
   saveSettings: (body: Record<string, unknown>) =>
     apiFetch<Record<string, unknown>>('/api/v1/system/settings', {

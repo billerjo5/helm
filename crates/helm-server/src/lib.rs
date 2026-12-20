@@ -16,6 +16,8 @@ mod library_status;
 mod report_search;
 pub mod runtime;
 pub mod scanner;
+pub mod system_ops;
+pub mod updater;
 
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
@@ -252,6 +254,8 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
         runtime: runtime_ctx.clone(),
     };
 
+    updater::reconcile_state_on_startup(&state).await;
+
     spawn_automation_loops(state.clone());
     phase4_routes::spawn_integration_event_loop(state.clone());
     phase4_routes::spawn_backup_scheduler_loop(state.clone());
@@ -438,7 +442,16 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
             "Re-executing Helm server binary for managed restart"
         );
         let mut cmd = std::process::Command::new(&target_exe);
-        cmd.args(std::env::args_os().skip(1));
+        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        let has_cli_web_dir = args
+            .iter()
+            .any(|a| a == "--web-dir" || a.to_string_lossy().starts_with("--web-dir="));
+        cmd.args(&args);
+        if let Some(web_dir) = req.target_web_dir.filter(|p| p.join("index.html").is_file()) {
+            if !has_cli_web_dir {
+                cmd.env("HELM_WEB_DIR", web_dir);
+            }
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -547,6 +560,7 @@ fn build_api_router(state: AppState, include_worker_endpoints: bool) -> Router<A
         .route("/automations/{id}/run", post(run_automation_now))
         .route("/automations/{id}/runs", get(list_automation_runs_by_id))
         .route("/nodes", get(list_nodes))
+        .route("/nodes/version-check", post(system_ops::check_nodes_version))
         .route(
             "/nodes/tokens",
             get(list_enrollment_tokens).post(create_enrollment_token),
@@ -564,6 +578,17 @@ fn build_api_router(state: AppState, include_worker_endpoints: bool) -> Router<A
         .route("/nodes/{id}/test-mappings", post(test_node_mappings))
         .route("/system/capabilities", get(get_capabilities))
         .route("/system/runtime", get(runtime::get_runtime_info))
+        .route("/system/version", get(system_ops::get_system_version))
+        .route("/system/processes", get(system_ops::get_process_info))
+        .route("/system/restart", post(system_ops::restart_server))
+        .route("/system/restart-ui", post(system_ops::restart_ui))
+        .route("/updater/status", get(updater::get_updater_status))
+        .route("/updater/policy", put(updater::put_updater_policy))
+        .route("/updater/check", post(updater::check_updates))
+        .route("/updater/packages", post(updater::list_update_packages))
+        .route("/updater/install", post(updater::install_update))
+        .route("/updater/relaunch", post(updater::relaunch_update))
+        .route("/updater/reset", post(updater::reset_updater_state))
         .route("/system/settings", get(get_settings).put(put_settings))
         .route(
             "/system/variables",

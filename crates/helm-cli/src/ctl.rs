@@ -96,6 +96,16 @@ pub enum CtlAction {
         #[command(subcommand)]
         cmd: FsCmd,
     },
+    /// Inspect server runtime/processes or trigger managed server/UI restart (admin)
+    Server {
+        #[command(subcommand)]
+        cmd: crate::ctl_system::ServerCmd,
+    },
+    /// Check, inspect, stage, relaunch, roll back, or reset native Helm updates (admin)
+    Updater {
+        #[command(subcommand)]
+        cmd: crate::ctl_system::UpdaterCmd,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -783,6 +793,8 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
             crate::ctl_admin::execute_config_history(&client, cmd).await
         }
         CtlAction::Fs { cmd } => crate::ctl_admin::execute_fs(&client, cmd).await,
+        CtlAction::Server { cmd } => crate::ctl_system::execute_server(&client, cmd).await,
+        CtlAction::Updater { cmd } => crate::ctl_system::execute_updater(&client, cmd).await,
     }
 }
 

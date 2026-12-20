@@ -20,6 +20,7 @@ use crate::{ApiResult, AppState};
 pub struct RestartRequest {
     pub reason: String,
     pub target_binary: Option<PathBuf>,
+    pub target_web_dir: Option<PathBuf>,
     pub requested_at: String,
 }
 
@@ -70,10 +71,16 @@ impl RuntimeContext {
         })
     }
 
-    pub fn request_restart(&self, reason: impl Into<String>, target_binary: Option<PathBuf>) -> RestartRequest {
+    pub fn request_restart(
+        &self,
+        reason: impl Into<String>,
+        target_binary: Option<PathBuf>,
+        target_web_dir: Option<PathBuf>,
+    ) -> RestartRequest {
         let req = RestartRequest {
             reason: reason.into(),
             target_binary,
+            target_web_dir,
             requested_at: chrono::Utc::now().to_rfc3339(),
         };
         let _ = self.restart_tx.send(Some(req.clone()));
@@ -267,7 +274,12 @@ pub async fn get_runtime_info(State(state): State<AppState>) -> ApiResult<Value>
     let version_mismatch = web_bundle_version
         .as_deref()
         .is_some_and(|w| w != state.version.as_str());
-    let tls_policy = helm_worker::tls::evaluate_tls_policy(None);
+    let env_ca = std::env::var("HELM_CA_CERT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let tls_policy = helm_worker::tls::evaluate_tls_policy(env_ca.as_deref());
     let rt = &state.runtime;
 
     Ok(Json(json!({

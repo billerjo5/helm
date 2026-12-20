@@ -219,11 +219,172 @@ export interface NodeCapabilities {
   handbrakeVersion: string | null;
   mkvpropeditVersion: string | null;
   mkvmergeVersion: string | null;
+  ccextractorVersion?: string | null;
   vmafVersion?: string | null;
+  toolPaths?: Record<string, string>;
   hwEncoders: string[];
   gpus: string[];
   cpuCores: number;
   totalMemoryBytes: number;
+}
+
+export interface SystemVersionInfo {
+  serverVersion: string;
+  webBundleVersion: string | null;
+  versionMismatch: boolean;
+  minCompatibleNodeVersion: string;
+  protocolVersion: number;
+  inContainer: boolean;
+  os: string;
+  arch: string;
+}
+
+export interface RuntimeInfo {
+  version: string;
+  webBundleVersion: string | null;
+  versionMismatch: boolean;
+  os: string;
+  arch: string;
+  pid: number;
+  uptimeSecs: number;
+  timezone: string;
+  scheduleSlot: number;
+  host: string;
+  port: number;
+  uiPort: number | null;
+  uiRestartCount: number;
+  basePath: string;
+  internalWorker: boolean;
+  inContainer: boolean;
+  containerRole: string | null;
+  paths: {
+    homeDir: string;
+    configFile: string | null;
+    dataDir: string;
+    dbPath: string;
+    logsDir: string;
+    cacheDir: string;
+    updatesDir: string;
+    webDir: string | null;
+  };
+  tools: {
+    overrides: Record<string, string | null>;
+    resolvedPaths: Record<string, string>;
+    versions: Record<string, string | null>;
+  };
+  tlsPolicy: {
+    strictCertificateValidation: boolean;
+    insecureOptOutSupported: boolean;
+    customCaCert: string | null;
+    rejectedInsecureEnv: string[];
+    guidance: string;
+  };
+}
+
+export interface ProcessInfoResponse {
+  server: {
+    pid: number;
+    name: string;
+    memoryBytes: number;
+    virtualMemoryBytes?: number;
+    cpuUsagePct?: number;
+    uptimeSecs: number;
+    version: string;
+    os?: string;
+    arch?: string;
+  };
+  children: Array<{
+    pid: number;
+    parentPid: number;
+    name: string;
+    command: string;
+    trackedMediaHelper: boolean;
+    elapsedSecs: number;
+    memoryBytes: number;
+    cpuUsagePct: number;
+  }>;
+  trackedHelperCount: number;
+  activeWorkerCount: number;
+}
+
+export interface ReleasePackage {
+  os: string;
+  arch: string;
+  fileName: string;
+  url: string;
+  sha256: string;
+  sizeBytes: number;
+  kind: string;
+}
+
+export interface ReleaseEntry {
+  version: string;
+  publishedAt: string | null;
+  prerelease: boolean;
+  notes: string;
+  packages?: ReleasePackage[];
+  packagesCount?: number;
+}
+
+export interface AutoUpdatePolicy {
+  enabled: boolean;
+  channel: 'stable' | 'prerelease';
+  windowStartHour: number;
+  windowEndHour: number;
+  autoStage: boolean;
+  autoRelaunch: boolean;
+  alignNodesAfterDrain: boolean;
+  rollbackPlan: {
+    keepPreviousVersions: number;
+    healthCheckTimeoutSecs: number;
+    autoRollbackOnFailure: boolean;
+  };
+}
+
+export interface UpdaterStatusResponse {
+  state: {
+    status: string;
+    activeVersion: string;
+    latestAvailable: string | null;
+    stagedVersion: string | null;
+    stagedBinaryPath: string | null;
+    stagedWebDir: string | null;
+    stagedSha256: string | null;
+    previousVersion: string | null;
+    previousBinaryPath: string | null;
+    history: Array<{
+      version: string;
+      binaryPath: string;
+      webDir: string | null;
+      sha256: string | null;
+      installedAt: string;
+    }>;
+    cachedReleases: ReleaseEntry[];
+    lastCheckedAt: string | null;
+    lastUpdatedAt: string | null;
+    lastError: string | null;
+  };
+  policy: AutoUpdatePolicy;
+  serverVersion: string;
+  webBundleVersion: string | null;
+  versionMismatch: boolean;
+  inContainer: boolean;
+  indexUrl: string;
+  updatesDir: string;
+  updateAvailable: boolean;
+  rollbackAvailable: boolean;
+  nodeAlignments: Array<{
+    nodeId: string;
+    name: string;
+    isEmbedded: boolean;
+    status: string;
+    version: string;
+    os: string;
+    arch: string;
+    compatible: boolean;
+    alignmentStatus: string;
+    reason: string;
+  }>;
 }
 
 export type HourlySlots = Partial<Record<'transcodeCpu' | 'transcodeGpu' | 'healthCheck' | 'healthCheckGpu', number | null>>;

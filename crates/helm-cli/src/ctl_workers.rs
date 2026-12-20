@@ -56,6 +56,19 @@ pub enum NodeCmd {
         #[command(subcommand)]
         cmd: Tags,
     },
+    /// Check node version compatibility against the running server
+    VersionCheck {
+        /// Optional node version string to test (e.g. 0.1.0)
+        #[arg(long)]
+        version: Option<String>,
+        /// Optional node ID filter
+        #[arg(long)]
+        node_id: Option<String>,
+        #[arg(long)]
+        os: Option<String>,
+        #[arg(long)]
+        arch: Option<String>,
+    },
 }
 #[derive(Clone, Debug, Subcommand)]
 pub enum Schedule {
@@ -218,6 +231,25 @@ pub async fn worker(c: &HelmCtlClient, cmd: WorkerCmd) -> Result<CtlOutput> {
 pub async fn node(c: &HelmCtlClient, cmd: NodeCmd) -> Result<CtlOutput> {
     match cmd {
         NodeCmd::List => output(nodes(c).await?),
+        NodeCmd::VersionCheck {
+            version,
+            node_id,
+            os,
+            arch,
+        } => output(
+            c.request_json(
+                Method::POST,
+                &["api", "v1", "nodes", "version-check"],
+                &[],
+                Some(json!({
+                    "nodeVersion": version,
+                    "nodeId": node_id,
+                    "os": os,
+                    "arch": arch,
+                })),
+            )
+            .await?,
+        ),
         NodeCmd::Get { id, field } => {
             let n = find(c, &id).await?;
             let mut current = &n;

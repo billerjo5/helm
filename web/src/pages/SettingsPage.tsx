@@ -24,6 +24,7 @@ import type { ApiKeyScope, BackupScheduleConfig, QueueOrder, UserRole } from '..
 import { Badge, Button, Input, Panel, PanelHeader, Select, Switch } from '../components/ui';
 import { useToast } from '../components/Toast';
 import { formatBytes, formatRelativeTime, formatUptime } from '../lib/format';
+import { SystemDeploymentPanel } from '../components/SystemDeploymentPanel';
 
 export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) {
   const qc = useQueryClient();
@@ -541,6 +542,9 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
           </div>
         </div>
       </Panel>
+
+      {/* Runtime, Tools, Updates, Rollback & Process Management */}
+      <SystemDeploymentPanel isAdmin={isAdmin} />
 
       {/* Queue & Scheduling Defaults */}
       <Panel>

@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Activity,
+  AlertTriangle,
   BarChart3,
   Compass,
   FileVideo,
@@ -18,6 +19,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { helmApi, setUnauthorizedHandler } from './api/helm';
+import { getWebAppVersion, isVersionMismatch } from './lib/runtime';
 import { LiveEventsProvider, useLiveEvents } from './hooks/useLiveEvents';
 import { JobReportDrawer } from './components/JobReportDrawer';
 import { ThemeToggle } from './components/ThemeToggle';
@@ -103,6 +105,16 @@ function HelmShell({
   const [activeTab, setActiveTab] = useState<NavKey>('dashboard');
   const [selectedJob, setSelectedJob] = useState<Job | null>(null);
   const { connected } = useLiveEvents();
+  const { data: versionInfo } = useQuery({
+    queryKey: ['system-version'],
+    queryFn: helmApi.systemVersion,
+    refetchInterval: 60_000,
+    retry: false,
+  });
+  const webVersion = getWebAppVersion();
+  const versionMismatch =
+    Boolean(versionInfo?.versionMismatch) ||
+    isVersionMismatch(versionInfo?.serverVersion, webVersion);
 
   const handleLogout = async () => {
     try {
@@ -163,7 +175,9 @@ function HelmShell({
               </>
             )}
           </span>
-          <span className="font-mono text-slate-500">Rust v0.1</span>
+          <span className="font-mono text-slate-500">
+            v{versionInfo?.serverVersion ?? webVersion}
+          </span>
         </div>
       </aside>
 
@@ -188,6 +202,23 @@ function HelmShell({
             )}
           </div>
         </header>
+
+        {versionMismatch && versionInfo && (
+          <div className="shrink-0 border-b border-amber-500/40 bg-amber-500/10 px-5 py-2 flex items-center justify-between gap-3 text-xs text-amber-200">
+            <span className="flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0" />
+              <span>
+                Version mismatch detected: Web console{' '}
+                <strong className="font-mono">v{webVersion}</strong> does not match Helm server{' '}
+                <strong className="font-mono">v{versionInfo.serverVersion}</strong>. Hard-refresh
+                your browser or deploy matching web assets.
+              </span>
+            </span>
+            <Button variant="secondary" size="xs" onClick={() => window.location.reload()}>
+              Reload UI
+            </Button>
+          </div>
+        )}
 
         <main className="flex-1 overflow-y-auto p-5">
           <div className={activeTab === 'flows' ? 'h-full' : 'mx-auto max-w-7xl'}>

@@ -81,6 +81,25 @@ async fn handle_node_socket(socket: WebSocket, state: AppState, peer: Option<std
         }
     };
 
+    let compat = crate::system_ops::evaluate_node_version(&state.version, &version);
+    if !compat.compatible {
+        warn!(
+            server_version = %state.version,
+            node_version = %version,
+            reason = %compat.reason,
+            "Rejected remote node due to incompatible version"
+        );
+        let msg = ServerToNodeMsg::AuthError {
+            message: compat.reason,
+        };
+        let _ = ws_tx
+            .send(Message::Text(
+                serde_json::to_string(&msg).unwrap_or_default().into(),
+            ))
+            .await;
+        return;
+    }
+
     let (node, issued_token, mut outbound_rx, mut shutdown_rx, session_id) = match state
         .workers
         .register_provisioned_node(

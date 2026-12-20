@@ -3,6 +3,7 @@ mod ctl;
 mod ctl_admin;
 mod ctl_automation;
 mod ctl_recovery;
+mod ctl_system;
 mod ctl_workers;
 mod node_options;
 
