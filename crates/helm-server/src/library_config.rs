@@ -353,6 +353,7 @@ mod tests {
             backups: BackupCoordinator::default(),
             oidc_states: oidc::OidcStateStore::default(),
             auth_runtime: crate::auth::AuthRuntime::default(),
+            runtime: crate::runtime::RuntimeContext::for_tests(&data_dir),
         };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

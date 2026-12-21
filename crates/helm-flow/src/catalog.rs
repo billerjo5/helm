@@ -5208,7 +5208,7 @@ fn flow_requires_embedded_node_inner(
                         || (node.block_type == "ffmpeg_subtitle_tracks" && crate::flow_ffmpeg::parse_subtitle_track_extras(node).is_active()) =>
                 {
                     return (true, hit_cycle);
-                "external_plugin" | "notify_integration" => return (true, hit_cycle),
+                }
                 "check_sibling" | "external_plugin" | "notify_integration" => return (true, hit_cycle),
                 "require_node_tag"
                     if depth == 0

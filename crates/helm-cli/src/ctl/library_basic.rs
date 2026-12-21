@@ -917,6 +917,8 @@ mod tests {
             workers.clone(),
         );
         let state = AppState {
+            auth_runtime: Default::default(),
+            runtime: helm_server::runtime::RuntimeContext::for_tests(dir.path()),
             db,
             workers,
             watchers,
@@ -944,7 +946,16 @@ mod tests {
 
         // 1. library basic show
         let shown = execute_ctl(CtlArgs {
-            server: base.clone(),
+            ca_cert: None,
+            server: Some(base.clone()),
+            token: None,
+            profile: None,
+            config_file: None,
+            timeout: None,
+            verbose: false,
+            output: None,
+            yes: true,
+            no_input: true,
             api_key: None,
             json: true,
             action: CtlAction::Libraries {
@@ -961,7 +972,16 @@ mod tests {
 
         // 2. library basic set with --encoder, --container, --args (<io>), --video-codecs-mode, --audio-codecs-mode, bounds, audio policy
         let updated = execute_ctl(CtlArgs {
-            server: base.clone(),
+            ca_cert: None,
+            server: Some(base.clone()),
+            token: None,
+            profile: None,
+            config_file: None,
+            timeout: None,
+            verbose: false,
+            output: None,
+            yes: true,
+            no_input: true,
             api_key: None,
             json: true,
             action: CtlAction::Libraries {
@@ -1010,7 +1030,16 @@ mod tests {
 
         // 3. library codec add (video + audio)
         let add_v1 = execute_ctl(CtlArgs {
-            server: base.clone(),
+            ca_cert: None,
+            server: Some(base.clone()),
+            token: None,
+            profile: None,
+            config_file: None,
+            timeout: None,
+            verbose: false,
+            output: None,
+            yes: true,
+            no_input: true,
             api_key: None,
             json: true,
             action: CtlAction::Libraries {
@@ -1030,7 +1059,16 @@ mod tests {
         assert_eq!(add_v1.json["added"], "h264");
 
         let _ = execute_ctl(CtlArgs {
-            server: base.clone(),
+            ca_cert: None,
+            server: Some(base.clone()),
+            token: None,
+            profile: None,
+            config_file: None,
+            timeout: None,
+            verbose: false,
+            output: None,
+            yes: true,
+            no_input: true,
             api_key: None,
             json: true,
             action: CtlAction::Libraries {
@@ -1049,7 +1087,16 @@ mod tests {
         .unwrap();
 
         let add_a = execute_ctl(CtlArgs {
-            server: base.clone(),
+            ca_cert: None,
+            server: Some(base.clone()),
+            token: None,
+            profile: None,
+            config_file: None,
+            timeout: None,
+            verbose: false,
+            output: None,
+            yes: true,
+            no_input: true,
             api_key: None,
             json: true,
             action: CtlAction::Libraries {
@@ -1070,7 +1117,16 @@ mod tests {
 
         // 4. library codec set --disable preserves value
         let disabled_a = execute_ctl(CtlArgs {
-            server: base.clone(),
+            ca_cert: None,
+            server: Some(base.clone()),
+            token: None,
+            profile: None,
+            config_file: None,
+            timeout: None,
+            verbose: false,
+            output: None,
+            yes: true,
+            no_input: true,
             api_key: None,
             json: true,
             action: CtlAction::Libraries {
@@ -1096,7 +1152,16 @@ mod tests {
 
         // 5. library codec remove
         let removed_v = execute_ctl(CtlArgs {
-            server: base.clone(),
+            ca_cert: None,
+            server: Some(base.clone()),
+            token: None,
+            profile: None,
+            config_file: None,
+            timeout: None,
+            verbose: false,
+            output: None,
+            yes: true,
+            no_input: true,
             api_key: None,
             json: true,
             action: CtlAction::Libraries {
@@ -1116,7 +1181,16 @@ mod tests {
 
         // 6. library codec list
         let listed = execute_ctl(CtlArgs {
-            server: base.clone(),
+            ca_cert: None,
+            server: Some(base.clone()),
+            token: None,
+            profile: None,
+            config_file: None,
+            timeout: None,
+            verbose: false,
+            output: None,
+            yes: true,
+            no_input: true,
             api_key: None,
             json: true,
             action: CtlAction::Libraries {

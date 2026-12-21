@@ -344,6 +344,7 @@ mod tests {
             workers.clone(),
         );
         let state = AppState {
+            runtime: crate::runtime::RuntimeContext::for_tests(dir.path()),
             db,
             workers,
             watchers,

@@ -69,6 +69,7 @@ pub struct ClientConfigFile {
 
 #[derive(Debug, Clone)]
 pub struct ResolvedConnection {
+    pub ca_cert: Option<PathBuf>,
     pub config_path: PathBuf,
     pub profile_name: String,
     pub server: String,
@@ -286,6 +287,7 @@ pub fn resolve_connection(args: &CtlArgs) -> Result<ResolvedConnection> {
     };
 
     Ok(ResolvedConnection {
+        ca_cert: args.ca_cert.clone(),
         config_path,
         profile_name,
         server,
@@ -487,6 +489,7 @@ pub async fn run_config_cmd(args: &CtlArgs, cmd: ConfigCmd) -> Result<CtlOutput>
                 return Err(anyhow!("Profile '{pname}' not found"));
             }
             let conn = resolve_connection(args).unwrap_or(ResolvedConnection {
+                ca_cert: args.ca_cert.clone(),
                 config_path: config_path.clone(),
                 profile_name: pname.to_string(),
                 server: "http://127.0.0.1:8484".into(),
@@ -667,6 +670,7 @@ pub async fn run_config_cmd(args: &CtlArgs, cmd: ConfigCmd) -> Result<CtlOutput>
                             conn.timeout_secs,
                             true,
                             conn.verbose,
+                            conn.ca_cert.as_deref(),
                         )?;
                         client
                             .request_json(

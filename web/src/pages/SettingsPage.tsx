@@ -1,3 +1,4 @@
+import { apiUrl } from '../lib/runtime';
 import { useEffect, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -29,6 +30,7 @@ import {
 import { ToastPositionPicker, useToast } from '../components/Toast';
 import { LanguagePicker } from '../lib/i18n';
 import { formatBytes, formatRelativeTime, formatUptime } from '../lib/format';
+import { SystemDeploymentPanel } from '../components/SystemDeploymentPanel';
 
 export function SettingsPage({
   onAuthChanged,
@@ -651,6 +653,8 @@ export function SettingsPage({
           <ToastPositionPicker />
         </div>
       </Panel>
+      {/* Runtime, Tools, Updates, Rollback & Process Management */}
+      <SystemDeploymentPanel isAdmin={isAdmin} />
 
       {/* Queue & Scheduling Defaults */}
       <Panel>
@@ -1636,7 +1640,7 @@ export function SettingsPage({
           action={
             <div className="flex items-center gap-2">
               <a
-                href="/api/v1/openapi.json"
+                href={apiUrl('/api/v1/openapi.json')}
                 target="_blank"
                 rel="noreferrer"
                 className="inline-flex items-center gap-1 rounded-lg border border-slate-700/80 bg-slate-800/90 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700/90"
@@ -1644,7 +1648,7 @@ export function SettingsPage({
                 OpenAPI JSON
               </a>
               <a
-                href="/api/v1/docs"
+                href={apiUrl('/api/v1/docs')}
                 target="_blank"
                 rel="noreferrer"
                 className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-medium text-cyan-200 hover:bg-cyan-500/25"
@@ -1682,7 +1686,7 @@ export function SettingsPage({
               onClick={async () => {
                 setApiTestBusy(true);
                 try {
-                  const res = await fetch(apiTestPath, { credentials: 'same-origin' });
+                  const res = await fetch(apiUrl(apiTestPath), { credentials: 'same-origin' });
                   const raw = await res.text();
                   let pretty = raw;
                   try {

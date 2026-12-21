@@ -186,7 +186,7 @@ pub struct McpSettingsView {
     pub allow_raw_api: bool,
     pub locks: McpLocksView,
     pub has_seeded_mcp_token: bool,
-    pub endpoint: &'static str,
+    pub endpoint: String,
     pub tool_count: usize,
     pub effective_tools: Vec<McpToolSummary>,
 }
@@ -554,7 +554,7 @@ fn build_settings_view(
             permissions_env_var: "HELM_MCP_PERMISSIONS",
         },
         has_seeded_mcp_token: state.auth_runtime.mcp_token_hash.is_some(),
-        endpoint: "/api/v1/mcp",
+        endpoint: format!("{}/api/v1/mcp", state.runtime.base_path),
         tool_count: effective_tools.len(),
         effective_tools,
     }
@@ -1136,6 +1136,7 @@ mod tests {
         runtime.mcp_token_hash = mcp_token.map(hash_secret_token);
         runtime.mcp_env_locks = mcp_locks;
         AppState {
+            runtime: crate::runtime::RuntimeContext::for_tests(dir.path()),
             db,
             workers,
             watchers,

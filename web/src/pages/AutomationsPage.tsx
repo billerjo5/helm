@@ -1,3 +1,4 @@
+import { apiUrl } from '../lib/runtime';
 import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Clock, History, Play, Plus, Trash2, Zap } from 'lucide-react';
@@ -619,7 +620,7 @@ export function AutomationsPage() {
                       <Button size="xs" variant="ghost" disabled={creating} onClick={() => loadRule(a)}>Edit</Button>
                       <Button size="xs" variant="ghost" onClick={() => copy(a.id)}>Copy ID</Button>
                       <Button size="xs" variant="ghost" onClick={() => copy(
-                        `curl --fail -X POST -H "X-API-Key: $HELM_API_KEY" '${window.location.origin}/api/v1/automations/${encodeURIComponent(a.id)}/run'`
+                        `curl --fail -X POST -H "X-API-Key: $HELM_API_KEY" '${window.location.origin}${apiUrl('/api/v1')}/automations/${encodeURIComponent(a.id)}/run'`
                       )}>Copy API command</Button>
                     </div>
                     {a.lastMessage && (

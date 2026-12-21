@@ -1,3 +1,4 @@
+import { apiUrl } from '../lib/runtime';
 import { useEffect, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -146,8 +147,8 @@ export function SsoProvidersPanel({
   const readOnly = activeProvider.envManaged;
   const callbackUrl =
     activeProvider.id === 'oidc'
-      ? `${window.location.origin}/api/v1/auth/oidc/callback`
-      : `${window.location.origin}/api/v1/auth/sso/${activeProvider.id}/callback`;
+      ? `${window.location.origin}${apiUrl('/api/v1')}/auth/oidc/callback`
+      : `${window.location.origin}${apiUrl('/api/v1')}/auth/sso/${activeProvider.id}/callback`;
   const guide = PROVIDER_GUIDES[activeProvider.id] ?? PROVIDER_GUIDES.oidc;
 
   const patchDraft = (patch: Partial<typeof draft>) => {
@@ -871,7 +872,7 @@ export function SelfServiceLoginMethodsPanel({
             {availableToLink.map((p) => (
               <a
                 key={p.id}
-                href={`/api/v1/auth/sso/${encodeURIComponent(p.id)}/link`}
+                href={apiUrl(`/api/v1/auth/sso/${encodeURIComponent(p.id)}/link`)}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/35 bg-cyan-500/10 px-2.5 py-1 text-[11px] font-medium text-cyan-200 hover:bg-cyan-500/20"
               >
                 <Link2 className="h-3 w-3" /> Link {p.name}

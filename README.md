@@ -14,6 +14,7 @@ Full guides live in [`docs/`](docs/Home.md) and are mirrored to the GitHub Wiki:
 |---|---|
 | **[Getting Started](docs/Getting-Started.md)** | Console themes, prerequisites, local build, Docker & GPU setup, systemd units, `helm ctl` management CLI |
 | **[Bilingual episodes](docs/Bilingual-Episodes.md)** | Stage Japanese and English episodes for review, resume offline manifests and compare runs |
+| **[Deployment & Upgrades](docs/Deployment-and-Upgrades.md)** | `HELM_HOME` / `config.json`, tool overrides, reverse proxies (`--base-path`), `--ui-port`, dual-stack IPv6, private CA TLS, hardened Docker (`PUID`/`PGID`/`TZ`), coordinated upgrades & rollback |
 | **[Architecture](docs/Architecture.md)** | Rust workspace crates, SQLite WAL schema, SSE bus, scheduler, file safety |
 | **[Libraries & Staging](docs/Libraries-and-Staging.md)** | Multi-path libraries, folder watch, stable time, hardlink filtering, 7×24 schedules, health checks, staging limits and bulk review |
 | **[Flow Studio](docs/Flow-Studio.md)** | Visual DAG editor, Dry-Run Flow Simulator, all 48 built-in blocks (incl. 2-pass loudnorm, auto black-bar crop, live size guard), Variables, On Flow Error, Mid-Flow Tag Handoff, Starter Templates, Revision History, Cron Flow Automations |

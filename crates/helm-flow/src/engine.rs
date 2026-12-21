@@ -9357,6 +9357,7 @@ mod tests {
         let mut file = sample_file("h264", source.to_str().unwrap());
         file.size_bytes = 3;
         let lib = Library {
+            health_check_policy: None,
             id: "l1".into(),
             name: "Test".into(),
             source_paths: vec![tmp.path().to_string_lossy().to_string()],
@@ -11845,6 +11846,7 @@ mod tests {
         std::fs::write(&src, b"dummy").unwrap();
         let file = sample_file("h264", &src.to_string_lossy());
         let lib = Library {
+            health_check_policy: None,
             id: "lib-web".into(),
             name: "Web".into(),
             source_paths: vec![tmp.path().to_string_lossy().into_owned()],

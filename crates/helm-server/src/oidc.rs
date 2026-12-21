@@ -185,10 +185,10 @@ fn validate_oidc_url(raw: &str, field: &str) -> Result<Url, String> {
     }
 }
 
-fn build_oidc_state_cookie(value: &str, max_age_secs: i64, secure: bool) -> HeaderValue {
+fn build_oidc_state_cookie(base: &str, value: &str, max_age_secs: i64, secure: bool) -> HeaderValue {
     // Path=/api/v1/auth covers both legacy /api/v1/auth/oidc/callback and /api/v1/auth/sso/{provider}/callback.
     let mut s = format!(
-        "{OIDC_STATE_COOKIE_NAME}={value}; HttpOnly; SameSite=Lax; Path=/api/v1/auth; Max-Age={max_age_secs}"
+        "{OIDC_STATE_COOKIE_NAME}={value}; HttpOnly; SameSite=Lax; Path={base}/api/v1/auth; Max-Age={max_age_secs}"
     );
     if secure {
         s.push_str("; Secure");
@@ -200,10 +200,10 @@ fn build_oidc_state_cookie(value: &str, max_age_secs: i64, secure: bool) -> Head
     })
 }
 
-fn redirect_with_error(msg: &str, secure: bool) -> Response {
+fn redirect_with_error(base: &str, msg: &str, secure: bool) -> Response {
     let mut url = Url::parse("http://helm.local/").expect("static base url");
     url.query_pairs_mut().append_pair("oidc_error", msg);
-    let loc = format!("/?{}", url.query().unwrap_or(""));
+    let loc = format!("{base}/?{}", url.query().unwrap_or(""));
     let mut resp = (
         StatusCode::FOUND,
         [(
@@ -213,14 +213,14 @@ fn redirect_with_error(msg: &str, secure: bool) -> Response {
     )
         .into_response();
     resp.headers_mut()
-        .append(SET_COOKIE, build_oidc_state_cookie("", 0, secure));
+        .append(SET_COOKIE, build_oidc_state_cookie(base, "", 0, secure));
     resp
 }
 
-fn redirect_with_linked(provider_id: &str, secure: bool) -> Response {
+fn redirect_with_linked(base: &str, provider_id: &str, secure: bool) -> Response {
     let mut url = Url::parse("http://helm.local/").expect("static base url");
     url.query_pairs_mut().append_pair("sso_linked", provider_id);
-    let loc = format!("/?{}", url.query().unwrap_or(""));
+    let loc = format!("{base}/?{}", url.query().unwrap_or(""));
     let mut resp = (
         StatusCode::FOUND,
         [(
@@ -230,11 +230,12 @@ fn redirect_with_linked(provider_id: &str, secure: bool) -> Response {
     )
         .into_response();
     resp.headers_mut()
-        .append(SET_COOKIE, build_oidc_state_cookie("", 0, secure));
+        .append(SET_COOKIE, build_oidc_state_cookie(base, "", 0, secure));
     resp
 }
 
 fn resolve_provider_redirect_uri(
+    base: &str,
     cfg: &SsoProviderStoredConfig,
     headers: &HeaderMap,
     legacy_oidc_route: bool,
@@ -256,9 +257,9 @@ fn resolve_provider_redirect_uri(
         "http"
     };
     let derived = if legacy_oidc_route {
-        format!("{scheme}://{host}/api/v1/auth/oidc/callback")
+        format!("{scheme}://{host}{base}/api/v1/auth/oidc/callback")
     } else {
-        format!("{scheme}://{host}/api/v1/auth/sso/{}/callback", cfg.id)
+        format!("{scheme}://{host}{base}/api/v1/auth/sso/{}/callback", cfg.id)
     };
     validate_oidc_url(&derived, "redirectUri").map_err(|e| anyhow!(e))?;
     Ok(derived)
@@ -1006,7 +1007,7 @@ pub async fn import_google_oauth_json(
         } else {
             "http"
         };
-        format!("{scheme}://{host}/api/v1/auth/sso/google/callback")
+        format!("{scheme}://{host}{}/api/v1/auth/sso/google/callback",state.runtime.base_path)
     };
 
     let callback_matched = redirect_uris.iter().any(|u| u == &expected_callback_url);
@@ -1101,7 +1102,7 @@ async fn prepare_sso_authorization(
         ));
     }
 
-    let redirect_uri = resolve_provider_redirect_uri(&cfg, headers, legacy_oidc_route)?;
+    let redirect_uri = resolve_provider_redirect_uri(&state.runtime.base_path, &cfg, headers, legacy_oidc_route)?;
     let state_token = random_urlsafe_token(32);
     let nonce = random_urlsafe_token(32);
     let code_verifier = random_urlsafe_token(32);
@@ -1189,15 +1190,15 @@ async fn start_sso_browser_flow(
     .await
     {
         Ok(pair) => pair,
-        Err(e) => return redirect_with_error(&e.to_string(), secure),
+        Err(e) => return redirect_with_error(&state.runtime.base_path, &e.to_string(), secure),
     };
     let Ok(loc) = HeaderValue::from_str(&auth_url) else {
-        return redirect_with_error("Failed to build SSO redirect URL", secure);
+        return redirect_with_error(&state.runtime.base_path, "Failed to build SSO redirect URL", secure);
     };
     let mut resp = (StatusCode::FOUND, [(LOCATION, loc)]).into_response();
     resp.headers_mut().append(
         SET_COOKIE,
-        build_oidc_state_cookie(&state_token, OIDC_STATE_TTL.as_secs() as i64, secure),
+        build_oidc_state_cookie(&state.runtime.base_path, &state_token, OIDC_STATE_TTL.as_secs() as i64, secure),
     );
     resp
 }
@@ -1227,7 +1228,7 @@ pub async fn sso_provider_login_post(
     .into_response();
     resp.headers_mut().append(
         SET_COOKIE,
-        build_oidc_state_cookie(&state_token, OIDC_STATE_TTL.as_secs() as i64, secure),
+        build_oidc_state_cookie(&state.runtime.base_path, &state_token, OIDC_STATE_TTL.as_secs() as i64, secure),
     );
     Ok(resp)
 }
@@ -1241,9 +1242,9 @@ pub async fn sso_provider_link_get(
     let user = match resolve_request_identity(&state, &headers).await {
         Ok(Some(id)) => match id.user {
             Some(u) => u,
-            None => return redirect_with_error("Account linking requires a user session", secure),
+            None => return redirect_with_error(&state.runtime.base_path, "Account linking requires a user session", secure),
         },
-        _ => return redirect_with_error("Sign in before linking an SSO provider", secure),
+        _ => return redirect_with_error(&state.runtime.base_path, "Sign in before linking an SSO provider", secure),
     };
     start_sso_browser_flow(&state, &provider, &headers, Some(user.id), false).await
 }
@@ -1271,7 +1272,7 @@ pub async fn sso_provider_link_post(
     .into_response();
     resp.headers_mut().append(
         SET_COOKIE,
-        build_oidc_state_cookie(&state_token, OIDC_STATE_TTL.as_secs() as i64, secure),
+        build_oidc_state_cookie(&state.runtime.base_path, &state_token, OIDC_STATE_TTL.as_secs() as i64, secure),
     );
     Ok(resp)
 }
@@ -1653,48 +1654,48 @@ async fn handle_sso_callback(
     let secure = is_https_request(headers);
     if let Some(err_code) = q.error.as_deref() {
         let desc = q.error_description.as_deref().unwrap_or(err_code);
-        return redirect_with_error(&format!("SSO provider rejected sign-in: {desc}"), secure);
+        return redirect_with_error(&state.runtime.base_path, &format!("SSO provider rejected sign-in: {desc}"), secure);
     }
 
     let Some(code) = q.code.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-        return redirect_with_error("Missing authorization code in SSO callback", secure);
+        return redirect_with_error(&state.runtime.base_path, "Missing authorization code in SSO callback", secure);
     };
     let Some(state_param) = q.state.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-        return redirect_with_error("Missing state parameter in SSO callback", secure);
+        return redirect_with_error(&state.runtime.base_path, "Missing state parameter in SSO callback", secure);
     };
     let Some(cookie_state) = extract_cookie(headers, OIDC_STATE_COOKIE_NAME) else {
-        return redirect_with_error(
+        return redirect_with_error(&state.runtime.base_path,
             "Missing OIDC state cookie (session expired or blocked)",
             secure,
         );
     };
     if !ct_eq(state_param, &cookie_state) {
-        return redirect_with_error("OIDC state mismatch (possible CSRF attempt)", secure);
+        return redirect_with_error(&state.runtime.base_path, "OIDC state mismatch (possible CSRF attempt)", secure);
     }
     let Some(pending) = state.oidc_states.take(state_param) else {
-        return redirect_with_error("SSO login state expired or already consumed", secure);
+        return redirect_with_error(&state.runtime.base_path, "SSO login state expired or already consumed", secure);
     };
 
     let norm_provider = provider_id.trim().to_ascii_lowercase();
     if pending.provider_id != norm_provider {
-        return redirect_with_error("SSO callback provider mismatch", secure);
+        return redirect_with_error(&state.runtime.base_path, "SSO callback provider mismatch", secure);
     }
 
     let cfg = match effective_sso_provider(state, &norm_provider).await {
         Ok(Some((c, _))) => c,
-        Ok(None) => return redirect_with_error("SSO provider not configured", secure),
-        Err(e) => return redirect_with_error(&format!("Failed to load SSO config: {e}"), secure),
+        Ok(None) => return redirect_with_error(&state.runtime.base_path, "SSO provider not configured", secure),
+        Err(e) => return redirect_with_error(&state.runtime.base_path, &format!("Failed to load SSO config: {e}"), secure),
     };
     if !cfg.enabled {
-        return redirect_with_error("SSO sign-in is disabled for this provider", secure);
+        return redirect_with_error(&state.runtime.base_path, "SSO sign-in is disabled for this provider", secure);
     }
     if pending.link_user_id.is_none() && !cfg.allow_new_signins {
-        return redirect_with_error("New sign-ins are disabled for this SSO provider", secure);
+        return redirect_with_error(&state.runtime.base_path, "New sign-ins are disabled for this SSO provider", secure);
     }
 
     let client = match oidc_http_client() {
         Ok(c) => c,
-        Err(e) => return redirect_with_error(&e.to_string(), secure),
+        Err(e) => return redirect_with_error(&state.runtime.base_path, &e.to_string(), secure),
     };
 
     let identity = match cfg.kind {
@@ -1705,7 +1706,7 @@ async fn handle_sso_callback(
     };
     let identity = match identity {
         Ok(id) => id,
-        Err(e) => return redirect_with_error(&e.to_string(), secure),
+        Err(e) => return redirect_with_error(&state.runtime.base_path, &e.to_string(), secure),
     };
 
     // Account-linking flow: verify the caller still holds the exact same signed-in session.
@@ -1715,7 +1716,7 @@ async fn handle_sso_callback(
             _ => None,
         };
         if current_uid.as_deref() != Some(link_uid) {
-            return redirect_with_error(
+            return redirect_with_error(&state.runtime.base_path,
                 "Active user session changed during SSO account linking",
                 secure,
             );
@@ -1731,9 +1732,9 @@ async fn handle_sso_callback(
             )
             .await
         {
-            return redirect_with_error(&e.to_string(), secure);
+            return redirect_with_error(&state.runtime.base_path, &e.to_string(), secure);
         }
-        return redirect_with_linked(&cfg.id, secure);
+        return redirect_with_linked(&state.runtime.base_path, &cfg.id, secure);
     }
 
     // Standard SSO sign-in flow
@@ -1754,13 +1755,13 @@ async fn handle_sso_callback(
     {
         Ok(Some(u)) => u,
         Ok(None) => {
-            return redirect_with_error(
+            return redirect_with_error(&state.runtime.base_path,
                 "No linked Helm account exists for this SSO identity and auto-provisioning is disabled",
                 secure,
             );
         }
         Err(e) => {
-            return redirect_with_error(&format!("Failed to provision SSO user: {e}"), secure);
+            return redirect_with_error(&state.runtime.base_path, &format!("Failed to provision SSO user: {e}"), secure);
         }
     };
 
@@ -1770,12 +1771,12 @@ async fn handle_sso_callback(
         .await
     {
         Ok(t) => t,
-        Err(e) => return redirect_with_error(&format!("Failed to create session: {e}"), secure),
+        Err(e) => return redirect_with_error(&state.runtime.base_path, &format!("Failed to create session: {e}"), secure),
     };
 
-    let mut resp = (StatusCode::FOUND, [(LOCATION, HeaderValue::from_static("/"))]).into_response();
+    let mut resp = (StatusCode::FOUND, [(LOCATION, format!("{}/", state.runtime.base_path))]).into_response();
     resp.headers_mut()
-        .append(SET_COOKIE, build_oidc_state_cookie("", 0, secure));
+        .append(SET_COOKIE, build_oidc_state_cookie(&state.runtime.base_path, "", 0, secure));
     resp.headers_mut().append(
         SET_COOKIE,
         build_signed_session_cookie(state, &session_token, SESSION_TTL_DAYS * 86_400, secure),

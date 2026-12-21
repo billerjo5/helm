@@ -8,7 +8,9 @@ use crate::AppState;
 
 /// Serve the OpenAPI 3.1.0 specification for Helm's `/api/v1` surface.
 pub async fn get_openapi_spec(State(state): State<AppState>) -> Json<Value> {
-    Json(build_openapi_spec(&state.version))
+    let mut spec = build_openapi_spec(&state.version);
+    spec["servers"][0]["url"] = json!(format!("{}/api/v1", state.runtime.base_path));
+    Json(spec)
 }
 
 pub fn build_openapi_spec(version: &str) -> Value {
@@ -560,7 +562,7 @@ const OPENAPI_SPEC_JSON: &str = r#"{
 /// Self-contained interactive API explorer that uses the active browser `helm_session` cookie
 /// (`credentials: 'same-origin'`) with zero external CDN dependencies.
 pub async fn get_interactive_docs(State(state): State<AppState>) -> Response {
-    let html = INTERACTIVE_DOCS_HTML.replace("__HELM_VERSION__", &state.version);
+    let html = INTERACTIVE_DOCS_HTML.replace("/api/v1", &format!("{}/api/v1", state.runtime.base_path)).replace("__HELM_VERSION__", &state.version);
     let mut resp = Html(html).into_response();
     resp.headers_mut().insert(
         CONTENT_TYPE,

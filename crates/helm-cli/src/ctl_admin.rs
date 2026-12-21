@@ -2688,7 +2688,7 @@ mod tests {
     async fn run_cli(args: &[&str]) -> Result<CtlOutput> {
         let mut argv = vec!["ctl"];
         argv.extend_from_slice(args);
-        let parsed = TestCtlCli::try_parse_from(argv)?;
+        let parsed = crate::with_cli_stack(|| TestCtlCli::try_parse_from(argv))??;
         execute_ctl(parsed.ctl).await
     }
 
@@ -2722,6 +2722,7 @@ mod tests {
             workers,
             watchers,
             events: events_tx,
+            runtime: helm_server::runtime::RuntimeContext::for_tests(&data_dir),
             data_dir,
             web_dir: None,
             started_at: Instant::now(),

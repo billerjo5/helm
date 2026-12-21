@@ -7192,6 +7192,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upgrade_from_0022_preserves_staged_media_and_reopens() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let path = tmp.path().join("upgrade.db");
+        let opts = SqliteConnectOptions::new().filename(&path).create_if_missing(true);
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(opts).await?;
+        let mut previous = sqlx::migrate!("./migrations");
+        previous.migrations.to_mut().retain(|m| m.version <= 22);
+        previous.run(&pool).await?;
+        sqlx::query(
+            "INSERT INTO libraries (id,name,source_paths_json,cache_dir,container_filter_json,
+             exclude_patterns_json,schedule_json,transcode_profile_json,created_at,updated_at)
+             VALUES ('lib','Upgrade','[]','/cache','[]','[]','[]',?,datetime('now'),datetime('now'))"
+        )
+        .bind(r#"{"enabled":true,"engine":"ffmpeg","targetCodec":"hevc","targetContainer":"mkv",
+            "hwAccel":"auto","quality":22,"preset":"medium","audioMode":"copy","stripSubtitles":false,
+            "skipIfAlreadyTargetCodec":true,"rejectIfLarger":true,"durationTolerancePct":1.0,
+            "extraArgs":[],"mkvKeepLanguages":[]}"#)
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO media_files (id,library_id,abs_path,relative_path,file_name,extension,
+             size_bytes,original_size_bytes,mtime_ms,status,staged_cache_path,staged_size_bytes,created_at,updated_at)
+             VALUES ('file','lib','/media/a.mkv','a.mkv','a.mkv','mkv',123,123,1,'staged','/cache/a.mkv',99,
+             datetime('now'),datetime('now'))"
+        ).execute(&pool).await?;
+        pool.close().await;
+        for _ in 0..2 {
+            let db = Database::connect(&path).await?;
+            let file = db.get_file("file").await?.unwrap();
+            assert_eq!(file.status, FileStatus::Staged);
+            assert_eq!(file.staged_cache_path.as_deref(), Some("/cache/a.mkv"));
+            assert_eq!(file.staged_size_bytes, Some(99));
+            assert_eq!(db.get_library("lib").await?.unwrap().name, "Upgrade");
+            db.pool.close().await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn migration_0012_handles_duplicate_template_names_without_unique_error() {
         use sqlx::Executor;
 

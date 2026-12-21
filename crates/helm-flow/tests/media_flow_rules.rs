@@ -118,6 +118,7 @@ fn make_media_file(
     probe: helm_media::MediaProbeSummary,
 ) -> MediaFile {
     MediaFile {
+        staged_reviewed_at: None,
         id: format!("file-{}", uuid::Uuid::new_v4().simple()),
         library_id: "lib-test".into(),
         abs_path,

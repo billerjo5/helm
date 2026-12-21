@@ -63,6 +63,7 @@ mod tests {
             workers,
             watchers,
             events: events_tx,
+            runtime: crate::runtime::RuntimeContext::for_tests(&data_dir),
             data_dir,
             web_dir: None,
             started_at: Instant::now(),

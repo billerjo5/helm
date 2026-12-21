@@ -620,9 +620,9 @@ pub(crate) fn is_https_request(headers: &HeaderMap) -> bool {
         .is_some_and(|v| v.eq_ignore_ascii_case("https"))
 }
 
-pub(crate) fn build_session_cookie(token: &str, max_age_secs: i64, secure: bool) -> HeaderValue {
+pub(crate) fn build_session_cookie(base: &str, token: &str, max_age_secs: i64, secure: bool) -> HeaderValue {
     let mut s = format!(
-        "{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age_secs}"
+        "{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Lax; Path={base}/; Max-Age={max_age_secs}"
     );
     if secure {
         s.push_str("; Secure");
@@ -643,7 +643,7 @@ pub(crate) fn build_signed_session_cookie(
     } else {
         sign_session_cookie_value(raw_token, state.auth_runtime.signing_secret.as_deref())
     };
-    build_session_cookie(&val, max_age_secs, secure)
+    build_session_cookie(&state.runtime.base_path, &val, max_age_secs, secure)
 }
 
 fn role_to_scope(role: UserRole) -> ApiKeyScope {
@@ -728,7 +728,14 @@ fn is_admin_only_path(path: &str, method: &Method) -> bool {
     }
     // Every database backup endpoint (create, list, download, delete, restore) is strictly admin-only
     // because backups contain password hashes, API key hashes, and integration credentials.
-    if p == "/system/cache" || p == "/system/backup" || p == "/system/backups" || p.starts_with("/system/backups/") {
+    if p == "/system/cache"
+        || p == "/system/backup"
+        || p == "/system/backups"
+        || p.starts_with("/system/backups/")
+        || p == "/system/restart"
+        || p == "/system/restart-ui"
+        || p.starts_with("/updater/")
+    {
         return true;
     }
     // System diagnostics, DB status/smoke/export, and process listings are strictly admin-only.
@@ -886,7 +893,7 @@ pub async fn auth_middleware(
     let path = req
         .extensions()
         .get::<axum::extract::OriginalUri>()
-        .map(|uri| uri.0.path())
+        .map(|uri| uri.0.path().strip_prefix(state.runtime.base_path.as_str()).unwrap_or(uri.0.path()))
         .unwrap_or(req.uri().path())
         .to_owned();
     let method = req.method().clone();
@@ -1223,7 +1230,7 @@ pub async fn logout(
             let _ = state.db.delete_session_by_token(&tok).await;
         }
     }
-    let cookie = build_session_cookie("", 0, is_https_request(&headers));
+    let cookie = build_session_cookie(&state.runtime.base_path, "", 0, is_https_request(&headers));
     let mut resp = Json(json!({ "ok": true })).into_response();
     resp.headers_mut().insert(SET_COOKIE, cookie);
     Ok(resp)

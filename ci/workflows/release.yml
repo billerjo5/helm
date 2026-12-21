@@ -106,6 +106,11 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+      - name: Generate SHA256SUMS
+        run: |
+          cd artifacts
+          sha256sum helm-linux-x86_64.tar.gz helm-linux-arm64.tar.gz helm-windows-x86_64.zip > SHA256SUMS
+          cat SHA256SUMS
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -114,3 +119,4 @@ jobs:
             artifacts/helm-linux-x86_64.tar.gz
             artifacts/helm-linux-arm64.tar.gz
             artifacts/helm-windows-x86_64.zip
+            artifacts/SHA256SUMS

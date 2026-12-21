@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Compass, KeyRound, Lock, ShieldCheck } from 'lucide-react';
 import { helmApi } from '../api/helm';
 import type { PublicSsoProvider } from '../types/helm';
+import { apiUrl } from '../lib/runtime';
 import { ThemeToggle } from './ThemeToggle';
 import { Button, Input, Panel } from './ui';
 
@@ -99,7 +100,7 @@ export function LoginScreen({
             {effectiveProviders.map((prov) => (
               <a
                 key={prov.id}
-                href={prov.loginUrl}
+                href={apiUrl(prov.loginUrl)}
                 className="flex w-full items-center justify-center gap-2 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-3 py-2 text-xs font-medium text-cyan-200 hover:bg-cyan-500/25 transition-colors"
               >
                 <KeyRound className="h-3.5 w-3.5" />

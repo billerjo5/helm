@@ -1,7 +1,8 @@
-use helm_core::NodeCapabilities;
+use helm_core::{NodeCapabilities, ToolOverrides};
 use tokio::process::Command;
 
 use crate::quality::resolve_vmaf_binary;
+use crate::tools::{get_tool_overrides, resolve_tool_with_overrides, resolved_tool_paths, ToolKind};
 
 async fn first_line_output(bin: &str, args: &[&str]) -> Option<String> {
     let out = Command::new(bin).args(args).output().await.ok()?;
@@ -42,8 +43,32 @@ fn discover_linux_drm_render_device() -> Option<String> {
     entries.into_iter().next()
 }
 
-async fn test_ffmpeg_encoder(encoder: &str, vaapi_device: Option<&str>) -> bool {
-    let mut cmd = Command::new("ffmpeg");
+async fn detect_ccextractor_version(bin: &str) -> Option<String> {
+    if let Some(line) = first_line_output(bin, &["--version"]).await {
+        return Some(line);
+    }
+    // Some CCExtractor builds print version header on `-h` or `-version` (possibly non-zero exit).
+    for flag in ["-version", "-h"] {
+        if let Ok(out) = Command::new(bin).arg(flag).output().await {
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            if let Some(line) = combined
+                .lines()
+                .map(str::trim)
+                .find(|l| l.to_ascii_lowercase().contains("ccextractor"))
+            {
+                return Some(line.to_string());
+            }
+        }
+    }
+    None
+}
+
+async fn test_ffmpeg_encoder(ffmpeg_bin: &str, encoder: &str, vaapi_device: Option<&str>) -> bool {
+    let mut cmd = Command::new(ffmpeg_bin);
     cmd.args(["-v", "error", "-nostdin"]);
 
     if encoder.ends_with("_vaapi") {
@@ -88,15 +113,29 @@ async fn test_ffmpeg_encoder(encoder: &str, vaapi_device: Option<&str>) -> bool 
 }
 
 pub async fn detect_capabilities() -> NodeCapabilities {
-    let ffmpeg_version = first_line_output("ffmpeg", &["-version"]).await;
-    let ffprobe_version = first_line_output("ffprobe", &["-version"]).await;
-    let handbrake_version = first_line_output("HandBrakeCLI", &["--version"]).await;
-    let mkvpropedit_version = first_line_output("mkvpropedit", &["--version"]).await;
-    let mkvmerge_version = first_line_output("mkvmerge", &["--version"]).await;
+    let overrides = get_tool_overrides();
+    detect_capabilities_with_overrides(&overrides).await
+}
+
+pub async fn detect_capabilities_with_overrides(overrides: &ToolOverrides) -> NodeCapabilities {
+    let ffmpeg_bin = resolve_tool_with_overrides(ToolKind::Ffmpeg, overrides);
+    let ffprobe_bin = resolve_tool_with_overrides(ToolKind::Ffprobe, overrides);
+    let handbrake_bin = resolve_tool_with_overrides(ToolKind::HandBrake, overrides);
+    let mkvpropedit_bin = resolve_tool_with_overrides(ToolKind::MkvPropEdit, overrides);
+    let mkvmerge_bin = resolve_tool_with_overrides(ToolKind::MkvMerge, overrides);
+    let ccextractor_bin = resolve_tool_with_overrides(ToolKind::CcExtractor, overrides);
+
+    let ffmpeg_version = first_line_output(&ffmpeg_bin, &["-version"]).await;
+    let ffprobe_version = first_line_output(&ffprobe_bin, &["-version"]).await;
+    let handbrake_version = first_line_output(&handbrake_bin, &["--version"]).await;
+    let mkvpropedit_version = first_line_output(&mkvpropedit_bin, &["--version"]).await;
+    let mkvmerge_version = first_line_output(&mkvmerge_bin, &["--version"]).await;
+    let ccextractor_version = detect_ccextractor_version(&ccextractor_bin).await;
     let vmaf_version = match resolve_vmaf_binary() {
         Some(bin) => first_line_output(&bin.to_string_lossy(), &["--version"]).await,
         None => None,
     };
+    let tool_paths = resolved_tool_paths(overrides);
 
     #[cfg(target_os = "linux")]
     let linux_render_dev = discover_linux_drm_render_device();
@@ -104,7 +143,7 @@ pub async fn detect_capabilities() -> NodeCapabilities {
     let linux_render_dev: Option<String> = None;
 
     let mut hw_encoders = Vec::new();
-    if let Ok(enc_out) = Command::new("ffmpeg")
+    if let Ok(enc_out) = Command::new(&ffmpeg_bin)
         .args(["-hide_banner", "-encoders"])
         .output()
         .await
@@ -131,7 +170,7 @@ pub async fn detect_capabilities() -> NodeCapabilities {
             ];
             for cand in candidates {
                 if listing.contains(cand)
-                    && test_ffmpeg_encoder(cand, linux_render_dev.as_deref()).await
+                    && test_ffmpeg_encoder(&ffmpeg_bin, cand, linux_render_dev.as_deref()).await
                 {
                     hw_encoders.push(cand.to_string());
                 }
@@ -177,7 +216,9 @@ pub async fn detect_capabilities() -> NodeCapabilities {
         handbrake_version,
         mkvpropedit_version,
         mkvmerge_version,
+        ccextractor_version,
         vmaf_version,
+        tool_paths,
         hw_encoders,
         gpus,
         cpu_cores,

@@ -264,6 +264,7 @@ async fn read_stream<R: AsyncRead + Unpin>(
                                     if let (Some(tx), Ok(pct)) = (progress, num.parse::<f64>()) {
                                         if (0.0..=100.0).contains(&pct) {
                                             let _ = tx.send(helm_media::RunProgress {
+        written_bytes: None,
                                                 progress_pct: pct,
                                                 fps: 0.0,
                                                 speed: 0.0,

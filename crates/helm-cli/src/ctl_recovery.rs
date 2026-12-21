@@ -131,6 +131,7 @@ pub enum CacheCmd {
     List,
     /// Pass the exact token from cache list. Paths are never accepted.
     Delete {
+        #[arg(id = "cache_token", value_name = "TOKEN")]
         token: String,
     },
     /// Preview unused entries by default. Use --apply to remove them.

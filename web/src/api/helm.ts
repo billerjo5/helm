@@ -10,6 +10,7 @@ import type {
   AuthStatusResponse,
   AutomationRecord,
   AutomationRunRecord,
+  AutoUpdatePolicy,
   BackupRecord,
   BackupScheduleConfig,
   BackupScheduleStatus,
@@ -57,21 +58,28 @@ import type {
   PluginRecord,
   PluginRuntime,
   PluginTestResult,
+  ProcessInfoResponse,
   RegistryPluginStatus,
   ResetUserPasswordResponse,
+  ReleaseEntry,
+  ReleasePackage,
   RoutingWaitingReason,
   SsoProviderView,
   UpdateSsoProviderRequest,
   UserLoginMethodsView,
   RunScheduledBackupResponse,
+  RuntimeInfo,
   ScanResult,
   StorageMode,
+  SystemVersionInfo,
   TestPathMappingsResponse,
+  UpdaterStatusResponse,
   UserRecord,
   UserRole,
   ValidateProfileResponse,
   WorkerLimits,
 } from '../types/helm';
+import { apiUrl } from '../lib/runtime';
 
 let unauthorizedHandler: (() => void) | null = null;
 
@@ -80,7 +88,7 @@ export function setUnauthorizedHandler(fn: (() => void) | null) {
 }
 
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
+  const res = await fetch(apiUrl(path), {
     credentials: 'same-origin',
     ...init,
     headers: {
@@ -183,7 +191,7 @@ export const helmApi = {
     | { status: 'saved'; workspace: import('../lib/dashboards').DashboardWorkspace }
     | { status: 'conflict'; current: import('../lib/dashboards').DashboardWorkspace; error: string }
   > => {
-    const res = await fetch('/api/v1/dashboards/workspace', {
+    const res = await fetch(apiUrl('/api/v1/dashboards/workspace'), {
       method: 'PUT',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
@@ -243,7 +251,7 @@ export const helmApi = {
   analyticsCsvUrl: (range: string, libraryId?: string) => {
     const qs = new URLSearchParams({ range });
     if (libraryId) qs.set('libraryId', libraryId);
-    return `/api/v1/analytics/export.csv?${qs.toString()}`;
+    return apiUrl(`/api/v1/analytics/export.csv?${qs.toString()}`);
   },
   getDuplicates: (libraryId?: string) => {
     const q = libraryId ? `?libraryId=${encodeURIComponent(libraryId)}` : '';
@@ -335,7 +343,7 @@ export const helmApi = {
     }),
   listFiles: (params: FileFilters) =>
     apiFetch<PagedResult<MediaFile>>(`/api/v1/files?${fileSearch(params)}`),
-  exportFilesUrl: (params: FileFilters) => `/api/v1/files/export.csv?${fileSearch(params)}`,
+  exportFilesUrl: (params: FileFilters) => apiUrl(`/api/v1/files/export.csv?${fileSearch(params)}`),
   fileSelection: (filters: FileFilters, action: SelectionAction, previewToken?: string) =>
     apiFetch<FileSelection>('/api/v1/files/selection', {
       method: 'POST',
@@ -374,7 +382,7 @@ export const helmApi = {
       method: 'POST',
       body: JSON.stringify({ fileIds: Object.keys(expectedStagedAt), action, expectedStagedAt }),
     }),
-  downloadFileUrl: (id: string) => `/api/v1/files/${encodeURIComponent(id)}/download`,
+  downloadFileUrl: (id: string) => apiUrl(`/api/v1/files/${encodeURIComponent(id)}/download`),
   moveFile: (file: MediaFile, relativePath: string) =>
     apiFetch<MediaFile>(`/api/v1/files/${encodeURIComponent(file.id)}/move`, {
       method: 'POST', body: JSON.stringify({relativePath, expectedUpdatedAt: file.updatedAt}),
@@ -433,7 +441,7 @@ export const helmApi = {
     if (params?.libraryId && params.libraryId !== 'all') qs.set('libraryId', params.libraryId);
     if (params?.jobType && params.jobType !== 'all') qs.set('jobType', params.jobType);
     if (params?.nodeId && params.nodeId !== 'all') qs.set('nodeId', params.nodeId);
-    const res = await fetch(`/api/v1/jobs?${qs.toString()}`, { credentials: 'same-origin' });
+    const res = await fetch(apiUrl(`/api/v1/jobs?${qs.toString()}`), { credentials: 'same-origin' });
     const text = await res.text();
     if (!res.ok) {
       if (res.status === 401 && unauthorizedHandler) unauthorizedHandler();
@@ -448,7 +456,7 @@ export const helmApi = {
       '/api/v1/jobs/storage',
     ),
   jobReportDownloadUrl: (id: string, anonymize = false) =>
-    `/api/v1/jobs/${encodeURIComponent(id)}/download${anonymize ? '?anonymize=true' : ''}`,
+    apiUrl(`/api/v1/jobs/${encodeURIComponent(id)}/download${anonymize ? '?anonymize=true' : ''}`),
   deleteJobReport: (id: string, removeStats = false) =>
     apiFetch<{ deleted: boolean; jobId: string; freedBytes: number }>(
       `/api/v1/jobs/${encodeURIComponent(id)}?removeStats=${removeStats ? 'true' : 'false'}`,
@@ -561,6 +569,90 @@ export const helmApi = {
 
   // System
   capabilities: () => apiFetch<NodeCapabilities>('/api/v1/system/capabilities'),
+  runtimeInfo: () => apiFetch<RuntimeInfo>('/api/v1/system/runtime'),
+  systemVersion: () => apiFetch<SystemVersionInfo>('/api/v1/system/version'),
+  processInfo: () => apiFetch<ProcessInfoResponse>('/api/v1/system/processes'),
+  restartServer: (reason?: string) =>
+    apiFetch<{ ok: boolean; restarting: boolean; pid: number; terminatedHelpers: number }>(
+      '/api/v1/system/restart',
+      { method: 'POST', body: JSON.stringify(reason ? { reason } : {}) },
+    ),
+  restartUi: () =>
+    apiFetch<{ ok: boolean; restarted: boolean; uiPort: number; restartCount: number }>(
+      '/api/v1/system/restart-ui',
+      { method: 'POST' },
+    ),
+  updaterStatus: () => apiFetch<UpdaterStatusResponse>('/api/v1/updater/status'),
+  saveUpdaterPolicy: (policy: AutoUpdatePolicy) =>
+    apiFetch<AutoUpdatePolicy>('/api/v1/updater/policy', {
+      method: 'PUT',
+      body: JSON.stringify(policy),
+    }),
+  updaterCheck: () =>
+    apiFetch<{
+      currentVersion: string;
+      latestVersion: string | null;
+      updateAvailable: boolean;
+      checkedAt: string | null;
+      inContainer: boolean;
+      releases: ReleaseEntry[];
+    }>('/api/v1/updater/check', { method: 'POST' }),
+  updaterPackages: (body?: { version?: string; os?: string; arch?: string }) =>
+    apiFetch<{
+      version: string;
+      publishedAt: string | null;
+      notes: string;
+      os: string;
+      arch: string;
+      packages: ReleasePackage[];
+      allPackages: ReleasePackage[];
+    }>('/api/v1/updater/packages', {
+      method: 'POST',
+      body: JSON.stringify(body ?? {}),
+    }),
+  updaterInstall: (body: { version: string; os?: string; arch?: string; allowDowngrade?: boolean }) =>
+    apiFetch<{
+      ok: boolean;
+      staged: boolean;
+      version: string;
+      isDowngrade: boolean;
+      sha256Verified: boolean;
+      sha256: string;
+      bytesDownloaded: number;
+      binaryPath: string;
+      previousVersion: string | null;
+      rollbackAvailable: boolean;
+    }>('/api/v1/updater/install', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updaterRelaunch: (body?: {
+    version?: string;
+    rollback?: boolean;
+    drainNodes?: boolean;
+    drainTimeoutSecs?: number;
+    alignNodes?: boolean;
+    force?: boolean;
+    dryRun?: boolean;
+  }) =>
+    apiFetch<{
+      ok: boolean;
+      relaunching: boolean;
+      dryRun: boolean;
+      rollback: boolean;
+      fromVersion: string;
+      targetVersion: string;
+      targetBinary: string;
+      alignedRemoteNodes: string[];
+    }>('/api/v1/updater/relaunch', {
+      method: 'POST',
+      body: JSON.stringify(body ?? {}),
+    }),
+  updaterReset: () =>
+    apiFetch<{ ok: boolean; previousStatus: string; status: string; cleanedPartFiles: number }>(
+      '/api/v1/updater/reset',
+      { method: 'POST' },
+    ),
   settings: () => apiFetch<Record<string, unknown>>('/api/v1/system/settings'),
   saveSettings: (body: Record<string, unknown>) =>
     apiFetch<Record<string, unknown>>('/api/v1/system/settings', {
@@ -607,7 +699,7 @@ export const helmApi = {
       body: JSON.stringify({ includeAuth }),
     }),
   backupDownloadUrl: (name: string) =>
-    `/api/v1/system/backups/${encodeURIComponent(name)}/download`,
+    apiUrl(`/api/v1/system/backups/${encodeURIComponent(name)}/download`),
 
   // Plugins
   libraryStack: (id: string) => apiFetch<{

@@ -193,6 +193,7 @@ mod tests {
 
     fn dummy_file(path: &Path, ext: &str, size_bytes: i64) -> MediaFile {
         MediaFile {
+            staged_reviewed_at: None,
             id: "file-1".to_string(),
             library_id: "lib-1".to_string(),
             abs_path: path.to_string_lossy().to_string(),

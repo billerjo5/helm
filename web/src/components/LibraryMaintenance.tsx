@@ -22,6 +22,7 @@ import type { Library, ScanResult } from '../types/helm';
 import type { LiveScanState } from '../hooks/useLiveEvents';
 import { Badge, Button, Input, Modal, Select } from './ui';
 import { useToast } from './Toast';
+import { apiUrl } from '../lib/runtime';
 
 interface DirectoryCheckResponse {
   path: string;
@@ -80,7 +81,7 @@ interface UploadLibraryFileResponse {
 }
 
 async function maintenanceFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
+  const res = await fetch(apiUrl(path), {
     credentials: 'same-origin',
     ...init,
     headers: {
@@ -548,7 +549,7 @@ export function LibraryMaintenancePanel({
 
       const xhr = new XMLHttpRequest();
       activeXhrRef.current = xhr;
-      xhr.open('POST', `/api/v1/libraries/${encodeURIComponent(library.id)}/upload?${qs.toString()}`);
+      xhr.open('POST', apiUrl(`/api/v1/libraries/${encodeURIComponent(library.id)}/upload?${qs.toString()}`));
       xhr.withCredentials = true;
       xhr.setRequestHeader('Content-Type', 'application/octet-stream');
 

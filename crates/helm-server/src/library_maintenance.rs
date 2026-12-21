@@ -1040,6 +1040,7 @@ mod tests {
             backups: BackupCoordinator::default(),
             oidc_states: crate::oidc::OidcStateStore::default(),
             auth_runtime: crate::auth::AuthRuntime::default(),
+            runtime: crate::runtime::RuntimeContext::for_tests(root),
         };
         let app = build_router(state.clone());
         (app, state)

@@ -32,18 +32,21 @@ pub struct CtlArgs {
     #[arg(long, env = "HELM_PROFILE", global = true)]
     pub profile: Option<String>,
     /// Path to client configuration file (default: ~/.config/helm/config.json)
-    #[arg(long, env = "HELM_CONFIG_FILE", global = true)]
+    #[arg(long, env = "HELM_CTL_CONFIG_FILE", global = true)]
     pub config_file: Option<PathBuf>,
-    /// Per-request HTTP timeout in seconds (default: 30)
-    #[arg(long, env = "HELM_TIMEOUT", global = true)]
+    /// Per-request HTTP timeout in seconds (default 30). Place before the command.
+    #[arg(long, env = "HELM_TIMEOUT")]
     pub timeout: Option<u64>,
     /// Trace redacted client configuration and HTTP requests/responses to stderr
     #[arg(short = 'v', long, global = true)]
     pub verbose: bool,
-    /// Output format: human, table, json, or yaml
-    #[arg(short = 'o', long, value_enum, global = true)]
+    /// Display format for results. Place before the command.
+    #[arg(short = 'o', long, value_enum)]
     pub output: Option<OutputFormat>,
-    /// Output raw JSON suitable for scripts and jq (shorthand for --output json)
+    /// Optional path to private CA PEM bundle for HTTPS server verification
+    #[arg(long, env = "HELM_CA_CERT", global = true)]
+    pub ca_cert: Option<std::path::PathBuf>,
+    /// Output raw JSON suitable for scripts and jq
     #[arg(long, global = true)]
     pub json: bool,
     /// Auto-confirm destructive or mutating prompts
@@ -69,6 +72,7 @@ pub enum CtlAction {
     Plugin {
         #[command(subcommand)]
         cmd: plugins::PluginCmd,
+    },
     /// Manage saved client server profiles and login sessions
     Config {
         #[command(subcommand)]
@@ -209,10 +213,10 @@ pub enum CtlAction {
         #[command(subcommand)]
         cmd: FsCmd,
     },
-    /// Inspect or update global console preferences (theme, language)
-    Settings {
+    /// Check, stage and activate native releases
+    Updater {
         #[command(subcommand)]
-        cmd: SettingsCmd,
+        cmd: crate::ctl_system::UpdaterCmd,
     },
     /// Run a strictly allowlisted FFmpeg or HandBrakeCLI help query on the server
     HelpConsole {
@@ -225,21 +229,6 @@ pub enum CtlAction {
         /// Optional codec name for encoder_detail / decoder_detail
         #[arg(long)]
         target: Option<String>,
-    },
-}
-
-#[derive(Subcommand, Debug, Clone)]
-pub enum SettingsCmd {
-    /// Get or set the console appearance theme (dark or light)
-    Theme {
-        /// Optional theme to set (dark or light); omit to read current value
-        #[arg(value_parser = ["dark", "light"])]
-        value: Option<String>,
-    },
-    /// Get or set the default interface language (en, es, fr, de, pt, it, nl, ja, zh)
-    Language {
-        #[arg(value_parser = ["en", "es", "fr", "de", "pt", "it", "nl", "ja", "zh"])]
-        value: Option<String>,
     },
 }
 
@@ -463,7 +452,7 @@ pub struct HelmCtlClient {
 impl HelmCtlClient {
     #[allow(dead_code)]
     pub fn new(server: &str, api_key: Option<String>) -> Result<Self> {
-        Self::new_with_options(server, api_key, None, 30, false, false)
+        Self::new_with_options(server, api_key, None, 30, false, false, None)
     }
 
     pub fn from_connection(conn: &ResolvedConnection) -> Result<Self> {
@@ -474,6 +463,7 @@ impl HelmCtlClient {
             conn.timeout_secs,
             conn.timeout_secs != 30,
             conn.verbose,
+            conn.ca_cert.as_deref(),
         )?;
         if conn.verbose {
             eprintln!(
@@ -498,13 +488,11 @@ impl HelmCtlClient {
         timeout_secs: u64,
         explicit_timeout: bool,
         verbose: bool,
+        ca_cert: Option<&std::path::Path>,
     ) -> Result<Self> {
         let base = crate::ctl_config::parse_server_url(server)?;
         let secs = timeout_secs.max(1);
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(secs))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+        let http = helm_worker::tls::build_http_client(ca_cert, Some(Duration::from_secs(secs)), None, true)?;
         Ok(Self {
             base,
             api_key: api_key.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
@@ -805,7 +793,7 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
             return crate::ctl_config::run_config_cmd(&args, cmd.clone()).await;
         }
         CtlAction::Completions { shell } => {
-            return Ok(crate::ctl_platform::generate_completions(*shell));
+            return crate::with_cli_stack(|| crate::ctl_platform::generate_completions(*shell));
         }
         _ => {}
     }
@@ -867,70 +855,6 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
             Ok(CtlOutput { json: data, human })
         }
         CtlAction::Dashboard { cmd } => crate::ctl_dashboards::execute_dashboard(&client, cmd).await,
-        CtlAction::Settings { cmd } => match cmd {
-            SettingsCmd::Theme { value } => {
-                if let Some(theme) = value {
-                    let updated = client
-                        .request_json(
-                            reqwest::Method::PUT,
-                            &["api", "v1", "system", "settings"],
-                            &[],
-                            Some(json!({ "ui_theme": theme })),
-                        )
-                        .await?;
-                    let chosen = updated["ui_theme"].as_str().unwrap_or(&theme).to_string();
-                    Ok(CtlOutput {
-                        json: json!({ "theme": chosen }),
-                        human: format!("Theme: {chosen}"),
-                    })
-                } else {
-                    let settings = client
-                        .request_json(
-                            reqwest::Method::GET,
-                            &["api", "v1", "system", "settings"],
-                            &[],
-                            None,
-                        )
-                        .await?;
-                    let chosen = settings["ui_theme"].as_str().unwrap_or("dark").to_string();
-                    Ok(CtlOutput {
-                        json: json!({ "theme": chosen }),
-                        human: format!("Theme: {chosen}"),
-                    })
-                }
-            }
-            SettingsCmd::Language { value } => {
-                if let Some(lang) = value {
-                    let updated = client
-                        .request_json(
-                            reqwest::Method::PUT,
-                            &["api", "v1", "system", "settings"],
-                            &[],
-                            Some(json!({ "ui_language": lang })),
-                        )
-                        .await?;
-                    let chosen = updated["ui_language"].as_str().unwrap_or(&lang).to_string();
-                    Ok(CtlOutput {
-                        json: json!({ "language": chosen }),
-                        human: format!("Language: {chosen}"),
-                    })
-                } else {
-                    let settings = client
-                        .request_json(
-                            reqwest::Method::GET,
-                            &["api", "v1", "system", "settings"],
-                            &[],
-                            None,
-                        )
-                        .await?;
-                    let chosen = settings["ui_language"].as_str().unwrap_or("en").to_string();
-                    Ok(CtlOutput {
-                        json: json!({ "language": chosen }),
-                        human: format!("Language: {chosen}"),
-                    })
-                }
-            }
-        },
         CtlAction::HelpConsole {
             tool,
             topic,
@@ -1734,6 +1658,7 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
             crate::ctl_admin::execute_config_history(&client, cmd).await
         }
         CtlAction::Fs { cmd } => crate::ctl_admin::execute_fs(&client, cmd).await,
+        CtlAction::Updater { cmd } => crate::ctl_system::execute_updater(&client, cmd).await,
     }
 }
 
@@ -1753,8 +1678,39 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn client_options_are_distinct_from_file_job_and_cache_arguments() {
+        use clap::Parser;
+        fn parse(line: &str) -> CtlArgs {
+            let cli = crate::with_cli_stack(|| crate::Cli::try_parse_from(line.split_whitespace()))
+                .unwrap()
+                .unwrap();
+            let crate::Commands::Ctl(args) = cli.command else { panic!("expected ctl") };
+            args
+        }
+
+        let files = parse("helm ctl --output yaml files refresh-tracks in.mkv --output out.mkv");
+        assert_eq!(files.output, Some(OutputFormat::Yaml));
+        assert!(matches!(files.action, CtlAction::Files {
+            cmd: FilesCmd::RefreshTracks { output, .. }
+        } if output == std::path::Path::new("out.mkv")));
+
+        let jobs = parse("helm ctl --timeout 8 jobs wait --timeout 90");
+        assert_eq!(jobs.timeout, Some(8));
+        assert!(matches!(jobs.action, CtlAction::Jobs {
+            cmd: JobsCmd::Wait { timeout: 90, .. }
+        }));
+
+        let cache = parse("helm ctl --token session cache delete entry");
+        assert_eq!(cache.token.as_deref(), Some("session"));
+        assert!(matches!(cache.action, CtlAction::Cache {
+            cmd: crate::ctl_recovery::CacheCmd::Delete { token }
+        } if token == "entry"));
+    }
+
     fn mk_args(server: impl Into<String>, api_key: Option<String>, action: CtlAction) -> CtlArgs {
         CtlArgs {
+            ca_cert: None,
             server: Some(server.into()),
             api_key,
             token: None,
@@ -1824,6 +1780,7 @@ mod tests {
             backups: BackupCoordinator::default(),
             oidc_states: OidcStateStore::default(),
             auth_runtime: helm_server::auth::AuthRuntime::default(),
+            runtime: helm_server::runtime::RuntimeContext::for_tests(tmp.path()),
         };
         let app = build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1947,7 +1904,16 @@ mod tests {
             .args(["-v", "error", "-f", "lavfi", "-i", "sine=duration=0.2", "-c:a", "aac"])
             .arg(&unindexed).status().await.unwrap().success());
         let probe = execute_ctl(CtlArgs {
-            server: base.clone(),
+            ca_cert: None,
+            server: Some(base.clone()),
+            token: None,
+            profile: None,
+            config_file: None,
+            timeout: None,
+            verbose: false,
+            output: None,
+            yes: true,
+            no_input: true,
             api_key: Some(created_key.api_key.clone()),
             json: true,
             action: CtlAction::Files {
@@ -2202,6 +2168,7 @@ mod tests {
             workers.clone(),
         );
         let state = AppState {
+            runtime: helm_server::runtime::RuntimeContext::for_tests(tmp.path()),
             db: db.clone(),
             workers,
             watchers,
@@ -2225,6 +2192,7 @@ mod tests {
 
         let cfg_file = tmp.path().join("client-config.json");
         let prof_args = |profile: Option<&str>, action: CtlAction| CtlArgs {
+            ca_cert: None,
             server: None,
             api_key: None,
             token: None,
@@ -2324,6 +2292,7 @@ mod tests {
 
         // Standalone --token auth on server time & db-status & settings & api & db
         let token_only = |action: CtlAction| CtlArgs {
+            ca_cert: None,
             server: Some(base.clone()),
             api_key: None,
             token: Some(raw_tok.clone()),
@@ -2424,6 +2393,7 @@ mod tests {
 
         // 3. --no-input without --yes must reject destructive config delete; --yes succeeds
         let no_yes = execute_ctl(CtlArgs {
+            ca_cert: None,
             server: None,
             api_key: None,
             token: None,
@@ -2467,6 +2437,7 @@ mod tests {
         });
         let started = Instant::now();
         let timed_out = execute_ctl(CtlArgs {
+            ca_cert: None,
             server: Some(format!("http://{slow_addr}")),
             api_key: None,
             token: None,

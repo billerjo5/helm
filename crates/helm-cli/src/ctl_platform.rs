@@ -58,8 +58,8 @@ pub enum ServerCmd {
     Time,
     /// Inspect SQLite database health and row counts by collection
     DbStatus,
-    /// Inspect server process and active child worker processes
-    Processes,
+    #[command(flatten)]
+    Managed(crate::ctl_system::ServerCmd),
     /// Inspect Helm edition / license status (open-source: all features enabled)
     ProStatus {
         #[arg(long)]
@@ -71,6 +71,18 @@ pub enum ServerCmd {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum SettingsCmd {
+    /// Get or set the console appearance theme (dark or light)
+    Theme {
+        /// Optional theme to set (dark or light); omit to read current value
+        #[arg(value_parser = ["dark", "light"])]
+        value: Option<String>,
+    },
+    /// Get or set the default interface language (en, es, fr, de, pt, it, nl, ja, zh)
+    Language {
+        #[arg(value_parser = ["en", "es", "fr", "de", "pt", "it", "nl", "ja", "zh"])]
+        value: Option<String>,
+    },
+
     /// Read effective global server settings
     Get {
         /// Comma-separated setting keys to return
@@ -376,36 +388,7 @@ pub async fn run_server(client: &HelmCtlClient, cmd: ServerCmd) -> Result<CtlOut
                 human: lines.join("\n"),
             })
         }
-        ServerCmd::Processes => {
-            let res = client
-                .request_json(
-                    reqwest::Method::GET,
-                    &["api", "v1", "system", "processes"],
-                    &[],
-                    None,
-                )
-                .await?;
-            let mut lines = vec![format!(
-                "Server PID {} ({}) · {} child process(es)",
-                res["server"]["pid"],
-                res["server"]["name"].as_str().unwrap_or("helm"),
-                res["childCount"]
-            )];
-            if let Some(children) = res["children"].as_array() {
-                for c in children {
-                    lines.push(format!(
-                        "  child PID {} · {} · mem {} B",
-                        c["pid"],
-                        c["name"].as_str().unwrap_or("-"),
-                        c["memoryBytes"]
-                    ));
-                }
-            }
-            Ok(CtlOutput {
-                json: res,
-                human: lines.join("\n"),
-            })
-        }
+        ServerCmd::Managed(cmd) => crate::ctl_system::execute_server(client, cmd).await,
         ServerCmd::ProStatus { refresh, check } => {
             let health = client
                 .request_json(reqwest::Method::GET, &["health"], &[], None)
@@ -432,6 +415,68 @@ pub async fn run_server(client: &HelmCtlClient, cmd: ServerCmd) -> Result<CtlOut
 
 pub async fn run_settings(client: &HelmCtlClient, cmd: SettingsCmd) -> Result<CtlOutput> {
     match cmd {
+            SettingsCmd::Theme { value } => {
+                if let Some(theme) = value {
+                    let updated = client
+                        .request_json(
+                            reqwest::Method::PUT,
+                            &["api", "v1", "system", "settings"],
+                            &[],
+                            Some(json!({ "ui_theme": theme })),
+                        )
+                        .await?;
+                    let chosen = updated["ui_theme"].as_str().unwrap_or(&theme).to_string();
+                    Ok(CtlOutput {
+                        json: json!({ "theme": chosen }),
+                        human: format!("Theme: {chosen}"),
+                    })
+                } else {
+                    let settings = client
+                        .request_json(
+                            reqwest::Method::GET,
+                            &["api", "v1", "system", "settings"],
+                            &[],
+                            None,
+                        )
+                        .await?;
+                    let chosen = settings["ui_theme"].as_str().unwrap_or("dark").to_string();
+                    Ok(CtlOutput {
+                        json: json!({ "theme": chosen }),
+                        human: format!("Theme: {chosen}"),
+                    })
+                }
+            }
+            SettingsCmd::Language { value } => {
+                if let Some(lang) = value {
+                    let updated = client
+                        .request_json(
+                            reqwest::Method::PUT,
+                            &["api", "v1", "system", "settings"],
+                            &[],
+                            Some(json!({ "ui_language": lang })),
+                        )
+                        .await?;
+                    let chosen = updated["ui_language"].as_str().unwrap_or(&lang).to_string();
+                    Ok(CtlOutput {
+                        json: json!({ "language": chosen }),
+                        human: format!("Language: {chosen}"),
+                    })
+                } else {
+                    let settings = client
+                        .request_json(
+                            reqwest::Method::GET,
+                            &["api", "v1", "system", "settings"],
+                            &[],
+                            None,
+                        )
+                        .await?;
+                    let chosen = settings["ui_language"].as_str().unwrap_or("en").to_string();
+                    Ok(CtlOutput {
+                        json: json!({ "language": chosen }),
+                        human: format!("Language: {chosen}"),
+                    })
+                }
+            }
         SettingsCmd::Get { keys, full, all: _ } => {
             let mut res = client
                 .request_json(

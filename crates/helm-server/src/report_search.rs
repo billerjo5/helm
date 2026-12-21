@@ -805,6 +805,8 @@ mod tests {
             workers.clone(),
         );
         let state = AppState {
+            auth_runtime: Default::default(),
+            runtime: crate::runtime::RuntimeContext::for_tests(dir.path()),
             db: db.clone(),
             workers: workers.clone(),
             watchers,
@@ -819,6 +821,7 @@ mod tests {
         };
         let lib = db
             .create_library(CreateLibraryRequest {
+                health_check_policy: None,
                 name: "TestLib".into(),
                 source_paths: vec![media_dir.to_string_lossy().into()],
                 cache_dir: dir.path().join("cache").to_string_lossy().into(),

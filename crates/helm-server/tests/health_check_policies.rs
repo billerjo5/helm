@@ -77,6 +77,8 @@ async fn spin_up_test_server(
         workers.clone(),
     );
     let state = AppState {
+        auth_runtime: Default::default(),
+        runtime: helm_server::runtime::RuntimeContext::for_tests(tmp.path()),
         db: db.clone(),
         workers: workers.clone(),
         watchers,

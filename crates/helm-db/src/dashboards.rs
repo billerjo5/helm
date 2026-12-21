@@ -694,6 +694,7 @@ mod tests {
         std::fs::create_dir_all(&media_dir).unwrap();
         let lib = db
             .create_library(CreateLibraryRequest {
+                health_check_policy: None,
                 name: "Movies".into(),
                 source_paths: vec![media_dir.to_string_lossy().into()],
                 cache_dir: dir.path().join("cache").to_string_lossy().into(),

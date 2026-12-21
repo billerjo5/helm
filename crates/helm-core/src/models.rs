@@ -986,6 +986,38 @@ impl QualityMetricsSummary {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ToolOverrides {
+    pub ffmpeg: Option<String>,
+    pub ffprobe: Option<String>,
+    pub handbrake: Option<String>,
+    pub mkvpropedit: Option<String>,
+    pub mkvmerge: Option<String>,
+    pub ccextractor: Option<String>,
+}
+
+impl ToolOverrides {
+    /// Merge `self` (higher priority) over `fallback` (lower priority).
+    pub fn merge_over(&self, fallback: &Self) -> Self {
+        let pick = |a: &Option<String>, b: &Option<String>| {
+            a.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| b.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+                .map(str::to_string)
+        };
+        Self {
+            ffmpeg: pick(&self.ffmpeg, &fallback.ffmpeg),
+            ffprobe: pick(&self.ffprobe, &fallback.ffprobe),
+            handbrake: pick(&self.handbrake, &fallback.handbrake),
+            mkvpropedit: pick(&self.mkvpropedit, &fallback.mkvpropedit),
+            mkvmerge: pick(&self.mkvmerge, &fallback.mkvmerge),
+            ccextractor: pick(&self.ccextractor, &fallback.ccextractor),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeCapabilities {
@@ -995,7 +1027,11 @@ pub struct NodeCapabilities {
     pub mkvpropedit_version: Option<String>,
     pub mkvmerge_version: Option<String>,
     #[serde(default)]
+    pub ccextractor_version: Option<String>,
+    #[serde(default)]
     pub vmaf_version: Option<String>,
+    #[serde(default)]
+    pub tool_paths: BTreeMap<String, String>,
     pub hw_encoders: Vec<String>,
     pub gpus: Vec<String>,
     pub cpu_cores: usize,

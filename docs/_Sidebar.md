@@ -11,6 +11,7 @@
 - **[Audio, Subtitles & Metadata](Audio-Subtitle-and-Metadata)**
 
 #### Scaling & Operations
+- **[Deployment & Upgrades](Deployment-and-Upgrades)**
 - **[Distributed Nodes](Distributed-Nodes)**
 - **[Plugins & Integrations](Plugins-and-Integrations)**
 - **[Security & Backups](Security-and-Backups)**

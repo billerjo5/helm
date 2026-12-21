@@ -33,7 +33,8 @@ impl std::fmt::Display for InvalidMediaData {
 impl std::error::Error for InvalidMediaData {}
 
 pub async fn probe_file(path: &Path) -> Result<MediaProbeSummary> {
-    let output = Command::new("ffprobe")
+    let ffprobe_bin = crate::tools::resolve_tool(crate::tools::ToolKind::Ffprobe);
+    let output = Command::new(&ffprobe_bin)
         .kill_on_drop(true)
         .args([
             "-v",
@@ -80,7 +81,7 @@ pub async fn probe_file(path: &Path) -> Result<MediaProbeSummary> {
     if let Some(streams) = raw_json["streams"].as_array_mut() {
         let covers = streams.iter().filter(|s| s["disposition"]["attached_pic"] == 1).count();
         if covers > 0 {
-            if let Ok(out) = Command::new("ffprobe")
+            if let Ok(out) = Command::new(&ffprobe_bin)
                 .kill_on_drop(true)
                 .args(["-v", "error", "-select_streams", "v", "-read_intervals",
                     &format!("%+#{covers}"), "-show_packets", "-show_entries",
@@ -176,7 +177,8 @@ async fn probe_bounded_frame_side_data(
     use tokio::io::AsyncReadExt;
 
     let sel = stream_index.to_string();
-    let Ok(mut child) = Command::new("ffprobe")
+    let ffprobe_bin = crate::tools::resolve_tool(crate::tools::ToolKind::Ffprobe);
+    let Ok(mut child) = Command::new(&ffprobe_bin)
         .args([
             "-v",
             "quiet",

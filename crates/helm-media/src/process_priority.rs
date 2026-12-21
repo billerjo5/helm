@@ -13,7 +13,8 @@ pub fn media_priority() -> u8 {
 }
 
 pub(crate) fn media_command(binary: &str) -> Command {
-    command(binary, media_priority())
+    let resolved = crate::tools::resolve_tool_by_name(binary);
+    command(&resolved, media_priority())
 }
 
 fn command(binary: &str, level: u8) -> Command {

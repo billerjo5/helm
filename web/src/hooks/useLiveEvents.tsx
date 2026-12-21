@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import type { LiveEvent, NodeMetrics } from '../types/helm';
+import { apiUrl } from '../lib/runtime';
 
 export interface LiveJobProgress {
   progressPct: number;
@@ -48,7 +49,7 @@ export function LiveEventsProvider({ children }: { children: React.ReactNode }) 
 
     const connect = () => {
       if (disposed) return;
-      es = new EventSource('/api/v1/events');
+      es = new EventSource(apiUrl('/api/v1/events'));
 
       es.onopen = () => {
         setConnected(true);
