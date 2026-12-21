@@ -30,6 +30,7 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
   const { notify } = useToast();
 
   const [backingUp, setBackingUp] = useState(false);
+  const [resettingBackupStatus, setResettingBackupStatus] = useState(false);
   const [runningScheduledBackup, setRunningScheduledBackup] = useState(false);
   const [savingBackupSchedule, setSavingBackupSchedule] = useState(false);
   const [backupScheduleDraft, setBackupScheduleDraft] = useState<BackupScheduleConfig | null>(null);
@@ -130,6 +131,16 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
     enabled: isAdmin,
   });
 
+  const { data: backupStatus } = useQuery({
+    queryKey: ['system-backup-status'],
+    queryFn: helmApi.getBackupStatus,
+    enabled: isAdmin,
+    refetchInterval: (q) =>
+      q.state.data?.inProgress || backingUp || runningScheduledBackup || restoringName !== null
+        ? 1000
+        : 15000,
+  });
+
   const { data: globalVarsData } = useQuery({
     queryKey: ['global-variables'],
     queryFn: helmApi.getGlobalVariables,
@@ -225,8 +236,10 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
       );
       qc.invalidateQueries({ queryKey: ['system-backups'] });
       qc.invalidateQueries({ queryKey: ['system-backup-schedule'] });
+      qc.invalidateQueries({ queryKey: ['system-backup-status'] });
     } catch (e) {
       notify('error', 'Scheduled backup failed', e instanceof Error ? e.message : undefined);
+      qc.invalidateQueries({ queryKey: ['system-backup-status'] });
     } finally {
       setRunningScheduledBackup(false);
     }
@@ -311,10 +324,30 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
       const res = await helmApi.createBackup();
       notify('success', 'SQLite backup created', `${res.name} (${formatBytes(res.sizeBytes)})`);
       qc.invalidateQueries({ queryKey: ['system-backups'] });
+      qc.invalidateQueries({ queryKey: ['system-backup-status'] });
     } catch (e) {
       notify('error', 'Backup failed', e instanceof Error ? e.message : undefined);
+      qc.invalidateQueries({ queryKey: ['system-backup-status'] });
     } finally {
       setBackingUp(false);
+    }
+  };
+
+  const handleResetBackupStatus = async () => {
+    setResettingBackupStatus(true);
+    try {
+      const res = await helmApi.resetBackupStatus();
+      qc.setQueryData(['system-backup-status'], res.status);
+      qc.invalidateQueries({ queryKey: ['system-backups'] });
+      const cleanedMsg =
+        res.cleanedTempFiles.length > 0
+          ? `Cleaned ${res.cleanedTempFiles.length} orphaned temp file(s)`
+          : `Cleared ${res.previousState} state`;
+      notify('success', 'Backup status reset', cleanedMsg);
+    } catch (e) {
+      notify('error', 'Failed to reset backup status', e instanceof Error ? e.message : undefined);
+    } finally {
+      setResettingBackupStatus(false);
     }
   };
 
@@ -349,6 +382,7 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
       await helmApi.deleteBackup(name);
       notify('info', 'Backup deleted', name);
       qc.invalidateQueries({ queryKey: ['system-backups'] });
+      qc.invalidateQueries({ queryKey: ['system-backup-status'] });
     } catch (e) {
       notify('error', 'Delete failed', e instanceof Error ? e.message : undefined);
     }
@@ -1040,12 +1074,128 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
             subtitle="Consistent SQLite WAL hot backups via VACUUM INTO with transactional live restore"
             icon={<Database className="h-4 w-4 text-emerald-400" />}
             action={
-              <Button variant="secondary" size="xs" disabled={backingUp} onClick={handleBackup}>
+              <Button
+                variant="secondary"
+                size="xs"
+                disabled={backingUp || Boolean(backupStatus?.inProgress)}
+                onClick={handleBackup}
+              >
                 <Plus className="h-3.5 w-3.5" /> New Snapshot
               </Button>
             }
           />
           <div className="p-4 space-y-4 text-xs">
+            {/* Live Backup Progress & Stale State Recovery */}
+            {backupStatus && (
+              <div className="rounded-xl border border-slate-800 bg-inset px-3.5 py-2.5 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold text-slate-100">Backup Status</span>
+                    <Badge
+                      variant={
+                        backupStatus.state === 'running'
+                          ? 'cyan'
+                          : backupStatus.state === 'completed'
+                            ? 'emerald'
+                            : backupStatus.state === 'stale'
+                              ? 'amber'
+                              : backupStatus.state === 'failed'
+                                ? 'rose'
+                                : 'neutral'
+                      }
+                    >
+                      {backupStatus.state === 'running'
+                        ? 'In Progress'
+                        : backupStatus.state === 'completed'
+                          ? 'Completed'
+                          : backupStatus.state === 'stale'
+                            ? 'Stale'
+                            : backupStatus.state === 'failed'
+                              ? 'Failed'
+                              : 'Idle'}
+                    </Badge>
+                    {backupStatus.backupName && backupStatus.state !== 'idle' && (
+                      <span className="font-mono text-[11px] text-slate-300">
+                        {backupStatus.backupName}
+                      </span>
+                    )}
+                    {backupStatus.inProgress && backupStatus.stage && (
+                      <span className="text-[11px] text-cyan-300">({backupStatus.stage})</span>
+                    )}
+                    {backupStatus.state === 'completed' && backupStatus.completedAt && (
+                      <span className="text-[11px] text-slate-400">
+                        {formatRelativeTime(backupStatus.completedAt)}
+                        {backupStatus.sizeBytes != null
+                          ? ` · ${formatBytes(backupStatus.sizeBytes)}`
+                          : ''}
+                      </span>
+                    )}
+                    {backupStatus.state === 'idle' && backupStatus.lastCompletedName && (
+                      <span className="text-[11px] text-slate-400">
+                        Last snapshot:{' '}
+                        <span className="font-mono text-slate-300">
+                          {backupStatus.lastCompletedName}
+                        </span>
+                        {backupStatus.lastCompletedAt
+                          ? ` (${formatRelativeTime(backupStatus.lastCompletedAt)})`
+                          : ''}
+                      </span>
+                    )}
+                  </div>
+                  {(backupStatus.stale || backupStatus.state === 'failed') && (
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      disabled={resettingBackupStatus}
+                      onClick={handleResetBackupStatus}
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      {resettingBackupStatus ? 'Resetting…' : 'Reset Status'}
+                    </Button>
+                  )}
+                </div>
+
+                {backupStatus.inProgress && (
+                  <div className="space-y-1">
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                      <div
+                        className="h-full rounded-full bg-cyan-400 transition-all"
+                        style={{ width: `${Math.max(5, Math.min(100, backupStatus.progressPct))}%` }}
+                      />
+                    </div>
+                    <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono">
+                      <span>{backupStatus.progressPct.toFixed(0)}%</span>
+                      {backupStatus.bytesWritten != null &&
+                        backupStatus.estimatedTotalBytes != null && (
+                          <span>
+                            {formatBytes(backupStatus.bytesWritten)} /{' '}
+                            {formatBytes(backupStatus.estimatedTotalBytes)}
+                          </span>
+                        )}
+                    </div>
+                  </div>
+                )}
+
+                {backupStatus.stale && (
+                  <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-200">
+                    {backupStatus.staleReason ||
+                      'A previous backup was interrupted before completing.'}
+                    {backupStatus.orphanedTempFiles.length > 0 && (
+                      <span className="ml-1 font-mono">
+                        (orphaned temp: {backupStatus.orphanedTempFiles.join(', ')})
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {backupStatus.state === 'failed' && backupStatus.error && (
+                  <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-[11px] text-rose-200">
+                    Backup error: {backupStatus.error}
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Scheduled Rotating Backups */}
             <div className="rounded-xl border border-slate-800 bg-inset p-3.5 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">

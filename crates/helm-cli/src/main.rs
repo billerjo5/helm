@@ -1,5 +1,6 @@
 mod batch;
 mod ctl;
+mod ctl_admin;
 
 use std::path::PathBuf;
 

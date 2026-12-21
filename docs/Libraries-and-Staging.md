@@ -146,3 +146,39 @@ For files outside staging, select rows in **Queues & Files** and choose a bulk a
 - **Remove DB** — Removes records from Helm's database (never deletes media files from disk).
 
 Active (`processing`) files are automatically protected and skipped during bulk mutations.
+
+## Clone a library or copy selected settings
+
+Select a saved library. **Clone** creates an independent, paused library with a new ID. Enter its source folders and check the cache, output and quarantine locations. The clone inherits the saved filters, processing profile, Flow assignment, weekly schedule and variables. It starts with an empty index. A blank output folder means in-place processing when you resume.
+
+Choose **Copy settings** to update existing libraries. Select the policy groups and destinations, then choose **Preview changes**. Review each before and after value before applying. Helm preserves each destination’s name, paths and paused state. If the source or a destination changes after preview, generate a new preview. All changes commit together.
+
+API clients can preview with `POST /api/v1/libraries/{id}/copy-settings` and this body.
+
+```json
+{"targetIds":["destination-a","destination-b"],"groups":["filters","schedule"]}
+```
+
+Repeat the request with the returned `previewToken` added to the body to apply the changes. Available groups are `filters`, `scanner`, `processing`, `health`, `staging`, `queue`, `schedule` and `variables`. The processing group includes the assigned Flow. The staging group includes auto-expiry and automatic quarantine settings.
+
+## Maintain a library
+
+**Scan New** handles changed files. **Fresh Scan** re-probes existing files and keeps prior decisions for unchanged media. **Clear Index & Rescan** rebuilds idle decisions and priorities. **Fresh Scan All** applies that rebuild across libraries. Cancelling stops remaining probes and skips the final cleanup if it has yet to start. Updates that have already committed remain in the index.
+
+Requeue controls cover all pages. Active files, staged outputs and quarantine records are protected. **Clear Library Records** removes idle index entries while preserving source files and configuration. Statistics resets change the analytics baseline and preserve the job and storage histories.
+
+**Upload Media** streams to an existing folder in a configured source. Uploads require a supported extension, readable audio or video, and a destination filesystem that supports hard links for publication without overwriting existing files. The default file size limit is 16 GiB. Set `HELM_MAX_UPLOAD_BYTES` to change the limit in bytes. Cancel pending files in the queue or inspect a failed file to see its error.
+
+## Library commands
+
+Use `helm ctl libraries describe` to inspect configuration fields and `--json` for script output. For example, these commands show the current profile and preview a settings transfer.
+
+```sh
+helm ctl libraries list
+helm ctl libraries status "$LIBRARY_ID"
+helm ctl libraries get "$LIBRARY_ID" transcodeProfile.targetCodec
+helm ctl libraries copy-settings "$LIBRARY_ID" "$DESTINATION_ID" --groups filters,schedule --dry-run --json
+helm ctl config-history list --deleted
+```
+
+Omit `--dry-run` to fetch a new preview and immediately apply it. Use the HTTP endpoint and the exact token from a previous preview when the operation must fail if settings have changed since review. Moving a library changes its processing priority. If priorities are tied, Helm can rebalance several libraries together.
