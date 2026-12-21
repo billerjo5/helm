@@ -1039,6 +1039,7 @@ mod tests {
             login_limiter: crate::auth::LoginRateLimiter::default(),
             backups: BackupCoordinator::default(),
             oidc_states: crate::oidc::OidcStateStore::default(),
+            auth_runtime: crate::auth::AuthRuntime::default(),
         };
         let app = build_router(state.clone());
         (app, state)

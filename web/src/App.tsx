@@ -34,7 +34,7 @@ import { ReportsPage } from './pages/ReportsPage';
 import { AnalyticsPage } from './pages/AnalyticsPage';
 import { SettingsPage } from './pages/SettingsPage';
 import type { AuthStatusResponse, Job } from './types/helm';
-import { Badge, Button, Panel } from './components/ui';
+import { Badge, Button, Input, Panel } from './components/ui';
 
 type NavKey =
   | 'dashboard'
@@ -181,6 +181,11 @@ function HelmShell({
               <>
                 <Badge variant="neutral" className="font-mono">
                   {authStatus.user.username}
+                  {authStatus.authMethod === 'sso'
+                    ? ` · ${authStatus.authProviderName ?? authStatus.authProvider ?? 'SSO'}`
+                    : authStatus.authMethod === 'password'
+                      ? ' · local'
+                      : ''}
                 </Badge>
                 <Button variant="ghost" size="xs" onClick={handleLogout} title="Sign Out">
                   <LogOut className="h-3.5 w-3.5" />
@@ -231,6 +236,108 @@ function HelmShell({
   );
 }
 
+function ForcedPasswordChangeScreen({
+  username,
+  onCompleted,
+}: {
+  username: string;
+  onCompleted: () => void;
+}) {
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentPassword || newPassword.length < 8) {
+      setError('Enter your temporary password and a new password (min 8 characters)');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setError('New password and confirmation do not match');
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await helmApi.authChangePassword(currentPassword, newPassword);
+      onCompleted();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Password change failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      await helmApi.authLogout();
+    } finally {
+      onCompleted();
+    }
+  };
+
+  return (
+    <div className="min-h-screen w-screen bg-canvas text-slate-100 flex items-center justify-center p-4">
+      <Panel className="w-full max-w-sm p-6 space-y-5">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <div className="text-base font-bold text-slate-100">Change Temporary Password</div>
+            <div className="text-[11px] font-mono text-slate-400">Account: {username}</div>
+          </div>
+          <Button variant="ghost" size="xs" onClick={handleLogout}>
+            Sign Out
+          </Button>
+        </div>
+        <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+          An administrator issued a temporary password for this account. Set a new personal password
+          before continuing.
+        </div>
+        <form onSubmit={handleSubmit} className="space-y-3">
+          <div>
+            <label className="block text-[11px] text-slate-400 mb-1">Temporary Password</label>
+            <Input
+              type="password"
+              autoFocus
+              autoComplete="current-password"
+              value={currentPassword}
+              onChange={(e) => setCurrentPassword(e.target.value)}
+            />
+          </div>
+          <div>
+            <label className="block text-[11px] text-slate-400 mb-1">New Password (8+ chars)</label>
+            <Input
+              type="password"
+              autoComplete="new-password"
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+            />
+          </div>
+          <div>
+            <label className="block text-[11px] text-slate-400 mb-1">Confirm New Password</label>
+            <Input
+              type="password"
+              autoComplete="new-password"
+              value={confirmPassword}
+              onChange={(e) => setConfirmPassword(e.target.value)}
+            />
+          </div>
+          {error && (
+            <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+              {error}
+            </div>
+          )}
+          <Button type="submit" variant="primary" className="w-full justify-center" disabled={busy}>
+            {busy ? 'Updating Password…' : 'Set New Password'}
+          </Button>
+        </form>
+      </Panel>
+    </div>
+  );
+}
+
 export default function App() {
   const qc = useQueryClient();
   const { data: authStatus, isLoading, refetch } = useQuery({
@@ -263,9 +370,23 @@ export default function App() {
   if (authStatus?.authEnabled && !authStatus.authenticated) {
     return (
       <LoginScreen
+        hasUsers={Boolean(authStatus.hasUsers)}
         oidcEnabled={Boolean(authStatus.oidcEnabled)}
         oidcProviderName={authStatus.oidcProviderName ?? 'SSO'}
+        ssoProviders={authStatus.ssoProviders ?? []}
         onAuthenticated={() => {
+          qc.clear();
+          void refetch();
+        }}
+      />
+    );
+  }
+
+  if (authStatus?.authEnabled && authStatus.user?.mustChangePassword) {
+    return (
+      <ForcedPasswordChangeScreen
+        username={authStatus.user.username}
+        onCompleted={() => {
           qc.clear();
           void refetch();
         }}

@@ -31,6 +31,7 @@ import type {
   FlowSimulationResult,
   FlowTemplateStatus,
   GlobalVariablesPayload,
+  GoogleOAuthImportResponse,
   ImportFlowBundleResponse,
   InstallFlowTemplatesResponse,
   InstallRegistryPluginResponse,
@@ -52,7 +53,11 @@ import type {
   PluginRuntime,
   PluginTestResult,
   RegistryPluginStatus,
+  ResetUserPasswordResponse,
   RoutingWaitingReason,
+  SsoProviderView,
+  UpdateSsoProviderRequest,
+  UserLoginMethodsView,
   RunScheduledBackupResponse,
   ScanResult,
   StorageMode,
@@ -587,6 +592,34 @@ export const helmApi = {
       method: 'PUT',
       body: JSON.stringify(req),
     }),
+  listSsoProviders: () => apiFetch<SsoProviderView[]>('/api/v1/auth/sso/providers'),
+  updateSsoProvider: (provider: string, req: UpdateSsoProviderRequest) =>
+    apiFetch<SsoProviderView>(`/api/v1/auth/sso/providers/${encodeURIComponent(provider)}`, {
+      method: 'PUT',
+      body: JSON.stringify(req),
+    }),
+  importGoogleOAuthJson: (body: {
+    credentialsJson: string | Record<string, unknown>;
+    redirectUri?: string;
+    apply?: boolean;
+  }) =>
+    apiFetch<GoogleOAuthImportResponse>('/api/v1/auth/sso/providers/google/import-json', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  myLoginMethods: () => apiFetch<UserLoginMethodsView>('/api/v1/auth/me/login-methods'),
+  disableOwnPasswordLogin: () =>
+    apiFetch<UserLoginMethodsView>('/api/v1/auth/password-login/disable', { method: 'POST' }),
+  enableOwnPasswordLogin: (newPassword: string) =>
+    apiFetch<UserLoginMethodsView>('/api/v1/auth/password-login/enable', {
+      method: 'POST',
+      body: JSON.stringify({ newPassword }),
+    }),
+  unlinkOwnSsoProvider: (provider: string) =>
+    apiFetch<UserLoginMethodsView>(
+      `/api/v1/auth/sso/${encodeURIComponent(provider)}/unlink`,
+      { method: 'POST' },
+    ),
   authChangePassword: (currentPassword: string, newPassword: string) =>
     apiFetch<{ ok: boolean }>('/api/v1/auth/change-password', {
       method: 'POST',
@@ -598,10 +631,72 @@ export const helmApi = {
       body: JSON.stringify({ enabled, password }),
     }),
   listUsers: () => apiFetch<UserRecord[]>('/api/v1/auth/users'),
-  createUser: (username: string, password: string, role: UserRole) =>
+  createUser: (
+    username: string,
+    password: string | undefined,
+    role: UserRole,
+    opts?: {
+      passwordLoginEnabled?: boolean;
+      ssoOnly?: boolean;
+      ssoAssignments?: { providerId: string; email: string }[];
+    },
+  ) =>
     apiFetch<UserRecord>('/api/v1/auth/users', {
       method: 'POST',
-      body: JSON.stringify({ username, password, role }),
+      body: JSON.stringify({
+        username,
+        password,
+        role,
+        passwordLoginEnabled: opts?.passwordLoginEnabled,
+        ssoOnly: opts?.ssoOnly,
+        ssoAssignments: opts?.ssoAssignments,
+      }),
+    }),
+  setUserRole: (id: string, role: UserRole) =>
+    apiFetch<UserRecord>(`/api/v1/auth/users/${encodeURIComponent(id)}`, {
+      method: 'PATCH', body: JSON.stringify({ role }),
+    }),
+  resetUserPassword: (id: string, body?: { password?: string; requireChange?: boolean }) =>
+    apiFetch<ResetUserPasswordResponse>(
+      `/api/v1/auth/users/${encodeURIComponent(id)}/reset-password`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body ?? {}),
+      },
+    ),
+  loginMethods: (id: string) =>
+    apiFetch<{
+      password: boolean;
+      ssoOnly?: boolean;
+      mustChangePassword?: boolean;
+      providers: { providerId?: string; issuer: string; email: string | null }[];
+      pendingProviders?: { providerId: string; email: string }[];
+    }>(`/api/v1/auth/users/${encodeURIComponent(id)}/login-methods`),
+  updateUserLoginMethods: (
+    id: string,
+    body: {
+      passwordLoginEnabled?: boolean;
+      newPassword?: string;
+      ssoOnly?: boolean;
+      assignProviders?: { providerId: string; email: string }[];
+      removeProviders?: string[];
+    },
+  ) =>
+    apiFetch<UserLoginMethodsView>(
+      `/api/v1/auth/users/${encodeURIComponent(id)}/login-methods`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(body),
+      },
+    ),
+  adminUnlinkUserSso: (id: string, provider: string) =>
+    apiFetch<UserLoginMethodsView>(
+      `/api/v1/auth/users/${encodeURIComponent(id)}/sso/${encodeURIComponent(provider)}`,
+      { method: 'DELETE' },
+    ),
+  renameApiKey: (id: string, name: string) =>
+    apiFetch<ApiKeyRecord>(`/api/v1/auth/api-keys/${encodeURIComponent(id)}`, {
+      method: 'PATCH', body: JSON.stringify({ name }),
     }),
   deleteUser: (id: string) =>
     apiFetch<{ deleted: boolean }>(`/api/v1/auth/users/${encodeURIComponent(id)}`, {

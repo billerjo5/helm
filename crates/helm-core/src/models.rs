@@ -2134,12 +2134,24 @@ pub struct UserRecord {
     pub created_at: String,
     pub updated_at: String,
     pub last_login_at: Option<String>,
+    #[serde(default)]
+    pub must_change_password: bool,
+    #[serde(default)]
+    pub sso_only: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct UserWithPassword {
     pub user: UserRecord,
     pub password_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetUserPasswordResponse {
+    pub user: UserRecord,
+    pub temporary_password: String,
+    pub must_change_password: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2180,6 +2192,8 @@ pub struct ApiKeyRecord {
     pub last_used_at: Option<String>,
     pub revoked: bool,
     pub created_at: String,
+    #[serde(default)]
+    pub env_managed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2202,6 +2216,15 @@ pub struct CreateApiKeyResponse {
     pub record: ApiKeyRecord,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicSsoProvider {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub login_url: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthStatusResponse {
@@ -2210,9 +2233,17 @@ pub struct AuthStatusResponse {
     pub authenticated: bool,
     pub user: Option<UserRecord>,
     #[serde(default)]
+    pub auth_method: Option<String>,
+    #[serde(default)]
+    pub auth_provider: Option<String>,
+    #[serde(default)]
+    pub auth_provider_name: Option<String>,
+    #[serde(default)]
     pub oidc_enabled: bool,
     #[serde(default)]
     pub oidc_provider_name: Option<String>,
+    #[serde(default)]
+    pub sso_providers: Vec<PublicSsoProvider>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2244,6 +2275,8 @@ pub struct OidcStoredConfig {
     pub auto_provision_users: bool,
     #[serde(default = "default_true")]
     pub sync_role_on_login: bool,
+    #[serde(default)]
+    pub require_verified_email: bool,
 }
 
 fn default_oidc_provider_name() -> String {
@@ -2278,6 +2311,7 @@ impl Default for OidcStoredConfig {
             default_role: default_oidc_default_role(),
             auto_provision_users: true,
             sync_role_on_login: true,
+            require_verified_email: false,
         }
     }
 }
@@ -2298,6 +2332,9 @@ impl OidcStoredConfig {
             default_role: self.default_role,
             auto_provision_users: self.auto_provision_users,
             sync_role_on_login: self.sync_role_on_login,
+            require_verified_email: self.require_verified_email,
+            allow_new_signins: true,
+            env_managed: false,
         }
     }
 }
@@ -2318,6 +2355,12 @@ pub struct OidcConfigView {
     pub default_role: UserRole,
     pub auto_provision_users: bool,
     pub sync_role_on_login: bool,
+    #[serde(default)]
+    pub require_verified_email: bool,
+    #[serde(default = "default_true")]
+    pub allow_new_signins: bool,
+    #[serde(default)]
+    pub env_managed: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2350,6 +2393,367 @@ pub struct UpdateOidcConfigRequest {
     pub auto_provision_users: bool,
     #[serde(default = "default_true")]
     pub sync_role_on_login: bool,
+    #[serde(default)]
+    pub require_verified_email: Option<bool>,
+    #[serde(default)]
+    pub allow_new_signins: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SsoProviderKind {
+    Google,
+    Entra,
+    Github,
+    Oidc,
+}
+
+impl SsoProviderKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Google => "google",
+            Self::Entra => "entra",
+            Self::Github => "github",
+            Self::Oidc => "oidc",
+        }
+    }
+
+    pub fn from_id_or_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "google" => Self::Google,
+            "entra" | "microsoft" | "azure" => Self::Entra,
+            "github" => Self::Github,
+            _ => Self::Oidc,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SsoProviderStoredConfig {
+    pub id: String,
+    pub kind: SsoProviderKind,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub allow_new_signins: bool,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub issuer_url: String,
+    #[serde(default)]
+    pub tenant_id: String,
+    #[serde(default)]
+    pub api_base_url: String,
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub client_secret: String,
+    #[serde(default)]
+    pub redirect_uri: String,
+    #[serde(default)]
+    pub scopes: String,
+    #[serde(default = "default_oidc_role_claim")]
+    pub role_claim: String,
+    #[serde(default)]
+    pub admin_groups: Vec<String>,
+    #[serde(default)]
+    pub operator_groups: Vec<String>,
+    #[serde(default = "default_oidc_default_role")]
+    pub default_role: UserRole,
+    #[serde(default = "default_true")]
+    pub auto_provision_users: bool,
+    #[serde(default = "default_true")]
+    pub sync_role_on_login: bool,
+    #[serde(default)]
+    pub require_verified_email: bool,
+}
+
+impl SsoProviderStoredConfig {
+    pub fn default_for(id: &str, kind: SsoProviderKind) -> Self {
+        match kind {
+            SsoProviderKind::Google => Self {
+                id: id.to_string(),
+                kind,
+                enabled: false,
+                allow_new_signins: true,
+                display_name: "Google".to_string(),
+                issuer_url: "https://accounts.google.com".to_string(),
+                tenant_id: String::new(),
+                api_base_url: String::new(),
+                client_id: String::new(),
+                client_secret: String::new(),
+                redirect_uri: String::new(),
+                scopes: "openid email profile".to_string(),
+                role_claim: "groups".to_string(),
+                admin_groups: Vec::new(),
+                operator_groups: Vec::new(),
+                default_role: UserRole::Viewer,
+                auto_provision_users: true,
+                sync_role_on_login: false,
+                require_verified_email: true,
+            },
+            SsoProviderKind::Entra => Self {
+                id: id.to_string(),
+                kind,
+                enabled: false,
+                allow_new_signins: true,
+                display_name: "Microsoft Entra".to_string(),
+                issuer_url: String::new(),
+                tenant_id: "common".to_string(),
+                api_base_url: String::new(),
+                client_id: String::new(),
+                client_secret: String::new(),
+                redirect_uri: String::new(),
+                scopes: "openid email profile".to_string(),
+                role_claim: "groups".to_string(),
+                admin_groups: Vec::new(),
+                operator_groups: Vec::new(),
+                default_role: UserRole::Viewer,
+                auto_provision_users: true,
+                sync_role_on_login: true,
+                require_verified_email: false,
+            },
+            SsoProviderKind::Github => Self {
+                id: id.to_string(),
+                kind,
+                enabled: false,
+                allow_new_signins: true,
+                display_name: "GitHub".to_string(),
+                issuer_url: "https://github.com".to_string(),
+                tenant_id: String::new(),
+                api_base_url: "https://api.github.com".to_string(),
+                client_id: String::new(),
+                client_secret: String::new(),
+                redirect_uri: String::new(),
+                scopes: "read:user user:email".to_string(),
+                role_claim: String::new(),
+                admin_groups: Vec::new(),
+                operator_groups: Vec::new(),
+                default_role: UserRole::Viewer,
+                auto_provision_users: true,
+                sync_role_on_login: false,
+                require_verified_email: true,
+            },
+            SsoProviderKind::Oidc => Self {
+                id: id.to_string(),
+                kind,
+                enabled: false,
+                allow_new_signins: true,
+                display_name: if id == "oidc" {
+                    "SSO".to_string()
+                } else {
+                    id.to_string()
+                },
+                issuer_url: String::new(),
+                tenant_id: String::new(),
+                api_base_url: String::new(),
+                client_id: String::new(),
+                client_secret: String::new(),
+                redirect_uri: String::new(),
+                scopes: "openid email profile".to_string(),
+                role_claim: "groups".to_string(),
+                admin_groups: Vec::new(),
+                operator_groups: Vec::new(),
+                default_role: UserRole::Viewer,
+                auto_provision_users: true,
+                sync_role_on_login: true,
+                require_verified_email: false,
+            },
+        }
+    }
+
+    pub fn from_legacy_oidc(cfg: &OidcStoredConfig) -> Self {
+        Self {
+            id: "oidc".to_string(),
+            kind: SsoProviderKind::Oidc,
+            enabled: cfg.enabled,
+            allow_new_signins: true,
+            display_name: cfg.provider_name.clone(),
+            issuer_url: cfg.issuer_url.clone(),
+            tenant_id: String::new(),
+            api_base_url: String::new(),
+            client_id: cfg.client_id.clone(),
+            client_secret: cfg.client_secret.clone(),
+            redirect_uri: cfg.redirect_uri.clone(),
+            scopes: cfg.scopes.clone(),
+            role_claim: cfg.role_claim.clone(),
+            admin_groups: cfg.admin_groups.clone(),
+            operator_groups: cfg.operator_groups.clone(),
+            default_role: cfg.default_role,
+            auto_provision_users: cfg.auto_provision_users,
+            sync_role_on_login: cfg.sync_role_on_login,
+            require_verified_email: cfg.require_verified_email,
+        }
+    }
+
+    pub fn to_legacy_oidc(&self) -> OidcStoredConfig {
+        OidcStoredConfig {
+            enabled: self.enabled,
+            provider_name: if self.display_name.trim().is_empty() {
+                "SSO".to_string()
+            } else {
+                self.display_name.clone()
+            },
+            issuer_url: self.issuer_url.clone(),
+            client_id: self.client_id.clone(),
+            client_secret: self.client_secret.clone(),
+            redirect_uri: self.redirect_uri.clone(),
+            scopes: self.scopes.clone(),
+            role_claim: self.role_claim.clone(),
+            admin_groups: self.admin_groups.clone(),
+            operator_groups: self.operator_groups.clone(),
+            default_role: self.default_role,
+            auto_provision_users: self.auto_provision_users,
+            sync_role_on_login: self.sync_role_on_login,
+            require_verified_email: self.require_verified_email,
+        }
+    }
+
+    pub fn effective_issuer_url(&self) -> String {
+        let explicit = self.issuer_url.trim().trim_end_matches('/');
+        if !explicit.is_empty() {
+            return explicit.to_string();
+        }
+        match self.kind {
+            SsoProviderKind::Google => "https://accounts.google.com".to_string(),
+            SsoProviderKind::Entra => {
+                let tenant = self.tenant_id.trim();
+                let t = if tenant.is_empty() { "common" } else { tenant };
+                format!("https://login.microsoftonline.com/{t}/v2.0")
+            }
+            SsoProviderKind::Github => "https://github.com".to_string(),
+            SsoProviderKind::Oidc => String::new(),
+        }
+    }
+
+    pub fn is_configured(&self) -> bool {
+        if self.client_id.trim().is_empty() {
+            return false;
+        }
+        match self.kind {
+            SsoProviderKind::Github => !self.client_secret.trim().is_empty(),
+            _ => !self.effective_issuer_url().is_empty(),
+        }
+    }
+
+    pub fn to_view(&self, env_managed: bool) -> SsoProviderView {
+        SsoProviderView {
+            id: self.id.clone(),
+            kind: self.kind,
+            enabled: self.enabled,
+            allow_new_signins: self.allow_new_signins,
+            configured: self.is_configured(),
+            env_managed,
+            display_name: self.display_name.clone(),
+            issuer_url: self.issuer_url.clone(),
+            effective_issuer_url: self.effective_issuer_url(),
+            tenant_id: self.tenant_id.clone(),
+            api_base_url: self.api_base_url.clone(),
+            client_id: self.client_id.clone(),
+            has_client_secret: !self.client_secret.trim().is_empty(),
+            redirect_uri: self.redirect_uri.clone(),
+            scopes: self.scopes.clone(),
+            role_claim: self.role_claim.clone(),
+            admin_groups: self.admin_groups.clone(),
+            operator_groups: self.operator_groups.clone(),
+            default_role: self.default_role,
+            auto_provision_users: self.auto_provision_users,
+            sync_role_on_login: self.sync_role_on_login,
+            require_verified_email: self.require_verified_email,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SsoProviderView {
+    pub id: String,
+    pub kind: SsoProviderKind,
+    pub enabled: bool,
+    pub allow_new_signins: bool,
+    pub configured: bool,
+    pub env_managed: bool,
+    pub display_name: String,
+    pub issuer_url: String,
+    pub effective_issuer_url: String,
+    pub tenant_id: String,
+    pub api_base_url: String,
+    pub client_id: String,
+    pub has_client_secret: bool,
+    pub redirect_uri: String,
+    pub scopes: String,
+    pub role_claim: String,
+    pub admin_groups: Vec<String>,
+    pub operator_groups: Vec<String>,
+    pub default_role: UserRole,
+    pub auto_provision_users: bool,
+    pub sync_role_on_login: bool,
+    pub require_verified_email: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateSsoProviderRequest {
+    pub kind: Option<SsoProviderKind>,
+    pub enabled: Option<bool>,
+    pub allow_new_signins: Option<bool>,
+    pub display_name: Option<String>,
+    pub issuer_url: Option<String>,
+    pub tenant_id: Option<String>,
+    pub api_base_url: Option<String>,
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    #[serde(default)]
+    pub clear_client_secret: bool,
+    pub redirect_uri: Option<String>,
+    pub scopes: Option<String>,
+    pub role_claim: Option<String>,
+    pub admin_groups: Option<Vec<String>>,
+    pub operator_groups: Option<Vec<String>>,
+    pub default_role: Option<UserRole>,
+    pub auto_provision_users: Option<bool>,
+    pub sync_role_on_login: Option<bool>,
+    pub require_verified_email: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoogleOAuthImportResponse {
+    pub client_id: String,
+    pub has_client_secret: bool,
+    pub redirect_uris: Vec<String>,
+    pub expected_callback_url: String,
+    pub callback_matched: bool,
+    pub warnings: Vec<String>,
+    pub applied: bool,
+    pub provider: Option<SsoProviderView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkedSsoIdentity {
+    pub provider_id: String,
+    pub issuer: String,
+    pub email: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingSsoAssignment {
+    pub provider_id: String,
+    pub email: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserLoginMethodsView {
+    pub password: bool,
+    pub sso_only: bool,
+    pub must_change_password: bool,
+    pub can_disable_password: bool,
+    pub providers: Vec<LinkedSsoIdentity>,
+    pub pending_providers: Vec<PendingSsoAssignment>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]

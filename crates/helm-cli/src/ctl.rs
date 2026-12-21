@@ -46,6 +46,20 @@ pub enum CtlAction {
     Plugin {
         #[command(subcommand)]
         cmd: plugins::PluginCmd,
+    /// Manage accounts, roles and sign-in methods
+    User {
+        #[command(subcommand)]
+        cmd: crate::ctl_access::User,
+    },
+    /// Manage scoped credentials
+    ApiKey {
+        #[command(subcommand)]
+        cmd: crate::ctl_access::Key,
+    },
+    /// Inspect and configure OpenID Connect
+    Sso {
+        #[command(subcommand)]
+        cmd: crate::ctl_access::Sso,
     },
     /// Show server health, queue metrics, node status, and waiting reasons
     Status,
@@ -234,6 +248,14 @@ impl HelmCtlClient {
         })
     }
 
+    pub(crate) fn base_url(&self) -> &Url {
+        &self.base
+    }
+
+    pub(crate) fn http_client(&self) -> &reqwest::Client {
+        &self.http
+    }
+
     fn endpoint(&self, segments: &[&str], query: &[(&str, String)]) -> Result<Url> {
         let mut url = self.base.clone();
         {
@@ -358,6 +380,9 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
         CtlAction::Cache { cmd } => crate::ctl_recovery::execute_cache(&client, cmd).await,
         CtlAction::Staged { cmd } => crate::ctl_recovery::execute_staged(&client, cmd).await,
         CtlAction::Plugin { cmd } => plugins::plugin(&client, cmd).await,
+        CtlAction::User { cmd } => crate::ctl_access::user(&client, cmd).await,
+        CtlAction::ApiKey { cmd } => crate::ctl_access::key(&client, cmd).await,
+        CtlAction::Sso { cmd } => crate::ctl_access::sso(&client, cmd).await,
         CtlAction::Stats {
             cmd:
                 StatsCmd::SpaceSaved {
@@ -883,6 +908,7 @@ mod tests {
             login_limiter: LoginRateLimiter::default(),
             backups: BackupCoordinator::default(),
             oidc_states: OidcStateStore::default(),
+            auth_runtime: helm_server::auth::AuthRuntime::default(),
         };
         let app = build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

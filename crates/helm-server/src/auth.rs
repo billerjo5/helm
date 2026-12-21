@@ -1,9 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Result};
-use argon2::password_hash::rand_core::OsRng;
+use anyhow::{anyhow, ensure, Result};
+use argon2::password_hash::rand_core::{OsRng, RngCore};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
 use axum::extract::{Path as AxumPath, Request, State};
@@ -14,18 +14,363 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use helm_core::{
     ApiKeyRecord, ApiKeyScope, AuthStatusResponse, CreateApiKeyRequest, CreateApiKeyResponse,
-    UserRecord, UserRole,
+    ResetUserPasswordResponse, SsoProviderStoredConfig, UserLoginMethodsView, UserRecord, UserRole,
 };
-use helm_db::hash_secret_token;
+use helm_db::{hash_secret_token, Database};
+use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
+use tracing::info;
 
 use crate::{ApiError, ApiResult, AppState};
+
+type HmacSha256 = Hmac<Sha256>;
 
 pub const SESSION_COOKIE_NAME: &str = "helm_session";
 pub(crate) const SESSION_TTL_DAYS: i64 = 7;
 const MAX_CONCURRENT_ARGON2: usize = 4;
+
+/// Runtime authentication configuration held in `AppState` (never serialized or logged).
+#[derive(Clone, Default)]
+pub struct AuthRuntime {
+    pub signing_secret: Option<String>,
+    pub env_sso_providers: Arc<BTreeMap<String, SsoProviderStoredConfig>>,
+}
+
+impl AuthRuntime {
+    pub fn with_signing_secret(signing_secret: Option<String>) -> Self {
+        Self {
+            signing_secret,
+            env_sso_providers: Arc::new(BTreeMap::new()),
+        }
+    }
+
+    pub fn with_startup(
+        signing_secret: Option<String>,
+        env_sso_providers: BTreeMap<String, SsoProviderStoredConfig>,
+    ) -> Self {
+        Self {
+            signing_secret,
+            env_sso_providers: Arc::new(env_sso_providers),
+        }
+    }
+}
+
+impl std::fmt::Debug for AuthRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthRuntime")
+            .field(
+                "signing_secret",
+                &self.signing_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "env_sso_providers",
+                &self.env_sso_providers.keys().collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+/// Optional startup authentication provisioning and recovery configuration.
+/// Secrets are never logged or stored in plaintext.
+#[derive(Clone, Default)]
+pub struct StartupAuthConfig {
+    pub auth_mode: Option<String>,
+    pub auth_secret: Option<String>,
+    pub admin_username: Option<String>,
+    pub admin_password: Option<String>,
+    pub reset_admin_password: Option<String>,
+    pub api_key: Option<String>,
+    pub api_key_name: Option<String>,
+    pub api_key_scope: Option<String>,
+}
+
+impl std::fmt::Debug for StartupAuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StartupAuthConfig")
+            .field("auth_mode", &self.auth_mode)
+            .field("auth_secret", &self.auth_secret.as_ref().map(|_| "[REDACTED]"))
+            .field("admin_username", &self.admin_username)
+            .field(
+                "admin_password",
+                &self.admin_password.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "reset_admin_password",
+                &self.reset_admin_password.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("api_key_name", &self.api_key_name)
+            .field("api_key_scope", &self.api_key_scope)
+            .finish()
+    }
+}
+
+fn secret_digest(secret: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(b"helm-auth-secret-v1:");
+    h.update(secret.as_bytes());
+    hex::encode(h.finalize())
+}
+
+pub fn sign_session_cookie_value(raw_token: &str, auth_secret: Option<&str>) -> String {
+    let Some(secret) = auth_secret.map(str::trim).filter(|s| !s.is_empty()) else {
+        return raw_token.to_string();
+    };
+    let mut mac =
+        HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts keys of any length");
+    mac.update(raw_token.as_bytes());
+    let sig = hex::encode(mac.finalize().into_bytes());
+    format!("{raw_token}.{sig}")
+}
+
+pub fn verify_session_cookie_value(cookie_val: &str, auth_secret: Option<&str>) -> Option<String> {
+    let trimmed = cookie_val.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let Some(secret) = auth_secret.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(trimmed.to_string());
+    };
+    let (raw_token, sig_hex) = trimmed.rsplit_once('.')?;
+    let provided = hex::decode(sig_hex).ok()?;
+    let mut mac =
+        HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts keys of any length");
+    mac.update(raw_token.as_bytes());
+    let expected = mac.finalize().into_bytes();
+    if provided.len() == expected.len() && bool::from(provided.as_slice().ct_eq(expected.as_slice()))
+    {
+        Some(raw_token.to_string())
+    } else {
+        None
+    }
+}
+
+pub fn parse_startup_auth_mode(raw: &str) -> Result<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "required" | "enabled" | "true" | "1" | "local" | "on" => Ok(true),
+        "open" | "disabled" | "false" | "0" | "off" | "none" => Ok(false),
+        other => Err(anyhow!(
+            "Invalid HELM_AUTH_MODE '{other}' (expected 'required'/'enabled' or 'open'/'disabled')"
+        )),
+    }
+}
+
+fn parse_api_key_scope_strict(raw: &str) -> Result<ApiKeyScope> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "read" => Ok(ApiKeyScope::Read),
+        "write" => Ok(ApiKeyScope::Write),
+        "admin" => Ok(ApiKeyScope::Admin),
+        other => Err(anyhow!(
+            "Invalid HELM_API_KEY_SCOPE '{other}' (expected read, write, or admin)"
+        )),
+    }
+}
+
+/// Apply startup authentication environment/CLI provisioning and recovery idempotently.
+/// Never logs secrets or credentials.
+pub async fn apply_startup_auth_config(
+    db: &Database,
+    cfg: &StartupAuthConfig,
+) -> Result<Option<String>> {
+    // 1. Signing secret handling & rotation detection
+    let active_secret = match cfg.auth_secret.as_deref().map(str::trim) {
+        Some("") | None => None,
+        Some(s) => {
+            ensure!(
+                s.len() >= 16,
+                "HELM_AUTH_SECRET must be at least 16 characters"
+            );
+            Some(s.to_string())
+        }
+    };
+    let prev_digest = db
+        .get_setting("auth_signing_secret_digest")
+        .await?
+        .and_then(|v| v.as_str().map(str::to_string));
+
+    match (&active_secret, &prev_digest) {
+        (Some(sec), Some(prev)) => {
+            let next = secret_digest(sec);
+            if prev != &next {
+                let revoked = db.revoke_all_sessions().await?;
+                db.set_setting("auth_signing_secret_digest", &json!(next))
+                    .await?;
+                info!(
+                    revoked_sessions = revoked,
+                    "Authentication signing secret rotated; existing sessions revoked"
+                );
+            }
+        }
+        (Some(sec), None) => {
+            let next = secret_digest(sec);
+            let revoked = db.revoke_all_sessions().await?;
+            db.set_setting("auth_signing_secret_digest", &json!(next))
+                .await?;
+            info!(
+                revoked_sessions = revoked,
+                "Configured persistent authentication signing secret"
+            );
+        }
+        (None, Some(_)) => {
+            // Signing secret was previously active and removed; revoke sessions signed with old secret.
+            let revoked = db.revoke_all_sessions().await?;
+            db.set_setting("auth_signing_secret_digest", &json!(null))
+                .await?;
+            if revoked > 0 {
+                info!(
+                    revoked_sessions = revoked,
+                    "Authentication signing secret removed; existing sessions revoked"
+                );
+            }
+        }
+        (None, None) => {}
+    }
+
+    // 2. Forgotten administrator password recovery at startup
+    let preferred_admin = cfg
+        .admin_username
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut recovered_admin = false;
+    if let Some(raw_reset) = cfg
+        .reset_admin_password
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let recovery_pw = if matches!(
+            raw_reset.to_ascii_lowercase().as_str(),
+            "true" | "1" | "yes"
+        ) {
+            cfg.admin_password
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "HELM_RESET_ADMIN_PASSWORD=true requires HELM_ADMIN_PASSWORD to supply the replacement password"
+                    )
+                })?
+        } else if matches!(
+            raw_reset.to_ascii_lowercase().as_str(),
+            "false" | "0" | "no"
+        ) {
+            ""
+        } else {
+            raw_reset
+        };
+        if !recovery_pw.is_empty() {
+            validate_password(recovery_pw).map_err(|e| anyhow!("HELM_RESET_ADMIN_PASSWORD: {e}"))?;
+            if let Some(uname) = preferred_admin {
+                validate_username(uname).map_err(|e| anyhow!("HELM_ADMIN_USERNAME: {e}"))?;
+            }
+            let hash = hash_password(recovery_pw.to_string()).await?;
+            let recovered = db.recover_admin_password(preferred_admin, &hash).await?;
+            recovered_admin = true;
+            info!(
+                username = %recovered.username,
+                "Recovered administrator password via startup configuration; existing sessions revoked"
+            );
+        }
+    }
+
+    // 3. Initial administrator seeding (ONLY when zero users exist; preserves later password changes)
+    if !recovered_admin {
+        if let Some(seed_pw) = cfg
+            .admin_password
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            if db.count_users().await? == 0 {
+                let uname = validate_username(preferred_admin.unwrap_or("admin"))
+                    .map_err(|e| anyhow!("HELM_ADMIN_USERNAME: {e}"))?;
+                validate_password(seed_pw).map_err(|e| anyhow!("HELM_ADMIN_PASSWORD: {e}"))?;
+                let hash = hash_password(seed_pw.to_string()).await?;
+                if let Some(created) = db.create_initial_admin_user(&uname, &hash).await? {
+                    info!(
+                        username = %created.username,
+                        "Seeded initial administrator account from startup configuration"
+                    );
+                }
+            }
+        }
+    }
+
+    // 4. Explicit startup auth mode override
+    if let Some(mode_raw) = cfg
+        .auth_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let required = parse_startup_auth_mode(mode_raw)?;
+        db.set_auth_enabled(required).await?;
+        info!(
+            auth_enabled = required,
+            "Applied startup authentication mode"
+        );
+    }
+
+    // 5. Preconfigured server API key
+    if let Some(raw_key) = cfg
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let key_name = cfg
+            .api_key_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Startup API Key");
+        let scope = match cfg
+            .api_key_scope
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(s) => parse_api_key_scope_strict(s)?,
+            None => ApiKeyScope::Admin,
+        };
+        let rec = db.upsert_startup_api_key(key_name, raw_key, scope).await?;
+        let key_hash = hash_secret_token(raw_key);
+        db.clear_env_managed_api_keys(Some(&key_hash)).await?;
+        info!(
+            name = %rec.name,
+            scope = rec.scope.as_str(),
+            "Provisioned environment-managed server API key"
+        );
+    } else {
+        db.clear_env_managed_api_keys(None).await?;
+    }
+
+    Ok(active_secret)
+}
+
+pub fn generate_temporary_password() -> String {
+    // Unambiguous printable characters (20 chars => ~118 bits of entropy).
+    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%&*";
+    let mut out = String::with_capacity(20);
+    let mut buf = [0u8; 32];
+    while out.len() < 20 {
+        OsRng.fill_bytes(&mut buf);
+        for &b in &buf {
+            let max_valid = (256 / ALPHABET.len()) * ALPHABET.len();
+            if (b as usize) < max_valid {
+                out.push(ALPHABET[(b as usize) % ALPHABET.len()] as char);
+                if out.len() == 20 {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
 
 fn argon2_semaphore() -> &'static Semaphore {
     static SEM: OnceLock<Semaphore> = OnceLock::new();
@@ -38,6 +383,8 @@ pub struct AuthIdentity {
     pub scope: ApiKeyScope,
     pub via_cookie: bool,
     pub session_token_hash: Option<String>,
+    pub auth_method: String,
+    pub auth_provider: Option<String>,
 }
 
 /// Bounded in-memory sliding-window login attempt limiter with atomic reservation.
@@ -187,7 +534,7 @@ pub fn extract_api_key(headers: &HeaderMap) -> Option<String> {
     if let Some(auth) = headers.get(AUTHORIZATION).and_then(|h| h.to_str().ok()) {
         if let Some(tok) = auth.trim().strip_prefix("Bearer ") {
             let trimmed = tok.trim();
-            if trimmed.starts_with("hlm_key_") {
+            if !trimmed.is_empty() {
                 return Some(trimmed.to_string());
             }
         }
@@ -214,6 +561,20 @@ pub(crate) fn build_session_cookie(token: &str, max_age_secs: i64, secure: bool)
     })
 }
 
+pub(crate) fn build_signed_session_cookie(
+    state: &AppState,
+    raw_token: &str,
+    max_age_secs: i64,
+    secure: bool,
+) -> HeaderValue {
+    let val = if raw_token.is_empty() {
+        String::new()
+    } else {
+        sign_session_cookie_value(raw_token, state.auth_runtime.signing_secret.as_deref())
+    };
+    build_session_cookie(&val, max_age_secs, secure)
+}
+
 fn role_to_scope(role: UserRole) -> ApiKeyScope {
     match role {
         UserRole::Admin => ApiKeyScope::Admin,
@@ -223,24 +584,57 @@ fn role_to_scope(role: UserRole) -> ApiKeyScope {
 }
 
 fn is_public_api_path(path: &str) -> bool {
+    let p = path.strip_prefix("/api/v1").unwrap_or(path);
     matches!(
-        path,
+        p,
         "/auth/status"
             | "/auth/setup"
             | "/auth/login"
             | "/auth/logout"
             | "/auth/oidc/login"
             | "/auth/oidc/callback"
+            | "/auth/sso/providers/public"
             | "/nodes/ws"
-            | "/api/v1/auth/status"
-            | "/api/v1/auth/setup"
-            | "/api/v1/auth/login"
-            | "/api/v1/auth/logout"
-            | "/api/v1/auth/oidc/login"
-            | "/api/v1/auth/oidc/callback"
-            | "/api/v1/nodes/ws"
-    ) || path.starts_with("/relay/jobs/")
-        || path.starts_with("/api/v1/relay/jobs/")
+    ) || p.starts_with("/relay/jobs/")
+        || is_public_sso_flow_path(p)
+}
+
+fn is_public_sso_flow_path(norm_path: &str) -> bool {
+    let Some(rest) = norm_path.strip_prefix("/auth/sso/") else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    let Some(provider) = parts.next() else {
+        return false;
+    };
+    let Some(action) = parts.next() else {
+        return false;
+    };
+    !provider.is_empty()
+        && provider != "providers"
+        && matches!(action, "login" | "callback")
+        && parts.next().is_none()
+}
+
+fn is_user_self_service_path(norm_path: &str) -> bool {
+    if matches!(
+        norm_path,
+        "/auth/change-password"
+            | "/auth/me/login-methods"
+            | "/auth/password-login/disable"
+            | "/auth/password-login/enable"
+    ) {
+        return true;
+    }
+    if let Some(rest) = norm_path.strip_prefix("/auth/sso/") {
+        let mut parts = rest.split('/');
+        if let (Some(provider), Some(action), None) = (parts.next(), parts.next(), parts.next()) {
+            return !provider.is_empty()
+                && provider != "providers"
+                && matches!(action, "link" | "unlink");
+        }
+    }
+    false
 }
 
 fn is_admin_only_path(path: &str, method: &Method) -> bool {
@@ -255,6 +649,9 @@ fn is_admin_only_path(path: &str, method: &Method) -> bool {
         || p.starts_with("/auth/api-keys")
         || p == "/auth/mode"
         || p == "/auth/oidc/config"
+        || (p.starts_with("/auth/sso/providers") && p != "/auth/sso/providers/public")
+        || p == "/nodes/tokens"
+        || p.starts_with("/nodes/tokens/")
     {
         return true;
     }
@@ -290,7 +687,7 @@ fn scope_permits(scope: ApiKeyScope, method: &Method, path: &str) -> bool {
                 return false;
             }
             // Read-scoped keys cannot read admin-only user/api-key/OIDC config listings or download raw DB backups
-            !is_admin_only_path(p, method)
+            !is_admin_only_path(p, method) && !matches!(p, "/fs/list" | "/fs/check")
         }
     }
 }
@@ -322,18 +719,26 @@ pub async fn resolve_request_identity(
                 scope: key.scope,
                 via_cookie: false,
                 session_token_hash: None,
+                auth_method: "api_key".to_string(),
+                auth_provider: None,
             }));
         }
         return Ok(None);
     }
-    if let Some(sess_tok) = extract_cookie(headers, SESSION_COOKIE_NAME) {
-        if let Some(user) = state.db.validate_session(&sess_tok).await? {
-            return Ok(Some(AuthIdentity {
-                scope: role_to_scope(user.role),
-                user: Some(user),
-                via_cookie: true,
-                session_token_hash: Some(hash_secret_token(&sess_tok)),
-            }));
+    if let Some(cookie_val) = extract_cookie(headers, SESSION_COOKIE_NAME) {
+        if let Some(sess_tok) =
+            verify_session_cookie_value(&cookie_val, state.auth_runtime.signing_secret.as_deref())
+        {
+            if let Some(sess) = state.db.validate_session_with_meta(&sess_tok).await? {
+                return Ok(Some(AuthIdentity {
+                    scope: role_to_scope(sess.user.role),
+                    user: Some(sess.user),
+                    via_cookie: true,
+                    session_token_hash: Some(hash_secret_token(&sess_tok)),
+                    auth_method: sess.auth_method,
+                    auth_provider: sess.auth_provider,
+                }));
+            }
         }
     }
     Ok(None)
@@ -400,7 +805,26 @@ pub async fn auth_middleware(
 
     // Allow authenticated users to change their own password regardless of role
     let norm_path = path.strip_prefix("/api/v1").unwrap_or(&path);
-    let permitted = if norm_path == "/auth/change-password" && identity.user.is_some() {
+
+    // If an administrator issued a temporary password, force the user to change it before using
+    // any other protected endpoint.
+    if identity
+        .user
+        .as_ref()
+        .is_some_and(|u| u.must_change_password)
+        && !matches!(norm_path, "/auth/change-password" | "/auth/verify")
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "Password change required before continuing",
+                "mustChangePassword": true
+            })),
+        )
+            .into_response();
+    }
+
+    let permitted = if is_user_self_service_path(norm_path) && identity.user.is_some() {
         true
     } else {
         scope_permits(identity.scope, &method, norm_path)
@@ -420,6 +844,38 @@ pub async fn auth_middleware(
 
 // ─── Auth HTTP Handlers ──────────────────────────────────────────────────────
 
+pub async fn verify_auth_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<serde_json::Value> {
+    let auth_enabled = state.db.is_auth_enabled().await?;
+    let identity = resolve_request_identity(&state, &headers).await?;
+    if auth_enabled && identity.is_none() {
+        return Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "Authentication required".into(),
+        ));
+    }
+    Ok(Json(match identity {
+        Some(id) => json!({
+            "valid": true,
+            "authEnabled": auth_enabled,
+            "authMethod": id.auth_method,
+            "authProvider": id.auth_provider,
+            "scope": id.scope,
+            "user": id.user,
+        }),
+        None => json!({
+            "valid": true,
+            "authEnabled": false,
+            "authMethod": "open",
+            "authProvider": null,
+            "scope": "admin",
+            "user": null,
+        }),
+    }))
+}
+
 pub async fn get_auth_status(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -427,21 +883,41 @@ pub async fn get_auth_status(
     let has_users = state.db.count_users().await? > 0;
     let auth_enabled = state.db.is_auth_enabled().await?;
     let identity = resolve_request_identity(&state, &headers).await?;
-    let oidc_cfg = state.db.get_oidc_config().await.unwrap_or_default();
-    let oidc_enabled = oidc_cfg.enabled
-        && !oidc_cfg.issuer_url.trim().is_empty()
-        && !oidc_cfg.client_id.trim().is_empty();
+    let all_providers = crate::oidc::effective_sso_providers(&state)
+        .await
+        .unwrap_or_default();
+    let sso_providers = crate::oidc::public_sso_providers_from(&all_providers);
+    let legacy_oidc = all_providers.iter().find(|(p, _)| p.id == "oidc");
+    let oidc_enabled = legacy_oidc
+        .map(|(p, _)| p.enabled && p.allow_new_signins && p.is_configured())
+        .unwrap_or(false);
+    let oidc_provider_name = if oidc_enabled {
+        legacy_oidc.map(|(p, _)| p.display_name.clone())
+    } else {
+        None
+    };
+
+    let auth_method = identity.as_ref().map(|i| i.auth_method.clone());
+    let auth_provider = identity.as_ref().and_then(|i| i.auth_provider.clone());
+    let auth_provider_name = auth_provider.as_deref().map(|pid| {
+        all_providers
+            .iter()
+            .find(|(p, _)| p.id.eq_ignore_ascii_case(pid))
+            .map(|(p, _)| p.display_name.clone())
+            .unwrap_or_else(|| pid.to_string())
+    });
+
     Ok(Json(AuthStatusResponse {
         auth_enabled,
         has_users,
         authenticated: !auth_enabled || identity.is_some(),
         user: identity.and_then(|i| i.user),
+        auth_method,
+        auth_provider,
+        auth_provider_name,
         oidc_enabled,
-        oidc_provider_name: if oidc_enabled {
-            Some(oidc_cfg.provider_name)
-        } else {
-            None
-        },
+        oidc_provider_name,
+        sso_providers,
     }))
 }
 
@@ -475,7 +951,8 @@ pub async fn setup_initial_admin(
     };
 
     let session_token = state.db.create_session(&user.id, SESSION_TTL_DAYS).await?;
-    let cookie = build_session_cookie(
+    let cookie = build_signed_session_cookie(
+        &state,
         &session_token,
         SESSION_TTL_DAYS * 86400,
         is_https_request(&headers),
@@ -548,7 +1025,8 @@ pub async fn login(
     };
 
     state.login_limiter.clear(&rl_key);
-    let cookie = build_session_cookie(
+    let cookie = build_signed_session_cookie(
+        &state,
         &session_token,
         SESSION_TTL_DAYS * 86400,
         is_https_request(&headers),
@@ -566,8 +1044,12 @@ pub async fn logout(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> std::result::Result<Response, ApiError> {
-    if let Some(tok) = extract_cookie(&headers, SESSION_COOKIE_NAME) {
-        let _ = state.db.delete_session_by_token(&tok).await;
+    if let Some(cookie_val) = extract_cookie(&headers, SESSION_COOKIE_NAME) {
+        if let Some(tok) =
+            verify_session_cookie_value(&cookie_val, state.auth_runtime.signing_secret.as_deref())
+        {
+            let _ = state.db.delete_session_by_token(&tok).await;
+        }
     }
     let cookie = build_session_cookie("", 0, is_https_request(&headers));
     let mut resp = Json(json!({ "ok": true })).into_response();
@@ -668,13 +1150,27 @@ pub async fn list_users(State(state): State<AppState>) -> ApiResult<Vec<UserReco
     Ok(Json(state.db.list_users().await?))
 }
 
+#[derive(Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct SsoAssignmentInput {
+    pub provider_id: String,
+    pub email: String,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateUserPayload {
     pub username: String,
-    pub password: String,
+    #[serde(default)]
+    pub password: Option<String>,
     #[serde(default = "default_operator_role")]
     pub role: UserRole,
+    #[serde(default)]
+    pub password_login_enabled: Option<bool>,
+    #[serde(default)]
+    pub sso_only: bool,
+    #[serde(default)]
+    pub sso_assignments: Vec<SsoAssignmentInput>,
 }
 
 fn default_operator_role() -> UserRole {
@@ -686,7 +1182,6 @@ pub async fn create_user(
     Json(body): Json<CreateUserPayload>,
 ) -> ApiResult<UserRecord> {
     let username = validate_username(&body.username).map_err(ApiError::bad_request)?;
-    validate_password(&body.password).map_err(ApiError::bad_request)?;
     if state
         .db
         .get_user_by_username_with_password(&username)
@@ -697,8 +1192,49 @@ pub async fn create_user(
             "Username '{username}' already exists"
         )));
     }
-    let hash = hash_password(body.password).await?;
-    let user = state.db.create_user(&username, &hash, body.role).await?;
+    let want_password = !body.sso_only && body.password_login_enabled.unwrap_or(true);
+    let password_hash = if want_password {
+        let raw_pw = body
+            .password
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ApiError::bad_request("Password is required when local password login is enabled"))?;
+        validate_password(raw_pw).map_err(ApiError::bad_request)?;
+        Some(hash_password(raw_pw.to_string()).await?)
+    } else {
+        None
+    };
+
+    let assignments: Vec<(String, String)> = body
+        .sso_assignments
+        .into_iter()
+        .map(|a| (a.provider_id, a.email))
+        .collect();
+
+    if password_hash.is_none() && assignments.is_empty() {
+        return Err(ApiError::bad_request(
+            "An account without a local password must have at least one SSO provider email assignment",
+        ));
+    }
+
+    let user = if !body.sso_only && assignments.is_empty() {
+        state
+            .db
+            .create_user(&username, password_hash.as_deref().unwrap_or("!oidc-only"), body.role)
+            .await?
+    } else {
+        state
+            .db
+            .create_user_with_login_methods(
+                &username,
+                password_hash.as_deref(),
+                body.role,
+                body.sso_only,
+                &assignments,
+            )
+            .await
+            .map_err(|e| ApiError::bad_request(e.to_string()))?
+    };
     Ok(Json(user))
 }
 
@@ -738,7 +1274,11 @@ pub async fn delete_api_key(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<serde_json::Value> {
-    let ok = state.db.delete_api_key(&id).await?;
+    let ok = state
+        .db
+        .delete_api_key(&id)
+        .await
+        .map_err(ApiError::conflict)?;
     if !ok {
         return Err(ApiError::not_found("API key not found"));
     }
@@ -782,4 +1322,252 @@ fn catalog_paths_and_runtime_execution_require_an_admin() {
         }
         assert!(scope_permits(scope, &Method::GET, "/plugins/registry"));
     }
+}
+
+#[derive(Deserialize)]
+pub struct RoleUpdate {
+    role: UserRole,
+}
+
+pub async fn set_user_role(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<RoleUpdate>,
+) -> ApiResult<UserRecord> {
+    let user = state
+        .db
+        .set_user_role(&id, body.role)
+        .await
+        .map_err(ApiError::conflict)?
+        .ok_or_else(|| ApiError::not_found("User not found"))?;
+    Ok(Json(user))
+}
+
+pub async fn get_user(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<UserRecord> {
+    let user = state
+        .db
+        .get_user_by_id_with_password(&id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("User not found"))?;
+    Ok(Json(user.user))
+}
+
+pub async fn login_methods(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<serde_json::Value> {
+    Ok(Json(
+        state
+            .db
+            .login_methods(&id)
+            .await?
+            .ok_or_else(|| ApiError::not_found("User not found"))?,
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct KeyLabel {
+    name: String,
+}
+
+pub async fn rename_api_key(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<KeyLabel>,
+) -> ApiResult<ApiKeyRecord> {
+    let key = state
+        .db
+        .rename_api_key(&id, &body.name)
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?
+        .ok_or_else(|| ApiError::not_found("API key not found"))?;
+    Ok(Json(key))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetUserPasswordPayload {
+    pub password: Option<String>,
+    pub require_change: Option<bool>,
+}
+
+pub async fn reset_user_password(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<ResetUserPasswordPayload>>,
+) -> ApiResult<ResetUserPasswordResponse> {
+    let payload = body.map(|Json(v)| v).unwrap_or_default();
+    let temp_password = match payload
+        .password
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        Some(custom) => {
+            validate_password(custom).map_err(ApiError::bad_request)?;
+            custom.to_string()
+        }
+        None => generate_temporary_password(),
+    };
+    let require_change = payload.require_change.unwrap_or(true);
+    let hash = hash_password(temp_password.clone()).await?;
+    let user = state
+        .db
+        .reset_user_password(&id, &hash, require_change)
+        .await
+        .map_err(ApiError::conflict)?
+        .ok_or_else(|| ApiError::not_found("User not found"))?;
+    Ok(Json(ResetUserPasswordResponse {
+        user,
+        temporary_password: temp_password,
+        must_change_password: require_change,
+    }))
+}
+
+pub async fn me_login_methods(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<UserLoginMethodsView> {
+    let identity = resolve_request_identity(&state, &headers)
+        .await?
+        .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "Authentication required".into()))?;
+    let user = identity
+        .user
+        .ok_or_else(|| ApiError::bad_request("Sign-in methods require a user session"))?;
+    let view = state
+        .db
+        .detailed_login_methods(&user.id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("User not found"))?;
+    Ok(Json(view))
+}
+
+pub async fn disable_own_password_login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<UserLoginMethodsView> {
+    let identity = resolve_request_identity(&state, &headers)
+        .await?
+        .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "Authentication required".into()))?;
+    let user = identity
+        .user
+        .ok_or_else(|| ApiError::bad_request("Disabling local password requires a user session"))?;
+    state
+        .db
+        .disable_user_password_login(&user.id)
+        .await
+        .map_err(ApiError::conflict)?;
+    let view = state
+        .db
+        .detailed_login_methods(&user.id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("User not found"))?;
+    Ok(Json(view))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnablePasswordLoginPayload {
+    pub new_password: String,
+}
+
+pub async fn enable_own_password_login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<EnablePasswordLoginPayload>,
+) -> ApiResult<UserLoginMethodsView> {
+    validate_password(&body.new_password).map_err(ApiError::bad_request)?;
+    let identity = resolve_request_identity(&state, &headers)
+        .await?
+        .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "Authentication required".into()))?;
+    let user = identity
+        .user
+        .ok_or_else(|| ApiError::bad_request("Enabling local password requires a user session"))?;
+    if user.sso_only {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "This account is restricted to SSO-only sign-in by an administrator".into(),
+        ));
+    }
+    let hash = hash_password(body.new_password).await?;
+    state
+        .db
+        .enable_user_password_login(&user.id, &hash, false)
+        .await
+        .map_err(|e| ApiError(StatusCode::FORBIDDEN, e.to_string()))?;
+    let view = state
+        .db
+        .detailed_login_methods(&user.id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("User not found"))?;
+    Ok(Json(view))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateUserLoginMethodsPayload {
+    pub password_login_enabled: Option<bool>,
+    pub new_password: Option<String>,
+    pub sso_only: Option<bool>,
+    #[serde(default)]
+    pub assign_providers: Vec<SsoAssignmentInput>,
+    #[serde(default)]
+    pub remove_providers: Vec<String>,
+}
+
+pub async fn update_user_login_methods(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<UpdateUserLoginMethodsPayload>,
+) -> ApiResult<UserLoginMethodsView> {
+    let new_hash = match body.new_password.as_deref().filter(|s| !s.is_empty()) {
+        Some(pw) => {
+            validate_password(pw).map_err(ApiError::bad_request)?;
+            Some(hash_password(pw.to_string()).await?)
+        }
+        None => None,
+    };
+    let assigns: Vec<(String, String)> = body
+        .assign_providers
+        .into_iter()
+        .map(|a| (a.provider_id, a.email))
+        .collect();
+    let updated = state
+        .db
+        .update_user_login_methods_admin(
+            &id,
+            body.password_login_enabled,
+            new_hash.as_deref(),
+            body.sso_only,
+            &assigns,
+            &body.remove_providers,
+        )
+        .await
+        .map_err(ApiError::conflict)?
+        .ok_or_else(|| ApiError::not_found("User not found"))?;
+    Ok(Json(updated))
+}
+
+pub async fn admin_unlink_user_sso(
+    State(state): State<AppState>,
+    AxumPath((id, provider)): AxumPath<(String, String)>,
+) -> ApiResult<UserLoginMethodsView> {
+    let removed = state
+        .db
+        .unlink_sso_identity(&id, &provider)
+        .await
+        .map_err(ApiError::conflict)?;
+    if !removed {
+        return Err(ApiError::not_found(
+            "Linked SSO provider not found on this user",
+        ));
+    }
+    let view = state
+        .db
+        .detailed_login_methods(&id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("User not found"))?;
+    Ok(Json(view))
 }

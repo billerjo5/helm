@@ -840,6 +840,14 @@ export interface UserRecord {
   createdAt: string;
   updatedAt: string;
   lastLoginAt: string | null;
+  mustChangePassword?: boolean;
+  ssoOnly?: boolean;
+}
+
+export interface ResetUserPasswordResponse {
+  user: UserRecord;
+  temporaryPassword: string;
+  mustChangePassword: boolean;
 }
 
 export type ApiKeyScope = 'read' | 'write' | 'admin';
@@ -854,6 +862,7 @@ export interface ApiKeyRecord {
   lastUsedAt: string | null;
   revoked: boolean;
   createdAt: string;
+  envManaged?: boolean;
 }
 
 export interface CreateApiKeyResponse {
@@ -861,13 +870,24 @@ export interface CreateApiKeyResponse {
   record: ApiKeyRecord;
 }
 
+export interface PublicSsoProvider {
+  id: string;
+  kind: string;
+  name: string;
+  loginUrl: string;
+}
+
 export interface AuthStatusResponse {
   authEnabled: boolean;
   hasUsers: boolean;
   authenticated: boolean;
   user: UserRecord | null;
+  authMethod?: string | null;
+  authProvider?: string | null;
+  authProviderName?: string | null;
   oidcEnabled?: boolean;
   oidcProviderName?: string | null;
+  ssoProviders?: PublicSsoProvider[];
 }
 
 export interface OidcConfigView {
@@ -884,6 +904,9 @@ export interface OidcConfigView {
   defaultRole: UserRole;
   autoProvisionUsers: boolean;
   syncRoleOnLogin: boolean;
+  requireVerifiedEmail: boolean;
+  allowNewSignins?: boolean;
+  envManaged?: boolean;
 }
 
 export interface UpdateOidcConfigRequest {
@@ -901,6 +924,88 @@ export interface UpdateOidcConfigRequest {
   defaultRole: UserRole;
   autoProvisionUsers: boolean;
   syncRoleOnLogin: boolean;
+  requireVerifiedEmail: boolean;
+  allowNewSignins?: boolean;
+}
+
+export type SsoProviderKind = 'google' | 'entra' | 'github' | 'oidc';
+
+export interface SsoProviderView {
+  id: string;
+  kind: SsoProviderKind;
+  enabled: boolean;
+  allowNewSignins: boolean;
+  configured: boolean;
+  envManaged: boolean;
+  displayName: string;
+  issuerUrl: string;
+  effectiveIssuerUrl: string;
+  tenantId: string;
+  apiBaseUrl: string;
+  clientId: string;
+  hasClientSecret: boolean;
+  redirectUri: string;
+  scopes: string;
+  roleClaim: string;
+  adminGroups: string[];
+  operatorGroups: string[];
+  defaultRole: UserRole;
+  autoProvisionUsers: boolean;
+  syncRoleOnLogin: boolean;
+  requireVerifiedEmail: boolean;
+}
+
+export interface UpdateSsoProviderRequest {
+  kind?: SsoProviderKind;
+  enabled?: boolean;
+  allowNewSignins?: boolean;
+  displayName?: string;
+  issuerUrl?: string;
+  tenantId?: string;
+  apiBaseUrl?: string;
+  clientId?: string;
+  clientSecret?: string;
+  clearClientSecret?: boolean;
+  redirectUri?: string;
+  scopes?: string;
+  roleClaim?: string;
+  adminGroups?: string[];
+  operatorGroups?: string[];
+  defaultRole?: UserRole;
+  autoProvisionUsers?: boolean;
+  syncRoleOnLogin?: boolean;
+  requireVerifiedEmail?: boolean;
+}
+
+export interface GoogleOAuthImportResponse {
+  clientId: string;
+  hasClientSecret: boolean;
+  redirectUris: string[];
+  expectedCallbackUrl: string;
+  callbackMatched: boolean;
+  warnings: string[];
+  applied: boolean;
+  provider: SsoProviderView | null;
+}
+
+export interface LinkedSsoIdentity {
+  providerId: string;
+  issuer: string;
+  email: string | null;
+}
+
+export interface PendingSsoAssignment {
+  providerId: string;
+  email: string;
+}
+
+export interface UserLoginMethodsView {
+  password: boolean;
+  ssoOnly: boolean;
+  mustChangePassword: boolean;
+  canDisablePassword: boolean;
+  providers: LinkedSsoIdentity[];
+  pendingProviders: PendingSsoAssignment[];
 }
 
 export type BackupKind = 'manual' | 'scheduled' | 'pre_restore';

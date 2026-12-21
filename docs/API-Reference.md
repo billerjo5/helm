@@ -11,6 +11,9 @@ When local authentication is enabled, authenticate using either a session cookie
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/health` | Unauthenticated server health check (`ok`, `version`, `uptimeSecs`, `authEnabled`, `serverScheduleSlot`, `serverTimezone`, and `dataDir` when permitted). |
+| `GET` | `/api/v1/docs` | Self-contained interactive API explorer authenticated with the active browser session cookie. |
+| `GET` | `/api/v1/openapi.json` | OpenAPI 3.1.0 JSON specification for Helm's `/api/v1` endpoints. |
+| `GET` | `/api/v1/auth/verify` | Verify the current session cookie or API key (`200` with `valid`, `authMethod`, `authProvider`, `scope`, `user`; `401` if invalid/expired). |
 | `GET` | `/api/v1/events` | Server-Sent Events (SSE) stream of live `LiveEvent` updates. |
 | `GET` | `/api/v1/dashboard` | Summary counters, lifetime net savings since tracking began, online nodes, and active jobs. |
 | `GET` | `/api/v1/analytics` | Media distributions plus historical analytics (`?range=7d\|30d\|90d\|all&libraryId=...`), per-node throughput & success rates, per-library savings, and daily saved-space series. |
