@@ -2236,7 +2236,12 @@ async fn update_flow(
     let flow = state
         .db
         .update_flow(&id, req)
-        .await?
+        .await
+        .map_err(|err| if err.is::<helm_db::FlowEditConflict>() {
+            ApiError::conflict(err)
+        } else {
+            ApiError::from(err)
+        })?
         .ok_or_else(|| ApiError::not_found("Flow not found"))?;
     Ok(Json(flow))
 }
@@ -6105,14 +6110,22 @@ mod tests {
             .unwrap()
             .error_for_status()
             .unwrap();
+        let old_stamp = db.get_flow(&seeded_ids[2]).await.unwrap().unwrap().updated_at;
         client
             .patch(format!("{base}/api/v1/flows/{}", seeded_ids[2]))
-            .json(&json!({ "description": "Description-only edit" }))
+            .json(&json!({ "description": "Description-only edit", "expectedUpdatedAt": old_stamp }))
             .send()
             .await
             .unwrap()
             .error_for_status()
             .unwrap();
+        // A metadata-only edit leaves the graph version unchanged.
+        let stale = client
+            .patch(format!("{base}/api/v1/flows/{}", seeded_ids[2]))
+            .json(&json!({ "description": "Stale edit", "expectedUpdatedAt": old_stamp }))
+            .send().await.unwrap();
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+        assert_eq!(db.get_flow(&seeded_ids[2]).await.unwrap().unwrap().description, "Description-only edit");
 
         let tpl_statuses: Vec<FlowTemplateStatus> = client
             .get(format!("{base}/api/v1/flows/templates"))

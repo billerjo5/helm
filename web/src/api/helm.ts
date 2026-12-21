@@ -597,7 +597,7 @@ export const helmApi = {
     apiFetch<FlowRecord>('/api/v1/flows', { method: 'POST', body: JSON.stringify(body) }),
   updateFlow: (
     id: string,
-    body: { name?: string; description?: string; graph?: FlowGraph; isTemplate?: boolean },
+    body: { name?: string; description?: string; graph?: FlowGraph; isTemplate?: boolean; expectedUpdatedAt?: string },
   ) =>
     apiFetch<FlowRecord>(`/api/v1/flows/${encodeURIComponent(id)}`, {
       method: 'PATCH',

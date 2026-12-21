@@ -21,6 +21,16 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
 
+#[derive(Debug)]
+pub struct FlowEditConflict;
+
+impl std::fmt::Display for FlowEditConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This Flow changed since you opened it. Duplicate your draft or reload the latest revision.")
+    }
+}
+impl std::error::Error for FlowEditConflict {}
+
 pub fn hash_secret_token(token: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(token.as_bytes());
@@ -3521,6 +3531,9 @@ impl Database {
         let Some(before) = self.get_flow(id).await? else {
             return Ok(None);
         };
+        if req.expected_updated_at.as_ref().is_some_and(|stamp| stamp != &before.updated_at) {
+            return Err(FlowEditConflict.into());
+        }
         let mut flow = before.clone();
         let mut bumped = false;
         if let Some(v) = req.name {
@@ -3543,12 +3556,12 @@ impl Database {
         flow.updated_at = Utc::now().to_rfc3339();
 
         let mut tx = self.pool.begin().await?;
-        sqlx::query(
+        let result = sqlx::query(
             r#"
             UPDATE flows SET
                 name = ?, description = ?, version = ?, graph_json = ?,
                 is_template = ?, updated_at = ?
-            WHERE id = ?
+            WHERE id = ? AND updated_at = ?
             "#,
         )
         .bind(&flow.name)
@@ -3558,8 +3571,13 @@ impl Database {
         .bind(if flow.is_template { 1i64 } else { 0i64 })
         .bind(&flow.updated_at)
         .bind(&flow.id)
+        .bind(&before.updated_at)
         .execute(&mut *tx)
         .await?;
+
+        if result.rows_affected() != 1 {
+            return Err(FlowEditConflict.into());
+        }
 
         let before_snap = serde_json::to_string(&before)?;
         ensure_baseline_revision_tx(
@@ -3596,6 +3614,7 @@ impl Database {
         restored_from_rev: i64,
     ) -> Result<Option<FlowRecord>> {
         let req = UpdateFlowRequest {
+            expected_updated_at: None,
             name: Some(snapshot.name.clone()),
             description: Some(snapshot.description.clone()),
             graph: Some(snapshot.graph.clone()),
