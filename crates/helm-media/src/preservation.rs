@@ -114,6 +114,7 @@ pub struct OutputPlan<'a> {
     profile: &'a TranscodeProfile,
     tracks: &'a TrackProcessingPlan,
     inventory: TrackInventory,
+    episode: Option<crate::episode::EpisodePlan<'a>>,
 }
 
 impl<'a> OutputPlan<'a> {
@@ -172,6 +173,10 @@ impl<'a> OutputPlan<'a> {
             profile,
             tracks,
             inventory,
+            episode: profile
+                .bilingual_episode
+                .then(|| crate::episode::EpisodePlan::new(input))
+                .transpose()?,
         })
     }
 
@@ -181,6 +186,9 @@ impl<'a> OutputPlan<'a> {
         dst: &Path,
         caps: &NodeCapabilities,
     ) -> Result<(BuiltCommand, Vec<String>)> {
+        if let Some(episode) = &self.episode {
+            return Ok((episode.command(src, dst)?, Vec::new()));
+        }
         if self.profile.engine == MediaEngine::Ffmpeg {
             return Ok(build_ffmpeg_command_with_tracks(
                 src,
@@ -213,6 +221,9 @@ impl<'a> OutputPlan<'a> {
             p.strip_attachments,
             meta.is_some_and(|m| m.strip_chapters),
         )?;
+        if let Some(episode) = &self.episode {
+            return episode.verify(output);
+        }
         let got = parse_track_inventory(&output.raw_json);
         if p.engine != MediaEngine::Ffmpeg {
             // MKVToolNix can select languages. HandBrake is asked for all tracks.

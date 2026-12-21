@@ -47,6 +47,7 @@ import { useToast } from '../components/Toast';
 
 
 const DEFAULT_PROFILE: TranscodeProfile = {
+  bilingualEpisode: false,
   enabled: true,
   engine: 'ffmpeg',
   targetCodec: 'hevc',
@@ -255,6 +256,11 @@ export function LibrariesPage() {
 
   const handleSave = async () => {
     if (!draft) return;
+    if (draft.transcodeProfile.bilingualEpisode &&
+        (draft.flowId || !draft.stagingMode || Number(draft.stagingAutoExpireHoursText) !== 0)) {
+      notify('error', 'Bilingual episodes require staging, no auto-expiry and no assigned Flow.');
+      return;
+    }
     const sources = draft.sourcePaths.map((s) => s.trim()).filter(Boolean);
     if (!draft.name.trim() || sources.length === 0 || !draft.cacheDir.trim()) {
       notify('error', 'Name, at least one source path, and cache directory are required');
@@ -416,7 +422,11 @@ export function LibrariesPage() {
 
   const setProfile = (patch: Partial<TranscodeProfile>) => {
     setDraft((prev) =>
-      prev ? { ...prev, transcodeProfile: { ...prev.transcodeProfile, ...patch } } : prev,
+      prev ? {
+        ...prev,
+        ...(patch.bilingualEpisode ? { stagingMode: true, stagingAutoExpireHoursText: '0' } : {}),
+        transcodeProfile: { ...prev.transcodeProfile, ...patch },
+      } : prev,
     );
   };
 
@@ -1098,6 +1108,16 @@ export function LibrariesPage() {
                   </div>
                 </div>
 
+                {draft.transcodeProfile.bilingualEpisode ? (
+                  <div className="space-y-1 text-xs text-slate-300">
+                    <p className="font-semibold text-cyan-300">Bilingual episode · manual staging · no auto-expiry</p>
+                    <p>MKV · 10-bit HEVC · CPU medium CRF 14 · 1 second duration limit. Output can grow.</p>
+                    <p>Keeps Japanese and English audio in order at AAC 192 kb/s. Japanese is the default when present.</p>
+                    <p>Keeps English subtitles, including enm titles containing the word “English”, plus chapters and attachments.</p>
+                    <p>Other audio and subtitles are removed. Choose another preset to customize settings.</p>
+                    {draft.flowId && <p className="text-amber-300">Clear the assigned Flow before saving.</p>}
+                  </div>
+                ) : <>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div>
                     <label className="block text-[11px] text-slate-400 mb-1">Media Engine</label>
@@ -1231,8 +1251,10 @@ export function LibrariesPage() {
                     label="Strip subtitle tracks"
                   />
                 </div>
+                </>}
               </div>
 
+              {!draft.transcodeProfile.bilingualEpisode && (
               <div className="rounded-xl border border-slate-800 bg-inset p-4 space-y-4">
                 <div>
                   <div className="text-xs font-semibold text-slate-100">Output checks</div>
@@ -1282,6 +1304,8 @@ export function LibrariesPage() {
                   </div>
                 </div>
               </div>
+
+              )}
 
               {/* Filters */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">

@@ -1572,7 +1572,7 @@ pub fn parse_mkvmerge_progress_line(line: &str) -> Option<f64> {
     num.parse::<f64>().ok().map(|p| p.clamp(0.0, 100.0))
 }
 
-fn shell_join(args: &[String]) -> String {
+pub(crate) fn shell_join(args: &[String]) -> String {
     args.iter()
         .map(|a| {
             if a.contains(' ') || a.contains('"') || a.contains('\'') {

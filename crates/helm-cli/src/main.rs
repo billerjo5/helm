@@ -1,3 +1,4 @@
+mod batch;
 mod ctl;
 
 use std::path::PathBuf;
@@ -23,6 +24,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Stage and verify bilingual episodes from a local JSON manifest, without replacing sources
+    Batch(batch::BatchArgs),
     /// Start the Helm server (API, Web UI, scanner, scheduler & embedded worker)
     Server {
         #[arg(long, env = "HELM_HOST", default_value = "0.0.0.0")]
@@ -74,6 +77,7 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     match cli.command {
+        Commands::Batch(args) => batch::run(args).await?,
         Commands::Server {
             host,
             port,
