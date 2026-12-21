@@ -1,6 +1,34 @@
 export type MediaEngine = 'ffmpeg' | 'handbrake' | 'mkvtoolnix';
 export type HwAccelPreference = 'auto' | 'nvenc' | 'vaapi' | 'qsv' | 'amf' | 'videotoolbox' | 'cpu';
-export type HealthCheckMode = 'off' | 'quick' | 'thorough';
+export type HealthCheckMode = 'off' | 'quick' | 'thorough' | 'both';
+export type QuickHealthEngine = 'ffprobe' | 'handbrake';
+export type HealthHwBackend =
+  | 'auto'
+  | 'cuda'
+  | 'qsv'
+  | 'vaapi'
+  | 'd3d11va'
+  | 'videotoolbox'
+  | 'rkmpp';
+
+export interface HealthCheckPolicy {
+  enabled: boolean;
+  quickEnabled: boolean;
+  thoroughEnabled: boolean;
+  quickEngine: QuickHealthEngine;
+  allowCpuWorkers: boolean;
+  allowGpuWorkers: boolean;
+  gpuFallbackToCpu: boolean;
+}
+
+export interface NodeHealthCheckConfig {
+  cpuInputArgs: string[];
+  cpuOutputArgs: string[];
+  gpuInputArgs: string[];
+  gpuOutputArgs: string[];
+  vaapiDevice?: string | null;
+  hwaccelBackend: HealthHwBackend;
+}
 export type FileStatus = 'queued' | 'processing' | 'staged' | 'completed' | 'skipped' | 'error' | 'hold';
 export type HealthStatus = 'unscanned' | 'queued' | 'healthy' | 'corrupted' | 'error';
 export type JobType = 'transcode' | 'health_check';
@@ -16,10 +44,48 @@ export type QueueOrder =
   | 'bitrate_desc'
   | 'modified_newest';
 
+export type BasicCommandMode = 'structured' | 'preset_only' | 'custom_args';
+export type CodecFilterMode = 'exclude' | 'include';
+
+export interface CodecFilterRule {
+  codec: string;
+  enabled: boolean;
+  comment?: string | null;
+}
+
+export interface BasicProcessingFilter {
+  videoCodecsMode: CodecFilterMode;
+  videoCodecs: CodecFilterRule[];
+  videoSizeMinMb?: number | null;
+  videoSizeMaxMb?: number | null;
+  videoHeightMin?: number | null;
+  videoHeightMax?: number | null;
+  videoWidthMin?: number | null;
+  videoWidthMax?: number | null;
+  audioCodecsMode: CodecFilterMode;
+  audioCodecs: CodecFilterRule[];
+  audioSizeMinMb?: number | null;
+  audioSizeMaxMb?: number | null;
+}
+
+export interface AudioTranscodePolicy {
+  enabled: boolean;
+  targetCodec: string;
+  targetContainer: string;
+  bitrate?: string | null;
+  channels?: number | null;
+  sampleRate?: number | null;
+  skipIfAlreadyTargetCodec: boolean;
+  customArgsOnly: boolean;
+  inputArgs: string[];
+  extraArgs: string[];
+}
+
 export interface TranscodeProfile {
   bilingualEpisode?: boolean;
   enabled: boolean;
   engine: MediaEngine;
+  commandMode?: BasicCommandMode;
   targetCodec: string;
   targetContainer: string;
   hwAccel: HwAccelPreference;
@@ -32,9 +98,13 @@ export interface TranscodeProfile {
   rejectIfLarger: boolean;
   durationTolerancePct: number;
   durationToleranceSecs: number | null;
+  inputArgs?: string[];
   extraArgs: string[];
   handbrakePreset: string | null;
+  handbrakePresetJson?: string | null;
   mkvKeepLanguages: string[];
+  filter?: BasicProcessingFilter;
+  audioPolicy?: AudioTranscodePolicy;
 }
 
 export type StagingExpireAction = 'reject' | 'approve';
@@ -64,6 +134,7 @@ export interface Library {
   schedule: boolean[];
   healthCheckMode: HealthCheckMode;
   healthCheckGpu?: boolean;
+  healthCheckPolicy?: HealthCheckPolicy | null;
   transcodeProfile: TranscodeProfile;
   flowId: string | null;
   priority: number;
@@ -98,6 +169,7 @@ export interface CreateLibraryRequest {
   schedule?: boolean[];
   healthCheckMode?: HealthCheckMode;
   healthCheckGpu?: boolean;
+  healthCheckPolicy?: HealthCheckPolicy;
   transcodeProfile?: TranscodeProfile;
   flowId?: string | null;
   priority?: number;
@@ -262,6 +334,7 @@ export interface NodeRecord {
   storageMode: StorageMode;
   capabilities: NodeCapabilities;
   workerLimits: WorkerLimits;
+  healthCheckConfig?: NodeHealthCheckConfig;
   pathMappings: PathMapping[];
   allowedLibraryIds: string[];
   tags: string[];

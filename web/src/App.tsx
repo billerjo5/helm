@@ -102,6 +102,7 @@ function HelmShell({
 }) {
   const [activeTab, setActiveTab] = useState<NavKey>('dashboard');
   const [selectedJob, setSelectedJob] = useState<Job | null>(null);
+  const [pendingFlowId, setPendingFlowId] = useState<string | null>(null);
   const { connected } = useLiveEvents();
 
   const handleLogout = async () => {
@@ -199,8 +200,20 @@ function HelmShell({
                 />
               )}
               {activeTab === 'files' && <FilesPage onOpenJobLog={setSelectedJob} />}
-              {activeTab === 'libraries' && <LibrariesPage />}
-              {activeTab === 'flows' && <FlowsPage />}
+              {activeTab === 'libraries' && (
+                <LibrariesPage
+                  onOpenFlow={(flowId) => {
+                    setPendingFlowId(flowId);
+                    setActiveTab('flows');
+                  }}
+                />
+              )}
+              {activeTab === 'flows' && (
+                <FlowsPage
+                  initialFlowId={pendingFlowId}
+                  onConsumedInitialFlow={() => setPendingFlowId(null)}
+                />
+              )}
               {activeTab === 'automations' && <AutomationsPage />}
               {activeTab === 'nodes' && <NodesPage />}
               {activeTab === 'plugins' && <PluginsPage />}

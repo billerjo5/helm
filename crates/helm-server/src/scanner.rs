@@ -8,7 +8,7 @@ use anyhow::{ensure, Context, Result};
 use chrono::Utc;
 use futures_util::{stream, StreamExt};
 use helm_core::{
-    FileStatus, HealthCheckMode, HealthStatus, Library, LiveEvent, MediaFile, ScanResult,
+    FileStatus, HealthStatus, Library, LiveEvent, MediaFile, ScanResult,
 };
 use helm_db::{Database, UpsertScannedFile};
 use helm_media::probe_file;
@@ -192,6 +192,20 @@ impl ScanFilter {
     }
 }
 
+/// Resolve an unindexed source with the same exclusions as intake, without adding a row.
+pub(crate) async fn probe_source_path(
+    libraries: &[Library], lib: &Library, root: usize, relative: &str,
+) -> Result<PathBuf> {
+    ensure!(!relative.is_empty() && Path::new(relative).components()
+        .all(|c| matches!(c, std::path::Component::Normal(_))), "Enter a relative file path within the selected folder");
+    let base = lib.source_paths.get(root).context("Unknown library source folder")?;
+    let path = Path::new(base).join(relative);
+    let filter = ScanFilter::new(libraries, lib).await;
+    filter.validate_indexed(lib, &path, relative).await?;
+    ensure!(tokio::fs::symlink_metadata(&path).await?.is_file(), "Expected a regular media file");
+    Ok(tokio::fs::canonicalize(base).await?.join(relative))
+}
+
 enum ScanMode<'a> {
     Rebuild,
     Library {
@@ -316,7 +330,7 @@ async fn scan_one(
     };
     let initial_health_status = if failed {
         HealthStatus::Error
-    } else if lib.health_check_mode == HealthCheckMode::Off {
+    } else if !lib.effective_health_policy().enabled {
         HealthStatus::Unscanned
     } else {
         HealthStatus::Queued
@@ -1155,6 +1169,7 @@ impl FolderWatchManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use helm_core::HealthCheckMode;
     use helm_core::{default_container_filter, default_schedule, CreateLibraryRequest, TranscodeProfile};
     use tempfile::TempDir;
 
@@ -1504,6 +1519,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 0,
@@ -1620,6 +1636,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 0,
@@ -1656,6 +1673,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 0,

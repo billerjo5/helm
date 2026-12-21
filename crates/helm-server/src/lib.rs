@@ -8,6 +8,7 @@ pub mod phase4_routes;
 mod library_config;
 pub mod library_maintenance;
 mod library_status;
+mod source_probe;
 mod report_search;
 pub mod scanner;
 
@@ -250,6 +251,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/libraries/{id}/status", get(library_status::get_library_status))
         .route("/config-history", get(library_config::deleted))
         .route("/config-history/{kind}/{id}/{revision}/recover", post(library_config::recover))
+        .route("/libraries/{id}/probe", post(source_probe::probe))
         .route("/libraries/{id}/scan", post(trigger_library_scan))
         .route("/libraries/{id}/revisions", get(list_library_revisions))
         .route(
@@ -1043,7 +1045,7 @@ fn validate_scanner(threads: u32, delay: u32) -> Result<(), ApiError> {
 
 async fn create_library(
     State(state): State<AppState>,
-    Json(req): Json<CreateLibraryRequest>,
+    Json(mut req): Json<CreateLibraryRequest>,
 ) -> ApiResult<Library> {
     let lib = {
         let _guard = state.workers.lock_state().await;
@@ -1093,6 +1095,7 @@ async fn insert_library(state: &AppState, req: CreateLibraryRequest) -> Result<L
         req.output_dir.as_deref(),
         req.quarantine_dir.as_deref(),
     )?;
+    req.transcode_profile.normalize();
     req.transcode_profile
         .validate_library_policy(
             req.staging_mode,
@@ -1102,6 +1105,11 @@ async fn insert_library(state: &AppState, req: CreateLibraryRequest) -> Result<L
         .map_err(ApiError::bad_request)?;
     if let Err(msg) = req.transcode_profile.validate() {
         return Err(ApiError::bad_request(msg));
+    }
+    if let Some(ref policy) = req.health_check_policy {
+        if let Err(msg) = policy.validate() {
+            return Err(ApiError::bad_request(msg));
+        }
     }
     if let Some(fid) = req.flow_id.as_deref().filter(|s| !s.trim().is_empty()) {
         if state.db.get_flow(fid).await?.is_none() {
@@ -1115,7 +1123,7 @@ async fn insert_library(state: &AppState, req: CreateLibraryRequest) -> Result<L
 async fn apply_validated_library_update(
     state: &AppState,
     id: &str,
-    req: UpdateLibraryRequest,
+    mut req: UpdateLibraryRequest,
     custom_summary: Option<&str>,
 ) -> ApiResult<Library> {
     let _scan = state.watchers.library_lock(id).await.lock_owned().await;
@@ -1125,6 +1133,9 @@ async fn apply_validated_library_update(
         .get_library(id)
         .await?
         .ok_or_else(|| ApiError::not_found("Library not found"))?;
+    if let Some(profile) = req.transcode_profile.as_mut() {
+        profile.normalize();
+    }
     validate_update(state, &existing, &req).await?;
     let lib = {
         state
@@ -1250,6 +1261,11 @@ async fn validate_update(state: &AppState, existing: &Library, req: &UpdateLibra
             return Err(ApiError::bad_request(msg));
         }
     }
+    if let Some(ref policy) = req.health_check_policy {
+        if let Err(msg) = policy.validate() {
+            return Err(ApiError::bad_request(msg));
+        }
+    }
     if let Some(Some(fid)) = &req.flow_id {
         if !fid.trim().is_empty() && state.db.get_flow(fid).await?.is_none() {
             return Err(ApiError::bad_request(format!("Flow '{fid}' does not exist")));
@@ -1294,6 +1310,7 @@ async fn restore_library_revision(
             "Stored library revision #{revision} snapshot is incompatible: {e}"
         ))
     })?;
+    let restored_health_policy = snapshot.effective_health_policy();
     let req = UpdateLibraryRequest {
         name: Some(snapshot.name),
         source_paths: Some(snapshot.source_paths),
@@ -1318,6 +1335,7 @@ async fn restore_library_revision(
         schedule: Some(snapshot.schedule),
         health_check_mode: Some(snapshot.health_check_mode),
         health_check_gpu: Some(snapshot.health_check_gpu),
+        health_check_policy: Some(restored_health_policy),
         transcode_profile: Some(snapshot.transcode_profile),
         flow_id: Some(snapshot.flow_id),
         priority: Some(snapshot.priority),
@@ -2712,15 +2730,19 @@ async fn validate_profile_bundle(
         (profile, None, None)
     };
 
+    profile.normalize();
     if let Err(msg) = profile.validate() {
         return Err(ApiError::bad_request(msg));
     }
-    profile.normalize();
 
     let mut warnings = Vec::new();
-    if !profile.extra_args.is_empty() {
+    if !profile.extra_args.is_empty()
+        || !profile.input_args.is_empty()
+        || !profile.audio_policy.extra_args.is_empty()
+        || !profile.audio_policy.input_args.is_empty()
+    {
         warnings.push(
-            "Profile includes custom extraArgs; review them before enabling on production libraries."
+            "Profile includes custom arguments; review them before enabling on production libraries."
                 .to_string(),
         );
     }
@@ -2920,13 +2942,18 @@ async fn list_nodes(State(state): State<AppState>) -> ApiResult<Vec<NodeRecord>>
 async fn update_node(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
-    Json(req): Json<UpdateNodeRequest>,
+    Json(mut req): Json<UpdateNodeRequest>,
 ) -> ApiResult<NodeRecord> {
     if let Some(ref sched) = req.schedule {
         if sched.len() != 168 {
             return Err(ApiError::bad_request(
                 "Node schedule must contain exactly 168 hourly booleans (7 days x 24 hours)",
             ));
+        }
+    }
+    if let Some(ref mut hc) = req.health_check_config {
+        if let Err(msg) = hc.validate_and_normalize() {
+            return Err(ApiError::bad_request(msg));
         }
     }
     // Serialize read-modify-write patches and delivery with registration and dispatch.
@@ -3377,6 +3404,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Off,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: profile,
                 flow_id: None,
                 priority: 0,
@@ -3585,6 +3613,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Off,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 0,
@@ -3735,6 +3764,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Off,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: hb_profile,
                 flow_id: None,
                 priority: 0,
@@ -4008,6 +4038,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Off,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: quick_mkv,
                 flow_id: Some(mp4_flow.id.clone()),
                 priority: 0,
@@ -4242,6 +4273,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Off,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: Some(stage_only_flow.id.clone()),
                 priority: 0,

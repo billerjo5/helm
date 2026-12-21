@@ -42,6 +42,7 @@ import type {
   Library,
   MediaFile,
   NodeCapabilities,
+  NodeHealthCheckConfig,
   NodeRecord,
   OidcConfigView,
   PagedResult,
@@ -176,6 +177,16 @@ export const helmApi = {
     ),
 
   // Files
+  probeSource: (libraryId: string, sourceIndex: number, relativePath: string) =>
+    apiFetch<{
+      probe: {
+        container: string | null; videoCodec: string | null; hdrFormat: string | null;
+        audioCodecs: string[]; rawJson: { streams?: unknown[] };
+      };
+      mkvmerge: unknown[] | null;
+    }>(`/api/v1/libraries/${encodeURIComponent(libraryId)}/probe`, {
+      method: 'POST', body: JSON.stringify({ sourceIndex, relativePath }),
+    }),
   listFiles: (params: {
     libraryId?: string;
     status?: string;
@@ -322,6 +333,7 @@ export const helmApi = {
     body: {
       name?: string;
       workerLimits?: Partial<WorkerLimits>;
+      healthCheckConfig?: NodeHealthCheckConfig;
       pathMappings?: PathMapping[];
       allowedLibraryIds?: string[];
       tags?: string[];

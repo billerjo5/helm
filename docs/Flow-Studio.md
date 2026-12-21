@@ -175,3 +175,13 @@ Every execution creates an individual **Automation Run** record (`automation_run
 ## Reusable Global & Library Variables
 
 Define global variables in **Settings → Global Flow Variables** (`PUT /api/v1/system/variables`, admin-only) and per-library overrides in **Libraries → Edit Library → Library Flow Variables**. Inside Flow blocks (webhooks, integrations, custom FFmpeg arguments, skip/fail reasons, `set_variable`, `check_variable`), reference templates such as `{{var.key}}` (flow → library → global precedence), `{{lib.key}}`, `{{global.key}}`, `{{file.stem}}`, `{{file.codec}}`, `{{library.name}}`, and `{{error.message}}`.
+
+## Working with stream rules
+
+Use **Check Streams Count**, **Check Media Property**, **Check Media Type** and **Check File Age** to branch before building a command. Use **Reset Working File** to discard the current working copy. A repeated child Flow can recheck compliance after each pass, up to the configured cycle limit.
+
+Use the FFmpeg builder to ensure an audio track exists, remove streams by property or reorder the retained streams. Check the simulated command and run a sample before applying a rule across a library. An audio-only target discards video. Force Conform can discard incompatible streams and attachments. Leave it disabled when preservation is required.
+
+**Extract Subtitles** exports text tracks beside the source as SRT files. Existing files are kept by default, along with the corresponding embedded tracks. Only successful, nonempty exports qualify for embedded removal. Sidecars are published during this step and remain on disk even if a later step fails or a staged video is rejected. **Import Subtitles** reads matching sidecars beside the original source.
+
+Sidecar operations, metadata lookup and dynamic stream changes that require the exact local selection run on the embedded worker. For a metadata lookup, use a fixed HTTP or HTTPS host, put variables in the path or query, and reference a stored variable for the API key. Redirects are disabled.

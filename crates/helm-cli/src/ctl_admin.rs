@@ -1,3 +1,4 @@
+use crate::ctl::library_basic;
 use std::collections::{BTreeMap, HashSet};
 
 use anyhow::{anyhow, Context, Result};
@@ -68,6 +69,16 @@ fn parse_processing_mode(raw: &str) -> Result<String, String> {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum LibrariesCmd {
+    /// Inspect or update basic processing settings (encoder, container, arguments, bounds, audio policy)
+    Basic {
+        #[command(subcommand)]
+        cmd: library_basic::LibraryBasicCmd,
+    },
+    /// Inspect or edit basic-mode video/audio codec rules
+    Codec {
+        #[command(subcommand)]
+        cmd: library_basic::LibraryCodecCmd,
+    },
     /// List configured libraries
     List {
         /// Include paths, scanner, processing, and filter details
@@ -721,6 +732,8 @@ fn plan_priority_move(
 
 pub async fn execute_libraries(client: &HelmCtlClient, cmd: LibrariesCmd) -> Result<CtlOutput> {
     match cmd {
+        LibrariesCmd::Basic { cmd } => library_basic::run_library_basic(client, cmd).await,
+        LibrariesCmd::Codec { cmd } => library_basic::run_library_codec(client, cmd).await,
         LibrariesCmd::List { full } => {
             let libs = client
                 .request_json(reqwest::Method::GET, &["api", "v1", "libraries"], &[], None)

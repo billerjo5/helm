@@ -20,14 +20,37 @@ async fn first_line_output(bin: &str, args: &[&str]) -> Option<String> {
         .map(str::to_string)
 }
 
-async fn test_ffmpeg_encoder(encoder: &str) -> bool {
+#[cfg(target_os = "linux")]
+fn discover_linux_drm_render_device() -> Option<String> {
+    if let Ok(env_dev) = std::env::var("HELM_VAAPI_DEVICE") {
+        let trimmed = env_dev.trim();
+        if !trimmed.is_empty() && std::path::Path::new(trimmed).exists() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if std::path::Path::new("/dev/dri/renderD128").exists() {
+        return Some("/dev/dri/renderD128".to_string());
+    }
+    let mut entries: Vec<String> = std::fs::read_dir("/dev/dri")
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| name.starts_with("renderD"))
+        .map(|name| format!("/dev/dri/{name}"))
+        .collect();
+    entries.sort();
+    entries.into_iter().next()
+}
+
+async fn test_ffmpeg_encoder(encoder: &str, vaapi_device: Option<&str>) -> bool {
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-v", "error", "-nostdin"]);
 
     if encoder.ends_with("_vaapi") {
+        let dev = vaapi_device.unwrap_or("/dev/dri/renderD128");
         cmd.args([
             "-vaapi_device",
-            "/dev/dri/renderD128",
+            dev,
             "-f",
             "lavfi",
             "-i",
@@ -75,6 +98,11 @@ pub async fn detect_capabilities() -> NodeCapabilities {
         None => None,
     };
 
+    #[cfg(target_os = "linux")]
+    let linux_render_dev = discover_linux_drm_render_device();
+    #[cfg(not(target_os = "linux"))]
+    let linux_render_dev: Option<String> = None;
+
     let mut hw_encoders = Vec::new();
     if let Ok(enc_out) = Command::new("ffmpeg")
         .args(["-hide_banner", "-encoders"])
@@ -98,9 +126,13 @@ pub async fn detect_capabilities() -> NodeCapabilities {
                 "av1_amf",
                 "hevc_videotoolbox",
                 "h264_videotoolbox",
+                "hevc_rkmpp",
+                "h264_rkmpp",
             ];
             for cand in candidates {
-                if listing.contains(cand) && test_ffmpeg_encoder(cand).await {
+                if listing.contains(cand)
+                    && test_ffmpeg_encoder(cand, linux_render_dev.as_deref()).await
+                {
                     hw_encoders.push(cand.to_string());
                 }
             }
@@ -124,8 +156,15 @@ pub async fn detect_capabilities() -> NodeCapabilities {
     }
 
     #[cfg(target_os = "linux")]
-    if gpus.is_empty() && std::path::Path::new("/dev/dri/renderD128").exists() {
-        gpus.push("DRM/VAAPI Render Device (/dev/dri/renderD128)".to_string());
+    if std::path::Path::new("/dev/mpp_service").exists() {
+        gpus.push("Rockchip RKMPP (/dev/mpp_service)".to_string());
+    }
+
+    #[cfg(target_os = "linux")]
+    if let Some(ref dev) = linux_render_dev {
+        if gpus.is_empty() || hw_encoders.iter().any(|e| e.ends_with("_vaapi")) {
+            gpus.push(format!("DRM/VAAPI Render Device ({dev})"));
+        }
     }
 
     let cpu_cores = std::thread::available_parallelism()

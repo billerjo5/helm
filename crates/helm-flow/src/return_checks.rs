@@ -244,7 +244,52 @@ impl ReturnChecks {
                 "mkvtoolnix_remux" => next[0] = layout.remux(node),
                 "mkvpropedit_edit" => {
                     next[0].edited_headers = true;
+                    if cfg_bool(node, "deleteChapters", false) {
+                        next[0].chapters_removed = true;
+                    }
                     next[0].modified = true;
+                }
+                "reset_working_file" => {
+                    builder = Builder::default();
+                    let mut reset_layout = original.clone();
+                    reset_layout.pending_commit = layout.pending_commit;
+                    next[0] = reset_layout;
+                }
+                "repeat_until_stable" => {
+                    next.clear();
+                    skipped = false;
+                    if let Some(child) = self.children.get(cfg_str(node, "flowId", "").trim()) {
+                        let max_cycles = crate::engine::cfg_f64(node, "maxCycles", 4.0)
+                            .clamp(1.0, 10.0) as usize;
+                        let propagate = cfg_bool(node, "propagateCommit", false);
+                        let mut frontier: HashSet<Layout> = HashSet::new();
+                        let mut reachable: HashSet<Layout> = HashSet::new();
+                        frontier.insert(layout.clone());
+                        reachable.insert(layout.clone());
+                        let mut any_failed = false;
+
+                        for _ in 0..max_cycles {
+                            let mut next_frontier: HashSet<Layout> = HashSet::new();
+                            for state in &frontier {
+                                let outcomes = child.layouts(original, state, false, budget)?;
+                                any_failed |= outcomes.failed;
+                                for mut output in outcomes.completed {
+                                    let commit = state.pending_commit
+                                        || (output.pending_commit && propagate);
+                                    output.pending_commit = commit;
+                                    if reachable.insert(output.clone()) {
+                                        next_frontier.insert(output);
+                                    }
+                                }
+                            }
+                            if next_frontier.is_empty() {
+                                break;
+                            }
+                            frontier = next_frontier;
+                        }
+                        failed = any_failed;
+                        next.extend(reachable);
+                    }
                 }
                 "sub_flow" | "retry_sub_flow" => {
                     next.clear();

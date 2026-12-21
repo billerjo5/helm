@@ -6,21 +6,23 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{anyhow, Result};
 use helm_core::{
-    FlowGraph, FlowNode, FlowRecord, FlowSimulationResult, HealthCheckMode, HwAccelPreference,
-    Library, MediaEngine, MediaFile, NodeCapabilities, PluginRecord, QualityMetricsSummary,
-    SimulatedStep, TranscodeProfile,
+    FlowGraph, FlowNode, FlowRecord, FlowSimulationResult, HealthCheckMode, HealthCheckPolicy,
+    HealthHwBackend, HwAccelPreference, Library, MediaEngine, MediaFile, NodeCapabilities,
+    NodeHealthCheckConfig, PluginRecord, QualityMetricsSummary, QuickHealthEngine, SimulatedStep,
+    TranscodeProfile,
 };
 use helm_media::{
     build_ffmpeg_command_with_tracks, build_loudnorm_filter, build_mkvpropedit_command,
     build_transcode_command, detect_black_bars_crop, inspect_video_metadata,
     is_live_size_limit_exceeded, is_missing_compat_track, measure_loudnorm_pass1_stream,
     measure_video_quality, normalize_subtitle_codec, parse_language_list, parse_track_inventory,
-    probe_file, resolve_ffmpeg_video_encoder, resolve_track_mapping, run_health_check,
-    run_mkvpropedit, run_transcode, run_transcode_with_guard, verify_output_file,
-    OutputPlan, AudioTrackFilterConfig, CompatPlacement, CompatTrackMode, CropRect, LiveSizeGuard,
-    LoudnormMeasurement, LoudnormParams, MediaProbeSummary, MetadataCleanupConfig,
-    MkvPropEditOptions, QualityMeasureOptions, RunProgress, SamplingMode, SubtitleDefaultMode,
-    SubtitleTrackFilterConfig, TrackInventory, TrackProcessingPlan, VideoMetadataDetails,
+    probe_file, resolve_ffmpeg_video_encoder, resolve_health_hw_decoder, resolve_track_mapping,
+    run_health_check_with_options, run_mkvpropedit, run_transcode, run_transcode_with_guard,
+    verify_output_file, AudioTrackFilterConfig, CompatPlacement, CompatTrackMode, CropRect,
+    HealthCheckRunOptions, LiveSizeGuard, LoudnormMeasurement, LoudnormParams, MediaProbeSummary,
+    MetadataCleanupConfig, MkvPropEditOptions, OutputPlan, QualityMeasureOptions, RunProgress,
+    SamplingMode, SubtitleDefaultMode, SubtitleTrackFilterConfig, TrackInventory,
+    TrackProcessingPlan, VideoMetadataDetails,
 };
 use regex::RegexBuilder;
 use serde_json::json;
@@ -30,6 +32,25 @@ use uuid::Uuid;
 
 use crate::catalog::{
     parse_hw_pref, validate_flow_graph, validate_flow_references, MAX_SUBFLOW_DEPTH,
+};
+use crate::flow_conditions::{
+    eval_check_audio_codec, eval_check_file_age, eval_check_hdr, eval_check_media_property,
+    eval_check_media_type, eval_check_processing_state, eval_check_resolution,
+    eval_check_streams_count, eval_check_video_codec, eval_video_bitrate_all_streams,
+};
+use crate::flow_ffmpeg::{
+    is_audio_only_container, parse_audio_extras, parse_audio_track_extras, parse_ensure_audio_node,
+    parse_loudnorm_extras, parse_metadata_extras, parse_stream_remove_node,
+    parse_stream_reorder_node, parse_subtitle_track_extras, parse_video_extras,
+    plan_and_build_flow_ffmpeg, resolve_target_container, verify_flow_ffmpeg_output,
+    AudioEncodingExtras, AudioTrackExtras, EnsureAudioRule, FlowFfmpegBuildInput, LoudnormExtras,
+    MetadataExtras, StreamRemoveRule, StreamReorderConfig, SubtitleTrackExtras, VideoEncodingExtras,
+};
+use crate::media_ops::{
+    build_handbrake_command_extended, build_mkvpropedit_command_with_chapters,
+    extract_subtitles_to_srt, import_subtitle_sidecars, is_live_size_band_exceeded,
+    lookup_original_language, run_transcode_with_size_band, validate_and_tokenize_handbrake_args,
+    LiveSizeBandGuard,
 };
 use crate::plugins::{run_external_plugin, PluginExecutionInput, PluginFileContext};
 
@@ -186,6 +207,7 @@ struct FfmpegLoudnormState {
     /// Per output audio stream measurements (output index 0, 1, ...). Empty when unmeasured/single-pass.
     per_stream_measured: Vec<Option<LoudnormMeasurement>>,
     has_audio: bool,
+    extras: LoudnormExtras,
 }
 
 #[derive(Debug, Clone)]
@@ -199,6 +221,7 @@ struct FfmpegAutoCropState {
 #[derive(Debug, Clone, Copy)]
 struct FfmpegLiveSizeGuardState {
     max_ratio_pct: f64,
+    min_ratio_pct: f64,
     min_progress_pct: f64,
 }
 
@@ -206,16 +229,27 @@ struct FfmpegLiveSizeGuardState {
 struct FfmpegBuilderState {
     builder_active: bool,
     container: String,
+    force_conform: bool,
+    preserve_data_streams: bool,
     hw_accel: HwAccelPreference,
     codec: String,
     quality: u8,
     quality_adjusted_by_retry: bool,
     preset: String,
     max_height: i64,
+    video_extras: VideoEncodingExtras,
     audio_mode: String,
+    audio_extras: AudioEncodingExtras,
+    ensure_audio_rules: Vec<EnsureAudioRule>,
     strip_subtitles: bool,
+    input_args: Vec<String>,
     extra_args: Vec<String>,
     track_plan: TrackProcessingPlan,
+    audio_track_extras: AudioTrackExtras,
+    subtitle_track_extras: SubtitleTrackExtras,
+    metadata_extras: MetadataExtras,
+    remove_rules: Vec<StreamRemoveRule>,
+    reorder: Option<StreamReorderConfig>,
     hdr_options: Option<FfmpegHdrOptions>,
     loudnorm: Option<FfmpegLoudnormState>,
     auto_crop: Option<FfmpegAutoCropState>,
@@ -227,21 +261,51 @@ impl Default for FfmpegBuilderState {
         Self {
             builder_active: false,
             container: "mkv".to_string(),
+            force_conform: false,
+            preserve_data_streams: false,
             hw_accel: HwAccelPreference::Auto,
             codec: "hevc".to_string(),
             quality: 24,
             quality_adjusted_by_retry: false,
             preset: "medium".to_string(),
             max_height: 0,
+            video_extras: VideoEncodingExtras::default(),
             audio_mode: "copy".to_string(),
+            audio_extras: AudioEncodingExtras::default(),
+            ensure_audio_rules: Vec::new(),
             strip_subtitles: false,
+            input_args: Vec::new(),
             extra_args: Vec::new(),
             track_plan: TrackProcessingPlan::default(),
+            audio_track_extras: AudioTrackExtras::default(),
+            subtitle_track_extras: SubtitleTrackExtras::default(),
+            metadata_extras: MetadataExtras::default(),
+            remove_rules: Vec::new(),
+            reorder: None,
             hdr_options: None,
             loudnorm: None,
             auto_crop: None,
             live_size_guard: None,
         }
+    }
+}
+
+impl FfmpegBuilderState {
+    fn uses_extended_planner(&self) -> bool {
+        self.force_conform
+            || self.preserve_data_streams
+            || !matches!(self.container.as_str(), "mkv" | "mp4")
+            || self.codec.eq_ignore_ascii_case("vp9")
+            || self.video_extras.is_active()
+            || self.audio_extras.is_active(&self.audio_mode)
+            || !self.ensure_audio_rules.is_empty()
+            || !self.input_args.is_empty()
+            || self.audio_track_extras.is_active()
+            || self.subtitle_track_extras.is_active()
+            || self.metadata_extras.is_active()
+            || !self.remove_rules.is_empty()
+            || self.reorder.is_some()
+            || self.loudnorm.as_ref().is_some_and(|l| l.extras.is_active())
     }
 }
 
@@ -787,6 +851,7 @@ impl FfmpegBuilderState {
             extra_args: extra,
             handbrake_preset: None,
             mkv_keep_languages: vec![],
+            ..Default::default()
         })
     }
 }
@@ -1192,7 +1257,7 @@ pub(crate) fn cfg_str<'a>(node: &'a FlowNode, key: &str, default: &'a str) -> &'
         .unwrap_or(default)
 }
 
-fn cfg_f64(node: &FlowNode, key: &str, default: f64) -> f64 {
+pub(crate) fn cfg_f64(node: &FlowNode, key: &str, default: f64) -> f64 {
     node.config
         .get(key)
         .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
@@ -1225,16 +1290,20 @@ pub(crate) fn loudnorm_fallback(node: &FlowNode) -> &'static str {
 }
 
 fn parse_ffmpeg_loudnorm_node(node: &FlowNode, has_audio: bool) -> FfmpegLoudnormState {
+    let extras = parse_loudnorm_extras(node);
+    // When maxGainDb > 0, force pass-1 measurement so gain cap can be computed accurately from input_i.
+    let dual_pass = cfg_bool(node, "dualPass", true) || extras.max_gain_db > 0.0;
     FfmpegLoudnormState {
         params: LoudnormParams {
             target_i: cfg_f64(node, "targetI", -16.0).clamp(-70.0, -5.0),
             target_tp: cfg_f64(node, "targetTp", -1.5).clamp(-9.0, 0.0),
             target_lra: cfg_f64(node, "targetLra", 11.0).clamp(1.0, 20.0),
-            dual_pass: cfg_bool(node, "dualPass", true),
+            dual_pass,
         },
         fallback_audio_mode: loudnorm_fallback(node).into(),
         per_stream_measured: Vec::new(),
         has_audio,
+        extras,
     }
 }
 
@@ -1320,10 +1389,11 @@ async fn populate_loudnorm_measurements(
         return Ok(());
     }
 
-    const MAX_DUAL_PASS_STREAMS: usize = 4;
+    const MAX_DUAL_PASS_STREAMS: usize = 16;
+    let first_only = ln.extras.stream_scope == "first_only";
     let mut measurements: Vec<Option<LoudnormMeasurement>> = Vec::with_capacity(specs.len());
     for (idx, spec) in specs.iter().enumerate() {
-        if idx >= MAX_DUAL_PASS_STREAMS {
+        if idx >= MAX_DUAL_PASS_STREAMS || (first_only && idx > 0) {
             measurements.push(None);
             continue;
         }
@@ -1365,6 +1435,7 @@ fn parse_ffmpeg_auto_crop_node(node: &FlowNode) -> FfmpegAutoCropState {
 fn parse_ffmpeg_live_size_guard_node(node: &FlowNode) -> FfmpegLiveSizeGuardState {
     FfmpegLiveSizeGuardState {
         max_ratio_pct: cfg_f64(node, "maxRatioPct", 100.0).clamp(10.0, 500.0),
+        min_ratio_pct: cfg_f64(node, "minRatioPct", 0.0).clamp(0.0, 500.0),
         min_progress_pct: cfg_f64(node, "minProgressPct", 25.0).clamp(5.0, 95.0),
     }
 }
@@ -1425,75 +1496,31 @@ fn normalize_codec(c: &str) -> &str {
 }
 
 fn evaluate_condition(node: &FlowNode, file: &MediaFile, st: &WorkingState) -> Result<(&'static str, String)> {
+    let raw_json = st
+        .latest_probe
+        .as_ref()
+        .map(|p| &p.raw_json)
+        .or(st.current_probe_json.as_ref());
     match node.block_type.as_str() {
-        "check_video_codec" => {
-            let list: Vec<String> = cfg_str(node, "codecs", "hevc, av1")
-                .split(',')
-                .map(|s| normalize_codec(s.trim().to_lowercase().as_str()).to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            let curr_raw = st.video_codec.as_deref().unwrap_or("unknown").to_lowercase();
-            let curr = normalize_codec(&curr_raw);
-            let matched = list.iter().any(|c| c == curr);
-            Ok((
-                if matched { "match" } else { "other" },
-                format!(
-                    "Video codec '{}' {} [{}]",
-                    curr_raw,
-                    if matched { "matched" } else { "did not match" },
-                    list.join(", ")
-                ),
-            ))
-        }
-        "check_resolution" => {
-            let op = cfg_str(node, "operator", "gte");
-            let threshold = cfg_f64(node, "height", 1080.0) as i64;
-            let actual = st.video_height.unwrap_or(0);
-            let ok = match op {
-                "gt" => actual > threshold,
-                "lte" => actual <= threshold,
-                "lt" => actual < threshold,
-                _ => actual >= threshold,
-            };
-            Ok((
-                if ok { "true" } else { "false" },
-                format!("Video height {actual}px {op} {threshold}px -> {ok}"),
-            ))
-        }
-        "check_hdr" => {
-            let mode = cfg_str(node, "mode", "any_hdr");
-            let meta = st.video_metadata();
-            let depth = st.video_bit_depth.unwrap_or(8);
-            let ok = match mode {
-                "dolby_vision" => meta.has_dolby_vision,
-                "dv_profile_5" => meta.has_dolby_vision && meta.dv_profile == Some(5),
-                "dv_profile_7" => meta.has_dolby_vision && meta.dv_profile == Some(7),
-                "dv_profile_8" => meta.has_dolby_vision && meta.dv_profile == Some(8),
-                "hdr10_plus" => meta.has_hdr10_plus,
-                "hdr10" => meta.has_hdr10,
-                "hlg" => meta.has_hlg,
-                "dv_or_hdr10_plus" => meta.is_dynamic_hdr(),
-                "10bit_plus" => depth >= 10,
-                "sdr" => !meta.is_any_hdr(),
-                _ => meta.is_any_hdr(),
-            };
-            let dv_note = meta
-                .dv_profile
-                .map(|p| format!(" DV-P{p}"))
-                .unwrap_or_default();
-            let plus_note = if meta.has_hdr10_plus { " HDR10+" } else { "" };
-            Ok((
-                if ok { "true" } else { "false" },
-                format!(
-                    "HDR={:?}{dv_note}{plus_note}, bitDepth={depth} vs mode '{mode}' -> {ok}",
-                    st.hdr_format.as_deref().unwrap_or("SDR")
-                ),
-            ))
-        }
+        "check_video_codec" => Ok(eval_check_video_codec(
+            node,
+            st.video_codec.as_deref(),
+            raw_json,
+        )),
+        "check_resolution" => Ok(eval_check_resolution(node, st.video_width, st.video_height)),
+        "check_hdr" => Ok(eval_check_hdr(
+            node,
+            st.hdr_format.as_deref(),
+            st.video_bit_depth,
+            raw_json,
+        )),
         "check_video_properties" => {
             let mode = cfg_str(node, "mode", "is_interlaced");
             let threshold = cfg_f64(node, "threshold", 30.0);
             let match_text = cfg_str(node, "matchText", "").trim().to_ascii_lowercase();
+            let err_on_unknown = cfg_str(node, "onUnknown", "false")
+                .trim()
+                .eq_ignore_ascii_case("error");
             let meta = st.video_metadata();
             let (ok, desc) = match mode {
                 "is_interlaced" => (
@@ -1523,32 +1550,33 @@ fn evaluate_condition(node: &FlowNode, file: &MediaFile, st: &WorkingState) -> R
                     let ok = mins > 0.0 && mins < threshold;
                     (ok, format!("Duration {mins:.1} min < {threshold} min -> {ok}"))
                 }
-                "video_bitrate_gt" => match meta.video_bitrate_bps {
-                    Some(bps) => {
-                        let mbps = bps as f64 / 1_000_000.0;
-                        let ok = mbps > threshold;
-                        (ok, format!("Video stream bitrate {mbps:.2} Mbps > {threshold} Mbps -> {ok}"))
-                    }
-                    None => (
-                        false,
-                        "Video stream bitrate unknown (no stream bit_rate or MKV BPS tag; use check_bitrate for total container bitrate or run MKVPropEdit track statistics) -> false".to_string(),
-                    ),
-                },
-                "video_bitrate_lt" => match meta.video_bitrate_bps {
-                    Some(bps) => {
-                        let mbps = bps as f64 / 1_000_000.0;
-                        let ok = mbps > 0.0 && mbps < threshold;
-                        (ok, format!("Video stream bitrate {mbps:.2} Mbps < {threshold} Mbps -> {ok}"))
-                    }
-                    None => (
-                        false,
-                        "Video stream bitrate unknown (no stream bit_rate or MKV BPS tag; use check_bitrate for total container bitrate or run MKVPropEdit track statistics) -> false".to_string(),
-                    ),
-                },
+                "video_bitrate_gt" => eval_video_bitrate_all_streams(
+                    raw_json,
+                    meta.video_bitrate_bps,
+                    true,
+                    threshold,
+                    err_on_unknown,
+                )?,
+                "video_bitrate_lt" => eval_video_bitrate_all_streams(
+                    raw_json,
+                    meta.video_bitrate_bps,
+                    false,
+                    threshold,
+                    err_on_unknown,
+                )?,
                 "bit_depth_gte" => {
-                    let depth = st.video_bit_depth.unwrap_or(8) as f64;
+                    let max_stream_depth = crate::flow_conditions::real_video_streams(raw_json)
+                        .into_iter()
+                        .filter_map(crate::flow_conditions::stream_bit_depth)
+                        .max();
+                    let depth = max_stream_depth.or(st.video_bit_depth).unwrap_or(8) as f64;
                     let ok = depth >= threshold;
                     (ok, format!("Bit depth {depth:.0} >= {threshold:.0} -> {ok}"))
+                }
+                "video_stream_count_gt" => {
+                    let count = crate::flow_conditions::real_video_streams(raw_json).len();
+                    let ok = (count as f64) > threshold;
+                    (ok, format!("Video stream count {count} > {threshold:.0} -> {ok}"))
                 }
                 "color_space_bt2020" => {
                     let ok = meta
@@ -1602,24 +1630,22 @@ fn evaluate_condition(node: &FlowNode, file: &MediaFile, st: &WorkingState) -> R
             ))
         }
         "check_audio_codec" => {
-            let list: Vec<String> = cfg_str(node, "codecs", "dts, truehd")
-                .split(',')
-                .map(|s| normalize_codec(s.trim().to_lowercase().as_str()).to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            let matched = st.audio_codecs.iter().any(|ac| {
-                let lower = ac.to_lowercase();
-                let norm = normalize_codec(lower.as_str());
-                list.iter().any(|t| t == norm)
-            });
-            Ok((
-                if matched { "match" } else { "other" },
-                format!(
-                    "Audio streams [{}] {} [{}]",
-                    st.audio_codecs.join(", "),
-                    if matched { "matched" } else { "did not match" },
-                    list.join(", ")
-                ),
+            let inv = st.track_inventory().unwrap_or_default();
+            Ok(eval_check_audio_codec(node, &inv, &st.audio_codecs))
+        }
+        "check_streams_count" => {
+            let inv = st.track_inventory().unwrap_or_default();
+            eval_check_streams_count(node, raw_json, &inv)
+        }
+        "check_file_age" => eval_check_file_age(node, Path::new(&file.abs_path), &st.path),
+        "check_media_type" => {
+            let inv = st.track_inventory().unwrap_or_default();
+            Ok(eval_check_media_type(
+                node,
+                &inv,
+                st.video_codec.as_deref(),
+                &st.audio_codecs,
+                st.size_bytes,
             ))
         }
         "check_file_size" => {
@@ -1742,6 +1768,34 @@ fn evaluate_condition(node: &FlowNode, file: &MediaFile, st: &WorkingState) -> R
                     let max_ch = inv.audio.iter().map(|a| a.channels).max().unwrap_or(0);
                     let m = (max_ch as f64) > threshold;
                     (m, format!("Max audio channels {max_ch} > {threshold:.0} -> {m}"))
+                }
+                "has_exact_channels" => {
+                    let target_ch = threshold.round() as i64;
+                    let m = inv.audio.iter().any(|a| a.channels == target_ch);
+                    (
+                        m,
+                        format!("Has audio track with exact channels == {target_ch} -> {m}"),
+                    )
+                }
+                "bitrate_gt" => {
+                    let m = inv.audio.iter().any(|a| {
+                        a.bitrate_bps
+                            .is_some_and(|bps| (bps as f64 / 1000.0) > threshold)
+                    });
+                    (
+                        m,
+                        format!("Any audio track bitrate > {threshold:.0} kbps -> {m}"),
+                    )
+                }
+                "bitrate_lt" => {
+                    let m = inv.audio.iter().any(|a| {
+                        a.bitrate_bps
+                            .is_some_and(|bps| bps > 0 && (bps as f64 / 1000.0) < threshold)
+                    });
+                    (
+                        m,
+                        format!("Any audio track bitrate < {threshold:.0} kbps -> {m}"),
+                    )
                 }
                 "has_commentary" => {
                     let m = inv.audio.iter().any(|a| a.is_commentary || a.is_descriptive);
@@ -1919,6 +1973,7 @@ fn build_handbrake_profile(node: &FlowNode) -> TranscodeProfile {
         extra_args: vec![],
         handbrake_preset: Some(cfg_str(node, "preset", "Fast 1080p30").to_string()),
         mkv_keep_languages: vec![],
+        ..Default::default()
     }
 }
 
@@ -1947,6 +2002,7 @@ fn build_mkv_profile(node: &FlowNode) -> TranscodeProfile {
         extra_args: vec![],
         handbrake_preset: None,
         mkv_keep_languages: langs,
+        ..Default::default()
     }
 }
 
@@ -2617,6 +2673,170 @@ fn simulate_graph_inner(
                 current_id = next;
                 continue;
             }
+            "reset_working_file" => {
+                if ctx.sim_in_place_edited {
+                    summary = "Cannot reset working file after direct in-place MKVPropEdit modified the source".to_string();
+                    ctx.warnings.push(summary.clone());
+                    return Ok(SimSubOutcome::Failed(summary));
+                }
+                *st = WorkingState::from_media_file(ctx.file, ctx.file.size_bytes);
+                ff = FfmpegBuilderState::default();
+                *uncertainty = SimUncertainty::default();
+                sim_measured_metrics.clear();
+                *sim_metrics_plugin_uncertain = false;
+                summary = format!("Reset working file back to original '{}'", ctx.file.file_name);
+                branch_taken = Some("out".into());
+                current_id = next_node_id(&edges_by_src, nid, "out");
+            }
+            "check_processing_state" => {
+                let (port, desc) = eval_check_processing_state(st.is_modified, &ctx.flow_vars, ctx.file);
+                summary = desc;
+                branch_taken = Some(port.to_string());
+                current_id = next_node_id(&edges_by_src, nid, port);
+            }
+            "repeat_until_stable" => {
+                let target_id = cfg_str(node, "flowId", "").trim();
+                let max_cycles = cfg_f64(node, "maxCycles", 4.0).clamp(1.0, 10.0) as u32;
+                let stop_on_skip = cfg_bool(node, "stopOnSkip", true);
+                let stop_on_no_change = cfg_bool(node, "stopOnNoChange", true);
+                let stop_after_first = cfg_bool(node, "stopAfterFirstChange", false);
+                let propagate_commit = cfg_bool(node, "propagateCommit", false);
+
+                let step_idx = ctx.visited.len();
+                ctx.visited.push(SimulatedStep {
+                    node_id: node.id.clone(),
+                    block_type: node.block_type.clone(),
+                    label: node.label.clone(),
+                    branch_taken: None,
+                    summary: String::new(),
+                    command_preview: None,
+                    sub_flow_name: sub_flow_name.map(str::to_string),
+                    attempt,
+                });
+
+                let (port, desc) = if depth >= MAX_SUBFLOW_DEPTH {
+                    ("error", format!("Sub-flow nesting depth exceeded max ({MAX_SUBFLOW_DEPTH})"))
+                } else if ctx.call_stack.iter().any(|s| s == target_id) {
+                    ("error", format!("Recursive cycle detected calling sub-flow '{target_id}'"))
+                } else if let Some(sub_rec) = ctx.sub_flows.get(target_id) {
+                    let mut final_port = "max_cycles";
+                    let mut final_desc = format!(
+                        "Reached maxCycles ({max_cycles}) running '{}'",
+                        sub_rec.name
+                    );
+                    let mut total_changes: u32 = 0;
+
+                    for cyc in 1..=max_cycles {
+                        ctx.flow_vars.insert("cycle_index".into(), json!(cyc.to_string()));
+                        ctx.flow_vars.insert(
+                            "cycle_processed".into(),
+                            json!(if total_changes > 0 { "true" } else { "false" }),
+                        );
+                        ctx.flow_vars.insert("total_changes".into(), json!(total_changes.to_string()));
+
+                        let pre_path = st.path.clone();
+                        let pre_modified = st.is_modified;
+                        let pre_codec = st.video_codec.clone();
+                        let pre_ext = st.extension.clone();
+                        let pre_size = st.size_bytes;
+
+                        ctx.call_stack.push(target_id.to_string());
+                        let sub_res = simulate_graph_inner(
+                            &sub_rec.graph,
+                            st,
+                            uncertainty,
+                            sim_measured_metrics,
+                            sim_metrics_plugin_uncertain,
+                            ctx,
+                            None,
+                            Some(&sub_rec.name),
+                            Some(cyc),
+                            quality_adj,
+                            depth + 1,
+                        );
+                        ctx.call_stack.pop();
+
+                        match sub_res {
+                            Ok(SimSubOutcome::Skipped) => {
+                                if stop_on_skip {
+                                    final_port = "converged";
+                                    final_desc = format!(
+                                        "Converged on cycle {cyc}/{max_cycles} ('{}' skipped)",
+                                        sub_rec.name
+                                    );
+                                    break;
+                                }
+                            }
+                            Ok(SimSubOutcome::Completed { commit }) => {
+                                if propagate_commit && commit.is_some() {
+                                    pending_commit = commit;
+                                }
+                                let changed = st.path != pre_path
+                                    || (st.is_modified && !pre_modified)
+                                    || st.video_codec != pre_codec
+                                    || st.extension != pre_ext
+                                    || st.size_bytes != pre_size;
+                                if changed {
+                                    total_changes += 1;
+                                    ctx.flow_vars.insert("cycle_processed".into(), json!("true"));
+                                    ctx.flow_vars.insert("total_changes".into(), json!(total_changes.to_string()));
+                                    if stop_after_first {
+                                        final_port = "converged";
+                                        final_desc = format!(
+                                            "Stopped after first modifying cycle {cyc}/{max_cycles} ('{}')",
+                                            sub_rec.name
+                                        );
+                                        break;
+                                    }
+                                } else if stop_on_no_change {
+                                    final_port = "converged";
+                                    final_desc = format!(
+                                        "Converged with no change on cycle {cyc}/{max_cycles} ('{}')",
+                                        sub_rec.name
+                                    );
+                                    break;
+                                }
+                            }
+                            Ok(SimSubOutcome::Failed(msg)) => {
+                                final_port = "error";
+                                final_desc = format!("Cycle {cyc} failed: {msg}");
+                                break;
+                            }
+                            Err(e) => {
+                                final_port = "error";
+                                final_desc = format!("Cycle {cyc} error: {e}");
+                                break;
+                            }
+                        }
+                    }
+                    (final_port, final_desc)
+                } else {
+                    let msg = format!("Referenced sub-flow '{target_id}' not found");
+                    ctx.warnings.push(msg.clone());
+                    ("error", msg)
+                };
+
+                ctx.visited[step_idx].branch_taken = Some(port.to_string());
+                ctx.visited[step_idx].summary = desc.clone();
+                let next = next_node_id(&edges_by_src, nid, port);
+                if port == "error" && next.is_none() {
+                    return Ok(SimSubOutcome::Failed(desc));
+                }
+                current_id = next;
+                continue;
+            }
+            "check_media_property" => {
+                let raw_json = st
+                    .latest_probe
+                    .as_ref()
+                    .map(|p| &p.raw_json)
+                    .or(st.current_probe_json.as_ref());
+                let expected = render(cfg_str(node, "value", ""), ctx);
+                let (port, desc) = eval_check_media_property(node, raw_json, &expected)?;
+                summary = desc;
+                branch_taken = Some(port.to_string());
+                current_id = next_node_id(&edges_by_src, nid, port);
+            }
             "check_video_codec"
             | "check_resolution"
             | "check_hdr"
@@ -2625,6 +2845,9 @@ fn simulate_graph_inner(
             | "check_audio_codec"
             | "check_audio_tracks"
             | "check_subtitle_codec"
+            | "check_streams_count"
+            | "check_file_age"
+            | "check_media_type"
             | "check_file_size"
             | "check_bitrate"
             | "check_path_regex"
@@ -2722,12 +2945,17 @@ fn simulate_graph_inner(
             "ffmpeg_begin" => {
                 ff = FfmpegBuilderState {
                     container: cfg_str(node, "container", "mkv").to_lowercase(),
+                    force_conform: cfg_bool(node, "forceConform", false),
+                    preserve_data_streams: cfg_bool(node, "preserveDataStreams", false),
                     hw_accel: parse_hw_pref(cfg_str(node, "hwAccel", "auto")),
                     ..Default::default()
                 };
                 summary = format!(
-                    "Initialized FFmpeg builder (container={}, hwAccel={:?})",
-                    ff.container, ff.hw_accel
+                    "Initialized FFmpeg builder (container={}, hwAccel={:?}{}{})",
+                    ff.container,
+                    ff.hw_accel,
+                    if ff.force_conform { ", forceConform" } else { "" },
+                    if ff.preserve_data_streams { ", keepData" } else { "" }
                 );
                 branch_taken = Some("out".into());
                 current_id = next_node_id(&edges_by_src, nid, "out");
@@ -2744,6 +2972,7 @@ fn simulate_graph_inner(
                 }
                 ff.preset = cfg_str(node, "preset", "medium").to_string();
                 ff.max_height = cfg_f64(node, "maxHeight", 0.0) as i64;
+                ff.video_extras = parse_video_extras(node);
                 summary = format!(
                     "Video: codec={}, Q={}{}, preset={}{}",
                     ff.codec,
@@ -2765,7 +2994,22 @@ fn simulate_graph_inner(
             }
             "ffmpeg_audio" => {
                 ff.audio_mode = cfg_str(node, "audioMode", "copy").to_string();
+                ff.audio_extras = parse_audio_extras(node);
                 summary = format!("Audio mode: {}", ff.audio_mode);
+                branch_taken = Some("out".into());
+                current_id = next_node_id(&edges_by_src, nid, "out");
+            }
+            "ffmpeg_ensure_audio" => {
+                let lang = render(cfg_str(node, "language", ""), ctx);
+                let rule = parse_ensure_audio_node(node, &lang);
+                summary = format!(
+                    "Ensure audio ({}): {} {}ch (lang={})",
+                    rule.mode,
+                    rule.codec,
+                    rule.channels,
+                    if rule.language.is_empty() { "any" } else { &rule.language }
+                );
+                ff.ensure_audio_rules.push(rule);
                 branch_taken = Some("out".into());
                 current_id = next_node_id(&edges_by_src, nid, "out");
             }
@@ -2780,7 +3024,10 @@ fn simulate_graph_inner(
                 current_id = next_node_id(&edges_by_src, nid, "out");
             }
             "ffmpeg_audio_tracks" => {
-                let acfg = parse_audio_track_filter_node(node)?;
+                let mut acfg = parse_audio_track_filter_node(node)?;
+                let rendered_langs = render(cfg_str(node, "keepLanguages", "eng, und"), ctx);
+                acfg.keep_languages = parse_language_list(&rendered_langs);
+                ff.audio_track_extras = parse_audio_track_extras(node);
                 let lang_desc = if acfg.keep_languages.is_empty() {
                     "all".to_string()
                 } else {
@@ -2796,7 +3043,10 @@ fn simulate_graph_inner(
                 current_id = next_node_id(&edges_by_src, nid, "out");
             }
             "ffmpeg_subtitle_tracks" => {
-                let scfg = parse_subtitle_track_filter_node(node)?;
+                let mut scfg = parse_subtitle_track_filter_node(node)?;
+                let rendered_langs = render(cfg_str(node, "keepLanguages", "eng, und"), ctx);
+                scfg.keep_languages = parse_language_list(&rendered_langs);
+                ff.subtitle_track_extras = parse_subtitle_track_extras(node);
                 let lang_desc = if scfg.keep_languages.is_empty() {
                     "all".to_string()
                 } else {
@@ -2812,8 +3062,31 @@ fn simulate_graph_inner(
                 branch_taken = Some("out".into());
                 current_id = next_node_id(&edges_by_src, nid, "out");
             }
+            "ffmpeg_remove_streams" => {
+                let val = render(cfg_str(node, "value", ""), ctx);
+                let rule = parse_stream_remove_node(node, &val);
+                summary = format!(
+                    "Remove streams: scope={}, prop='{}', data={}, image={}",
+                    rule.scope, rule.property, rule.remove_data_streams, rule.remove_image_streams
+                );
+                ff.remove_rules.push(rule);
+                branch_taken = Some("out".into());
+                current_id = next_node_id(&edges_by_src, nid, "out");
+            }
+            "ffmpeg_reorder_streams" => {
+                let rc = parse_stream_reorder_node(node);
+                summary = format!(
+                    "Reorder streams: types=[{}], keys=[{}]",
+                    rc.stream_type_order.join(","),
+                    rc.sort_keys.join(",")
+                );
+                ff.reorder = Some(rc);
+                branch_taken = Some("out".into());
+                current_id = next_node_id(&edges_by_src, nid, "out");
+            }
             "ffmpeg_metadata" => {
                 let mcfg = parse_metadata_cleanup_node(node);
+                ff.metadata_extras = parse_metadata_extras(node);
                 summary = format!(
                     "Metadata: containerTitle={}, allMeta={}, normAudioTitles={}",
                     if mcfg.strip_container_title { "strip" } else { "keep" },
@@ -2877,12 +3150,19 @@ fn simulate_graph_inner(
                 current_id = next_node_id(&edges_by_src, nid, "out");
             }
             "ffmpeg_custom_args" => {
-                match render_custom_ffmpeg_args(cfg_str(node, "args", ""), |tok| render(tok, ctx)) {
-                    Ok(tokens) => {
-                        ff.extra_args.extend(tokens.clone());
-                        summary = format!("Appended {} extra arg(s)", tokens.len());
+                let in_res = render_custom_ffmpeg_args(cfg_str(node, "inputArgs", ""), |tok| render(tok, ctx));
+                let out_res = render_custom_ffmpeg_args(cfg_str(node, "args", ""), |tok| render(tok, ctx));
+                match (in_res, out_res) {
+                    (Ok(in_tokens), Ok(out_tokens)) => {
+                        ff.input_args.extend(in_tokens.clone());
+                        ff.extra_args.extend(out_tokens.clone());
+                        summary = format!(
+                            "Appended {} input arg(s) and {} output arg(s)",
+                            in_tokens.len(),
+                            out_tokens.len()
+                        );
                     }
-                    Err(err) => {
+                    (Err(err), _) | (_, Err(err)) => {
                         summary = format!("Invalid FFmpeg custom args: {err}");
                         ctx.warnings.push(summary.clone());
                     }
@@ -2899,6 +3179,116 @@ fn simulate_graph_inner(
                     }
                 }
                 let src_meta = st.video_metadata();
+                if exec_ff.uses_extended_planner() {
+                    let ext = resolve_target_container(&exec_ff.container, &st.extension);
+                    let sim_out = PathBuf::from(ctx.cache_dir).join(format!("helm-sim.{ext}"));
+                    let dummy_probe = st.latest_probe.clone().unwrap_or_else(|| MediaProbeSummary {
+                        container: Some(st.extension.clone()),
+                        video_codec: st.video_codec.clone(),
+                        video_width: st.video_width,
+                        video_height: st.video_height,
+                        video_bit_depth: st.video_bit_depth,
+                        hdr_format: st.hdr_format.clone(),
+                        audio_codecs: st.audio_codecs.clone(),
+                        subtitle_codecs: st.subtitle_codecs.clone(),
+                        duration_secs: st.duration_secs,
+                        bitrate_bps: st.bitrate_bps,
+                        raw_json: st.current_probe_json.clone().unwrap_or_else(|| json!({})),
+                    });
+                    let hdr_tuple = exec_ff.hdr_options.as_ref().map(|h| {
+                        (
+                            h.hdr_mode.as_str(),
+                            h.tonemap_algo.as_str(),
+                            h.deinterlace.as_str(),
+                            h.ten_bit_policy.as_str(),
+                            h.tune.as_str(),
+                        )
+                    });
+                    let ln_tuple = exec_ff.loudnorm.as_ref().filter(|l| l.has_audio).map(|l| {
+                        (
+                            &l.params,
+                            l.fallback_audio_mode.as_str(),
+                            l.per_stream_measured.as_slice(),
+                            &l.extras,
+                        )
+                    });
+                    let build_inp = FlowFfmpegBuildInput {
+                        input_path: &st.path,
+                        output_path: &sim_out,
+                        source_ext: &st.extension,
+                        input_probe: &dummy_probe,
+                        source_meta: &src_meta,
+                        caps: ctx.caps,
+                        strip_attachments: false,
+                        duration_tolerance_pct: tol,
+                        duration_tolerance_secs: None,
+                        container: &exec_ff.container,
+                        force_conform: exec_ff.force_conform,
+                        preserve_data_streams: exec_ff.preserve_data_streams,
+                        hw_accel: exec_ff.hw_accel,
+                        codec: &exec_ff.codec,
+                        quality: exec_ff.quality,
+                        preset: &exec_ff.preset,
+                        max_height: exec_ff.max_height,
+                        video_extras: &exec_ff.video_extras,
+                        audio_mode: &exec_ff.audio_mode,
+                        audio_extras: &exec_ff.audio_extras,
+                        ensure_audio_rules: &exec_ff.ensure_audio_rules,
+                        strip_subtitles: exec_ff.strip_subtitles,
+                        audio_filter: exec_ff.track_plan.audio.as_ref(),
+                        audio_track_extras: &exec_ff.audio_track_extras,
+                        subtitle_filter: exec_ff.track_plan.subtitles.as_ref(),
+                        subtitle_track_extras: &exec_ff.subtitle_track_extras,
+                        metadata_cleanup: exec_ff.track_plan.metadata.as_ref(),
+                        metadata_extras: &exec_ff.metadata_extras,
+                        remove_rules: &exec_ff.remove_rules,
+                        reorder: exec_ff.reorder.as_ref(),
+                        hdr_mode: hdr_tuple,
+                        auto_crop: exec_ff.auto_crop.as_ref().and_then(|c| c.resolved_crop.as_ref()),
+                        loudnorm: ln_tuple,
+                        input_args: &exec_ff.input_args,
+                        extra_args: &exec_ff.extra_args,
+                    };
+                    match plan_and_build_flow_ffmpeg(&build_inp) {
+                        Ok(planned) => {
+                            for note in planned.notes {
+                                ctx.warnings.push(note);
+                            }
+                            if planned.command.uses_gpu {
+                                ctx.uses_gpu = true;
+                            }
+                            cmd_preview = Some(planned.command.preview.clone());
+                            st.path = sim_out;
+                            st.is_modified = true;
+                            st.extension = planned.target_container.clone();
+                            if is_audio_only_container(&planned.target_container) {
+                                st.video_codec = None;
+                                st.video_width = None;
+                                st.video_height = None;
+                            } else if !exec_ff.codec.eq_ignore_ascii_case("copy") {
+                                st.video_codec = Some(exec_ff.codec.to_lowercase());
+                            }
+                            sim_measured_metrics.clear();
+                            *sim_metrics_plugin_uncertain = false;
+                            uncertainty.track_inventory = true;
+                            uncertainty.size = true;
+                            uncertainty.bitrate = true;
+                            summary = format!(
+                                "Would execute extended FFmpeg plan ({}) -> .{}",
+                                if planned.command.uses_gpu { "GPU" } else { "CPU" },
+                                planned.target_container
+                            );
+                            branch_taken = Some("success".into());
+                            current_id = next_node_id(&edges_by_src, nid, "success");
+                        }
+                        Err(e) => {
+                            summary = format!("Invalid FFmpeg config: {e}");
+                            ctx.warnings.push(summary.clone());
+                            branch_taken = Some("error".into());
+                            current_id = next_node_id(&edges_by_src, nid, "error");
+                        }
+                    }
+                } else {
                 let built_res = exec_ff
                     .to_profile_with_context(
                         st.video_height,
@@ -2972,6 +3362,7 @@ fn simulate_graph_inner(
                         branch_taken = Some("error".into());
                         current_id = next_node_id(&edges_by_src, nid, "error");
                     }
+                }
                 }
             }
             "ffmpeg_quality_stepdown" => {
@@ -3314,9 +3705,50 @@ fn simulate_graph_inner(
                     }
                 }
             }
+            "extract_subtitles" => {
+                let langs = cfg_str(node, "languages", "");
+                let remove_emb = cfg_bool(node, "removeEmbedded", false);
+                summary = format!(
+                    "Would extract matching text subtitles to .srt (langs='{}', removeEmbedded={remove_emb})",
+                    if langs.is_empty() { "all" } else { langs }
+                );
+                if remove_emb {
+                    st.is_modified = true;
+                    uncertainty.track_inventory = true;
+                }
+                branch_taken = Some("extracted".into());
+                current_id = next_node_id(&edges_by_src, nid, "extracted");
+            }
+            "import_subtitles" => {
+                let langs = cfg_str(node, "languages", "");
+                summary = format!(
+                    "Would discover & import matching sidecar subtitles (langs='{}')",
+                    if langs.is_empty() { "all" } else { langs }
+                );
+                st.is_modified = true;
+                uncertainty.track_inventory = true;
+                branch_taken = Some("imported".into());
+                current_id = next_node_id(&edges_by_src, nid, "imported");
+            }
+            "lookup_original_language" => {
+                let out_var = cfg_str(node, "outputVar", "original_language").trim();
+                let fb = cfg_str(node, "fallbackLanguage", "").trim();
+                let sim_val = if !fb.is_empty() { fb } else { "eng" };
+                if !out_var.is_empty() {
+                    ctx.flow_vars.insert(out_var.to_string(), json!(sim_val));
+                }
+                summary = format!(
+                    "Would query metadata API and set var.{out_var} (dry-run placeholder '{sim_val}')"
+                );
+                branch_taken = Some("found".into());
+                current_id = next_node_id(&edges_by_src, nid, "found");
+            }
             "health_check" => {
                 let mode = cfg_str(node, "mode", "quick");
-                summary = format!("Would run '{mode}' health check (assuming healthy in dry-run)");
+                let gpu_mode = cfg_str(node, "gpuMode", "off");
+                summary = format!(
+                    "Would run '{mode}' health check (gpu={gpu_mode}; assuming healthy in dry-run)"
+                );
                 branch_taken = Some("healthy".into());
                 current_id = next_node_id(&edges_by_src, nid, "healthy");
             }
@@ -4577,6 +5009,185 @@ fn execute_graph_inner<'a>(
                         current_id = next_node_id(&edges_by_src, nid, loop_branch);
                     }
                 }
+                "reset_working_file" => {
+                    if state.in_place_mutation.is_some() {
+                        return Err(anyhow!(
+                            "Cannot reset working file after Direct In-Place MKVPropEdit already modified the source"
+                        ));
+                    }
+                    let orig_size = state.st.original_size_bytes;
+                    state.st = WorkingState::from_media_file(file, orig_size);
+                    ff = FfmpegBuilderState::default();
+                    state.flow_variables.remove("qualityMetrics");
+                    let _ = ltx.send(format!(
+                        "[helm:flow] {depth_prefix}  -> Reset working file back to original '{}'",
+                        file.file_name
+                    ));
+                    current_id = next_node_id(&edges_by_src, nid, "out");
+                }
+                "check_processing_state" => {
+                    let (port, desc) =
+                        eval_check_processing_state(state.st.is_modified, &state.flow_variables, file);
+                    let _ = ltx.send(format!("[helm:flow] {depth_prefix}  -> {desc} (branch: {port})"));
+                    current_id = next_node_id(&edges_by_src, nid, port);
+                }
+                "repeat_until_stable" => {
+                    let target_id = cfg_str(node, "flowId", "").trim();
+                    let max_cycles = cfg_f64(node, "maxCycles", 4.0).clamp(1.0, 10.0) as u32;
+                    let stop_on_skip = cfg_bool(node, "stopOnSkip", true);
+                    let stop_on_no_change = cfg_bool(node, "stopOnNoChange", true);
+                    let stop_after_first = cfg_bool(node, "stopAfterFirstChange", false);
+                    let propagate_commit = cfg_bool(node, "propagateCommit", false);
+
+                    if depth >= MAX_SUBFLOW_DEPTH {
+                        return Err(anyhow!(
+                            "Sub-flow nesting depth exceeded max ({MAX_SUBFLOW_DEPTH}) calling '{target_id}'"
+                        ));
+                    }
+                    if state.call_stack.iter().any(|s| s == target_id) {
+                        return Err(anyhow!("Recursive cycle detected calling sub-flow '{target_id}'"));
+                    }
+                    let Some(sub_rec) = env.runtime_ctx.sub_flows.get(target_id) else {
+                        let msg = format!("Referenced sub-flow '{target_id}' not found");
+                        let _ = ltx.send(format!("[helm:flow] {msg}"));
+                        if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                            current_id = Some(err_next);
+                            continue;
+                        }
+                        return Err(anyhow!(msg));
+                    };
+
+                    let mut loop_branch = "max_cycles";
+                    let mut last_err_msg: Option<String> = None;
+                    let mut total_changes: u32 = 0;
+
+                    for cyc in 1..=max_cycles {
+                        state
+                            .flow_variables
+                            .insert("cycle_index".into(), json!(cyc.to_string()));
+                        state.flow_variables.insert(
+                            "cycle_processed".into(),
+                            json!(if total_changes > 0 { "true" } else { "false" }),
+                        );
+                        state
+                            .flow_variables
+                            .insert("total_changes".into(), json!(total_changes.to_string()));
+
+                        let pre_path = state.st.path.clone();
+                        let pre_modified = state.st.is_modified;
+                        let pre_size = state.st.size_bytes;
+
+                        let _ = ltx.send(format!(
+                            "[helm:cycle] Starting cycle {cyc}/{max_cycles} of '{}'",
+                            sub_rec.name
+                        ));
+                        state.call_stack.push(target_id.to_string());
+                        let res = execute_graph_inner(
+                            &sub_rec.graph,
+                            env,
+                            state,
+                            None,
+                            quality_adj,
+                            depth + 1,
+                        )
+                        .await;
+                        state.call_stack.pop();
+
+                        match res {
+                            Ok(SubFlowStatus::Skipped { reason }) => {
+                                let _ = ltx.send(format!(
+                                    "[helm:cycle] Cycle {cyc}/{max_cycles} skipped ({reason})"
+                                ));
+                                if stop_on_skip {
+                                    loop_branch = "converged";
+                                    break;
+                                }
+                            }
+                            Ok(SubFlowStatus::Completed { pending_commit: sub_commit }) => {
+                                if propagate_commit && sub_commit.is_some() {
+                                    pending_commit = sub_commit;
+                                }
+                                let changed = state.st.path != pre_path
+                                    || (state.st.is_modified && !pre_modified)
+                                    || state.st.size_bytes != pre_size;
+                                if changed {
+                                    total_changes += 1;
+                                    state
+                                        .flow_variables
+                                        .insert("cycle_processed".into(), json!("true"));
+                                    state.flow_variables.insert(
+                                        "total_changes".into(),
+                                        json!(total_changes.to_string()),
+                                    );
+                                    let _ = ltx.send(format!(
+                                        "[helm:cycle] Cycle {cyc}/{max_cycles} modified working file (changes={total_changes})"
+                                    ));
+                                    if stop_after_first {
+                                        loop_branch = "converged";
+                                        break;
+                                    }
+                                } else {
+                                    let _ = ltx.send(format!(
+                                        "[helm:cycle] Cycle {cyc}/{max_cycles} made no change"
+                                    ));
+                                    if stop_on_no_change {
+                                        loop_branch = "converged";
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(SubFlowStatus::Failed { message }) => {
+                                last_err_msg = Some(message);
+                                loop_branch = "error";
+                                break;
+                            }
+                            Ok(SubFlowStatus::Handoff { .. }) => {
+                                return Err(anyhow!(
+                                    "Sub-flow '{}' attempted node handoff inside repeat_until_stable",
+                                    sub_rec.name
+                                ));
+                            }
+                            Err(err) => {
+                                if err.to_string().contains("cancelled") || *cancel_rx.borrow() {
+                                    return Err(err);
+                                }
+                                last_err_msg = Some(err.to_string());
+                                loop_branch = "error";
+                                break;
+                            }
+                        }
+                    }
+
+                    if loop_branch == "error" {
+                        let msg = last_err_msg.unwrap_or_else(|| "Compliance cycle failed".into());
+                        if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                            current_id = Some(err_next);
+                        } else {
+                            return Ok(SubFlowStatus::Failed { message: msg });
+                        }
+                    } else {
+                        current_id = next_node_id(&edges_by_src, nid, loop_branch);
+                    }
+                }
+                "check_media_property" => {
+                    if state.st.latest_probe.is_none() && state.st.current_probe_json.is_none() {
+                        if let Ok(live_probe) = probe_file(&state.st.path).await {
+                            state.st.current_probe_json = Some(live_probe.raw_json.clone());
+                            state.st.hdr_format = live_probe.hdr_format.clone();
+                            state.st.latest_probe = Some(live_probe);
+                        }
+                    }
+                    let raw_json = state
+                        .st
+                        .latest_probe
+                        .as_ref()
+                        .map(|p| &p.raw_json)
+                        .or(state.st.current_probe_json.as_ref());
+                    let expected = render(cfg_str(node, "value", ""), state);
+                    let (port, desc) = eval_check_media_property(node, raw_json, &expected)?;
+                    let _ = ltx.send(format!("[helm:flow] {depth_prefix}  -> {desc} (branch: {port})"));
+                    current_id = next_node_id(&edges_by_src, nid, port);
+                }
                 "check_video_codec"
                 | "check_resolution"
                 | "check_hdr"
@@ -4585,6 +5196,9 @@ fn execute_graph_inner<'a>(
                 | "check_audio_codec"
                 | "check_audio_tracks"
                 | "check_subtitle_codec"
+                | "check_streams_count"
+                | "check_file_age"
+                | "check_media_type"
                 | "check_file_size"
                 | "check_bitrate"
                 | "check_path_regex"
@@ -4594,7 +5208,14 @@ fn execute_graph_inner<'a>(
                     let needs_probe_refresh = if state.st.latest_probe.is_none() {
                         if matches!(
                             node.block_type.as_str(),
-                            "check_audio_tracks" | "check_subtitle_codec" | "check_hdr" | "check_video_properties"
+                            "check_audio_tracks"
+                                | "check_audio_codec"
+                                | "check_subtitle_codec"
+                                | "check_hdr"
+                                | "check_video_properties"
+                                | "check_video_codec"
+                                | "check_streams_count"
+                                | "check_media_type"
                         ) && state.st.current_probe_json.is_none()
                         {
                             true
@@ -4639,6 +5260,8 @@ fn execute_graph_inner<'a>(
                     ff = FfmpegBuilderState {
                         builder_active: true,
                         container: cfg_str(node, "container", "mkv").to_lowercase(),
+                        force_conform: cfg_bool(node, "forceConform", false),
+                        preserve_data_streams: cfg_bool(node, "preserveDataStreams", false),
                         hw_accel: parse_hw_pref(cfg_str(node, "hwAccel", "auto")),
                         ..Default::default()
                     };
@@ -4663,11 +5286,19 @@ fn execute_graph_inner<'a>(
                     }
                     ff.preset = cfg_str(node, "preset", "medium").to_string();
                     ff.max_height = cfg_f64(node, "maxHeight", 0.0) as i64;
+                    ff.video_extras = parse_video_extras(node);
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
                 "ffmpeg_audio" => {
                     ff.builder_active = true;
                     ff.audio_mode = cfg_str(node, "audioMode", "copy").to_string();
+                    ff.audio_extras = parse_audio_extras(node);
+                    current_id = next_node_id(&edges_by_src, nid, "out");
+                }
+                "ffmpeg_ensure_audio" => {
+                    ff.builder_active = true;
+                    let lang = render(cfg_str(node, "language", ""), state);
+                    ff.ensure_audio_rules.push(parse_ensure_audio_node(node, &lang));
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
                 "ffmpeg_subtitles" => {
@@ -4677,17 +5308,37 @@ fn execute_graph_inner<'a>(
                 }
                 "ffmpeg_audio_tracks" => {
                     ff.builder_active = true;
-                    ff.track_plan.audio = Some(parse_audio_track_filter_node(node)?);
+                    let mut acfg = parse_audio_track_filter_node(node)?;
+                    let rendered_langs = render(cfg_str(node, "keepLanguages", "eng, und"), state);
+                    acfg.keep_languages = parse_language_list(&rendered_langs);
+                    ff.audio_track_extras = parse_audio_track_extras(node);
+                    ff.track_plan.audio = Some(acfg);
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
                 "ffmpeg_subtitle_tracks" => {
                     ff.builder_active = true;
-                    ff.track_plan.subtitles = Some(parse_subtitle_track_filter_node(node)?);
+                    let mut scfg = parse_subtitle_track_filter_node(node)?;
+                    let rendered_langs = render(cfg_str(node, "keepLanguages", "eng, und"), state);
+                    scfg.keep_languages = parse_language_list(&rendered_langs);
+                    ff.subtitle_track_extras = parse_subtitle_track_extras(node);
+                    ff.track_plan.subtitles = Some(scfg);
+                    current_id = next_node_id(&edges_by_src, nid, "out");
+                }
+                "ffmpeg_remove_streams" => {
+                    ff.builder_active = true;
+                    let val = render(cfg_str(node, "value", ""), state);
+                    ff.remove_rules.push(parse_stream_remove_node(node, &val));
+                    current_id = next_node_id(&edges_by_src, nid, "out");
+                }
+                "ffmpeg_reorder_streams" => {
+                    ff.builder_active = true;
+                    ff.reorder = Some(parse_stream_reorder_node(node));
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
                 "ffmpeg_metadata" => {
                     ff.builder_active = true;
                     ff.track_plan.metadata = Some(parse_metadata_cleanup_node(node));
+                    ff.metadata_extras = parse_metadata_extras(node);
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
                 "ffmpeg_hdr_options" => {
@@ -4769,9 +5420,13 @@ fn execute_graph_inner<'a>(
                 }
                 "ffmpeg_custom_args" => {
                     ff.builder_active = true;
-                    let tokens =
+                    let in_tokens = render_custom_ffmpeg_args(cfg_str(node, "inputArgs", ""), |tok| {
+                        render(tok, state)
+                    })?;
+                    let out_tokens =
                         render_custom_ffmpeg_args(cfg_str(node, "args", ""), |tok| render(tok, state))?;
-                    ff.extra_args.extend(tokens);
+                    ff.input_args.extend(in_tokens);
+                    ff.extra_args.extend(out_tokens);
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
                 "ffmpeg_execute" => {
@@ -4802,6 +5457,222 @@ fn execute_graph_inner<'a>(
                         }
                     }
                     let input_probe = state.st.live_probe().await?.clone();
+                    let src_meta = state.st.video_metadata();
+
+                    if exec_ff.uses_extended_planner() {
+                        let ext = resolve_target_container(&exec_ff.container, &state.st.extension);
+                        let out_path = cache_dir.join(format!(
+                            "helm-{job_id}-s{steps}-{}.{ext}",
+                            Uuid::new_v4().simple()
+                        ));
+                        state.created_cache_files.push(out_path.clone());
+
+                        // Pre-plan once to get exact output audio stream specs for pass-1 loudnorm
+                        let hdr_tuple = exec_ff.hdr_options.as_ref().map(|h| {
+                            (
+                                h.hdr_mode.as_str(),
+                                h.tonemap_algo.as_str(),
+                                h.deinterlace.as_str(),
+                                h.ten_bit_policy.as_str(),
+                                h.tune.as_str(),
+                            )
+                        });
+                        if let Some(ref mut ln) = exec_ff.loudnorm {
+                            if ln.has_audio && (ln.params.dual_pass || ln.extras.max_gain_db > 0.0) {
+                                let probe_plan = plan_and_build_flow_ffmpeg(&FlowFfmpegBuildInput {
+                                    input_path: &state.st.path,
+                                    output_path: &out_path,
+                                    source_ext: &state.st.extension,
+                                    input_probe: &input_probe,
+                                    source_meta: &src_meta,
+                                    caps,
+                                    strip_attachments: lib.transcode_profile.strip_attachments,
+                                    duration_tolerance_pct: tol,
+                                    duration_tolerance_secs: lib.transcode_profile.duration_tolerance_secs,
+                                    container: &exec_ff.container,
+                                    force_conform: exec_ff.force_conform,
+                                    preserve_data_streams: exec_ff.preserve_data_streams,
+                                    hw_accel: exec_ff.hw_accel,
+                                    codec: &exec_ff.codec,
+                                    quality: exec_ff.quality,
+                                    preset: &exec_ff.preset,
+                                    max_height: exec_ff.max_height,
+                                    video_extras: &exec_ff.video_extras,
+                                    audio_mode: &exec_ff.audio_mode,
+                                    audio_extras: &exec_ff.audio_extras,
+                                    ensure_audio_rules: &exec_ff.ensure_audio_rules,
+                                    strip_subtitles: exec_ff.strip_subtitles,
+                                    audio_filter: exec_ff.track_plan.audio.as_ref(),
+                                    audio_track_extras: &exec_ff.audio_track_extras,
+                                    subtitle_filter: exec_ff.track_plan.subtitles.as_ref(),
+                                    subtitle_track_extras: &exec_ff.subtitle_track_extras,
+                                    metadata_cleanup: exec_ff.track_plan.metadata.as_ref(),
+                                    metadata_extras: &exec_ff.metadata_extras,
+                                    remove_rules: &exec_ff.remove_rules,
+                                    reorder: exec_ff.reorder.as_ref(),
+                                    hdr_mode: hdr_tuple,
+                                    auto_crop: exec_ff.auto_crop.as_ref().and_then(|c| c.resolved_crop.as_ref()),
+                                    loudnorm: None,
+                                    input_args: &exec_ff.input_args,
+                                    extra_args: &exec_ff.extra_args,
+                                });
+                                if let Ok(pp) = probe_plan {
+                                    let first_only = ln.extras.stream_scope == "first_only";
+                                    let mut meas = Vec::with_capacity(pp.audio_output_source_specs.len());
+                                    for (idx, (spec, already_tagged)) in pp.audio_output_source_specs.iter().enumerate() {
+                                        if idx >= 16 || (first_only && idx > 0) || (ln.extras.tag_normalized && *already_tagged) {
+                                            meas.push(None);
+                                            continue;
+                                        }
+                                        match measure_loudnorm_pass1_stream(
+                                            &state.st.path,
+                                            spec,
+                                            &ln.params,
+                                            &ltx,
+                                            cancel_rx.clone(),
+                                        )
+                                        .await
+                                        {
+                                            Ok(m) => meas.push(m),
+                                            Err(err) => {
+                                                if err.to_string().contains("cancelled") || *cancel_rx.borrow() {
+                                                    return Err(err);
+                                                }
+                                                meas.push(None);
+                                            }
+                                        }
+                                    }
+                                    ln.per_stream_measured = meas;
+                                }
+                            }
+                        }
+
+                        let ln_tuple = exec_ff.loudnorm.as_ref().filter(|l| l.has_audio).map(|l| {
+                            (
+                                &l.params,
+                                l.fallback_audio_mode.as_str(),
+                                l.per_stream_measured.as_slice(),
+                                &l.extras,
+                            )
+                        });
+                        let planned = match plan_and_build_flow_ffmpeg(&FlowFfmpegBuildInput {
+                            input_path: &state.st.path,
+                            output_path: &out_path,
+                            source_ext: &state.st.extension,
+                            input_probe: &input_probe,
+                            source_meta: &src_meta,
+                            caps,
+                            strip_attachments: lib.transcode_profile.strip_attachments,
+                            duration_tolerance_pct: tol,
+                            duration_tolerance_secs: lib.transcode_profile.duration_tolerance_secs,
+                            container: &exec_ff.container,
+                            force_conform: exec_ff.force_conform,
+                            preserve_data_streams: exec_ff.preserve_data_streams,
+                            hw_accel: exec_ff.hw_accel,
+                            codec: &exec_ff.codec,
+                            quality: exec_ff.quality,
+                            preset: &exec_ff.preset,
+                            max_height: exec_ff.max_height,
+                            video_extras: &exec_ff.video_extras,
+                            audio_mode: &exec_ff.audio_mode,
+                            audio_extras: &exec_ff.audio_extras,
+                            ensure_audio_rules: &exec_ff.ensure_audio_rules,
+                            strip_subtitles: exec_ff.strip_subtitles,
+                            audio_filter: exec_ff.track_plan.audio.as_ref(),
+                            audio_track_extras: &exec_ff.audio_track_extras,
+                            subtitle_filter: exec_ff.track_plan.subtitles.as_ref(),
+                            subtitle_track_extras: &exec_ff.subtitle_track_extras,
+                            metadata_cleanup: exec_ff.track_plan.metadata.as_ref(),
+                            metadata_extras: &exec_ff.metadata_extras,
+                            remove_rules: &exec_ff.remove_rules,
+                            reorder: exec_ff.reorder.as_ref(),
+                            hdr_mode: hdr_tuple,
+                            auto_crop: exec_ff.auto_crop.as_ref().and_then(|c| c.resolved_crop.as_ref()),
+                            loudnorm: ln_tuple,
+                            input_args: &exec_ff.input_args,
+                            extra_args: &exec_ff.extra_args,
+                        }) {
+                            Ok(p) => p,
+                            Err(err) => {
+                                let _ = ltx.send(format!("[helm:flow] Output preflight failed: {err}"));
+                                if let Some(next) = next_node_id(&edges_by_src, nid, "error") {
+                                    current_id = Some(next);
+                                    continue;
+                                }
+                                return Err(err);
+                            }
+                        };
+                        for note in &planned.notes {
+                            let _ = ltx.send(format!("[helm:tracks] {note}"));
+                        }
+                        state.st.last_command = Some(planned.command.preview.clone());
+                        let band_guard = exec_ff.live_size_guard.map(|g| LiveSizeBandGuard {
+                            output_path: out_path.clone(),
+                            source_size_bytes: state.st.original_size_bytes,
+                            max_ratio_pct: g.max_ratio_pct,
+                            min_ratio_pct: g.min_ratio_pct,
+                            min_progress_pct: g.min_progress_pct,
+                        });
+                        let run_res = run_transcode_with_size_band(
+                            &planned.command,
+                            MediaEngine::Ffmpeg,
+                            state.st.duration_secs,
+                            band_guard,
+                            ptx.clone(),
+                            ltx.clone(),
+                            cancel_rx.clone(),
+                        )
+                        .await;
+                        match run_res {
+                            Ok(_) => match verify_flow_ffmpeg_output(
+                                &planned,
+                                &input_probe,
+                                &out_path,
+                                state.st.size_bytes,
+                                tol,
+                                lib.transcode_profile.duration_tolerance_secs,
+                            )
+                            .await
+                            {
+                                Ok(v) => {
+                                    state.st.apply_verified(
+                                        out_path,
+                                        &planned.target_container,
+                                        v.size_bytes,
+                                        v.probe,
+                                    );
+                                    state.flow_variables.remove("qualityMetrics");
+                                    current_id = next_node_id(&edges_by_src, nid, "success");
+                                }
+                                Err(err) => {
+                                    let _ = fs::remove_file(&out_path).await;
+                                    let _ = ltx.send(format!("[helm:flow] Verification failed: {err}"));
+                                    if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                                        current_id = Some(err_next);
+                                    } else {
+                                        return Err(err);
+                                    }
+                                }
+                            },
+                            Err(err) => {
+                                let _ = fs::remove_file(&out_path).await;
+                                if !is_live_size_band_exceeded(&err)
+                                    && !is_live_size_limit_exceeded(&err)
+                                    && err.to_string().contains("cancelled")
+                                {
+                                    return Err(err);
+                                }
+                                let _ = ltx.send(format!("[helm:flow] FFmpeg failed: {err}"));
+                                if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                                    current_id = Some(err_next);
+                                } else {
+                                    return Err(err);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
                     let track_inv_for_exec = parse_track_inventory(&input_probe.raw_json);
                     let actual_audio_stream_count = track_inv_for_exec.audio.len();
                     populate_loudnorm_measurements(
@@ -4813,7 +5684,6 @@ fn execute_graph_inner<'a>(
                         cancel_rx.clone(),
                     )
                     .await?;
-                    let src_meta = state.st.video_metadata();
                     let mut prof = match exec_ff.to_profile_with_context(
                         state.st.video_height,
                         state.st.video_codec.as_deref(),
@@ -4859,22 +5729,45 @@ fn execute_graph_inner<'a>(
                         let _ = ltx.send(format!("[helm:tracks] {note}"));
                     }
                     state.st.last_command = Some(built.preview.clone());
-                    let size_guard = exec_ff.live_size_guard.map(|g| LiveSizeGuard {
-                        output_path: out_path.clone(),
-                        source_size_bytes: state.st.original_size_bytes,
-                        max_ratio_pct: g.max_ratio_pct,
-                        min_progress_pct: g.min_progress_pct,
-                    });
-                    let run_res = run_transcode_with_guard(
-                        &built,
-                        MediaEngine::Ffmpeg,
-                        state.st.duration_secs,
-                        size_guard,
-                        ptx.clone(),
-                        ltx.clone(),
-                        cancel_rx.clone(),
-                    )
-                    .await;
+                    let run_res = if exec_ff
+                        .live_size_guard
+                        .is_some_and(|g| g.min_ratio_pct > 0.0)
+                    {
+                        let g = exec_ff.live_size_guard.unwrap();
+                        run_transcode_with_size_band(
+                            &built,
+                            MediaEngine::Ffmpeg,
+                            state.st.duration_secs,
+                            Some(LiveSizeBandGuard {
+                                output_path: out_path.clone(),
+                                source_size_bytes: state.st.original_size_bytes,
+                                max_ratio_pct: g.max_ratio_pct,
+                                min_ratio_pct: g.min_ratio_pct,
+                                min_progress_pct: g.min_progress_pct,
+                            }),
+                            ptx.clone(),
+                            ltx.clone(),
+                            cancel_rx.clone(),
+                        )
+                        .await
+                    } else {
+                        let size_guard = exec_ff.live_size_guard.map(|g| LiveSizeGuard {
+                            output_path: out_path.clone(),
+                            source_size_bytes: state.st.original_size_bytes,
+                            max_ratio_pct: g.max_ratio_pct,
+                            min_progress_pct: g.min_progress_pct,
+                        });
+                        run_transcode_with_guard(
+                            &built,
+                            MediaEngine::Ffmpeg,
+                            state.st.duration_secs,
+                            size_guard,
+                            ptx.clone(),
+                            ltx.clone(),
+                            cancel_rx.clone(),
+                        )
+                        .await
+                    };
 
                     match run_res {
                         Ok(_) => match plan.verify(&out_path, state.st.size_bytes).await {
@@ -4896,6 +5789,7 @@ fn execute_graph_inner<'a>(
                         Err(err) => {
                             let _ = fs::remove_file(&out_path).await;
                             if !is_live_size_limit_exceeded(&err)
+                                && !is_live_size_band_exceeded(&err)
                                 && err.to_string().contains("cancelled")
                             {
                                 return Err(err);
@@ -5338,6 +6232,20 @@ fn execute_graph_inner<'a>(
                         return Err(err);
                     }
                     let mut prof = build_handbrake_profile(node);
+                    let custom_hb_raw = cfg_str(node, "customArgs", "");
+                    if !custom_hb_raw.trim().is_empty() {
+                        match validate_and_tokenize_handbrake_args(custom_hb_raw, |tok| render(tok, state)) {
+                            Ok(toks) => prof.extra_args.extend(toks),
+                            Err(err) => {
+                                let _ = ltx.send(format!("[helm:flow] Invalid HandBrake custom args: {err}"));
+                                if let Some(next) = next_node_id(&edges_by_src, nid, "error") {
+                                    current_id = Some(next);
+                                    continue;
+                                }
+                                return Err(err);
+                            }
+                        }
+                    }
                     if let Some(adj) = quality_adj {
                         let base_q = prof.quality;
                         prof.quality = adj.apply(base_q);
@@ -5371,12 +6279,44 @@ fn execute_graph_inner<'a>(
                             return Err(err);
                         }
                     };
-                    let (built, _) = plan.command(&state.st.path, &out_path, caps)?;
+                    let preset_json = cfg_str(node, "presetJson", "");
+                    let built = match build_handbrake_command_extended(
+                        &state.st.path,
+                        &out_path,
+                        &prof,
+                        caps,
+                        if preset_json.trim().is_empty() { None } else { Some(preset_json) },
+                        cache_dir,
+                        &mut state.created_cache_files,
+                    )
+                    .await
+                    {
+                        Ok(b) => b,
+                        Err(err) => {
+                            let _ = ltx.send(format!("[helm:flow] HandBrake command build failed: {err}"));
+                            if let Some(next) = next_node_id(&edges_by_src, nid, "error") {
+                                current_id = Some(next);
+                                continue;
+                            }
+                            return Err(err);
+                        }
+                    };
                     state.st.last_command = Some(built.preview.clone());
-                    let run_res = run_transcode(
+                    let hb_max = cfg_f64(node, "liveMaxRatioPct", 0.0).max(0.0);
+                    let hb_min = cfg_f64(node, "liveMinRatioPct", 0.0).max(0.0);
+                    let hb_prog = cfg_f64(node, "liveMinProgressPct", 25.0).clamp(5.0, 95.0);
+                    let hb_guard = (hb_max > 0.0 || hb_min > 0.0).then(|| LiveSizeBandGuard {
+                        output_path: out_path.clone(),
+                        source_size_bytes: state.st.original_size_bytes,
+                        max_ratio_pct: hb_max,
+                        min_ratio_pct: hb_min,
+                        min_progress_pct: hb_prog,
+                    });
+                    let run_res = run_transcode_with_size_band(
                         &built,
                         MediaEngine::Handbrake,
                         state.st.duration_secs,
+                        hb_guard,
                         ptx.clone(),
                         ltx.clone(),
                         cancel_rx.clone(),
@@ -5400,7 +6340,9 @@ fn execute_graph_inner<'a>(
                             }
                         },
                         Err(err) => {
-                            if err.to_string().contains("cancelled") {
+                            if !is_live_size_band_exceeded(&err)
+                                && err.to_string().contains("cancelled")
+                            {
                                 return Err(err);
                             }
                             let _ = ltx.send(format!("[helm:flow] HandBrakeCLI failed: {err}"));
@@ -5552,6 +6494,10 @@ fn execute_graph_inner<'a>(
                     }
                     let inv = state.st.track_inventory();
 
+                    let chapters_xml_raw = cfg_str(node, "chaptersXml", "");
+                    let delete_chapters = cfg_bool(node, "deleteChapters", false);
+                    let has_chapter_op = delete_chapters || !chapters_xml_raw.trim().is_empty();
+
                     // Determine whether any edits are actually requested before copying large files
                     let check_cmd = build_mkvpropedit_command(
                         &state.st.path,
@@ -5560,7 +6506,7 @@ fn execute_graph_inner<'a>(
                         inv.as_ref(),
                     );
                     match check_cmd {
-                        Ok(None) => {
+                        Ok(None) if !has_chapter_op => {
                             let _ = ltx.send(format!(
                                 "[helm:flow] {depth_prefix}  -> MKVPropEdit no-op (nothing to update)"
                             ));
@@ -5576,7 +6522,7 @@ fn execute_graph_inner<'a>(
                                 return Err(err);
                             }
                         }
-                        Ok(Some(_)) => {}
+                        Ok(_) => {}
                     }
 
                     // Always isolate working-copy edits into a fresh cache candidate (even when
@@ -5608,13 +6554,28 @@ fn execute_graph_inner<'a>(
                         (copy_path, true)
                     };
 
-                    let built = match build_mkvpropedit_command(
+                    let built = match build_mkvpropedit_command_with_chapters(
                         &target_path,
                         &file.file_name,
                         &opts,
                         inv.as_ref(),
-                    ) {
-                        Ok(Some(b)) => b,
+                        if chapters_xml_raw.trim().is_empty() {
+                            None
+                        } else {
+                            Some(chapters_xml_raw)
+                        },
+                        delete_chapters,
+                        cache_dir,
+                        &mut state.created_cache_files,
+                    )
+                    .await
+                    {
+                        Ok(Some((b, notes))) => {
+                            for note in notes {
+                                let _ = ltx.send(format!("[helm:mkvpropedit] {note}"));
+                            }
+                            b
+                        }
                         Ok(None) => {
                             if isolated_candidate {
                                 let _ = fs::remove_file(&target_path).await;
@@ -5821,19 +6782,178 @@ fn execute_graph_inner<'a>(
                         }
                     }
                 }
+                "extract_subtitles" => {
+                    if state.in_place_mutation.is_some() {
+                        let err = anyhow!(
+                            "Cannot extract/modify subtitles after a Direct In-Place MKVPropEdit"
+                        );
+                        if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                            current_id = Some(err_next);
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    let input_probe = state.st.live_probe().await?.clone();
+                    let langs = render(cfg_str(node, "languages", ""), state);
+                    let remove_emb = cfg_bool(node, "removeEmbedded", false);
+                    let overwrite = cfg_bool(node, "overwriteExisting", false);
+                    let fail_bitmap = cfg_bool(node, "failOnBitmap", false);
+                    match extract_subtitles_to_srt(
+                        &state.st.path,
+                        Path::new(&file.abs_path),
+                        &input_probe,
+                        &langs,
+                        remove_emb,
+                        overwrite,
+                        fail_bitmap,
+                        None,
+                        cache_dir,
+                        &mut state.created_cache_files,
+                        &ltx,
+                    )
+                    .await
+                    {
+                        Ok(res) => {
+                            if res.sidecar_paths.is_empty() {
+                                current_id = next_node_id(&edges_by_src, nid, "none");
+                            } else {
+                                if let Some((new_path, v)) = res.new_working_output {
+                                    let ext = state.st.extension.clone();
+                                    state.st.apply_verified(new_path, &ext, v.size_bytes, v.probe);
+                                    state.flow_variables.remove("qualityMetrics");
+                                }
+                                current_id = next_node_id(&edges_by_src, nid, "extracted");
+                            }
+                        }
+                        Err(err) => {
+                            let _ = ltx.send(format!("[helm:subs] Extract failed: {err}"));
+                            if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                                current_id = Some(err_next);
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+                "import_subtitles" => {
+                    if state.in_place_mutation.is_some() {
+                        let err = anyhow!(
+                            "Cannot import subtitles after a Direct In-Place MKVPropEdit"
+                        );
+                        if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                            current_id = Some(err_next);
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    let input_probe = state.st.live_probe().await?.clone();
+                    let langs = render(cfg_str(node, "languages", ""), state);
+                    let skip_dup = cfg_bool(node, "skipDuplicateLanguage", true);
+                    let container_cfg = cfg_str(node, "container", "keep");
+                    match import_subtitle_sidecars(
+                        &state.st.path,
+                        Path::new(&file.abs_path),
+                        &input_probe,
+                        &langs,
+                        skip_dup,
+                        container_cfg,
+                        None,
+                        cache_dir,
+                        &mut state.created_cache_files,
+                        &ltx,
+                    )
+                    .await
+                    {
+                        Ok(Some((new_path, out_ext, v, count))) => {
+                            let _ = ltx.send(format!(
+                                "[helm:subs] Imported {count} sidecar subtitle track(s)"
+                            ));
+                            state.st.apply_verified(new_path, &out_ext, v.size_bytes, v.probe);
+                            state.flow_variables.remove("qualityMetrics");
+                            current_id = next_node_id(&edges_by_src, nid, "imported");
+                        }
+                        Ok(None) => {
+                            current_id = next_node_id(&edges_by_src, nid, "none");
+                        }
+                        Err(err) => {
+                            let _ = ltx.send(format!("[helm:subs] Import failed: {err}"));
+                            if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                                current_id = Some(err_next);
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+                "lookup_original_language" => {
+                    let url = render(cfg_str(node, "url", ""), state);
+                    let hdr = cfg_str(node, "apiKeyHeader", "X-Api-Key");
+                    let key = render(cfg_str(node, "apiKey", ""), state);
+                    let jpath = cfg_str(node, "jsonPath", "");
+                    let out_var = cfg_str(node, "outputVar", "original_language").trim();
+                    let fb = cfg_str(node, "fallbackLanguage", "");
+                    let timeout = cfg_f64(node, "timeoutSecs", 10.0).clamp(1.0, 60.0) as u64;
+                    match lookup_original_language(&url, hdr, &key, jpath, fb, timeout).await {
+                        Ok(lang) => {
+                            if !out_var.is_empty() {
+                                state.flow_variables.insert(out_var.to_string(), json!(lang));
+                            }
+                            let _ = ltx.send(format!(
+                                "[helm:metadata] Resolved original language -> var.{out_var}='{lang}'"
+                            ));
+                            current_id = next_node_id(&edges_by_src, nid, "found");
+                        }
+                        Err(err) => {
+                            let _ = ltx.send(format!("[helm:metadata] Language lookup failed: {err}"));
+                            if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                                current_id = Some(err_next);
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
                 "health_check" => {
                     let mode = HealthCheckMode::from_str_lossy(cfg_str(node, "mode", "quick"));
-                    match run_health_check(
+                    let quick_engine =
+                        QuickHealthEngine::from_str_lossy(cfg_str(node, "quickEngine", "ffprobe"));
+                    let gpu_mode = cfg_str(node, "gpuMode", "off").trim().to_ascii_lowercase();
+                    let use_gpu = mode.runs_thorough() && gpu_mode != "off" && !gpu_mode.is_empty();
+                    let gpu_fallback_to_cpu = cfg_bool(node, "gpuFallbackToCpu", true);
+                    let node_cfg = NodeHealthCheckConfig {
+                        hwaccel_backend: if use_gpu {
+                            HealthHwBackend::from_str_lossy(&gpu_mode)
+                        } else {
+                            HealthHwBackend::Auto
+                        },
+                        ..Default::default()
+                    };
+                    let hw_resolution = if use_gpu {
+                        resolve_health_hw_decoder(caps, &node_cfg)
+                    } else {
+                        None
+                    };
+                    let mut policy = HealthCheckPolicy::from_legacy(mode, use_gpu);
+                    policy.quick_engine = quick_engine;
+                    policy.gpu_fallback_to_cpu = gpu_fallback_to_cpu;
+                    let opts = HealthCheckRunOptions {
+                        policy,
+                        node_config: node_cfg,
+                        use_gpu,
+                        hw_resolution,
+                        duration_secs: state.st.duration_secs,
+                        ..Default::default()
+                    };
+                    match run_health_check_with_options(
                         &state.st.path,
-                        mode,
-                        state.st.duration_secs,
+                        opts,
                         ptx.clone(),
                         ltx.clone(),
                         cancel_rx.clone(),
                     )
                     .await
                     {
-                        Ok(()) => {
+                        Ok(_) => {
                             current_id = next_node_id(&edges_by_src, nid, "healthy");
                         }
                         Err(err) => {
@@ -6810,6 +7930,7 @@ mod tests {
             schedule: default_schedule(),
             health_check_mode: HealthCheckMode::Off,
             health_check_gpu: false,
+            health_check_policy: None,
             transcode_profile: TranscodeProfile::default(),
             flow_id: Some("flow1".into()),
             priority: 0,
@@ -7094,6 +8215,7 @@ mod tests {
             schedule: vec![true; 168],
             health_check_mode: HealthCheckMode::Quick,
             health_check_gpu: false,
+            health_check_policy: None,
             transcode_profile: TranscodeProfile::default(),
             flow_id: None,
             priority: 0,
@@ -7320,6 +8442,7 @@ mod tests {
             schedule: vec![true; 168],
             health_check_mode: HealthCheckMode::Quick,
             health_check_gpu: false,
+            health_check_policy: None,
             transcode_profile: TranscodeProfile::default(),
             flow_id: None,
             priority: 0,
@@ -7737,6 +8860,7 @@ mod tests {
             schedule: default_schedule(),
             health_check_mode: HealthCheckMode::Quick,
             health_check_gpu: false,
+            health_check_policy: None,
             transcode_profile: TranscodeProfile::default(),
             flow_id: None,
             priority: 0,
@@ -8291,6 +9415,7 @@ mod tests {
             schedule: default_schedule(),
             health_check_mode: HealthCheckMode::Quick,
             health_check_gpu: false,
+            health_check_policy: None,
             transcode_profile: TranscodeProfile::default(),
             flow_id: None,
             priority: 0,
@@ -8751,6 +9876,7 @@ mod tests {
             schedule: default_schedule(),
             health_check_mode: HealthCheckMode::Quick,
             health_check_gpu: false,
+            health_check_policy: None,
             transcode_profile: TranscodeProfile::default(),
             flow_id: None,
             priority: 0,
@@ -9026,6 +10152,7 @@ mod tests {
             schedule: default_schedule(),
             health_check_mode: HealthCheckMode::Quick,
             health_check_gpu: false,
+            health_check_policy: None,
             transcode_profile: TranscodeProfile::default(),
             flow_id: None,
             priority: 0,
@@ -9289,6 +10416,7 @@ mod tests {
             schedule: helm_core::default_schedule(),
             health_check_mode: HealthCheckMode::Off,
             health_check_gpu: false,
+            health_check_policy: None,
             transcode_profile: TranscodeProfile::default(),
             flow_id: None,
             priority: 0,
@@ -9493,6 +10621,7 @@ mod tests {
             schedule: helm_core::default_schedule(),
             health_check_mode: HealthCheckMode::Off,
             health_check_gpu: false,
+            health_check_policy: None,
             transcode_profile: TranscodeProfile::default(),
             flow_id: None,
             priority: 0,

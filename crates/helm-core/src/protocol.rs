@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
+use crate::health::NodeHealthCheckConfig;
 use crate::models::{
     FlowRecord, JobType, Library, MediaFile, NodeCapabilities, NodeMetrics, PathMapping,
     QualityMetricsSummary, StorageMode, WorkerLimits,
@@ -99,6 +100,8 @@ pub struct RemoteJobAssignment {
     pub global_variables: BTreeMap<String, String>,
     #[serde(default)]
     pub node_tags: Vec<String>,
+    #[serde(default)]
+    pub node_health_check_config: NodeHealthCheckConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_handoff: Option<RemoteFlowHandoffResume>,
     pub uses_gpu: bool,

@@ -483,6 +483,7 @@ pub fn curated_profile_presets() -> Vec<CuratedProfilePreset> {
                 extra_args: vec![],
                 handbrake_preset: None,
                 mkv_keep_languages: vec![],
+                ..Default::default()
             },
         },
         CuratedProfilePreset {
@@ -509,6 +510,7 @@ pub fn curated_profile_presets() -> Vec<CuratedProfilePreset> {
                 extra_args: vec![],
                 handbrake_preset: None,
                 mkv_keep_languages: vec![],
+                ..Default::default()
             },
         },
         CuratedProfilePreset {
@@ -535,6 +537,7 @@ pub fn curated_profile_presets() -> Vec<CuratedProfilePreset> {
                 extra_args: vec![],
                 handbrake_preset: None,
                 mkv_keep_languages: vec![],
+                ..Default::default()
             },
         },
         CuratedProfilePreset {
@@ -561,6 +564,7 @@ pub fn curated_profile_presets() -> Vec<CuratedProfilePreset> {
                 extra_args: vec![],
                 handbrake_preset: None,
                 mkv_keep_languages: vec![],
+                ..Default::default()
             },
         },
     ]
