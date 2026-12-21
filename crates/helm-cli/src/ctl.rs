@@ -63,7 +63,13 @@ pub enum CtlAction {
     },
     /// Show server health, queue metrics, node status, and waiting reasons
     Status,
-    /// Inspect committed storage history
+    /// Manage shared custom dashboards, hidden nodes and admin-only editing
+    #[command(alias = "dashboards")]
+    Dashboard {
+        #[command(subcommand)]
+        cmd: crate::ctl_dashboards::DashboardCmd,
+    },
+    /// Inspect committed storage history, inventory, resources and annual summaries
     Stats {
         #[command(subcommand)]
         cmd: StatsCmd,
@@ -90,7 +96,8 @@ pub enum CtlAction {
         #[command(subcommand)]
         cmd: crate::ctl_recovery::CacheCmd,
     },
-    /// Inspect, cancel, or wait for active transcode/health jobs
+    /// Inspect, search, export, delete, cancel, or wait for jobs
+    #[command(alias = "job")]
     Jobs {
         #[command(subcommand)]
         cmd: JobsCmd,
@@ -117,10 +124,57 @@ pub enum CtlAction {
         #[command(subcommand)]
         cmd: FsCmd,
     },
+    /// Inspect or update global console preferences (theme, language)
+    Settings {
+        #[command(subcommand)]
+        cmd: SettingsCmd,
+    },
+    /// Run a strictly allowlisted FFmpeg or HandBrakeCLI help query on the server
+    HelpConsole {
+        /// Tool to query (ffmpeg or handbrake)
+        #[arg(value_parser = ["ffmpeg", "handbrake"])]
+        tool: String,
+        /// Allowlisted help topic (e.g. version, help, encoders, decoders, hwaccels, formats, filters, encoder_detail, decoder_detail, presets)
+        #[arg(default_value = "version")]
+        topic: String,
+        /// Optional codec name for encoder_detail / decoder_detail
+        #[arg(long)]
+        target: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum SettingsCmd {
+    /// Get or set the console appearance theme (dark or light)
+    Theme {
+        /// Optional theme to set (dark or light); omit to read current value
+        #[arg(value_parser = ["dark", "light"])]
+        value: Option<String>,
+    },
+    /// Get or set the default interface language (en, es, fr, de, pt, it, nl, ja, zh)
+    Language {
+        #[arg(value_parser = ["en", "es", "fr", "de", "pt", "it", "nl", "ja", "zh"])]
+        value: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum StatsCmd {
+    /// Compare finished job attempts with the preceding window.
+    Query {
+        #[arg(long,default_value="24h",value_parser=["1h","24h","7d","30d","90d","180d","365d"])]
+        range: String,
+        #[arg(long,default_value="node",value_parser=["node","library","jobType","day","hour"])]
+        group_by: String,
+        #[arg(long)]
+        library: Option<String>,
+        #[arg(long)]
+        node: Option<String>,
+        #[arg(long,value_parser=["transcode","health_check"])]
+        job_type: Option<String>,
+        #[arg(long,default_value_t=20,value_parser=clap::value_parser!(u16).range(1..=200))]
+        limit: u16,
+    },
     /// Show signed net savings and gross growth in bytes
     SpaceSaved {
         #[arg(long, default_value = "all", value_parser = ["7d", "30d", "90d", "all"])]
@@ -136,6 +190,42 @@ pub enum StatsCmd {
         /// Include daily totals by library, node and publication kind
         #[arg(long)]
         full: bool,
+    },
+    /// Show codec, resolution, container, stream, queue ETA and node-by-library inventory stats
+    #[command(visible_aliases = ["pies", "streams"])]
+    Inventory {
+        /// Optional library ID filter
+        #[arg(long)]
+        library: Option<String>,
+        /// Target video codec for conversion progress (e.g. hevc, av1, h264)
+        #[arg(long, default_value = "hevc")]
+        target_codec: String,
+    },
+    /// Show server CPU, memory, endpoint latency, active worker and verdict history
+    #[command(visible_aliases = ["workers", "verdicts"])]
+    Resources {
+        #[arg(long, default_value = "24h", value_parser = ["1h", "24h", "3d", "7d", "30d", "180d"])]
+        range: String,
+    },
+    /// Show calendar-year processing summary, storage impact and top nodes/libraries
+    Annual {
+        /// Four-digit calendar year (defaults to current UTC year)
+        #[arg(long)]
+        year: Option<i32>,
+    },
+    /// Exclude statistics for jobs whose reports were previously hidden (admin)
+    ResetHidden,
+    /// Exclude job statistics within a bounded RFC3339 date range (admin)
+    ResetRange {
+        /// Inclusive start timestamp (RFC3339, e.g. 2026-01-01T00:00:00Z)
+        #[arg(long)]
+        from: String,
+        /// Exclusive end timestamp (RFC3339)
+        #[arg(long)]
+        to: String,
+        /// Optional library ID filter
+        #[arg(long)]
+        library: Option<String>,
     },
 }
 
@@ -181,13 +271,56 @@ pub enum FilesCmd {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum JobsCmd {
-    /// List recent or active jobs
+    /// List recent or active jobs (supports filtering and pagination past 200 rows)
     List {
         #[arg(long)]
         status: Option<String>,
+        #[arg(long)]
+        library: Option<String>,
+        #[arg(long)]
+        job_type: Option<String>,
+        #[arg(long)]
+        node: Option<String>,
         #[arg(long, default_value_t = 50)]
         limit: u32,
+        #[arg(long, default_value_t = 0)]
+        offset: u32,
     },
+    /// Inspect a single job report and optionally print full or tailed log lines
+    Get {
+        id: String,
+        /// Include persisted execution log text
+        #[arg(long)]
+        log: bool,
+        /// Limit log output to the last N lines
+        #[arg(long)]
+        lines: Option<usize>,
+        /// Download the formatted report with filenames anonymized
+        #[arg(long)]
+        anonymize: bool,
+    },
+    /// Delete a single job report or bulk-delete filtered reports
+    Delete {
+        /// One or more job IDs to delete
+        ids: Vec<String>,
+        /// Delete all non-running jobs matching this status (e.g. failed, cancelled, completed)
+        #[arg(long)]
+        status: Option<String>,
+        /// Delete non-running jobs in this library
+        #[arg(long)]
+        library: Option<String>,
+        /// Delete non-running jobs of this type (transcode, health_check)
+        #[arg(long)]
+        job_type: Option<String>,
+        /// Delete all non-running reports
+        #[arg(long)]
+        all: bool,
+        /// Also remove statistical contribution from performance and annual summaries
+        #[arg(long)]
+        remove_stats: bool,
+    },
+    /// Show disk storage used by retained job report log files
+    Storage,
     /// Search retained filenames, errors, commands and log lines
     Search {
         /// Literal text, ASCII case insensitive
@@ -375,6 +508,143 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
     let client = HelmCtlClient::new(&args.server, args.api_key)?;
 
     match args.action {
+        CtlAction::Stats {
+            cmd:
+                StatsCmd::Query {
+                    range,
+                    group_by,
+                    library,
+                    node,
+                    job_type,
+                    limit,
+                },
+        } => {
+            let mut query = vec![
+                ("range", range),
+                ("groupBy", group_by),
+                ("limit", limit.to_string()),
+            ];
+            for (key, value) in [
+                ("libraryId", library),
+                ("nodeId", node),
+                ("jobType", job_type),
+            ] {
+                if let Some(v) = value {
+                    query.push((key, v));
+                }
+            }
+            let data = client
+                .request_json(
+                    reqwest::Method::GET,
+                    &["api", "v1", "stats", "query"],
+                    &query,
+                    None,
+                )
+                .await?;
+            let mut human = format!(
+                "{} attempts, {} failed, {} in previous window\n",
+                data["current"]["jobs"], data["current"]["failed"], data["previous"]["jobs"]
+            );
+            for group in data["groups"].as_array().into_iter().flatten() {
+                let m = &group["metrics"];
+                human.push_str(&format!(
+                    "{}  {} attempts  {} failed  p95 {}s\n",
+                    group["name"].as_str().unwrap_or("?"),
+                    m["jobs"],
+                    m["failed"],
+                    m["p95Secs"]
+                ));
+            }
+            if data["truncated"] == true {
+                human.push_str("Additional groups omitted. Increase --limit.");
+            }
+            Ok(CtlOutput { json: data, human })
+        }
+        CtlAction::Dashboard { cmd } => crate::ctl_dashboards::execute_dashboard(&client, cmd).await,
+        CtlAction::Settings { cmd } => match cmd {
+            SettingsCmd::Theme { value } => {
+                if let Some(theme) = value {
+                    let updated = client
+                        .request_json(
+                            reqwest::Method::PUT,
+                            &["api", "v1", "system", "settings"],
+                            &[],
+                            Some(json!({ "ui_theme": theme })),
+                        )
+                        .await?;
+                    let chosen = updated["ui_theme"].as_str().unwrap_or(&theme).to_string();
+                    Ok(CtlOutput {
+                        json: json!({ "theme": chosen }),
+                        human: format!("Theme: {chosen}"),
+                    })
+                } else {
+                    let settings = client
+                        .request_json(
+                            reqwest::Method::GET,
+                            &["api", "v1", "system", "settings"],
+                            &[],
+                            None,
+                        )
+                        .await?;
+                    let chosen = settings["ui_theme"].as_str().unwrap_or("dark").to_string();
+                    Ok(CtlOutput {
+                        json: json!({ "theme": chosen }),
+                        human: format!("Theme: {chosen}"),
+                    })
+                }
+            }
+            SettingsCmd::Language { value } => {
+                if let Some(lang) = value {
+                    let updated = client
+                        .request_json(
+                            reqwest::Method::PUT,
+                            &["api", "v1", "system", "settings"],
+                            &[],
+                            Some(json!({ "ui_language": lang })),
+                        )
+                        .await?;
+                    let chosen = updated["ui_language"].as_str().unwrap_or(&lang).to_string();
+                    Ok(CtlOutput {
+                        json: json!({ "language": chosen }),
+                        human: format!("Language: {chosen}"),
+                    })
+                } else {
+                    let settings = client
+                        .request_json(
+                            reqwest::Method::GET,
+                            &["api", "v1", "system", "settings"],
+                            &[],
+                            None,
+                        )
+                        .await?;
+                    let chosen = settings["ui_language"].as_str().unwrap_or("en").to_string();
+                    Ok(CtlOutput {
+                        json: json!({ "language": chosen }),
+                        human: format!("Language: {chosen}"),
+                    })
+                }
+            }
+        },
+        CtlAction::HelpConsole {
+            tool,
+            topic,
+            target,
+        } => {
+            let mut body = json!({ "tool": tool, "topic": topic });
+            if let Some(t) = target {
+                body["target"] = json!(t);
+            }
+            let data = client
+                .request_json(
+                    reqwest::Method::POST,
+                    &["api", "v1", "system", "help-command"],
+                    &[],
+                    Some(body),
+                )
+                .await?;
+            let human = data["output"].as_str().unwrap_or("").to_string();
+            Ok(CtlOutput { json: data, human })
+        }
         CtlAction::Node { cmd } => crate::ctl_workers::node(&client, cmd).await,
         CtlAction::Worker { cmd } => crate::ctl_workers::worker(&client, cmd).await,
         CtlAction::Cache { cmd } => crate::ctl_recovery::execute_cache(&client, cmd).await,
@@ -437,6 +707,115 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
                 json: res,
                 human: lines.join("\n"),
             })
+        }
+        CtlAction::Stats {
+            cmd: StatsCmd::Inventory { library, target_codec },
+        } => {
+            let mut query = vec![("targetCodec", target_codec)];
+            if let Some(lib) = library {
+                query.push(("libraryId", lib));
+            }
+            let data = client
+                .request_json(
+                    reqwest::Method::GET,
+                    &["api", "v1", "stats", "inventory"],
+                    &query,
+                    None,
+                )
+                .await?;
+            let human = format!(
+                "{} files ({} probed, {} streams) · Target {} conversion: {}% ({}/{}) · Lifetime {} jobs",
+                data["files"],
+                data["probed"],
+                data["streams"],
+                data["targetCodec"]["codec"].as_str().unwrap_or("hevc"),
+                data["targetCodec"]["pct"],
+                data["targetCodec"]["matched"],
+                data["targetCodec"]["totalVideo"],
+                data["lifetime"]["totalJobs"],
+            );
+            Ok(CtlOutput { json: data, human })
+        }
+        CtlAction::Stats {
+            cmd: StatsCmd::Resources { range },
+        } => {
+            let data = client
+                .request_json(
+                    reqwest::Method::GET,
+                    &["api", "v1", "stats", "resources"],
+                    &[("range", range)],
+                    None,
+                )
+                .await?;
+            let human = format!(
+                "Window {}m (bucket {}m) · {} resource samples · {} tracked endpoints · CPU {:.1}%",
+                data["windowMinutes"],
+                data["bucketMinutes"],
+                data["history"].as_array().map(|a| a.len()).unwrap_or(0),
+                data["endpoints"].as_array().map(|a| a.len()).unwrap_or(0),
+                data["current"]["cpuUsagePct"].as_f64().unwrap_or(0.0),
+            );
+            Ok(CtlOutput { json: data, human })
+        }
+        CtlAction::Stats {
+            cmd: StatsCmd::Annual { year },
+        } => {
+            let mut query = Vec::new();
+            if let Some(y) = year {
+                query.push(("year", y.to_string()));
+            }
+            let data = client
+                .request_json(
+                    reqwest::Method::GET,
+                    &["api", "v1", "stats", "annual"],
+                    &query,
+                    None,
+                )
+                .await?;
+            let human = format!(
+                "Year {}: {} jobs ({} succeeded, {} failed, {} cancelled) · {} active days · net {} B",
+                data["year"],
+                data["jobs"],
+                data["succeeded"],
+                data["failed"],
+                data["cancelled"],
+                data["activeDays"],
+                data["netBytes"],
+            );
+            Ok(CtlOutput { json: data, human })
+        }
+        CtlAction::Stats {
+            cmd: StatsCmd::ResetHidden,
+        } => {
+            let data = client
+                .request_json(
+                    reqwest::Method::POST,
+                    &["api", "v1", "stats", "reset-hidden"],
+                    &[],
+                    Some(json!({})),
+                )
+                .await?;
+            let human = format!("Excluded {} hidden job(s) from statistics", data["affected"]);
+            Ok(CtlOutput { json: data, human })
+        }
+        CtlAction::Stats {
+            cmd: StatsCmd::ResetRange { from, to, library },
+        } => {
+            let data = client
+                .request_json(
+                    reqwest::Method::POST,
+                    &["api", "v1", "stats", "reset-range"],
+                    &[],
+                    Some(json!({ "from": from, "to": to, "libraryId": library })),
+                )
+                .await?;
+            let human = format!(
+                "Excluded {} job(s) in range [{} .. {}) from statistics",
+                data["affected"],
+                data["from"].as_str().unwrap_or(""),
+                data["to"].as_str().unwrap_or(""),
+            );
+            Ok(CtlOutput { json: data, human })
         }
         CtlAction::Status => {
             let health = client
@@ -647,10 +1026,27 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
                     human: lines.join("\n"),
                 })
             }
-            JobsCmd::List { status, limit } => {
-                let mut query = vec![("limit", limit.clamp(1, 500).to_string())];
-                if let Some(s) = status {
-                    query.push(("status", s));
+            JobsCmd::List {
+                status,
+                library,
+                job_type,
+                node,
+                limit,
+                offset,
+            } => {
+                let mut query = vec![
+                    ("limit", limit.clamp(1, 500).to_string()),
+                    ("offset", offset.to_string()),
+                ];
+                for (k, v) in [
+                    ("status", status),
+                    ("libraryId", library),
+                    ("jobType", job_type),
+                    ("nodeId", node),
+                ] {
+                    if let Some(val) = v {
+                        query.push((k, val));
+                    }
                 }
                 let res = client
                     .request_json(reqwest::Method::GET, &["api", "v1", "jobs"], &query, None)
@@ -667,17 +1063,161 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
                                 .get("jobType")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("");
-                            let pct = j
-                                .get("progressPct")
-                                .and_then(|v| v.as_f64())
-                                .unwrap_or(0.0);
-                            lines.push(format!("{id}  [{st}]  {job_type}  {pct:.1}%"));
+                            let node_id = j.get("nodeId").and_then(|v| v.as_str()).unwrap_or("");
+                            let slot = j.get("workerSlot").and_then(|v| v.as_str()).unwrap_or("");
+                            let fname = j.get("fileName").and_then(|v| v.as_str()).unwrap_or("");
+                            lines.push(format!(
+                                "{id}  [{st}]  {job_type}  {node_id}/{slot}  {fname}"
+                            ));
                         }
                     }
                 }
                 Ok(CtlOutput {
                     json: res,
                     human: lines.join("\n"),
+                })
+            }
+            JobsCmd::Get {
+                id,
+                log,
+                lines: tail_lines,
+                anonymize,
+            } => {
+                if anonymize {
+                    let resp = client
+                        .transfer(
+                            reqwest::Method::GET,
+                            &["api", "v1", "jobs", &id, "download"],
+                            &[("anonymize", "true".into())],
+                        )?
+                        .send()
+                        .await?
+                        .error_for_status()?;
+                    let text = resp.text().await?;
+                    let body = if let Some(n) = tail_lines {
+                        let all: Vec<&str> = text.lines().collect();
+                        let start = all.len().saturating_sub(n);
+                        all[start..].join("\n")
+                    } else {
+                        text
+                    };
+                    return Ok(CtlOutput {
+                        json: json!({ "jobId": id, "anonymized": true, "report": body }),
+                        human: body,
+                    });
+                }
+                let job = client
+                    .request_json(reqwest::Method::GET, &["api", "v1", "jobs", &id], &[], None)
+                    .await?;
+                let mut log_text = None;
+                if log || tail_lines.is_some() {
+                    let lr = client
+                        .request_json(
+                            reqwest::Method::GET,
+                            &["api", "v1", "jobs", &id, "log"],
+                            &[],
+                            None,
+                        )
+                        .await?;
+                    let raw = lr["log"].as_str().unwrap_or("").to_string();
+                    log_text = Some(if let Some(n) = tail_lines {
+                        let all: Vec<&str> = raw.lines().collect();
+                        let start = all.len().saturating_sub(n);
+                        all[start..].join("\n")
+                    } else {
+                        raw
+                    });
+                }
+                let mut human = format!(
+                    "Job {} · {} · {} ({}) · node {} [{}]\nStarted: {} · Finished: {}",
+                    job["id"].as_str().unwrap_or(&id),
+                    job["fileName"].as_str().unwrap_or("?"),
+                    job["status"].as_str().unwrap_or("?"),
+                    job["jobType"].as_str().unwrap_or("?"),
+                    job["nodeId"].as_str().unwrap_or("?"),
+                    job["workerSlot"].as_str().unwrap_or("?"),
+                    job["startedAt"].as_str().unwrap_or("?"),
+                    job["finishedAt"].as_str().unwrap_or("—"),
+                );
+                if let Some(text) = &log_text {
+                    human.push_str("\n---\n");
+                    human.push_str(text);
+                }
+                let mut payload = job;
+                if let Some(text) = log_text {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("log".into(), json!(text));
+                    }
+                }
+                Ok(CtlOutput {
+                    json: payload,
+                    human,
+                })
+            }
+            JobsCmd::Delete {
+                ids,
+                status,
+                library,
+                job_type,
+                all,
+                remove_stats,
+            } => {
+                if ids.len() == 1 && status.is_none() && library.is_none() && job_type.is_none() && !all {
+                    let id = &ids[0];
+                    let res = client
+                        .request_json(
+                            reqwest::Method::DELETE,
+                            &["api", "v1", "jobs", id],
+                            &[("removeStats", remove_stats.to_string())],
+                            None,
+                        )
+                        .await?;
+                    return Ok(CtlOutput {
+                        human: format!(
+                            "Deleted report {} (freed {} B, removeStats={})",
+                            id, res["freedBytes"], remove_stats
+                        ),
+                        json: res,
+                    });
+                }
+                let res = client
+                    .request_json(
+                        reqwest::Method::POST,
+                        &["api", "v1", "jobs", "delete"],
+                        &[],
+                        Some(json!({
+                            "jobIds": if ids.is_empty() { None } else { Some(ids) },
+                            "status": status,
+                            "libraryId": library,
+                            "jobType": job_type,
+                            "all": all,
+                            "removeStats": remove_stats,
+                        })),
+                    )
+                    .await?;
+                Ok(CtlOutput {
+                    human: format!(
+                        "Deleted {} report(s), skipped {} running (freed {} B)",
+                        res["deleted"], res["skippedRunning"], res["freedBytes"]
+                    ),
+                    json: res,
+                })
+            }
+            JobsCmd::Storage => {
+                let res = client
+                    .request_json(
+                        reqwest::Method::GET,
+                        &["api", "v1", "jobs", "storage"],
+                        &[],
+                        None,
+                    )
+                    .await?;
+                Ok(CtlOutput {
+                    human: format!(
+                        "{} report log file(s) · {} B on disk · {} hidden-report job(s) still counted in stats",
+                        res["reportCount"], res["totalBytes"], res["hiddenStatsCount"]
+                    ),
+                    json: res,
                 })
             }
             JobsCmd::Cancel { id } => {
@@ -1140,7 +1680,11 @@ mod tests {
             action: CtlAction::Jobs {
                 cmd: JobsCmd::List {
                     status: Some("failed".into()),
+                    library: None,
+                    job_type: None,
+                    node: None,
                     limit: 10,
+                    offset: 0,
                 },
             },
         })

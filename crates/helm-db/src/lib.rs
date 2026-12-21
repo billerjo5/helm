@@ -10,6 +10,10 @@ pub use file_selection::*;
 mod library_maintenance;
 mod library_status;
 mod access;
+mod dashboards;
+pub use dashboards::*;
+mod performance;
+pub use performance::*;
 mod phase4;
 mod storage;
 pub use access::{is_reserved_internal_key_name, SessionAuthRecord};
@@ -61,6 +65,34 @@ fn normalize_staged_sha256(raw: &str) -> Result<String> {
 #[derive(Clone)]
 pub struct Database {
     pool: SqlitePool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct JobListFilter {
+    pub limit: i64,
+    pub offset: i64,
+    pub status: Option<String>,
+    pub file_id: Option<String>,
+    pub library_id: Option<String>,
+    pub job_type: Option<String>,
+    pub node_id: Option<String>,
+    pub include_hidden: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct JobDeleteFilter {
+    pub job_ids: Option<Vec<String>>,
+    pub status: Option<String>,
+    pub library_id: Option<String>,
+    pub job_type: Option<String>,
+    pub before: Option<String>,
+    pub remove_stats: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct JobDeletePlan {
+    pub deleted_ids: Vec<String>,
+    pub skipped_running: usize,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -2672,34 +2704,149 @@ impl Database {
     }
 
     pub async fn list_jobs(&self, limit: i64, status: Option<&str>, file_id: Option<&str>) -> Result<Vec<Job>> {
-        let limit = if limit <= 0 { 100 } else { limit.min(500) };
-        let mut clauses = vec!["1=1".to_string()];
+        let (jobs, _) = self
+            .list_jobs_filtered(&JobListFilter {
+                limit,
+                offset: 0,
+                status: status.map(str::to_string),
+                file_id: file_id.map(str::to_string),
+                ..JobListFilter::default()
+            })
+            .await?;
+        Ok(jobs)
+    }
+
+    pub async fn list_jobs_filtered(&self, filter: &JobListFilter) -> Result<(Vec<Job>, i64)> {
+        let limit = if filter.limit <= 0 {
+            100
+        } else {
+            filter.limit.min(500)
+        };
+        let offset = filter.offset.max(0);
+        let mut clauses = Vec::new();
         let mut binds: Vec<String> = Vec::new();
 
-        if let Some(st) = status {
-            if !st.is_empty() && st != "all" {
-                clauses.push("status = ?".to_string());
-                binds.push(st.to_string());
-            }
+        if !filter.include_hidden {
+            clauses.push("report_hidden = 0".to_string());
+        } else {
+            clauses.push("1=1".to_string());
         }
-        if let Some(fid) = file_id {
-            if !fid.is_empty() {
-                clauses.push("file_id = ?".to_string());
-                binds.push(fid.to_string());
-            }
+        if let Some(st) = filter.status.as_deref().filter(|s| !s.is_empty() && *s != "all") {
+            clauses.push("status = ?".to_string());
+            binds.push(st.to_string());
+        }
+        if let Some(fid) = filter.file_id.as_deref().filter(|s| !s.is_empty()) {
+            clauses.push("file_id = ?".to_string());
+            binds.push(fid.to_string());
+        }
+        if let Some(lid) = filter.library_id.as_deref().filter(|s| !s.is_empty() && *s != "all") {
+            clauses.push("library_id = ?".to_string());
+            binds.push(lid.to_string());
+        }
+        if let Some(jt) = filter.job_type.as_deref().filter(|s| !s.is_empty() && *s != "all") {
+            clauses.push("job_type = ?".to_string());
+            binds.push(jt.to_string());
+        }
+        if let Some(nid) = filter.node_id.as_deref().filter(|s| !s.is_empty() && *s != "all") {
+            clauses.push("node_id = ?".to_string());
+            binds.push(nid.to_string());
         }
 
+        let where_sql = clauses.join(" AND ");
+        let count_sql = format!("SELECT count(*) FROM jobs WHERE {where_sql}");
+        let mut count_q = sqlx::query_scalar::<_, i64>(&count_sql);
+        for b in &binds {
+            count_q = count_q.bind(b);
+        }
+        let total = count_q.fetch_one(&self.pool).await?;
+
         let sql = format!(
-            "SELECT * FROM jobs WHERE {} ORDER BY started_at DESC LIMIT ?",
-            clauses.join(" AND ")
+            "SELECT * FROM jobs WHERE {where_sql} ORDER BY started_at DESC, id DESC LIMIT ? OFFSET ?"
         );
         let mut q = sqlx::query(&sql);
         for b in &binds {
             q = q.bind(b);
         }
-        q = q.bind(limit);
+        q = q.bind(limit).bind(offset);
         let rows = q.fetch_all(&self.pool).await?;
-        Ok(rows.iter().map(row_to_job).collect())
+        Ok((rows.iter().map(row_to_job).collect(), total))
+    }
+
+    pub async fn delete_job_reports(&self, filter: &JobDeleteFilter) -> Result<JobDeletePlan> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT id, status FROM jobs WHERE report_hidden = 0",
+        );
+        if let Some(ids) = &filter.job_ids {
+            if ids.is_empty() {
+                return Ok(JobDeletePlan::default());
+            }
+            qb.push(" AND id IN (");
+            let mut sep = qb.separated(", ");
+            for id in ids {
+                sep.push_bind(id);
+            }
+            qb.push(")");
+        }
+        if let Some(st) = filter.status.as_deref().filter(|s| !s.is_empty() && *s != "all") {
+            qb.push(" AND status = ").push_bind(st);
+        }
+        if let Some(lid) = filter.library_id.as_deref().filter(|s| !s.is_empty() && *s != "all") {
+            qb.push(" AND library_id = ").push_bind(lid);
+        }
+        if let Some(jt) = filter.job_type.as_deref().filter(|s| !s.is_empty() && *s != "all") {
+            qb.push(" AND job_type = ").push_bind(jt);
+        }
+        if let Some(before) = filter.before.as_deref().filter(|s| !s.is_empty()) {
+            qb.push(" AND julianday(COALESCE(finished_at, started_at)) < julianday(")
+                .push_bind(before)
+                .push(")");
+        }
+
+        let rows = qb.build().fetch_all(&mut *tx).await?;
+        let mut deleted_ids = Vec::new();
+        let mut skipped_running = 0usize;
+        for row in rows {
+            let id: String = row.get("id");
+            let status: String = row.get("status");
+            if status == "running" {
+                skipped_running += 1;
+            } else {
+                deleted_ids.push(id);
+            }
+        }
+
+        for chunk in deleted_ids.chunks(200) {
+            let mut upd = if filter.remove_stats {
+                sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                    "UPDATE jobs SET report_hidden = 1, stats_hidden = 1, report_path = NULL WHERE id IN (",
+                )
+            } else {
+                sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                    "UPDATE jobs SET report_hidden = 1, report_path = NULL WHERE id IN (",
+                )
+            };
+            let mut sep = upd.separated(", ");
+            for id in chunk {
+                sep.push_bind(id);
+            }
+            upd.push(")");
+            upd.build().execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(JobDeletePlan {
+            deleted_ids,
+            skipped_running,
+        })
+    }
+
+    pub async fn count_hidden_report_stats(&self) -> Result<i64> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM jobs WHERE report_hidden = 1 AND stats_hidden = 0",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count)
     }
 
     pub async fn list_jobs_for_log_search(
@@ -2712,7 +2859,7 @@ impl Database {
     ) -> Result<Vec<LogCandidate>> {
         let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
             "SELECT id, started_at, file_name, error_summary, command_preview,
-                    report_path IS NOT NULL AS has_report FROM jobs WHERE 1=1",
+                    report_path IS NOT NULL AS has_report FROM jobs WHERE report_hidden = 0",
         );
         for (clause, value) in [
             (" AND status = ", status),
@@ -2754,7 +2901,9 @@ impl Database {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new("SELECT * FROM jobs WHERE id IN (");
+        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT * FROM jobs WHERE report_hidden = 0 AND id IN (",
+        );
         let mut list = query.separated(", ");
         for id in ids {
             list.push_bind(id);

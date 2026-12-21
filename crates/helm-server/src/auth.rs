@@ -663,6 +663,9 @@ fn is_admin_only_path(path: &str, method: &Method) -> bool {
     if p == "/stats/space-saved" && *method == Method::POST {
         return true;
     }
+    if (p == "/stats/reset-hidden" || p == "/stats/reset-range") && *method == Method::POST {
+        return true;
+    }
     if (p == "/system/settings" || p == "/system/variables") && *method != Method::GET {
         return true;
     }

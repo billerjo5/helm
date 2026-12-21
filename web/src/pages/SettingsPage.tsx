@@ -26,10 +26,17 @@ import {
   SelfServiceLoginMethodsPanel,
   SsoProvidersPanel,
 } from '../components/SsoProvidersPanel';
-import { useToast } from '../components/Toast';
+import { ToastPositionPicker, useToast } from '../components/Toast';
+import { LanguagePicker } from '../lib/i18n';
 import { formatBytes, formatRelativeTime, formatUptime } from '../lib/format';
 
-export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) {
+export function SettingsPage({
+  onAuthChanged,
+  onOpenHelp,
+}: {
+  onAuthChanged?: () => void;
+  onOpenHelp?: (tab: 'guide' | 'console' | 'unraid' | 'tuning') => void;
+}) {
   const qc = useQueryClient();
   const { notify } = useToast();
 
@@ -609,6 +616,39 @@ export function SettingsPage({ onAuthChanged }: { onAuthChanged?: () => void }) 
               {health?.dataDir ?? '—'}
             </div>
           </div>
+        </div>
+      </Panel>
+
+      <Panel>
+        <PanelHeader
+          title="Console Preferences & Help"
+          subtitle="Language (9 locales), notifications, safe encoder help console, Unraid GPU guides and catalog tuning"
+          action={
+            onOpenHelp && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Button variant="secondary" size="xs" onClick={() => onOpenHelp('guide')}>
+                  Guided Setup
+                </Button>
+                <Button variant="secondary" size="xs" onClick={() => onOpenHelp('console')}>
+                  Help Console
+                </Button>
+                <Button variant="ghost" size="xs" onClick={() => onOpenHelp('unraid')}>
+                  Unraid GPU Guides
+                </Button>
+                <Button variant="ghost" size="xs" onClick={() => onOpenHelp('tuning')}>
+                  Catalog Tuning
+                </Button>
+              </div>
+            )
+          }
+        />
+        <div className="divide-y divide-slate-800/80">
+          <LanguagePicker
+            onChanged={(lang) => {
+              notify('info', `Interface language switched to ${lang.toUpperCase()}`);
+            }}
+          />
+          <ToastPositionPicker />
         </div>
       </Panel>
 

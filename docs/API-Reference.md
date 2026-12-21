@@ -16,6 +16,13 @@ When local authentication is enabled, authenticate using either a session cookie
 | `GET` | `/api/v1/auth/verify` | Verify the current session cookie or API key (`200` with `valid`, `authMethod`, `authProvider`, `scope`, `user`; `401` if invalid/expired). |
 | `GET` | `/api/v1/events` | Server-Sent Events (SSE) stream of live `LiveEvent` updates. |
 | `GET` | `/api/v1/dashboard` | Summary counters, lifetime net savings since tracking began, online nodes, and active jobs. |
+| `GET` | `/api/v1/dashboards/workspace` | Fetch shared custom dashboard layouts, `hiddenNodes`, `adminOnly` lock, and optimistic `revision`. |
+| `PUT` | `/api/v1/dashboards/workspace` | Atomically save shared dashboard layouts, hidden nodes, and admin lock (HTTP 409 with `current` on stale revision; HTTP 403 when locked for non-admins). |
+| `GET` | `/api/v1/stats/resources` | Server CPU, host RAM, server RSS, process identity, API route latencies, active worker pool history, and worker verdict trends (`?range=1h\|24h\|3d\|7d\|30d\|180d` or `?minutes=...`). |
+| `GET` | `/api/v1/stats/inventory` | Codec, resolution, container, status, audio, language and stream distributions, target codec conversion progress (`?targetCodec=hevc`), per-library queue ETAs, node-by-library matrix, recent failures, and lifetime totals (`?libraryId=...`). |
+| `GET` | `/api/v1/stats/annual` | Calendar-year recap (`?year=YYYY`): job/transcode/check counts, duration & longest job, active days, busiest day & month, net bytes, biggest saving/growth, and top nodes/libraries. |
+| `POST` | `/api/v1/stats/reset-hidden` | Exclude statistical contribution of jobs whose reports were hidden (admin-only). |
+| `POST` | `/api/v1/stats/reset-range` | Exclude job statistics within a bounded RFC3339 interval `{ from, to, libraryId? }` without deleting job rows (admin-only). |
 | `GET` | `/api/v1/analytics` | Media distributions plus historical analytics (`?range=7d\|30d\|90d\|all&libraryId=...`), per-node throughput & success rates, per-library savings, and daily saved-space series. |
 | `GET` | `/api/v1/analytics/export.csv` | Download historical throughput, node stats, and library savings as CSV (`?range=...&libraryId=...`). |
 | `GET` | `/api/v1/stats/space-saved` | Committed totals and daily history by library, producing node and change kind. Optional filters include `range` (7d, 30d, 90d or all, default all), `libraryId`, `nodeId`, and `workerType` (cpu or gpu). |
@@ -23,6 +30,8 @@ When local authentication is enabled, authenticate using either a session cookie
 | `GET` | `/api/v1/duplicates` | Read-only duplicate media report separating same-inode hardlinks (0 extra bytes) from exact SHA-256 duplicates and media-property matches (`?libraryId=...`). |
 | `POST` | `/api/v1/duplicates/scan` | Compute sampled (default) or full SHA-256 fingerprints & inode keys without modifying any media files (`{ libraryId?, mode?: "sampled" \| "full" }`). |
 | `GET` | `/api/v1/fs/list?path=...` | Server filesystem directory browser for library path pickers. |
+| `POST` | `/api/v1/system/help-command` | Run a strictly allowlisted FFmpeg or HandBrakeCLI help query (`{ tool: "ffmpeg" \| "handbrake", topic, target? }`). Arbitrary shell execution is rejected with HTTP 400. |
+| `GET` | `/api/v1/system/tuning` | Return live catalog tier (`standard`, `medium`, `large` at 100k+ files), SQLite footprint, and tuning recommendations. |
 
 ### Reading storage history
 
@@ -94,10 +103,14 @@ Read `affected` and `results` even on HTTP 200. Each distinct ID returns `fileId
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/api/v1/jobs` | List recent jobs (`limit`, `status`, `fileId`). |
+| `GET` | `/api/v1/jobs` | List paginated jobs (`limit`, `offset`, `status`, `fileId`, `libraryId`, `jobType`, `nodeId`); includes `X-Total-Count` response header. |
+| `GET` | `/api/v1/jobs/storage` | Report retained `.log` file count, total bytes on disk, and hidden-report statistics count. |
 | `GET` | `/api/v1/jobs/search-logs` | Search retained filenames, error summaries, command previews and log lines (`q`, `status`, `libraryId`, `jobType`, `limit`, `cursor`). |
 | `GET` | `/api/v1/jobs/{id}` | Get a single job record including `qualityMetrics` and `commandPreview`. |
+| `DELETE` | `/api/v1/jobs/{id}` | Delete a single non-running job report (`?removeStats=true\|false`; HTTP 409 if running). |
+| `POST` | `/api/v1/jobs/delete` | Bulk-delete non-running job reports by `jobIds`, filter (`status`, `libraryId`, `jobType`, `before`), or `all: true`, optionally removing statistical contribution (`removeStats`). |
 | `GET` | `/api/v1/jobs/{id}/log` | Read persisted job log output. |
+| `GET` | `/api/v1/jobs/{id}/download` | Export a complete plain-text job report including metadata header and execution log (`?anonymize=true` redacts filenames). |
 | `POST` | `/api/v1/jobs/{id}/cancel` | Cancel a running embedded or remote job immediately. |
 
 ### Searching retained reports
@@ -274,3 +287,23 @@ Use `helm ctl file` with the following subcommands. The plural `files` also work
 Set `max_pending_outputs` in system settings or the cache browser to cap staged plus running transcodes across all caches. Zero disables this global limit. Per-cache limits and free space reserves still apply. No running task is cancelled when the limit is lowered.
 
 In the inspector, metadata suggestions replace existing standalone video codec, audio codec and height tags in the filename. Audio suggestions require a single codec. Check the editable preview before confirming. Directory names, the extension and companion files are left alone.
+
+## Job performance
+
+Open **Analytics → Job performance** or query `GET /api/v1/stats/query`. The link action copies the filters and a rolling time window. Export writes the displayed groups to CSV. Refresh updates the window against the server clock.
+
+```sh
+helm ctl stats query --range 7d --group-by library --job-type transcode --limit 20 --json
+```
+
+| Parameter | Accepted values |
+|---|---|
+| `range` | `1h`, `24h` (default), `7d`, `30d`, `90d`, `180d`, `365d` |
+| `groupBy` | `node` (default), `library`, `jobType`, `day`, `hour` |
+| `libraryId`, `nodeId` | Optional IDs. The CLI uses `--library` and `--node`. |
+| `jobType` | `transcode` or `health_check`. Omit for both. |
+| `limit` | 1–200 groups, default 20. Totals always include the full selection. |
+
+The response compares two adjacent windows of equal duration. The start is inclusive and the end exclusive. Time groups use UTC and show the most recent nonempty buckets. Other groups are ordered by descending attempts. Check `truncated` before relying on a complete group list.
+
+Completed and staged jobs count as successful attempts. Their input sizes contribute to throughput. A larger output counts as growth for a successful transcode even if the user later rejects it. For committed savings use the storage ledger. Failures divided by successes plus failures give the failure rate. Cancellations count toward attempts and elapsed times. Durations use valid start and finish timestamps with a midpoint median and nearest-rank 95th percentile. Statistics resets apply and automation work is excluded.

@@ -2,6 +2,7 @@ mod batch;
 mod node_options;
 mod ctl;
 mod ctl_automation;
+mod ctl_dashboards;
 mod ctl_recovery;
 mod ctl_workers;
 mod ctl_access;

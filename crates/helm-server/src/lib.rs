@@ -4,7 +4,9 @@ mod automation_notifications;
 pub mod automations;
 pub mod backup_status;
 mod cache;
+pub mod dashboards;
 mod file_recovery;
+pub mod help_console;
 pub mod cron;
 pub mod nodes_ws;
 pub mod oidc;
@@ -236,7 +238,10 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
         }
     });
 
-    let app = build_router(state);
+    let endpoint_metrics = Arc::new(dashboards::EndpointMetrics::default());
+    dashboards::spawn_resource_sampler(state.clone(), endpoint_metrics.clone());
+
+    let app = build_router_with_metrics(state, endpoint_metrics);
     let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port).parse()?;
     info!(%addr, data_dir = %cfg.data_dir.display(), "Helm server listening");
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -245,10 +250,18 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
 }
 
 pub fn build_router(state: AppState) -> Router {
+    build_router_with_metrics(state, Arc::new(dashboards::EndpointMetrics::default()))
+}
+
+pub fn build_router_with_metrics(
+    state: AppState,
+    endpoint_metrics: Arc<dashboards::EndpointMetrics>,
+) -> Router {
     let api = Router::new()
         .route("/events", get(sse_events))
         .route("/dashboard", get(get_dashboard))
         .route("/analytics", get(get_analytics))
+        .route("/stats/query", get(query_performance))
         .route(
             "/stats/space-saved",
             get(storage_history).post(add_storage_change),
@@ -301,9 +314,18 @@ pub fn build_router(state: AppState) -> Router {
             post(restore_quarantined_file_handler),
         )
         .route("/jobs", get(list_jobs))
+        .route("/jobs/storage", get(report_search::job_reports_storage))
+        .route("/jobs/delete", post(report_search::delete_bulk_job_reports))
         .route("/jobs/search-logs", get(report_search::search_job_logs))
-        .route("/jobs/{id}", get(get_job))
+        .route(
+            "/jobs/{id}",
+            get(get_job).delete(report_search::delete_single_job_report),
+        )
         .route("/jobs/{id}/log", get(get_job_log))
+        .route(
+            "/jobs/{id}/download",
+            get(report_search::download_job_report),
+        )
         .route("/jobs/{id}/cancel", post(cancel_job))
         .route("/blocks", get(list_blocks))
         .route("/flows", get(list_flows).post(create_flow))
@@ -500,10 +522,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/fs/list", get(list_directory))
         .merge(library_maintenance::routes())
         .merge(node_controls::routes())
+        .merge(dashboards::routes())
+        .merge(help_console::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::auth_middleware,
-        ));
+        ))
+        .layer(middleware::from_fn(dashboards::track_endpoint_latency))
+        .layer(axum::Extension(endpoint_metrics));
 
     Router::new()
         .route("/health", get(health))
@@ -578,6 +604,7 @@ async fn health(State(state): State<AppState>, headers: HeaderMap) -> Json<serde
     let (slot, timezone) = helm_worker::current_schedule_slot_and_tz();
     let mut obj = json!({
         "serverScheduleSlot": slot,
+        "serverTime": chrono::Local::now().to_rfc3339(),
         "serverTimezone": timezone,
         "ok": true,
         "name": "helm",
@@ -635,6 +662,16 @@ async fn list_active_handoffs(
 struct AnalyticsQuery {
     range: Option<String>,
     library_id: Option<String>,
+}
+
+async fn query_performance(
+    State(state): State<AppState>,
+    Query(q): Query<helm_db::PerformanceQuery>,
+) -> ApiResult<helm_db::Performance> {
+    if q.window().is_none() {
+        return Err(ApiError::bad_request("Invalid range, grouping, job type or row limit"));
+    }
+    Ok(Json(state.db.performance(&q, chrono::Utc::now()).await?))
 }
 
 async fn get_analytics(
@@ -2174,8 +2211,13 @@ async fn bulk_file_action(
 struct JobsQueryParams {
     #[serde(default = "default_job_limit")]
     limit: i64,
+    #[serde(default)]
+    offset: i64,
     status: Option<String>,
     file_id: Option<String>,
+    library_id: Option<String>,
+    job_type: Option<String>,
+    node_id: Option<String>,
 }
 
 fn default_job_limit() -> i64 {
@@ -2185,12 +2227,25 @@ fn default_job_limit() -> i64 {
 async fn list_jobs(
     State(state): State<AppState>,
     Query(q): Query<JobsQueryParams>,
-) -> ApiResult<Vec<Job>> {
-    let jobs = state
+) -> Result<Response, ApiError> {
+    let (jobs, total) = state
         .db
-        .list_jobs(q.limit, q.status.as_deref(), q.file_id.as_deref())
+        .list_jobs_filtered(&helm_db::JobListFilter {
+            limit: q.limit,
+            offset: q.offset,
+            status: q.status,
+            file_id: q.file_id,
+            library_id: q.library_id,
+            job_type: q.job_type,
+            node_id: q.node_id,
+            include_hidden: false,
+        })
         .await?;
-    Ok(Json(jobs))
+    let mut resp = Json(jobs).into_response();
+    if let Ok(val) = axum::http::HeaderValue::from_str(&total.to_string()) {
+        resp.headers_mut().insert("X-Total-Count", val);
+    }
+    Ok(resp)
 }
 
 async fn get_job(
@@ -3344,7 +3399,21 @@ async fn put_settings(
     if body.get("keep_failed_outputs").is_some_and(|value| !value.is_boolean()) {
         return Err(ApiError::bad_request("keep_failed_outputs must be a boolean"));
     }
-    if body.contains_key("oidc_config") {
+    if let Some(theme) = body.get("ui_theme") {
+        if !matches!(theme.as_str(), Some("dark" | "light")) {
+            return Err(ApiError::bad_request("ui_theme must be 'dark' or 'light'"));
+        }
+    }
+    if let Some(lang) = body.get("ui_language") {
+        if !matches!(
+            lang.as_str(),
+            Some("en" | "es" | "fr" | "de" | "pt" | "it" | "nl" | "ja" | "zh")
+        ) {
+            return Err(ApiError::bad_request(
+                "ui_language must be one of en, es, fr, de, pt, it, nl, ja, zh",
+            ));
+        }
+    }
     if body.contains_key("auth_enabled") {
         return Err(ApiError::bad_request("Use the authentication mode endpoint"));
     }

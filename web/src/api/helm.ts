@@ -165,8 +165,69 @@ export const helmApi = {
       authEnabled?: boolean;
       serverScheduleSlot?: number;
       serverTimezone?: string;
+      serverTime?: string;
     }>('/health'),
+  performance: (query: string) =>
+    apiFetch<import('../lib/performance').PerformanceReport>(`/api/v1/stats/query?${query}`),
   dashboard: () => apiFetch<DashboardSummary>('/api/v1/dashboard'),
+  getDashboardWorkspace: () =>
+    apiFetch<import('../lib/dashboards').DashboardWorkspace>('/api/v1/dashboards/workspace'),
+  saveDashboardWorkspace: async (
+    workspace: import('../lib/dashboards').DashboardWorkspace,
+  ): Promise<
+    | { status: 'saved'; workspace: import('../lib/dashboards').DashboardWorkspace }
+    | { status: 'conflict'; current: import('../lib/dashboards').DashboardWorkspace; error: string }
+  > => {
+    const res = await fetch('/api/v1/dashboards/workspace', {
+      method: 'PUT',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(workspace),
+    });
+    const text = await res.text();
+    let parsed: Record<string, unknown> = {};
+    try {
+      parsed = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+    } catch {
+      parsed = {};
+    }
+    if (res.status === 409 && parsed.current) {
+      return {
+        status: 'conflict',
+        current: parsed.current as import('../lib/dashboards').DashboardWorkspace,
+        error: typeof parsed.error === 'string' ? parsed.error : 'Workspace conflict detected',
+      };
+    }
+    if (!res.ok) {
+      if (res.status === 401 && unauthorizedHandler) unauthorizedHandler();
+      throw new Error(typeof parsed.error === 'string' ? parsed.error : `HTTP ${res.status}`);
+    }
+    return { status: 'saved', workspace: parsed as unknown as import('../lib/dashboards').DashboardWorkspace };
+  },
+  getResourceHistory: (range = '24h') =>
+    apiFetch<import('../lib/dashboards').ResourceHistoryResponse>(
+      `/api/v1/stats/resources?range=${encodeURIComponent(range)}`,
+    ),
+  getDashboardInventory: (params?: { libraryId?: string; targetCodec?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.libraryId) qs.set('libraryId', params.libraryId);
+    if (params?.targetCodec) qs.set('targetCodec', params.targetCodec);
+    const q = qs.toString();
+    return apiFetch<import('../lib/dashboards').DashboardInventoryResponse>(
+      `/api/v1/stats/inventory${q ? `?${q}` : ''}`,
+    );
+  },
+  getAnnualSummary: (year: number) =>
+    apiFetch<import('../lib/dashboards').AnnualSummaryResponse>(
+      `/api/v1/stats/annual?year=${encodeURIComponent(String(year))}`,
+    ),
+  resetHiddenJobStats: () =>
+    apiFetch<{ affected: number }>('/api/v1/stats/reset-hidden', { method: 'POST', body: '{}' }),
+  resetJobStatsRange: (body: { from: string; to: string; libraryId?: string }) =>
+    apiFetch<{ affected: number; from: string; to: string }>('/api/v1/stats/reset-range', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   analytics: (params?: { range?: string; libraryId?: string }) => {
     const qs = new URLSearchParams();
     if (params?.range) qs.set('range', params.range);
@@ -312,13 +373,73 @@ export const helmApi = {
     }),
 
   // Jobs
-  listJobs: (params?: { limit?: number; status?: string; fileId?: string }) => {
+  listJobs: (params?: {
+    limit?: number;
+    offset?: number;
+    status?: string;
+    fileId?: string;
+    libraryId?: string;
+    jobType?: string;
+    nodeId?: string;
+  }) => {
     const qs = new URLSearchParams();
     if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.offset) qs.set('offset', String(params.offset));
     if (params?.status && params.status !== 'all') qs.set('status', params.status);
     if (params?.fileId) qs.set('fileId', params.fileId);
+    if (params?.libraryId && params.libraryId !== 'all') qs.set('libraryId', params.libraryId);
+    if (params?.jobType && params.jobType !== 'all') qs.set('jobType', params.jobType);
+    if (params?.nodeId && params.nodeId !== 'all') qs.set('nodeId', params.nodeId);
     return apiFetch<Job[]>(`/api/v1/jobs?${qs.toString()}`);
   },
+  listJobsPaged: async (params?: {
+    limit?: number;
+    offset?: number;
+    status?: string;
+    libraryId?: string;
+    jobType?: string;
+    nodeId?: string;
+  }): Promise<{ items: Job[]; total: number }> => {
+    const qs = new URLSearchParams();
+    if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.offset) qs.set('offset', String(params.offset));
+    if (params?.status && params.status !== 'all') qs.set('status', params.status);
+    if (params?.libraryId && params.libraryId !== 'all') qs.set('libraryId', params.libraryId);
+    if (params?.jobType && params.jobType !== 'all') qs.set('jobType', params.jobType);
+    if (params?.nodeId && params.nodeId !== 'all') qs.set('nodeId', params.nodeId);
+    const res = await fetch(`/api/v1/jobs?${qs.toString()}`, { credentials: 'same-origin' });
+    const text = await res.text();
+    if (!res.ok) {
+      if (res.status === 401 && unauthorizedHandler) unauthorizedHandler();
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const items = text ? (JSON.parse(text) as Job[]) : [];
+    const totalHdr = Number(res.headers.get('X-Total-Count'));
+    return { items, total: Number.isFinite(totalHdr) ? totalHdr : items.length };
+  },
+  getJobStorage: () =>
+    apiFetch<{ reportCount: number; totalBytes: number; hiddenStatsCount: number }>(
+      '/api/v1/jobs/storage',
+    ),
+  jobReportDownloadUrl: (id: string, anonymize = false) =>
+    `/api/v1/jobs/${encodeURIComponent(id)}/download${anonymize ? '?anonymize=true' : ''}`,
+  deleteJobReport: (id: string, removeStats = false) =>
+    apiFetch<{ deleted: boolean; jobId: string; freedBytes: number }>(
+      `/api/v1/jobs/${encodeURIComponent(id)}?removeStats=${removeStats ? 'true' : 'false'}`,
+      { method: 'DELETE' },
+    ),
+  deleteJobReportsBulk: (body: {
+    jobIds?: string[];
+    status?: string;
+    libraryId?: string;
+    jobType?: string;
+    all?: boolean;
+    removeStats?: boolean;
+  }) =>
+    apiFetch<{ deleted: number; skippedRunning: number; freedBytes: number }>(
+      '/api/v1/jobs/delete',
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
   getJob: (id: string) => apiFetch<Job>(`/api/v1/jobs/${encodeURIComponent(id)}`),
   getJobLog: (id: string) =>
     apiFetch<{ jobId: string; log: string }>(`/api/v1/jobs/${encodeURIComponent(id)}/log`),
@@ -713,11 +834,41 @@ export const helmApi = {
       method: 'DELETE',
     }),
 
-  // Filesystem
+  // Filesystem & Help Console
   listDir: (path?: string) => {
     const qs = path ? `?path=${encodeURIComponent(path)}` : '';
     return apiFetch<DirectoryListing>(`/api/v1/fs/list${qs}`);
   },
+  runHelpCommand: (body: { tool: 'ffmpeg' | 'handbrake'; topic: string; target?: string }) =>
+    apiFetch<{
+      tool: string;
+      topic: string;
+      command: string;
+      available: boolean;
+      exitCode: number | null;
+      truncated: boolean;
+      output: string;
+    }>('/api/v1/system/help-command', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  getCatalogTuning: () =>
+    apiFetch<{
+      catalogTier: 'standard' | 'medium' | 'large';
+      largeCatalogThreshold: number;
+      totalFiles: number;
+      librariesCount: number;
+      onlineNodes: number;
+      dbBytes: number;
+      recommendedRefreshSecs: number;
+      recommendedScannerThreads: number;
+      recommendations: Array<{
+        id: string;
+        severity: 'ok' | 'info' | 'warn';
+        title: string;
+        detail: string;
+      }>;
+    }>('/api/v1/system/tuning'),
 
   // Flows & Blocks
   listBlocks: () => apiFetch<BlockDefinition[]>('/api/v1/blocks'),
