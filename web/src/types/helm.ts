@@ -299,7 +299,17 @@ export interface NodeCapabilities {
   totalMemoryBytes: number;
 }
 
+export type HourlySlots = Partial<Record<'transcodeCpu' | 'transcodeGpu' | 'healthCheck' | 'healthCheckGpu', number | null>>;
+
 export interface WorkerLimits {
+  excludedLibraryIds: string[];
+  gpuAcceptsCpu: boolean;
+  awakeWorking: boolean;
+  awakeConnected: boolean;
+  awakeGraceSecs: number;
+  hourlySlots: HourlySlots[];
+  scheduleDisabled: boolean;
+  maxGpuJobs: number;
   transcodeCpu: number;
   transcodeGpu: number;
   healthCheck: number;
@@ -315,6 +325,10 @@ export interface PathMapping {
 }
 
 export interface NodeMetrics {
+  processMemoryBytes: number;
+  peakProcessMemoryBytes: number;
+  processUptimeSecs: number;
+  inhibitor: string;
   cpuUsagePct: number;
   memoryUsedBytes: number;
   memoryTotalBytes: number;

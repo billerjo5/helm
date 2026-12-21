@@ -2738,6 +2738,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cli_automation_lifecycle_and_launch_scope() {
+        let (_dir, _state, base, handle) = spawn_disposable_server().await;
+        let rule = r#"{"name":"Sweep","triggerType":"cron","triggerConfig":{"cron":"0 2 * * *","runOnStartup":true},"actionType":"http_webhook","actionConfig":{"url":"http://127.0.0.1:1"}}"#;
+        async fn api(base: &str, args: &[&str]) -> Result<CtlOutput> {
+            let mut argv = vec!["--server", base, "--json", "automation"];
+            argv.extend_from_slice(args);
+            run_cli(&argv).await
+        }
+        let saved = api(&base, &["create", rule]).await.unwrap().json;
+        let id = saved["id"].as_str().unwrap();
+        assert_eq!(api(&base, &["get", id]).await.unwrap().json["triggerConfig"]["runOnStartup"], true);
+        assert_eq!(api(&base, &["rename", id, "Evening"]).await.unwrap().json["name"], "Evening");
+        assert_eq!(api(&base, &["update", id, r#"{"enabled":false}"#]).await.unwrap().json["enabled"], false);
+        assert!(api(&base, &["run", id, "--node", "missing"]).await.is_err());
+        assert_eq!(api(&base, &["runs", id]).await.unwrap().json, serde_json::json!([]));
+        assert_eq!(api(&base, &["delete", id]).await.unwrap().json["deleted"], true);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn node_controls_and_cli_are_scoped_to_the_selected_agent() {
+        use helm_core::{CreateEnrollmentTokenRequest,NodeProvision,NodeCapabilities,ServerToNodeMsg,StorageMode};
+        let (_dir, state, base, handle) = spawn_disposable_server().await;
+        let join = state.db.create_enrollment_token(CreateEnrollmentTokenRequest {
+            label: "test".into(), ..Default::default()
+        }).await.unwrap();
+        let initial = NodeProvision {
+            paused: true, priority: Some(41), health_check_gpu:Some(2),
+            ..Default::default()
+        };
+        let (node, issued, mut rx, _, sess) = state.workers.register_provisioned_node(
+            None,"test".into(),join.token,"linux".into(),"x86".into(),"1".into(),
+            StorageMode::Relay,NodeCapabilities::default(),Some(initial)
+        ).await.unwrap();
+        assert!(node.paused);
+        assert_eq!(node.worker_limits.health_check_gpu, 2);
+        assert_eq!(node.priority, 41);
+        let id = node.id.as_str();
+        for args in [
+            vec!["node","check",id],
+            vec!["node","resume",id],
+            vec!["node","tags","add",id,"fast"],
+            vec!["node","libraries","skip",id,"lib-1"],
+            vec!["worker","limit",id,"transcode-cpu","4"],
+            vec!["node","schedule","pause",id,"2","4"],
+            vec!["node","schedule","off",id],
+            vec!["node","schedule","on",id],
+            vec!["node","restart",id],
+        ] {
+            let mut argv=vec!["--server",&base,"--json"];
+            argv.extend(args);
+            run_cli(&argv).await.unwrap();
+        }
+        loop {
+            let msg = rx.try_recv().unwrap();
+            if matches!(msg, ServerToNodeMsg::StopAgent{restart:true}) {break;}
+        }
+        assert!(run_cli(&["--server",&base,"node","disconnect",id]).await.is_err());
+        state.workers.unregister_remote_node(id,sess).await;
+        assert!(run_cli(&["--server",&base,"node","check",id]).await.is_err());
+        let (node, _, mut rx, _, new_sess) = state.workers.register_provisioned_node(
+            Some(id.into()),"test".into(),issued.unwrap(),"linux".into(),"x86".into(),"1".into(),
+            StorageMode::Relay,NodeCapabilities::default(),Some(NodeProvision::default())
+        ).await.unwrap();
+        assert_ne!(sess,new_sess);
+        assert!(!node.paused);
+        assert_eq!(node.tags,["fast"]);
+        assert_eq!(node.worker_limits.transcode_cpu,4);
+        assert_eq!(node.worker_limits.excluded_library_ids,["lib-1"]);
+        assert_eq!(node.schedule[1..6],[true,false,false,false,true]);
+        assert!(!node.worker_limits.schedule_disabled);
+        let status = run_cli(&["--server",&base,"node","status",id]).await.unwrap().json;
+        assert_eq!(status["session"]["sessionId"],new_sess);
+        assert!(status["workers"].as_array().unwrap().is_empty());
+        run_cli(&["--server",&base,"node","disconnect",id]).await.unwrap();
+        assert!(matches!(rx.try_recv().unwrap(),ServerToNodeMsg::StopAgent{restart:false}));
+        assert!(state.workers.request_agent_stop(helm_worker::EMBEDDED_NODE_ID,true).await.is_err());
+        handle.abort();
+    }
+
+    #[tokio::test]
     async fn cli_staging_review_requeue_and_retry_publication() {
         use sha2::{Digest, Sha256};
         let (dir, state, base, handle) = spawn_disposable_server().await;

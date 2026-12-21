@@ -1,6 +1,9 @@
 mod batch;
+mod node_options;
 mod ctl;
+mod ctl_automation;
 mod ctl_recovery;
+mod ctl_workers;
 mod ctl_admin;
 
 use std::path::PathBuf;
@@ -11,7 +14,6 @@ use helm_core::StorageMode;
 use helm_media::detect_capabilities;
 use helm_server::{run_server, ServerConfig};
 use helm_worker::agent::{run_remote_node, RemoteNodeConfig};
-use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
 #[command(
@@ -48,9 +50,20 @@ enum Commands {
     Node {
         /// Base URL of the Helm server (e.g. http://192.168.1.50:8484)
         #[arg(long, env = "HELM_SERVER_URL")]
-        server: String,
+        server: Option<String>,
+        /// Alternative to a URL for a plain HTTP connection
+        #[arg(long, env = "HELM_SERVER_IP")]
+        server_ip: Option<std::net::IpAddr>,
+        #[arg(long, env = "HELM_SERVER_PORT")]
+        server_port: Option<u16>,
+        /// Print launch settings without credentials and exit before connecting
+        #[arg(long)]
+        show_config: bool,
+        /// Append service logs to this file in addition to stderr
+        #[arg(long, env = "HELM_NODE_LOG_FILE")]
+        log_file: Option<PathBuf>,
         /// Enrollment token (first join) or persistent node token (optional if already enrolled in --data-dir)
-        #[arg(long, env = "HELM_NODE_TOKEN")]
+        #[arg(long, env = "HELM_NODE_TOKEN", hide_env_values = true)]
         token: Option<String>,
         /// Friendly display name for this worker node (defaults to system hostname)
         #[arg(long, env = "HELM_NODE_NAME")]
@@ -71,13 +84,11 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
-
     let cli = Cli::parse();
+    node_options::logging(match &cli.command {
+        Commands::Node { log_file, show_config: false, .. } => log_file.as_deref(),
+        _ => None,
+    })?;
     match cli.command {
         Commands::Batch(args) => batch::run(args).await?,
         Commands::Server {
@@ -154,14 +165,29 @@ async fn main() -> Result<()> {
         }
         Commands::Node {
             server,
+            server_ip,
+            server_port,
+            log_file,
+            show_config,
             token,
             name,
             storage_mode,
             data_dir,
             cache_dir,
         } => {
+            let server = node_options::endpoint(server, server_ip, server_port)?;
             let mode = StorageMode::from_str_lossy(&storage_mode.to_lowercase());
             let resolved_cache = cache_dir.unwrap_or_else(|| data_dir.join("cache"));
+            if show_config {
+                let address = url::Url::parse(&server)?.origin().ascii_serialization();
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                    "serverOrigin": address, "storageMode": mode, "dataDir": data_dir,
+                    "cacheDir": resolved_cache, "logFile": log_file, "name": name,
+                    "initialProvision": helm_worker::controls::provision_from_env()?,
+                    "reconnectSecs": helm_worker::controls::reconnect_secs()?,
+                }))?);
+                return Ok(());
+            }
             run_remote_node(RemoteNodeConfig {
                 server_url: server,
                 token,

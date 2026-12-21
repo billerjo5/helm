@@ -344,6 +344,18 @@ export const helmApi = {
     }),
 
   // Nodes & Enrollment Tokens
+  retireWorker: (id: string) => apiFetch<NodeRecord>(`/api/v1/workers/${encodeURIComponent(id)}/retire`, { method: 'POST' }),
+  activeWorkers: () => apiFetch<{
+    retiring: boolean;
+    job: Job; sourcePath: string | null; originalBytes: number | null; usesGpu: boolean;
+    finalizing: boolean; acknowledged: boolean; reason: string; elapsedSecs: number | null;
+    step: string; stepSecs: number | null; writtenBytes: number | null; estimatedBytes: number | null;
+  }[]>('/api/v1/workers'),
+  nodeSessions: () => apiFetch<Record<string, {
+    sessionId: number; address: string | null; stopping: boolean; supportsControl: boolean; connectedSecs: number;
+  }>>('/api/v1/nodes/sessions'),
+  nodeLifecycle: (id: string, action: 'restart' | 'disconnect') =>
+    apiFetch<{ requested: boolean }>(`/api/v1/nodes/${encodeURIComponent(id)}/${action}`, { method: 'POST' }),
   listNodes: () => apiFetch<NodeRecord[]>('/api/v1/nodes'),
   updateNode: (
     id: string,
@@ -662,6 +674,15 @@ export const helmApi = {
     }),
 
   // Automations
+  automationItems: (id: string, after = -1) =>
+    apiFetch<Array<{
+      id: string; seq: number; status: string; file: string; library: string; node: string | null;
+      elapsedMs: number | null; jobId: string | null; error: string | null; startedAt: string | null;
+    }>>(`/api/v1/automation-runs/${encodeURIComponent(id)}/items?after=${after}`),
+  clearAutomationHistory: (scope: { runIds: string[] } | { allFinished: true }) =>
+    apiFetch<{ deleted: number }>('/api/v1/automation-runs/clear', {
+      method: 'POST', body: JSON.stringify(scope),
+    }),
   listAutomations: () => apiFetch<AutomationRecord[]>('/api/v1/automations'),
   listAutomationRuns: (automationId?: string, limit = 50) =>
     apiFetch<AutomationRunRecord[]>(
@@ -710,9 +731,9 @@ export const helmApi = {
     apiFetch<{ deleted: boolean }>(`/api/v1/automations/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
-  runAutomation: (id: string) =>
+  runAutomation: (id: string, targets?: Record<string, string>) =>
     apiFetch<{ ok: boolean; message: string; run?: AutomationRunRecord }>(
-      `/api/v1/automations/${encodeURIComponent(id)}/run`,
+      `/api/v1/automations/${encodeURIComponent(id)}/run${targets ? '?' + new URLSearchParams(targets) : ''}`,
       { method: 'POST' },
     ),
 };
