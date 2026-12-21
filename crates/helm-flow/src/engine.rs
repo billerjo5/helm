@@ -3977,6 +3977,62 @@ fn simulate_graph_inner(
                 branch_taken = Some("out".into());
                 current_id = next_node_id(&edges_by_src, nid, "out");
             }
+            "web_request" | "webRequest" => {
+                let method = cfg_str(node, "method", "GET").trim().to_ascii_uppercase();
+                let url = render(cfg_str(node, "url", ""), ctx);
+                let expected = cfg_str(node, "expectedStatus", "200-299");
+                summary = format!(
+                    "Would send HTTP {method} to '{}' (expecting {expected}; assuming 'success' in dry-run)",
+                    url.trim()
+                );
+                branch_taken = Some("success".into());
+                current_id = next_node_id(&edges_by_src, nid, "success");
+            }
+            "notify_radarr_sonarr" | "notifyRadarrOrSonarr" => {
+                let arr = cfg_str(node, "arr", "sonarr");
+                let host = render(cfg_str(node, "host", ""), ctx);
+                let unmonitor = cfg_bool(node, "unmonitor", false);
+                summary = format!(
+                    "Would notify {arr} at '{}' (unmonitor={unmonitor}; assuming 'out' in dry-run)",
+                    host.trim()
+                );
+                branch_taken = Some("out".into());
+                current_id = next_node_id(&edges_by_src, nid, "out");
+            }
+            "add_to_radarr" => {
+                let host = render(cfg_str(node, "host", ""), ctx);
+                let term = render(cfg_str(node, "term", "{{file.stem}}"), ctx);
+                summary = format!(
+                    "Would add '{}' to Radarr at '{}' (assuming 'out' in dry-run)",
+                    term.trim(),
+                    host.trim()
+                );
+                branch_taken = Some("out".into());
+                current_id = next_node_id(&edges_by_src, nid, "out");
+            }
+            "apprise" => {
+                let title = render(cfg_str(node, "title", "Helm Media Ops"), ctx);
+                summary = format!("Would send Apprise notification '{title}'");
+                branch_taken = Some("out".into());
+                current_id = next_node_id(&edges_by_src, nid, "out");
+            }
+            "plex_refresh" => {
+                let host = render(cfg_str(node, "host", ""), ctx);
+                let section = cfg_str(node, "sectionId", "all");
+                summary = format!(
+                    "Would refresh Plex section '{section}' at '{}' with translated path",
+                    host.trim()
+                );
+                branch_taken = Some("out".into());
+                current_id = next_node_id(&edges_by_src, nid, "out");
+            }
+            "autoscan_notify" => {
+                let mode = cfg_str(node, "mode", "autoscan");
+                let host = render(cfg_str(node, "host", ""), ctx);
+                summary = format!("Would notify {mode} at '{}'", host.trim());
+                branch_taken = Some("out".into());
+                current_id = next_node_id(&edges_by_src, nid, "out");
+            }
             "external_plugin" => {
                 let slug = cfg_str(node, "pluginSlug", "").trim();
                 if !sim_measured_metrics.is_empty() {
@@ -7290,6 +7346,285 @@ fn execute_graph_inner<'a>(
                             .push(PendingIntegration { target, event_name });
                     }
                     current_id = next_node_id(&edges_by_src, nid, "out");
+                }
+                "web_request" | "webRequest" => {
+                    let method = render(cfg_str(node, "method", "GET"), state)
+                        .trim()
+                        .to_ascii_uppercase();
+                    let url = render(cfg_str(node, "url", ""), state).trim().to_string();
+                    let expected_status =
+                        render(cfg_str(node, "expectedStatus", "200-299"), state);
+                    let timeout_secs = node
+                        .config
+                        .get("timeoutSecs")
+                        .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)))
+                        .unwrap_or(15);
+                    let raw_headers = render(cfg_str(node, "headersJson", "{}"), state);
+                    let headers: HashMap<String, String> = if raw_headers.trim().is_empty() {
+                        HashMap::new()
+                    } else {
+                        serde_json::from_str::<HashMap<String, String>>(raw_headers.trim())
+                            .unwrap_or_default()
+                    };
+                    let body_rendered = render(cfg_str(node, "body", ""), state);
+                    let body = if body_rendered.is_empty() {
+                        None
+                    } else {
+                        Some(body_rendered)
+                    };
+                    let save_status_var = cfg_str(node, "saveStatusVar", "").trim().to_string();
+                    let save_response_var = cfg_str(node, "saveResponseVar", "").trim().to_string();
+
+                    match crate::integrations::execute_web_request(
+                        &crate::integrations::WebRequestConfig {
+                            method: method.clone(),
+                            url: url.clone(),
+                            headers,
+                            body,
+                            expected_status: expected_status.clone(),
+                            timeout_secs,
+                        },
+                    )
+                    .await
+                    {
+                        Ok(outcome) => {
+                            if !save_status_var.is_empty() {
+                                state.flow_variables.insert(
+                                    save_status_var,
+                                    json!(outcome.status_code.to_string()),
+                                );
+                            }
+                            if !save_response_var.is_empty() {
+                                state
+                                    .flow_variables
+                                    .insert(save_response_var, json!(outcome.body.clone()));
+                            }
+                            let branch = if outcome.matched {
+                                "success"
+                            } else {
+                                "alternate"
+                            };
+                            let _ = ltx.send(format!(
+                                "[helm:flow] web_request {method} {url} -> HTTP {} ({branch})",
+                                outcome.status_code
+                            ));
+                            current_id = next_node_id(&edges_by_src, nid, branch);
+                        }
+                        Err(err) => {
+                            let _ = ltx.send(format!(
+                                "[helm:flow] web_request {method} {url} failed: {err}"
+                            ));
+                            if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                                current_id = Some(err_next);
+                            } else if let Some(alt_next) =
+                                next_node_id(&edges_by_src, nid, "alternate")
+                            {
+                                current_id = Some(alt_next);
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+                "notify_radarr_sonarr" | "notifyRadarrOrSonarr" => {
+                    let arr = render(cfg_str(node, "arr", "sonarr"), state);
+                    let host = render(cfg_str(node, "host", ""), state);
+                    let api_key = render(cfg_str(node, "apiKey", ""), state);
+                    let refresh = cfg_bool(node, "refresh", true);
+                    let unmonitor = cfg_bool(node, "unmonitor", false);
+                    let file_path_override = render(cfg_str(node, "filePath", ""), state);
+                    let file_path = if file_path_override.trim().is_empty() {
+                        file.abs_path.clone()
+                    } else {
+                        file_path_override.trim().to_string()
+                    };
+                    match crate::integrations::notify_radarr_or_sonarr(
+                        &crate::integrations::ArrNotifyConfig {
+                            arr,
+                            host,
+                            api_key,
+                            file_path,
+                            refresh,
+                            unmonitor,
+                        },
+                    )
+                    .await
+                    {
+                        Ok(outcome) => {
+                            let _ = ltx.send(format!("[helm:flow] {}", outcome.message));
+                            let branch = if outcome.matched { "out" } else { "not_found" };
+                            current_id = next_node_id(&edges_by_src, nid, branch)
+                                .or_else(|| next_node_id(&edges_by_src, nid, "out"));
+                        }
+                        Err(err) => {
+                            let _ = ltx.send(format!(
+                                "[helm:flow] notify_radarr_sonarr error: {err}"
+                            ));
+                            if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                                current_id = Some(err_next);
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+                "add_to_radarr" => {
+                    let host = render(cfg_str(node, "host", ""), state);
+                    let api_key = render(cfg_str(node, "apiKey", ""), state);
+                    let term_raw = render(cfg_str(node, "term", "{{file.stem}}"), state);
+                    let term = if term_raw.trim().is_empty() {
+                        Path::new(&file.file_name)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(&file.file_name)
+                            .to_string()
+                    } else {
+                        term_raw.trim().to_string()
+                    };
+                    let root_folder_path =
+                        render(cfg_str(node, "rootFolderPath", "/movies"), state);
+                    let quality_profile_id = node
+                        .config
+                        .get("qualityProfileId")
+                        .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+                        .unwrap_or(1);
+                    let monitored = cfg_bool(node, "monitored", true);
+                    let search_for_movie = cfg_bool(node, "searchForMovie", false);
+                    match crate::integrations::add_movie_to_radarr(
+                        &crate::integrations::RadarrAddMovieConfig {
+                            host,
+                            api_key,
+                            term,
+                            root_folder_path,
+                            quality_profile_id,
+                            monitored,
+                            search_for_movie,
+                        },
+                    )
+                    .await
+                    {
+                        Ok(outcome) => {
+                            let _ = ltx.send(format!("[helm:flow] {}", outcome.message));
+                            let branch = if outcome.already_exists {
+                                "exists"
+                            } else {
+                                "out"
+                            };
+                            current_id = next_node_id(&edges_by_src, nid, branch)
+                                .or_else(|| next_node_id(&edges_by_src, nid, "out"));
+                        }
+                        Err(err) => {
+                            let _ = ltx.send(format!("[helm:flow] add_to_radarr error: {err}"));
+                            if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                                current_id = Some(err_next);
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+                "apprise" => {
+                    let api_raw = render(cfg_str(node, "appriseApiUrl", ""), state);
+                    let apprise_api_url = if api_raw.trim().is_empty() {
+                        None
+                    } else {
+                        Some(api_raw.trim().to_string())
+                    };
+                    let urls = render(cfg_str(node, "urls", ""), state);
+                    let title = render(cfg_str(node, "title", "Helm Media Ops"), state);
+                    let body = render(cfg_str(node, "body", "Finished {{file.name}}"), state);
+                    let notify_type = render(cfg_str(node, "notifyType", "info"), state);
+                    match crate::integrations::send_apprise_notification(
+                        &crate::integrations::AppriseConfig {
+                            apprise_api_url,
+                            urls,
+                            title,
+                            body,
+                            notify_type,
+                            auth_header: None,
+                        },
+                    )
+                    .await
+                    {
+                        Ok(outcome) => {
+                            let _ = ltx.send(format!("[helm:flow] {}", outcome.message));
+                            current_id = next_node_id(&edges_by_src, nid, "out");
+                        }
+                        Err(err) => {
+                            let _ = ltx.send(format!("[helm:flow] apprise error: {err}"));
+                            if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                                current_id = Some(err_next);
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+                "plex_refresh" => {
+                    let base_url = render(cfg_str(node, "host", ""), state);
+                    let token = render(cfg_str(node, "token", ""), state);
+                    let section_id = render(cfg_str(node, "sectionId", "all"), state);
+                    let source_prefix = render(cfg_str(node, "sourcePrefix", ""), state);
+                    let target_prefix = render(cfg_str(node, "targetPrefix", ""), state);
+                    match crate::integrations::send_plex_refresh(
+                        &crate::integrations::PlexRefreshConfig {
+                            base_url,
+                            token,
+                            section_id,
+                            file_path: Some(file.abs_path.clone()),
+                            source_prefix,
+                            target_prefix,
+                        },
+                    )
+                    .await
+                    {
+                        Ok(outcome) => {
+                            let _ = ltx.send(format!("[helm:flow] {}", outcome.message));
+                            current_id = next_node_id(&edges_by_src, nid, "out");
+                        }
+                        Err(err) => {
+                            let _ = ltx.send(format!("[helm:flow] plex_refresh error: {err}"));
+                            if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                                current_id = Some(err_next);
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+                "autoscan_notify" => {
+                    let mode = render(cfg_str(node, "mode", "autoscan"), state);
+                    let base_url = render(cfg_str(node, "host", ""), state);
+                    let username = render(cfg_str(node, "username", ""), state);
+                    let secret = render(cfg_str(node, "secret", ""), state);
+                    let source_prefix = render(cfg_str(node, "sourcePrefix", ""), state);
+                    let target_prefix = render(cfg_str(node, "targetPrefix", ""), state);
+                    match crate::integrations::send_autoscan_notification(
+                        &crate::integrations::AutoscanConfig {
+                            base_url,
+                            mode,
+                            username,
+                            secret,
+                            file_path: file.abs_path.clone(),
+                            source_prefix,
+                            target_prefix,
+                        },
+                    )
+                    .await
+                    {
+                        Ok(outcome) => {
+                            let _ = ltx.send(format!("[helm:flow] {}", outcome.message));
+                            current_id = next_node_id(&edges_by_src, nid, "out");
+                        }
+                        Err(err) => {
+                            let _ = ltx.send(format!("[helm:flow] autoscan_notify error: {err}"));
+                            if let Some(err_next) = next_node_id(&edges_by_src, nid, "error") {
+                                current_id = Some(err_next);
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    }
                 }
                 "external_plugin" => {
                     let slug = cfg_str(node, "pluginSlug", "").trim().to_string();
@@ -11486,5 +11821,127 @@ mod tests {
             ),
             "Resumed CPU leg must not consume a GPU slot even on a GPU-capable node"
         );
+    }
+
+    #[tokio::test]
+    async fn live_web_request_404_routes_to_alternate_output() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 7\r\nConnection: close\r\n\r\nmissing",
+                )
+                .await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("clip.mkv");
+        std::fs::write(&src, b"dummy").unwrap();
+        let file = sample_file("h264", &src.to_string_lossy());
+        let lib = Library {
+            id: "lib-web".into(),
+            name: "Web".into(),
+            source_paths: vec![tmp.path().to_string_lossy().into_owned()],
+            cache_dir: tmp.path().to_string_lossy().into_owned(),
+            output_dir: None,
+            container_filter: helm_core::default_container_filter(),
+            exclude_patterns: vec![],
+            folder_watch: false,
+            scan_interval_secs: 3600,
+            intake_delay_secs: 0,
+            skip_hardlinks: false,
+            scan_on_start: false,
+            scanner_threads: 1,
+            paused: false,
+            staging_mode: false,
+            max_staged_files: 0,
+            min_cache_free_mib: 0,
+            staging_auto_expire_hours: 0,
+            staging_expire_action: helm_core::StagingExpireAction::Reject,
+            quarantine_dir: None,
+            auto_quarantine_corrupted: false,
+            schedule: helm_core::default_schedule(),
+            health_check_mode: HealthCheckMode::Off,
+            health_check_gpu: false,
+            transcode_profile: TranscodeProfile::default(),
+            flow_id: None,
+            priority: 0,
+            queue_order: None,
+            required_node_tags: vec![],
+            variables: BTreeMap::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        let graph = FlowGraph {
+            nodes: vec![
+                mk_node("in", "input_file", json!({})),
+                mk_node(
+                    "req",
+                    "web_request",
+                    json!({
+                        "method": "GET",
+                        "url": format!("http://{addr}/not-here"),
+                        "expectedStatus": "200-299",
+                        "saveStatusVar": "http_code"
+                    }),
+                ),
+                mk_node(
+                    "wh_ok",
+                    "http_webhook",
+                    json!({"url": "http://127.0.0.1:1/ok", "eventName": "matched"}),
+                ),
+                mk_node(
+                    "wh_alt",
+                    "http_webhook",
+                    json!({"url": "http://127.0.0.1:1/alt", "eventName": "alt:{{var.http_code}}"}),
+                ),
+                mk_node("done", "stop_skip", json!({"reason": "handled-alt"})),
+            ],
+            edges: vec![
+                mk_edge("e1", "in", "out", "req"),
+                mk_edge("e2", "req", "success", "wh_ok"),
+                mk_edge("e3", "req", "alternate", "wh_alt"),
+                mk_edge("e4", "wh_alt", "out", "done"),
+            ],
+        };
+
+        let (ptx, _prx) = mpsc::unbounded_channel();
+        let (ltx, _lrx) = mpsc::unbounded_channel();
+        let (_ctx, crx) = watch::channel(false);
+        let outcome = execute_flow_with_context(
+            "job-web-404",
+            &graph,
+            &file,
+            &lib,
+            5,
+            &NodeCapabilities::default(),
+            &FlowRuntimeContext::default(),
+            ptx,
+            ltx,
+            crx,
+        )
+        .await
+        .unwrap();
+        srv.await.unwrap();
+
+        match outcome {
+            FlowExecutionOutcome::Skip {
+                reason,
+                post_webhooks,
+                ..
+            } => {
+                assert_eq!(reason, "handled-alt");
+                assert_eq!(post_webhooks.len(), 1);
+                assert_eq!(post_webhooks[0].event_name, "alt:404");
+            }
+            other => panic!("Expected Skip via alternate branch, got {other:?}"),
+        }
     }
 }

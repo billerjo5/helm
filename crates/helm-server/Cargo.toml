@@ -28,6 +28,7 @@ serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 sysinfo.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 tokio-util.workspace = true

@@ -7,6 +7,9 @@ mod ctl_recovery;
 mod ctl_workers;
 mod ctl_access;
 mod ctl_admin;
+mod ctl_config;
+mod ctl_mcp;
+mod ctl_platform;
 
 use std::path::PathBuf;
 
@@ -23,7 +26,7 @@ use helm_worker::agent::{run_remote_node, RemoteNodeConfig};
     version,
     about = "Helm — Open-source media transcoding, health-checking & automation engine"
 )]
-struct Cli {
+pub(crate) struct Cli {
     #[command(subcommand)]
     command: Commands,
 }
@@ -66,6 +69,15 @@ enum Commands {
         /// Scope for the preconfigured startup API key: read, write, or admin (default: admin)
         #[arg(long, env = "HELM_API_KEY_SCOPE")]
         api_key_scope: Option<String>,
+        /// Lock MCP server availability through the environment (true/false; cannot be overridden via UI/API)
+        #[arg(long, env = "HELM_MCP_ENABLED")]
+        mcp_enabled: Option<String>,
+        /// Lock MCP server permissions through the environment (comma-separated: none, read, write, destructive, variables, raw, all)
+        #[arg(long, env = "HELM_MCP_PERMISSIONS")]
+        mcp_permissions: Option<String>,
+        /// Independent MCP authentication token (min 16 chars; accepted only by /api/v1/mcp and GET /api/v1/mcp/settings)
+        #[arg(long, env = "HELM_MCP_TOKEN", hide_env_values = true)]
+        mcp_token: Option<String>,
     },
     /// Inspect local media tools (FFmpeg, HandBrakeCLI, MKVToolNix) and GPU encoders
     Doctor {
@@ -130,6 +142,9 @@ async fn main() -> Result<()> {
             api_key,
             api_key_name,
             api_key_scope,
+            mcp_enabled,
+            mcp_permissions,
+            mcp_token,
         } => {
             let resolved_web_dir = web_dir.or_else(|| {
                 let mut candidates: Vec<PathBuf> = Vec::new();
@@ -158,6 +173,9 @@ async fn main() -> Result<()> {
                     api_key,
                     api_key_name,
                     api_key_scope,
+                    mcp_enabled,
+                    mcp_permissions,
+                    mcp_token,
                 },
             })
             .await?;

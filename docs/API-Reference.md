@@ -1,10 +1,43 @@
 # API Reference
 
-All API endpoints are served under `/api/v1` (except `/health`). JSON payloads use `camelCase` field names.
+The main API uses `/api/v1`. Health checks use `/health` and selected compatibility routes use `/api/v2`. JSON payloads use `camelCase` field names.
 
 When local authentication is enabled, authenticate using either a session cookie or `X-Api-Key: hlm_key_...` / `Authorization: Bearer hlm_key_...`.
 
 ---
+
+## External events and remote servers
+
+An integration can ask Helm to scan one indexed library path with `POST /api/v1/external/autoscan` and a JSON body such as `{"path":"/media/movies/new"}`. Use `POST /api/v1/external/inform` for an individual change such as `{"event":"add","path":"/media/movies/new/movie.mkv"}`. Supported events include `add`, `change` and `delete`. Deletion removes an idle inventory record and leaves the file on disk. Supply `libraryId` for overlapping roots. Widget clients can read `GET /api/v1/external/status`.
+
+In **Servers**, administrators can register up to 32 remote instances. Use the base URL including any path prefix, and give each remote a dedicated read key. The local server contacts each dashboard and node endpoint directly. Use HTTPS over untrusted networks. Keys are stored in the local database, so protect its backups. The summary at `GET /api/v1/servers/summary` includes the local server and excludes unreachable instances from file totals. A library indexed on two servers counts twice.
+
+## Assistant access
+
+MCP is disabled by default. Enable it under **Integrations** or with `helm ctl mcp settings --enable`. Start with read access and enable authentication before opening network access. Remote clients can send JSON-RPC 2.0 requests to `POST /api/v1/mcp`. Local clients can run the stdio bridge.
+
+```sh
+helm ctl mcp tools --allow read
+helm ctl mcp call helm_dashboard_summary --allow read
+helm ctl mcp stdio --allow read
+helm ctl mcp config-snippet --client codex --transport cli
+```
+
+Use a scoped API key via `HELM_API_KEY` in the client environment. A local allowlist can further restrict tools. The server enforces its own permissions on every call. Administrators can view or edit the policy at `/api/v1/mcp/settings` using GET and PUT. Environment overrides apply at startup and lock those controls until removed.
+
+| Server variable | Effect |
+|---|---|
+| `HELM_MCP_ENABLED` | Set `true` or `false` to override availability. |
+| `HELM_MCP_PERMISSIONS` | Choose comma-separated `read`, `write`, `destructive`, `variables` and `raw` permissions, or `none`. A fresh scan requires both write and destructive access. |
+| `HELM_MCP_TOKEN` | Optional independent credential of at least 16 characters for MCP calls and reading MCP settings. It receives the full configured MCP policy. Use a random secret and rotate it by restarting the server. |
+
+Read results mask variable values unless variable access is enabled. Raw tools provide diagnostics and read-only collection exports. The setting update tool only changes `queue_order`. Review diagnostic data before sharing it.
+
+## Diagnostics and sample clips
+
+Use `helm ctl config --help` for saved connections. Treat the profile file as a secret because it can hold API keys and sessions. Use `helm ctl server time` for a clock check, `helm ctl server ready` to check readiness and `helm ctl api list` to discover documented endpoints. Administrators can inspect `GET /api/v1/system/debug`, select a category such as `/api/v1/system/debug/queues` or request a paginated export using `POST /api/v1/system/db-export`.
+
+From the file inspector, generate a sample with FFmpeg or send `POST /api/v1/files/{id}/sample` with `{"startSecs":15,"durationSecs":10}`. Helm attempts a stream copy first and can fall back to an H.264/AAC Matroska clip. The response gives the path on the server. Clips remain in the data directory under `samples/` until removed and consume disk space. Valid durations range from 0.5 to 300 seconds.
 
 ## Health, Dashboard & Live Events
 

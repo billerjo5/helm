@@ -1992,6 +1992,8 @@ pub enum IntegrationKind {
     Discord,
     Slack,
     Webhook,
+    Autoscan,
+    Apprise,
 }
 
 impl IntegrationKind {
@@ -2004,6 +2006,8 @@ impl IntegrationKind {
             Self::Discord => "discord",
             Self::Slack => "slack",
             Self::Webhook => "webhook",
+            Self::Autoscan => "autoscan",
+            Self::Apprise => "apprise",
         }
     }
 
@@ -2015,8 +2019,91 @@ impl IntegrationKind {
             "jellyfin" => Self::Jellyfin,
             "discord" => Self::Discord,
             "slack" => Self::Slack,
+            "autoscan" => Self::Autoscan,
+            "apprise" => Self::Apprise,
             _ => Self::Webhook,
         }
+    }
+}
+
+/// Canonical notification events supported by Discord, Slack, Webhook, and Apprise rules.
+pub const NOTIFICATION_EVENTS: &[(&str, &str, &str)] = &[
+    ("on_server_started", "Server Started", "system"),
+    ("on_worker_connected", "Worker Connected", "system"),
+    ("on_worker_disconnected", "Worker Disconnected", "system"),
+    ("on_cache_full", "Cache / Staging Full", "system"),
+    ("on_update_ready", "Server Update Ready", "system"),
+    ("on_transcode_success", "Transcode Succeeded", "transcode"),
+    ("on_transcode_failed", "Transcode Failed", "transcode"),
+    ("on_transcode_cancelled", "Transcode Cancelled", "transcode"),
+    ("on_health_success", "Health Check Succeeded", "health"),
+    ("on_health_failed", "Health Check Failed", "health"),
+    ("on_health_cancelled", "Health Check Cancelled", "health"),
+    ("on_staged", "Staged Result Needs Review", "review"),
+    ("on_job_completed", "Any Job Completed", "legacy"),
+    ("on_job_failed", "Any Job Failed", "legacy"),
+    ("on_health_corrupted", "Health Corrupted", "legacy"),
+    ("on_scan_added", "New Files Scanned", "scan"),
+];
+
+pub fn normalize_notification_event(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on_server_started" | "server_started" | "serverstarted" | "server-started" => {
+            Some("on_server_started")
+        }
+        "on_worker_connected"
+        | "worker_connected"
+        | "workerconnected"
+        | "node_connected"
+        | "worker-connected" => Some("on_worker_connected"),
+        "on_worker_disconnected"
+        | "worker_disconnected"
+        | "workerdisconnected"
+        | "node_disconnected"
+        | "worker-disconnected" => Some("on_worker_disconnected"),
+        "on_cache_full" | "cache_full" | "cachefull" | "cache-full" => Some("on_cache_full"),
+        "on_update_ready" | "update_ready" | "updateready" | "server_update" | "update-ready" => {
+            Some("on_update_ready")
+        }
+        "on_transcode_success"
+        | "transcode_success"
+        | "transcodesuccess"
+        | "transcode-success" => Some("on_transcode_success"),
+        "on_transcode_failed"
+        | "transcode_failed"
+        | "transcodefail"
+        | "transcodefailed"
+        | "transcode-failed" => Some("on_transcode_failed"),
+        "on_transcode_cancelled"
+        | "transcode_cancelled"
+        | "transcode_canceled"
+        | "transcodecancelled"
+        | "transcode-cancelled" => Some("on_transcode_cancelled"),
+        "on_health_success"
+        | "health_success"
+        | "healthchecksuccess"
+        | "health-success" => Some("on_health_success"),
+        "on_health_failed"
+        | "health_failed"
+        | "healthcheckfail"
+        | "healthcheckfailed"
+        | "health-failed" => Some("on_health_failed"),
+        "on_health_cancelled"
+        | "health_cancelled"
+        | "health_canceled"
+        | "healthcheckcancelled"
+        | "health-cancelled" => Some("on_health_cancelled"),
+        "on_staged"
+        | "on_review_needed"
+        | "review_needed"
+        | "staged"
+        | "needs_review"
+        | "review-needed" => Some("on_staged"),
+        "on_job_completed" | "job_completed" => Some("on_job_completed"),
+        "on_job_failed" | "job_failed" => Some("on_job_failed"),
+        "on_health_corrupted" | "health_corrupted" => Some("on_health_corrupted"),
+        "on_scan_added" | "scan_added" => Some("on_scan_added"),
+        _ => None,
     }
 }
 

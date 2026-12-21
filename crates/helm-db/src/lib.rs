@@ -445,6 +445,132 @@ impl Database {
         &self.pool
     }
 
+    pub async fn db_status_report(&self) -> Result<serde_json::Value> {
+        const TABLES: &[&str] = &[
+            "libraries",
+            "media_files",
+            "jobs",
+            "nodes",
+            "flows",
+            "automations",
+            "automation_runs",
+            "plugins",
+            "integrations",
+            "users",
+            "api_keys",
+            "settings",
+            "config_revisions",
+            "storage_changes",
+        ];
+        let mut collections = Vec::with_capacity(TABLES.len());
+        for &table in TABLES {
+            let query = format!("SELECT COUNT(*) FROM {table}");
+            let count: i64 = sqlx::query_scalar(&query)
+                .fetch_one(&self.pool)
+                .await
+                .unwrap_or(-1);
+            collections.push(serde_json::json!({
+                "collection": table,
+                "ready": count >= 0,
+                "count": count,
+            }));
+        }
+        let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap_or_else(|_| "unknown".into());
+        let page_count: i64 = sqlx::query_scalar("PRAGMA page_count")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap_or(0);
+        let page_size: i64 = sqlx::query_scalar("PRAGMA page_size")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap_or(0);
+        let migrations_applied: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap_or(0);
+        Ok(serde_json::json!({
+            "ok": true,
+            "engine": "sqlite",
+            "journalMode": journal_mode,
+            "pageCount": page_count,
+            "pageSize": page_size,
+            "dbSizeBytes": page_count.saturating_mul(page_size),
+            "migrationsApplied": migrations_applied,
+            "collections": collections,
+        }))
+    }
+
+    pub async fn db_smoke_report(&self) -> Result<serde_json::Value> {
+        const TABLES: &[&str] = &[
+            "libraries",
+            "media_files",
+            "jobs",
+            "nodes",
+            "flows",
+            "automations",
+            "plugins",
+            "integrations",
+            "users",
+            "api_keys",
+            "settings",
+            "config_revisions",
+            "storage_changes",
+        ];
+        let quick_check: String = sqlx::query_scalar("PRAGMA quick_check")
+            .fetch_one(&self.pool)
+            .await?;
+        let mig_rows = sqlx::query(
+            "SELECT version, description, success FROM _sqlx_migrations ORDER BY version ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut failed_migrations = Vec::new();
+        let mut latest_version: Option<i64> = None;
+        let mut latest_description: Option<String> = None;
+        for row in &mig_rows {
+            let ver: i64 = row.get("version");
+            let desc: String = row.get("description");
+            let ok: bool = row.get("success");
+            if !ok {
+                failed_migrations.push(ver);
+            }
+            latest_version = Some(ver);
+            latest_description = Some(desc);
+        }
+        let mut tables_verified = Vec::new();
+        let mut missing_tables = Vec::new();
+        for &table in TABLES {
+            let exists: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+            )
+            .bind(table)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap_or(0);
+            if exists > 0 {
+                tables_verified.push(table);
+            } else {
+                missing_tables.push(table);
+            }
+        }
+        let ok = quick_check.eq_ignore_ascii_case("ok")
+            && failed_migrations.is_empty()
+            && missing_tables.is_empty();
+        Ok(serde_json::json!({
+            "ok": ok,
+            "integrity": quick_check,
+            "migrationsApplied": mig_rows.len(),
+            "failedMigrations": failed_migrations,
+            "latestVersion": latest_version,
+            "latestDescription": latest_description,
+            "tablesVerified": tables_verified,
+            "missingTables": missing_tables,
+        }))
+    }
+
     pub async fn backup_to(&self, dest: &Path) -> Result<u64> {
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
@@ -2847,6 +2973,15 @@ impl Database {
         .fetch_one(&self.pool)
         .await?;
         Ok(count)
+    }
+
+    pub async fn list_jobs_for_export(&self, limit: i64, offset: i64) -> Result<Vec<Job>> {
+        let rows = sqlx::query("SELECT * FROM jobs ORDER BY started_at DESC, id DESC LIMIT ? OFFSET ?")
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows.iter().map(row_to_job).collect())
     }
 
     pub async fn list_jobs_for_log_search(

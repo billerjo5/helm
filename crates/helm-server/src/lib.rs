@@ -8,6 +8,8 @@ pub mod dashboards;
 mod file_recovery;
 pub mod help_console;
 pub mod cron;
+pub mod diagnostics;
+pub mod external;
 pub mod nodes_ws;
 pub mod oidc;
 pub mod openapi;
@@ -20,7 +22,10 @@ mod source_probe;
 mod report_search;
 mod plugin_stacks;
 mod plugin_repository;
+pub mod mcp;
+pub mod sample;
 pub mod scanner;
+pub mod servers;
 
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
@@ -126,6 +131,17 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
     let db_path = cfg.data_dir.join("helm.db");
     let db = Database::connect(&db_path).await?;
     let active_auth_secret = auth::apply_startup_auth_config(&db, &cfg.auth).await?;
+    let (mcp_token_hash, mcp_env_locks) = auth::parse_startup_mcp_runtime(&cfg.auth)?;
+    if mcp_token_hash.is_some() {
+        info!("Configured independent startup MCP authentication token");
+    }
+    if mcp_env_locks.enabled.is_some() || mcp_env_locks.permissions.is_some() {
+        info!(
+            enabled_locked = mcp_env_locks.enabled.is_some(),
+            permissions_locked = mcp_env_locks.permissions.is_some(),
+            "Loaded environment-locked MCP policy"
+        );
+    }
     let env_sso_providers = oidc::load_env_sso_providers();
     if !env_sso_providers.is_empty() {
         let names: Vec<&str> = env_sso_providers.keys().map(String::as_str).collect();
@@ -175,13 +191,22 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
         login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
-        auth_runtime: auth::AuthRuntime::with_startup(active_auth_secret, env_sso_providers),
+        auth_runtime: auth::AuthRuntime::with_startup(active_auth_secret, env_sso_providers)
+            .with_startup_mcp(mcp_token_hash, mcp_env_locks),
     };
 
     spawn_automation_loops(state.clone());
     plugin_repository::start(state.clone());
     phase4_routes::spawn_integration_event_loop(state.clone());
     phase4_routes::spawn_backup_scheduler_loop(state.clone());
+
+    // Emit server startup event shortly after boot so Startup notification rules receive it
+    let start_events = state.events.clone();
+    let start_ver = state.version.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _ = start_events.send(LiveEvent::ServerStarted { version: start_ver });
+    });
 
     let intake = state.watchers.clone();
     tokio::spawn(async move {
@@ -302,6 +327,7 @@ pub fn build_router_with_metrics(
         .route("/files/{id}/requeue", post(requeue_file))
         .route("/files/{id}/health-check", post(queue_health_check))
         .route("/files/{id}/rescan", post(rescan_file))
+        .route("/files/{id}/sample", post(sample::create_file_sample))
         .route("/files/{id}/release-intake", post(release_intake))
         .route("/files/{id}/priority", patch(update_file_priority))
         .route("/files/{id}/verdict", post(file_staging_verdict))
@@ -382,6 +408,24 @@ pub fn build_router_with_metrics(
         )
         .route("/system/capabilities", get(get_capabilities))
         .route("/system/settings", get(get_settings).put(put_settings))
+        .route("/system/settings/schema", get(diagnostics::get_settings_schema))
+        .route(
+            "/system/time",
+            get(diagnostics::get_server_time).post(diagnostics::get_server_time),
+        )
+        .route("/system/debug", get(diagnostics::get_system_debug))
+        .route(
+            "/system/debug/{category}",
+            get(diagnostics::get_system_debug_category),
+        )
+        .route(
+            "/system/db-status",
+            get(diagnostics::get_db_statuses).post(diagnostics::get_db_statuses),
+        )
+        .route("/system/db-smoke", get(diagnostics::get_db_smoke))
+        .route("/system/db-export", post(diagnostics::db_export_readonly))
+        .route("/system/processes", get(diagnostics::get_system_processes))
+        .route("/system/tool-help/{tool}", get(diagnostics::get_tool_help))
         .route(
             "/system/variables",
             get(get_global_variables).put(put_global_variables),
@@ -448,6 +492,29 @@ pub fn build_router_with_metrics(
             "/integrations/{id}/test",
             post(phase4_routes::test_integration_handler),
         )
+        .route("/notifications", get(phase4_routes::get_notifications_config))
+        .route(
+            "/notifications/discord",
+            put(phase4_routes::update_discord_notification),
+        )
+        .route(
+            "/notifications/test",
+            post(phase4_routes::test_notification_handler),
+        )
+        .route("/external/inform", post(external::external_inform))
+        .route("/external/autoscan", post(external::external_autoscan))
+        .route("/external/status", get(external::external_widget_status))
+        .route("/mcp", post(mcp::handle_mcp_rpc))
+        .route(
+            "/mcp/settings",
+            get(mcp::get_mcp_settings).put(mcp::update_mcp_settings),
+        )
+        .route(
+            "/servers",
+            get(servers::list_remote_servers).post(servers::add_remote_server),
+        )
+        .route("/servers/summary", get(servers::get_servers_summary))
+        .route("/servers/{id}", delete(servers::delete_remote_server))
         .route("/auth/status", get(auth::get_auth_status))
         .route("/auth/verify", get(auth::verify_auth_token))
         .route("/openapi.json", get(openapi::get_openapi_spec))
@@ -531,9 +598,31 @@ pub fn build_router_with_metrics(
         .layer(middleware::from_fn(dashboards::track_endpoint_latency))
         .layer(axum::Extension(endpoint_metrics));
 
+    let api_v2 = Router::new()
+        .route("/status", get(external::external_widget_status))
+        .route("/is-server-alive", post(external::is_server_alive))
+        .route("/get-time-now", post(diagnostics::get_server_time))
+        .route("/debug", get(diagnostics::get_system_debug))
+        .route(
+            "/debug-vars/{category}",
+            get(diagnostics::get_system_debug_category),
+        )
+        .route("/get-db-statuses", post(diagnostics::get_db_statuses))
+        .route("/rust/db-smoke", get(diagnostics::get_db_smoke))
+        .route("/cruddb", post(diagnostics::db_export_readonly))
+        .route("/create-sample", post(sample::create_sample_v2))
+        .route("/mcp", post(mcp::handle_mcp_rpc))
+        .route("/mcp-settings", get(mcp::get_mcp_settings))
+        .route("/admin/mcp-settings", post(mcp::update_mcp_settings))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::auth_middleware,
+        ));
+
     Router::new()
         .route("/health", get(health))
         .nest("/api/v1", api)
+        .nest("/api/v2", api_v2)
         .fallback(serve_web_asset)
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
@@ -553,6 +642,12 @@ impl ApiError {
     }
     pub fn conflict(msg: impl std::fmt::Display) -> Self {
         Self(StatusCode::CONFLICT, msg.to_string())
+    }
+    pub fn forbidden(msg: impl Into<String>) -> Self {
+        Self(StatusCode::FORBIDDEN, msg.into())
+    }
+    pub fn internal(msg: impl Into<String>) -> Self {
+        Self(StatusCode::INTERNAL_SERVER_ERROR, msg.into())
     }
 }
 
@@ -3356,11 +3451,13 @@ async fn get_capabilities(State(state): State<AppState>) -> ApiResult<NodeCapabi
 fn filter_public_settings(
     mut map: serde_json::Map<String, serde_json::Value>,
 ) -> serde_json::Map<String, serde_json::Value> {
-    // Never expose secret-bearing auth settings via the generic settings endpoint.
+    // Never expose secret-bearing auth, MCP, or remote server settings via the generic settings endpoint.
     map.remove("oidc_config");
     map.remove("plugin_repository_v1");
     map.remove("sso_providers");
     map.remove("auth_signing_secret_digest");
+    map.remove(mcp::MCP_SETTINGS_KEY);
+    map.remove(servers::REMOTE_SERVERS_SETTING_KEY);
     map
 }
 
@@ -3425,6 +3522,16 @@ async fn put_settings(
     if body.contains_key("auth_signing_secret_digest") {
         return Err(ApiError::bad_request(
             "Internal authentication signing state is managed automatically by Helm",
+        ));
+    }
+    if body.contains_key(mcp::MCP_SETTINGS_KEY) {
+        return Err(ApiError::bad_request(
+            "MCP settings must be managed via /api/v1/mcp/settings",
+        ));
+    }
+    if body.contains_key(servers::REMOTE_SERVERS_SETTING_KEY) {
+        return Err(ApiError::bad_request(
+            "Remote Helm server connections must be managed via /api/v1/servers",
         ));
     }
     if let Some(raw_order) = body.get("queue_order") {

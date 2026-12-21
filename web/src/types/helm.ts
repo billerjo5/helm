@@ -803,8 +803,10 @@ export type IntegrationKind =
   | 'radarr'
   | 'plex'
   | 'jellyfin'
+  | 'autoscan'
   | 'discord'
   | 'slack'
+  | 'apprise'
   | 'webhook';
 
 export interface IntegrationRecord {
@@ -1169,4 +1171,89 @@ export interface StagingResult {
   status?: FileStatus;
   cleanupPending?: boolean;
   error?: string;
+}
+
+export interface McpPermissions {
+  allowRead: boolean;
+  allowWrite: boolean;
+  allowDestructive: boolean;
+  allowVariables: boolean;
+  allowRawApi: boolean;
+}
+
+export type McpSettingsPatch = Partial<McpPermissions & { enabled: boolean }>;
+
+export interface McpSettings extends McpPermissions {
+  enabled: boolean;
+  locks: {
+    enabled: boolean;
+    permissions: boolean;
+    enabledEnvVar: string;
+    permissionsEnvVar: string;
+  };
+  hasSeededMcpToken: boolean;
+  endpoint: string;
+  toolCount: number;
+  effectiveTools: { name: string; category: string; description: string }[];
+}
+
+interface MonitoredServerCounters {
+  totalFiles: number;
+  queuedTranscode: number;
+  processing: number;
+  staged: number;
+  completed: number;
+  transcodeErrors: number;
+  healthQueued: number;
+  healthErrors: number;
+  activeJobs: number;
+  totalNodes: number;
+  onlineNodes: number;
+  spaceSavedBytes: number;
+}
+
+export interface MonitoredServer extends MonitoredServerCounters {
+  id: string;
+  name: string;
+  url: string | null;
+  isLocal: boolean;
+  enabled: boolean;
+  reachable: boolean;
+  version: string | null;
+  uptimeSecs: number | null;
+  error: string | null;
+  checkedAt: string;
+}
+
+export interface MultiServerSummary {
+  generatedAt: string;
+  totals: MonitoredServerCounters & {
+    serverCount: number;
+    onlineServers: number;
+    offlineServers: number;
+  };
+  servers: MonitoredServer[];
+}
+
+export interface AddRemoteServerRequest {
+  name: string;
+  url: string;
+  enabled: boolean;
+  apiKey?: string;
+}
+
+export interface SampleClip {
+  fileId: string;
+  sourcePath: string;
+  samplePath: string;
+  fileName: string;
+  requestedDurationSecs: number;
+  startSecs: number;
+  actualDurationSecs: number | null;
+  sizeBytes: number;
+  videoCodec: string | null;
+  container: string | null;
+  streamCopied: boolean;
+  sourceIntact: boolean;
+  createdAt: string;
 }

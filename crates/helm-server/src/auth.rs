@@ -38,6 +38,8 @@ const MAX_CONCURRENT_ARGON2: usize = 4;
 pub struct AuthRuntime {
     pub signing_secret: Option<String>,
     pub env_sso_providers: Arc<BTreeMap<String, SsoProviderStoredConfig>>,
+    pub mcp_token_hash: Option<String>,
+    pub mcp_env_locks: crate::mcp::McpEnvLocks,
 }
 
 impl AuthRuntime {
@@ -45,6 +47,8 @@ impl AuthRuntime {
         Self {
             signing_secret,
             env_sso_providers: Arc::new(BTreeMap::new()),
+            mcp_token_hash: None,
+            mcp_env_locks: crate::mcp::McpEnvLocks::default(),
         }
     }
 
@@ -55,7 +59,32 @@ impl AuthRuntime {
         Self {
             signing_secret,
             env_sso_providers: Arc::new(env_sso_providers),
+            mcp_token_hash: None,
+            mcp_env_locks: crate::mcp::McpEnvLocks::default(),
         }
+    }
+
+    pub fn with_startup_mcp(
+        mut self,
+        mcp_token_hash: Option<String>,
+        mcp_env_locks: crate::mcp::McpEnvLocks,
+    ) -> Self {
+        self.mcp_token_hash = mcp_token_hash;
+        self.mcp_env_locks = mcp_env_locks;
+        self
+    }
+
+    /// Constant-time check for whether the request carries the independent `HELM_MCP_TOKEN`.
+    pub fn matches_mcp_token(&self, headers: &HeaderMap) -> bool {
+        let Some(expected_hash) = self.mcp_token_hash.as_deref() else {
+            return false;
+        };
+        let Some(raw) = extract_api_key(headers) else {
+            return false;
+        };
+        let provided_hash = hash_secret_token(&raw);
+        provided_hash.len() == expected_hash.len()
+            && bool::from(provided_hash.as_bytes().ct_eq(expected_hash.as_bytes()))
     }
 }
 
@@ -70,6 +99,11 @@ impl std::fmt::Debug for AuthRuntime {
                 "env_sso_providers",
                 &self.env_sso_providers.keys().collect::<Vec<_>>(),
             )
+            .field(
+                "mcp_token_hash",
+                &self.mcp_token_hash.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("mcp_env_locks", &self.mcp_env_locks)
             .finish()
     }
 }
@@ -86,6 +120,9 @@ pub struct StartupAuthConfig {
     pub api_key: Option<String>,
     pub api_key_name: Option<String>,
     pub api_key_scope: Option<String>,
+    pub mcp_enabled: Option<String>,
+    pub mcp_permissions: Option<String>,
+    pub mcp_token: Option<String>,
 }
 
 impl std::fmt::Debug for StartupAuthConfig {
@@ -105,8 +142,42 @@ impl std::fmt::Debug for StartupAuthConfig {
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("api_key_name", &self.api_key_name)
             .field("api_key_scope", &self.api_key_scope)
+            .field("mcp_enabled", &self.mcp_enabled)
+            .field("mcp_permissions", &self.mcp_permissions)
+            .field("mcp_token", &self.mcp_token.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
+}
+
+/// Parse startup MCP environment locks and independent MCP token hash.
+pub fn parse_startup_mcp_runtime(
+    cfg: &StartupAuthConfig,
+) -> Result<(Option<String>, crate::mcp::McpEnvLocks)> {
+    let mcp_token_hash = match cfg.mcp_token.as_deref().map(str::trim) {
+        Some("") | None => None,
+        Some(tok) => {
+            ensure!(
+                tok.len() >= 16,
+                "HELM_MCP_TOKEN must be at least 16 characters"
+            );
+            Some(hash_secret_token(tok))
+        }
+    };
+    let enabled = match cfg.mcp_enabled.as_deref().map(str::trim) {
+        Some("") | None => None,
+        Some(raw) => Some(crate::mcp::parse_env_bool("HELM_MCP_ENABLED", raw)?),
+    };
+    let permissions = match cfg.mcp_permissions.as_deref().map(str::trim) {
+        Some("") | None => None,
+        Some(raw) => Some(crate::mcp::parse_env_permissions(raw)?),
+    };
+    Ok((
+        mcp_token_hash,
+        crate::mcp::McpEnvLocks {
+            enabled,
+            permissions,
+        },
+    ))
 }
 
 fn secret_digest(secret: &str) -> String {
@@ -660,6 +731,21 @@ fn is_admin_only_path(path: &str, method: &Method) -> bool {
     if p == "/system/cache" || p == "/system/backup" || p == "/system/backups" || p.starts_with("/system/backups/") {
         return true;
     }
+    // System diagnostics, DB status/smoke/export, and process listings are strictly admin-only.
+    if p == "/system/debug"
+        || p.starts_with("/system/debug/")
+        || p == "/system/db-status"
+        || p == "/system/db-smoke"
+        || p == "/system/db-export"
+        || p == "/system/processes"
+        || p == "/api/v2/get-db-statuses"
+        || p == "/api/v2/debug"
+        || p.starts_with("/api/v2/debug-vars/")
+        || p == "/api/v2/rust/db-smoke"
+        || p == "/api/v2/cruddb"
+    {
+        return true;
+    }
     if p == "/stats/space-saved" && *method == Method::POST {
         return true;
     }
@@ -674,10 +760,24 @@ fn is_admin_only_path(path: &str, method: &Method) -> bool {
     }
     // Credential-bearing integration edits/tests are admin-only so write/operator roles cannot
     // retarget an existing integration URL to harvest masked secrets.
-    if p.starts_with("/integrations") && *method != Method::GET {
+    if (p.starts_with("/integrations") || p.starts_with("/notifications")) && *method != Method::GET {
+        return true;
+    }
+    // MCP settings updates and remote server management (credentials/URLs) are strictly admin-only.
+    if (p == "/mcp/settings" && *method != Method::GET)
+        || p == "/api/v2/admin/mcp-settings"
+        || ((p == "/servers" || p.starts_with("/servers/"))
+            && p != "/servers/summary"
+            && *method != Method::GET)
+    {
         return true;
     }
     false
+}
+
+fn is_mcp_token_allowed_path(norm_path: &str, method: &Method) -> bool {
+    (matches!(norm_path, "/mcp" | "/api/v2/mcp") && *method == Method::POST)
+        || (matches!(norm_path, "/mcp/settings" | "/api/v2/mcp-settings") && *method == Method::GET)
 }
 
 fn scope_permits(scope: ApiKeyScope, method: &Method, path: &str) -> bool {
@@ -686,11 +786,38 @@ fn scope_permits(scope: ApiKeyScope, method: &Method, path: &str) -> bool {
         ApiKeyScope::Admin => true,
         ApiKeyScope::Write => !is_admin_only_path(p, method),
         ApiKeyScope::Read => {
+            if matches!(
+                p,
+                "/api/v2/is-server-alive"
+                    | "/api/v2/get-time-now"
+                    | "/system/time"
+                    | "/mcp"
+                    | "/api/v2/mcp"
+            ) && *method == Method::POST
+            {
+                return true;
+            }
             if *method != Method::GET && *method != Method::HEAD {
                 return false;
             }
-            // Read-scoped keys cannot read admin-only user/api-key/OIDC config listings or download raw DB backups
-            !is_admin_only_path(p, method) && !matches!(p, "/fs/list" | "/fs/check")
+            // Read-scoped keys/viewers cannot read admin-only user/api-key/SSO/OIDC/node-token/backup/diagnostics
+            // endpoints or enumerate host filesystem paths.
+            !(is_admin_only_path(p, method)
+                || p.starts_with("/auth/users")
+                || p.starts_with("/auth/api-keys")
+                || p == "/auth/oidc/config"
+                || (p.starts_with("/auth/sso/providers") && p != "/auth/sso/providers/public")
+                || p == "/nodes/tokens"
+                || p.starts_with("/nodes/tokens/")
+                || p == "/fs/list"
+                || p == "/fs/check"
+                || p.starts_with("/system/backups")
+                || p == "/system/debug"
+                || p.starts_with("/system/debug/")
+                || p == "/system/db-status"
+                || p == "/system/db-smoke"
+                || p == "/system/processes"
+                || p == "/api/v2/rust/db-smoke")
         }
     }
 }
@@ -754,9 +881,27 @@ pub async fn auth_middleware(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let path = req.uri().path().to_string();
+    // Axum strips the nesting prefix from req.uri(). Use the original route
+    // so compatibility aliases receive the same checks as native endpoints.
+    let path = req
+        .extensions()
+        .get::<axum::extract::OriginalUri>()
+        .map(|uri| uri.0.path())
+        .unwrap_or(req.uri().path())
+        .to_owned();
     let method = req.method().clone();
 
+    let normalized = path.strip_prefix("/api/v1").unwrap_or(&path);
+    if method != Method::OPTIONS {
+        if state.auth_runtime.matches_mcp_token(req.headers())
+            && !is_mcp_token_allowed_path(normalized, &method)
+        {
+            return ApiError::forbidden("This token is restricted to MCP").into_response();
+        }
+        if matches!(normalized, "/mcp" | "/api/v2/mcp") && !check_same_origin(req.headers()) {
+            return ApiError::forbidden("Cross-origin MCP request rejected").into_response();
+        }
+    }
     if is_public_api_path(&path) || method == Method::OPTIONS {
         return next.run(req).await;
     }
@@ -773,17 +918,39 @@ pub async fn auth_middleware(
     };
 
     if !auth_enabled {
+        if is_mcp_token_allowed_path(normalized, &method)
+            && state.auth_runtime.mcp_token_hash.is_some()
+            && !state.auth_runtime.matches_mcp_token(req.headers())
+            && method == Method::POST
+        {
+            return ApiError(StatusCode::UNAUTHORIZED, "MCP token required".into()).into_response();
+        }
         return next.run(req).await;
     }
+
+    let norm_path = path.strip_prefix("/api/v1").unwrap_or(&path);
 
     let identity = match resolve_request_identity(&state, req.headers()).await {
         Ok(Some(id)) => id,
         Ok(None) => {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({ "error": "Authentication required" })),
-            )
-                .into_response();
+            if is_mcp_token_allowed_path(norm_path, &method)
+                && state.auth_runtime.matches_mcp_token(req.headers())
+            {
+                AuthIdentity {
+                    user: None,
+                    scope: ApiKeyScope::Read,
+                    via_cookie: false,
+                    session_token_hash: None,
+                    auth_method: "mcp_token".to_string(),
+                    auth_provider: None,
+                }
+            } else {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "error": "Authentication required" })),
+                )
+                    .into_response();
+            }
         }
         Err(e) => {
             return (
@@ -805,9 +972,6 @@ pub async fn auth_middleware(
         )
             .into_response();
     }
-
-    // Allow authenticated users to change their own password regardless of role
-    let norm_path = path.strip_prefix("/api/v1").unwrap_or(&path);
 
     // If an administrator issued a temporary password, force the user to change it before using
     // any other protected endpoint.
@@ -936,6 +1100,11 @@ pub async fn setup_initial_admin(
     headers: HeaderMap,
     Json(body): Json<AuthCredentialsPayload>,
 ) -> std::result::Result<Response, ApiError> {
+    if state.auth_runtime.matches_mcp_token(&headers) {
+        return Err(ApiError::forbidden(
+            "Seeded MCP token cannot initialize administrator credentials",
+        ));
+    }
     // Reject immediately before incurring Argon2 CPU cost if setup is already complete
     // (atomic DB transaction check below still prevents concurrent setup races).
     if state.db.count_users().await? > 0 {
