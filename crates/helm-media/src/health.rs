@@ -7,7 +7,6 @@ use helm_core::{
     QuickHealthEngine,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 
 use crate::probe::probe_file;
@@ -729,6 +728,7 @@ pub async fn run_health_check_with_options(
 
         if !policy.enabled || !policy.thorough_enabled {
             let _ = progress_tx.send(RunProgress {
+                written_bytes: None,
                 progress_pct: 100.0,
                 fps: 0.0,
                 speed: 0.0,
@@ -944,7 +944,7 @@ async fn run_handbrake_quick_scan(
     let preview = format!("{handbrake_bin} {}", shell_join(&args));
     let _ = log_tx.send(format!("$ {preview}"));
 
-    let mut child = Command::new(handbrake_bin)
+    let mut child = crate::process_priority::media_command(handbrake_bin)
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1051,7 +1051,7 @@ async fn run_thorough_decode_pass(
     let preview = format!("{ffmpeg_bin} {}", shell_join(&args));
     let _ = log_tx.send(format!("$ {preview}"));
 
-    let mut child = Command::new(ffmpeg_bin)
+    let mut child = crate::process_priority::media_command(ffmpeg_bin)
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

@@ -3483,6 +3483,16 @@ impl Database {
             updated_at: now,
         };
         let mut tx = self.pool.begin().await?;
+        Self::insert_flow_tx(&mut tx, &flow, summary).await?;
+        tx.commit().await?;
+        Ok(flow)
+    }
+
+    async fn insert_flow_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        flow: &FlowRecord,
+        summary: &str,
+    ) -> Result<()> {
         sqlx::query(
             r#"
             INSERT INTO flows (id, name, description, version, graph_json, is_template, template_key, created_at, updated_at)
@@ -3498,12 +3508,12 @@ impl Database {
         .bind(&flow.template_key)
         .bind(&flow.created_at)
         .bind(&flow.updated_at)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
 
-        let snap = serde_json::to_string(&flow)?;
+        let snap = serde_json::to_string(flow)?;
         record_config_revision_tx(
-            &mut tx,
+            tx,
             ConfigEntityType::Flow,
             &flow.id,
             &flow.name,
@@ -3512,8 +3522,63 @@ impl Database {
             &flow.created_at,
         )
         .await?;
+        Ok(())
+    }
+
+    /// Save a private copy. Other libraries and automations may still use the previous graph.
+    pub async fn assign_stack_flow(
+        &self,
+        mut library: Library,
+        graph: helm_core::FlowGraph,
+    ) -> Result<Option<Library>> {
+        let now = Utc::now().to_rfc3339();
+        let flow = FlowRecord {
+            id: Uuid::new_v4().to_string(),
+            name: format!("{} · Plugin stack", library.name),
+            description: "Ordered plugins with staged output".into(),
+            version: 1,
+            graph,
+            is_template: false,
+            template_key: None,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        let mut tx = self.pool.begin().await?;
+        Self::insert_flow_tx(&mut tx, &flow, "Created library stack").await?;
+        let updated = sqlx::query(
+            "UPDATE libraries SET flow_id = ?, updated_at = ? WHERE id = ? AND updated_at = ?",
+        )
+        .bind(&flow.id)
+        .bind(&now)
+        .bind(&library.id)
+        .bind(&library.updated_at)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() != 1 {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        ensure_baseline_revision_tx(
+            &mut tx,
+            ConfigEntityType::Library,
+            &library.id,
+            &library.name,
+            &serde_json::to_string(&library)?,
+            &library.updated_at,
+        ).await?;
+        library.flow_id = Some(flow.id);
+        library.updated_at = now;
+        record_config_revision_tx(
+            &mut tx,
+            ConfigEntityType::Library,
+            &library.id,
+            &library.name,
+            "Assigned plugin stack",
+            &serde_json::to_string(&library)?,
+            &library.updated_at,
+        ).await?;
         tx.commit().await?;
-        Ok(flow)
+        Ok(Some(library))
     }
 
     /// Atomically insert multiple flows (with pre-assigned IDs, e.g. for portable bundle imports

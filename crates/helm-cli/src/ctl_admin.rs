@@ -69,6 +69,8 @@ fn parse_processing_mode(raw: &str) -> Result<String, String> {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum LibrariesCmd {
+    /// Edit the ordered plugin stack for a library.
+    Plugin { #[command(subcommand)] cmd: crate::ctl::plugins::StackCmd },
     /// Inspect or update basic processing settings (encoder, container, arguments, bounds, audio policy)
     Basic {
         #[command(subcommand)]
@@ -732,6 +734,7 @@ fn plan_priority_move(
 
 pub async fn execute_libraries(client: &HelmCtlClient, cmd: LibrariesCmd) -> Result<CtlOutput> {
     match cmd {
+        LibrariesCmd::Plugin { cmd } => crate::ctl::plugins::stack(client, cmd).await,
         LibrariesCmd::Basic { cmd } => library_basic::run_library_basic(client, cmd).await,
         LibrariesCmd::Codec { cmd } => library_basic::run_library_codec(client, cmd).await,
         LibrariesCmd::List { full } => {

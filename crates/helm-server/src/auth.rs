@@ -269,7 +269,7 @@ fn is_admin_only_path(path: &str, method: &Method) -> bool {
     if (p == "/system/settings" || p == "/system/variables") && *method != Method::GET {
         return true;
     }
-    if p.starts_with("/plugins") && *method != Method::GET {
+    if p == "/plugins/repository" || (p.starts_with("/plugins") && *method != Method::GET) {
         return true;
     }
     // Credential-bearing integration edits/tests are admin-only so write/operator roles cannot
@@ -764,5 +764,22 @@ mod recovery_access_tests {
         }
         assert!(scope_permits(ApiKeyScope::Read, &Method::GET, "/staging/selection"));
         assert!(!scope_permits(ApiKeyScope::Read, &Method::POST, "/files/bulk"));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn catalog_paths_and_runtime_execution_require_an_admin() {
+    for scope in [ApiKeyScope::Read, ApiKeyScope::Write] {
+        for (path, method) in [
+            ("/plugins/repository", Method::GET),
+            ("/plugins/repository", Method::POST),
+            ("/plugins/abc/details", Method::POST),
+            ("/plugins/stacks/abc", Method::PUT),
+        ] {
+            assert!(!scope_permits(scope, &method, path));
+            assert!(scope_permits(ApiKeyScope::Admin, &method, path));
+        }
+        assert!(scope_permits(scope, &Method::GET, "/plugins/registry"));
     }
 }

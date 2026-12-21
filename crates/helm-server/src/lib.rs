@@ -15,6 +15,8 @@ mod node_controls;
 mod library_status;
 mod source_probe;
 mod report_search;
+mod plugin_stacks;
+mod plugin_repository;
 pub mod scanner;
 
 use std::collections::{HashMap, HashSet};
@@ -165,6 +167,7 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
     };
 
     spawn_automation_loops(state.clone());
+    plugin_repository::start(state.clone());
     phase4_routes::spawn_integration_event_loop(state.clone());
     phase4_routes::spawn_backup_scheduler_loop(state.clone());
 
@@ -387,6 +390,9 @@ pub fn build_router(state: AppState) -> Router {
             "/plugins",
             get(phase4_routes::list_plugins).post(phase4_routes::create_plugin),
         )
+        .route("/plugins/repository", get(plugin_repository::status).post(plugin_repository::update)
+            .layer(DefaultBodyLimit::max(4 * 1024 * 1024 + 1024)))
+        .route("/plugins/stacks/{id}", get(plugin_stacks::read).put(plugin_stacks::save))
         .route("/plugins/registry", get(phase4_routes::list_plugin_registry))
         .route(
             "/plugins/registry/{slug}/install",
@@ -397,6 +403,7 @@ pub fn build_router(state: AppState) -> Router {
             patch(phase4_routes::update_plugin).delete(phase4_routes::delete_plugin),
         )
         .route("/plugins/{id}/test", post(phase4_routes::test_plugin))
+        .route("/plugins/{id}/details", post(phase4_routes::plugin_details))
         .route(
             "/integrations",
             get(phase4_routes::list_integrations).post(phase4_routes::create_integration),
@@ -3234,6 +3241,7 @@ fn filter_public_settings(
 ) -> serde_json::Map<String, serde_json::Value> {
     // Never expose secret-bearing auth settings via the generic settings endpoint.
     map.remove("oidc_config");
+    map.remove("plugin_repository_v1");
     map
 }
 
@@ -3287,7 +3295,7 @@ async fn put_settings(
         body.insert("queue_order".to_string(), json!(parsed.as_str()));
         notify_workers = true;
     }
-    if body.contains_key("library_stats_baselines") || body.contains_key("backup_schedule_state") || body.contains_key("starter_templates_seeded") {
+    if body.contains_key("library_stats_baselines") || body.contains_key("plugin_repository_v1") || body.contains_key("backup_schedule_state") || body.contains_key("starter_templates_seeded") {
         return Err(ApiError::bad_request(
             "Internal system state settings are managed automatically by Helm",
         ));
@@ -5247,7 +5255,7 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(reg.len(), 8);
+        assert_eq!(reg.len(), 9);
         assert!(reg.iter().all(|r| !r.installed));
 
         let inst_resp = client

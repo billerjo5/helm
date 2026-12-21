@@ -11,8 +11,8 @@ use axum::Json;
 use chrono::{DateTime, Days, Local, NaiveDate, NaiveTime, TimeZone, Utc};
 use helm_core::*;
 use helm_flow::{
-    curated_plugin_registry, dispatch_integration, find_registry_plugin, redact_integration_url,
-    run_external_plugin, sanitize_integration_error, test_integration, PluginExecutionInput,
+    dispatch_integration, redact_integration_url,
+    run_hosted_plugin, sanitize_integration_error, test_integration, PluginExecutionInput, PluginHost,
     PluginFileContext,
 };
 use serde::Deserialize;
@@ -41,7 +41,7 @@ pub async fn list_plugin_registry(
         .map(|p| (p.slug.clone(), p))
         .collect();
 
-    let list = curated_plugin_registry()
+    let list = crate::plugin_repository::registry(&state).await?
         .into_iter()
         .map(|entry| {
             let existing = by_slug.get(&entry.slug);
@@ -49,6 +49,7 @@ pub async fn list_plugin_registry(
                 .map(|p| p.runtime == entry.runtime && p.script_content == entry.script)
                 .unwrap_or(false);
             RegistryPluginStatus {
+                digest: crate::plugin_repository::digest(std::slice::from_ref(&entry)),
                 installed: existing.is_some(),
                 installed_plugin_id: existing.map(|p| p.id.clone()),
                 installed_enabled: existing.map(|p| p.enabled),
@@ -66,9 +67,14 @@ pub async fn install_registry_plugin(
     body: Option<Json<InstallRegistryPluginRequest>>,
 ) -> ApiResult<InstallRegistryPluginResponse> {
     let req = body.map(|Json(v)| v).unwrap_or_default();
-    let entry = find_registry_plugin(&slug)
+    let entry = crate::plugin_repository::registry(&state).await?.into_iter().find(|e| e.slug == slug)
         .ok_or_else(|| ApiError::not_found(format!("Curated registry plugin '{slug}' not found")))?;
 
+    if req.expected_digest.is_some_and(|expected| {
+        expected != crate::plugin_repository::digest(std::slice::from_ref(&entry))
+    }) {
+        return Err(ApiError::conflict("Plugin changed since preview. Reload the registry before installing."));
+    }
     if let Some(existing) = state.db.get_plugin_by_slug(&entry.slug).await? {
         if !req.overwrite {
             return Err(ApiError::conflict(format!(
@@ -169,12 +175,48 @@ pub async fn test_plugin(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<PluginTestRequest>,
 ) -> ApiResult<PluginTestResult> {
+    invoke_plugin(state, id, req, false).await
+}
+
+/// Explicit admin action. Listing plugins must never evaluate installed code.
+pub async fn plugin_details(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<serde_json::Value> {
+    let req = PluginTestRequest {
+        file_id: None,
+        config: json!({}),
+    };
+    let Json(result) = invoke_plugin(state, id, req, true).await?;
+    if !result.ok {
+        return Err(ApiError::bad_request(result.message));
+    }
+    result
+        .variables
+        .get("metadata")
+        .filter(|v| v.is_object())
+        .cloned()
+        .map(Json)
+        .ok_or_else(|| ApiError::bad_request("Module returned invalid details"))
+}
+
+async fn invoke_plugin(
+    state: AppState,
+    id: String,
+    req: PluginTestRequest,
+    describe: bool,
+) -> ApiResult<PluginTestResult> {
     let plugin = state
         .db
         .get_plugin(&id)
         .await?
         .ok_or_else(|| ApiError::not_found("Plugin not found"))?;
 
+    if describe && !plugin.runtime.is_commonjs() {
+        return Err(ApiError::bad_request(
+            "Only CommonJS modules export details",
+        ));
+    }
     let file = if let Some(fid) = req.file_id.as_deref().filter(|s| !s.trim().is_empty()) {
         state
             .db
@@ -227,13 +269,23 @@ pub async fn test_plugin(
         }
     };
 
+    let mut host = PluginHost {
+        describe,
+        ..Default::default()
+    };
+    if !describe && plugin.runtime.is_commonjs() {
+        host.context = json!({
+            "library": state.db.get_library(&file.library_id).await?,
+            "globalVariables": state.db.get_global_variables().await?,
+            "nodeType": "embedded",
+            "cycle": 1,
+        });
+    }
     let plugins_root = state.data_dir.join("plugins");
-    let test_run_id = Uuid::new_v4().simple().to_string();
-    let test_cache = state
-        .data_dir
-        .join("plugin-test-cache")
-        .join(&test_run_id);
-    fs::create_dir_all(&test_cache).await?;
+    let test_root = state.data_dir.join("plugin-test-cache");
+    fs::create_dir_all(&test_root).await?;
+    // Drop also removes partial media if a disconnected client aborts the request.
+    let test_cache = tempfile::tempdir_in(test_root)?;
 
     let input = PluginExecutionInput {
         protocol_version: 1,
@@ -245,17 +297,21 @@ pub async fn test_plugin(
             req.config
         },
         working_path: file.abs_path.clone(),
-        file: PluginFileContext::from(&file),
-        cache_dir: test_cache.to_string_lossy().to_string(),
+        file: PluginFileContext::for_runtime(&file, plugin.runtime),
+        cache_dir: test_cache.path().to_string_lossy().to_string(),
         variables: serde_json::Map::new(),
     };
 
     let (_tx, cancel_rx) = watch::channel(false);
-    let run_res = run_external_plugin(&plugin, &plugins_root, &input, None, &cancel_rx).await;
-    // Always remove the per-test temporary cache directory so test runs never accumulate media
-    // outputs on disk.
-    let _ = fs::remove_dir_all(&test_cache).await;
+    let timeout = describe.then_some(10);
+    let run_res =
+        run_hosted_plugin(&plugin, &plugins_root, &input, timeout, &cancel_rx, host).await;
 
+    if describe {
+        return run_res
+            .map(Json)
+            .map_err(|err| ApiError::bad_request(err.to_string()));
+    }
     match run_res {
         Ok(res) => {
             let status_str = if res.ok { "ok" } else { "error" };

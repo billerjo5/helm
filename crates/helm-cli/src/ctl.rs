@@ -1,5 +1,6 @@
 pub(crate) mod library_basic;
 mod local_media;
+pub(crate) mod plugins;
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -40,6 +41,12 @@ pub enum CtlAction {
     /// Control worker slots and active jobs
     #[command(alias="workers")]
     Worker { #[command(subcommand)] cmd: crate::ctl_workers::WorkerCmd },
+    /// Search, inspect and manage trusted plugins and repository revisions
+    #[command(visible_alias = "plugins")]
+    Plugin {
+        #[command(subcommand)]
+        cmd: plugins::PluginCmd,
+    },
     /// Show server health, queue metrics, node status, and waiting reasons
     Status,
     /// Inspect committed storage history
@@ -350,6 +357,7 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
         CtlAction::Worker { cmd } => crate::ctl_workers::worker(&client, cmd).await,
         CtlAction::Cache { cmd } => crate::ctl_recovery::execute_cache(&client, cmd).await,
         CtlAction::Staged { cmd } => crate::ctl_recovery::execute_staged(&client, cmd).await,
+        CtlAction::Plugin { cmd } => plugins::plugin(&client, cmd).await,
         CtlAction::Stats {
             cmd:
                 StatsCmd::SpaceSaved {
