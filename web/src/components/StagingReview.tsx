@@ -1,8 +1,9 @@
+import { submitReviews, type ReviewFile } from '../lib/staging';
 import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { AlertTriangle, CheckCircle2, XCircle } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, XCircle, Eye, RotateCcw } from 'lucide-react';
 import { helmApi } from '../api/helm';
-import type { Library, MediaFile, StagingDecision, StagingResult } from '../types/helm';
+import type { Library, StagingDecision, StagingResult } from '../types/helm';
 import { formatBytes } from '../lib/format';
 import { Button, Modal } from './ui';
 
@@ -39,9 +40,13 @@ export function StagingCapacity({ libraries, libraryId, showAll = false }: {
     ));
 }
 
-export type ReviewFile = Pick<MediaFile, 'id' | 'absPath' | 'status' | 'stagedAt'>;
+export type { ReviewFile } from '../lib/staging';
 
 const decisions = {
+  reviewed: { label: 'Mark reviewed', icon: Eye, variant: 'secondary', done: 'Reviewed',
+    detail: 'Keep these outputs in staging and record the review time. Existing expiry policies still apply.' },
+  requeue_staged: { label: 'Requeue', icon: RotateCcw, variant: 'secondary', done: 'Requeued',
+    detail: 'Discard the selected cache files and queue a fresh encode from each original.' },
   approve: { label: 'Approve', icon: CheckCircle2, variant: 'emerald', done: 'Approved',
     detail: 'Commit the selected outputs. Libraries without an output directory will replace their originals.' },
   reject: { label: 'Reject', icon: XCircle, variant: 'secondary', done: 'Rejected',
@@ -67,10 +72,10 @@ export function useStagingReview(onReviewed?: (ids: string[]) => void) {
     if (!batch || pending) return;
     setPending(true);
     try {
-      const versions = Object.fromEntries(batch.files.map(f => [f.id, f.stagedAt ?? '']));
-      const response = await helmApi.reviewStaged(batch.action, versions);
-      setResults(response.results);
-      onReviewed?.(batch.files.map(f => f.id));
+      await submitReviews(batch.files, versions => helmApi.reviewStaged(batch.action, versions), rows => {
+        setResults(rows);
+        onReviewed?.(rows.filter(r => r.ok).map(r => r.fileId));
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not confirm the review results.');
     } finally {
@@ -86,25 +91,27 @@ export function useStagingReview(onReviewed?: (ids: string[]) => void) {
       const { icon: Icon, label, variant } = decisions[action];
       return (
         <Button key={action} size="xs" variant={variant} title={label} aria-label={label}
-          disabled={pending || files.length > 200} onClick={() => setBatch({ action, files })}>
+          disabled={pending} onClick={() => setBatch({ action, files })}>
           <Icon className="h-3.5 w-3.5" />{!compact && label}
         </Button>
       );
     });
 
+  const byId = new Map(results?.map(r => [r.fileId, r]));
   const dialog = batch && (
     <Modal open title={results ? 'Review results' : decisions[batch.action].label + ' staged outputs'} onClose={close} maxWidth="max-w-2xl">
       <div className="space-y-4 text-xs text-slate-300">
         <p role="status">{results
-          ? `${results.filter(r => r.ok).length} of ${results.length} decisions applied`
+          ? `${results.filter(r => r.ok).length} of ${batch.files.length} decisions applied`
           : decisions[batch.action].detail}</p>
         {error && <p role="alert" className="text-rose-300">{error} Refresh the file list before retrying.</p>}
         <ul className="max-h-72 divide-y divide-slate-800 overflow-y-auto rounded-lg bg-inset px-3">
           {batch.files.map(f => {
-            const result = results?.find(r => r.fileId === f.id);
+            const result = byId.get(f.id);
             return (
               <li key={f.id} className="flex flex-wrap justify-between gap-2 py-2">
                 <span className="break-all">{f.absPath}</span>
+                {results && !result && <span>Unconfirmed</span>}
                 {result && (result.ok
                   ? <span className="text-emerald-300">{decisions[batch.action].done}{result.cleanupPending && ' · cache cleanup pending'}</span>
                   : <span className="break-words text-rose-300">{result.error}</span>)}
@@ -115,7 +122,7 @@ export function useStagingReview(onReviewed?: (ids: string[]) => void) {
         <div className="flex justify-end gap-2">
           <Button size="sm" variant="secondary" disabled={pending} onClick={close}>{results || error ? 'Done' : 'Cancel'}</Button>
           {!results && !error && (
-            <Button size="sm" variant={batch.action === 'approve' ? 'emerald' : 'danger'} disabled={pending} onClick={submit}>
+            <Button size="sm" variant={['approve', 'reviewed'].includes(batch.action) ? 'emerald' : 'danger'} disabled={pending} onClick={submit}>
               {pending ? 'Applying…' : `${decisions[batch.action].label} (${batch.files.length})`}
             </Button>
           )}
@@ -124,4 +131,36 @@ export function useStagingReview(onReviewed?: (ids: string[]) => void) {
     </Modal>
   );
   return { buttons, dialog };
+}
+
+export function StagingActivity({ libraryId }: { libraryId?: string }) {
+  const dashboard = useQuery({queryKey:['dashboard'], queryFn:helmApi.dashboard, refetchInterval:5000});
+  const nodes = useQuery({queryKey:['nodes'], queryFn:helmApi.listNodes, refetchInterval:5000});
+  const handoffs = useQuery({queryKey:['handoffs'], queryFn:helmApi.listActiveHandoffs, refetchInterval:5000});
+  const jobs = dashboard.data?.activeJobs.filter(j => j.jobType === 'transcode' && (!libraryId || libraryId === j.libraryId)) ?? [];
+  const waiting = handoffs.data?.filter(h => h.status === 'waiting' && (!libraryId || libraryId === h.libraryId)) ?? [];
+  if (dashboard.error || handoffs.error || nodes.error) {
+    return <p role="alert" className="text-xs text-amber-300">Some worker activity is unavailable. Staged outputs are listed below.</p>;
+  }
+  if (!jobs.length && !waiting.length) return null;
+  return <details className="rounded-xl border border-slate-800 bg-panel px-4 py-3 text-xs text-slate-300" open>
+    <summary className="cursor-pointer font-medium">Transcodes in progress · {jobs.length} running · {waiting.length} waiting for a worker</summary>
+    <ul className="mt-2 max-h-56 divide-y divide-slate-800 overflow-auto">
+      {jobs.map(job => {
+        const worker = nodes.data?.find(n => n.id === job.nodeId);
+        return <li key={job.id} className="flex flex-wrap items-center gap-2 py-2">
+          <span className="mr-auto break-all">{job.fileName}</span>
+          <span>{worker?.name ?? job.nodeId}</span>
+          {worker && worker.status !== 'online' ?
+            <span className="text-amber-300">Disconnected · last seen {new Date(worker.lastSeenAt).toLocaleString()}</span> :
+            <span className="tabular-nums">{job.currentStep} · {job.progressPct.toFixed(1)}%</span>}
+        </li>;
+      })}
+      {waiting.map(h => <li key={h.id} className="flex flex-wrap gap-2 py-2">
+        <span className="mr-auto break-all">{h.workingCachePath || h.fileId}</span>
+        <span>Resume at {h.resumeNodeId} · {h.requireEmbedded ? 'Embedded worker' : h.requiredTags.join(', ') || 'Available worker'}</span>
+      </li>)}
+    </ul>
+    {handoffs.data?.length === 100 && <p>Showing handoffs from the first 100 active records.</p>}
+  </details>;
 }

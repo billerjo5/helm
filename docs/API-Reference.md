@@ -1,18 +1,61 @@
 # API Reference
 
-All API endpoints are served under `/api/v1` (except `/health`). JSON payloads use `camelCase` field names.
+The main API uses `/api/v1`. Health checks use `/health` and selected compatibility routes use `/api/v2`. JSON payloads use `camelCase` field names.
 
 When local authentication is enabled, authenticate using either a session cookie or `X-Api-Key: hlm_key_...` / `Authorization: Bearer hlm_key_...`.
 
 ---
+
+## External events and remote servers
+
+An integration can ask Helm to scan one indexed library path with `POST /api/v1/external/autoscan` and a JSON body such as `{"path":"/media/movies/new"}`. Use `POST /api/v1/external/inform` for an individual change such as `{"event":"add","path":"/media/movies/new/movie.mkv"}`. Supported events include `add`, `change` and `delete`. Deletion removes an idle inventory record and leaves the file on disk. Supply `libraryId` for overlapping roots. Widget clients can read `GET /api/v1/external/status`.
+
+In **Servers**, administrators can register up to 32 remote instances. Use the base URL including any path prefix, and give each remote a dedicated read key. The local server contacts each dashboard and node endpoint directly. Use HTTPS over untrusted networks. Keys are stored in the local database, so protect its backups. The summary at `GET /api/v1/servers/summary` includes the local server and excludes unreachable instances from file totals. A library indexed on two servers counts twice.
+
+## Assistant access
+
+MCP is disabled by default. Enable it under **Integrations** or with `helm ctl mcp settings --enable`. Start with read access and enable authentication before opening network access. Remote clients can send JSON-RPC 2.0 requests to `POST /api/v1/mcp`. Local clients can run the stdio bridge.
+
+```sh
+helm ctl mcp tools --allow read
+helm ctl mcp call helm_dashboard_summary --allow read
+helm ctl mcp stdio --allow read
+helm ctl mcp config-snippet --client codex --transport cli
+```
+
+Use a scoped API key via `HELM_API_KEY` in the client environment. A local allowlist can further restrict tools. The server enforces its own permissions on every call. Administrators can view or edit the policy at `/api/v1/mcp/settings` using GET and PUT. Environment overrides apply at startup and lock those controls until removed.
+
+| Server variable | Effect |
+|---|---|
+| `HELM_MCP_ENABLED` | Set `true` or `false` to override availability. |
+| `HELM_MCP_PERMISSIONS` | Choose comma-separated `read`, `write`, `destructive`, `variables` and `raw` permissions, or `none`. A fresh scan requires both write and destructive access. |
+| `HELM_MCP_TOKEN` | Optional independent credential of at least 16 characters for MCP calls and reading MCP settings. It receives the full configured MCP policy. Use a random secret and rotate it by restarting the server. |
+
+Read results mask variable values unless variable access is enabled. Raw tools provide diagnostics and read-only collection exports. The setting update tool only changes `queue_order`. Review diagnostic data before sharing it.
+
+## Diagnostics and sample clips
+
+Use `helm ctl config --help` for saved connections. Treat the profile file as a secret because it can hold API keys and sessions. Use `helm ctl server time` for a clock check, `helm ctl server ready` to check readiness and `helm ctl api list` to discover documented endpoints. Administrators can inspect `GET /api/v1/system/debug`, select a category such as `/api/v1/system/debug/queues` or request a paginated export using `POST /api/v1/system/db-export`.
+
+From the file inspector, generate a sample with FFmpeg or send `POST /api/v1/files/{id}/sample` with `{"startSecs":15,"durationSecs":10}`. Helm attempts a stream copy first and can fall back to an H.264/AAC Matroska clip. The response gives the path on the server. Clips remain in the data directory under `samples/` until removed and consume disk space. Valid durations range from 0.5 to 300 seconds.
 
 ## Health, Dashboard & Live Events
 
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/health` | Unauthenticated server health check (`ok`, `version`, `uptimeSecs`, `authEnabled`, `serverScheduleSlot`, `serverTimezone`, and `dataDir` when permitted). |
+| `GET` | `/api/v1/docs` | Self-contained interactive API explorer authenticated with the active browser session cookie. |
+| `GET` | `/api/v1/openapi.json` | OpenAPI 3.1.0 JSON specification for Helm's `/api/v1` endpoints. |
+| `GET` | `/api/v1/auth/verify` | Verify the current session cookie or API key (`200` with `valid`, `authMethod`, `authProvider`, `scope`, `user`; `401` if invalid/expired). |
 | `GET` | `/api/v1/events` | Server-Sent Events (SSE) stream of live `LiveEvent` updates. |
 | `GET` | `/api/v1/dashboard` | Summary counters, lifetime net savings since tracking began, online nodes, and active jobs. |
+| `GET` | `/api/v1/dashboards/workspace` | Fetch shared custom dashboard layouts, `hiddenNodes`, `adminOnly` lock, and optimistic `revision`. |
+| `PUT` | `/api/v1/dashboards/workspace` | Atomically save shared dashboard layouts, hidden nodes, and admin lock (HTTP 409 with `current` on stale revision; HTTP 403 when locked for non-admins). |
+| `GET` | `/api/v1/stats/resources` | Server CPU, host RAM, server RSS, process identity, API route latencies, active worker pool history, and worker verdict trends (`?range=1h\|24h\|3d\|7d\|30d\|180d` or `?minutes=...`). |
+| `GET` | `/api/v1/stats/inventory` | Codec, resolution, container, status, audio, language and stream distributions, target codec conversion progress (`?targetCodec=hevc`), per-library queue ETAs, node-by-library matrix, recent failures, and lifetime totals (`?libraryId=...`). |
+| `GET` | `/api/v1/stats/annual` | Calendar-year recap (`?year=YYYY`): job/transcode/check counts, duration & longest job, active days, busiest day & month, net bytes, biggest saving/growth, and top nodes/libraries. |
+| `POST` | `/api/v1/stats/reset-hidden` | Exclude statistical contribution of jobs whose reports were hidden (admin-only). |
+| `POST` | `/api/v1/stats/reset-range` | Exclude job statistics within a bounded RFC3339 interval `{ from, to, libraryId? }` without deleting job rows (admin-only). |
 | `GET` | `/api/v1/analytics` | Media distributions plus historical analytics (`?range=7d\|30d\|90d\|all&libraryId=...`), per-node throughput & success rates, per-library savings, and daily saved-space series. |
 | `GET` | `/api/v1/analytics/export.csv` | Download historical throughput, node stats, and library savings as CSV (`?range=...&libraryId=...`). |
 | `GET` | `/api/v1/stats/space-saved` | Committed totals and daily history by library, producing node and change kind. Optional filters include `range` (7d, 30d, 90d or all, default all), `libraryId`, `nodeId`, and `workerType` (cpu or gpu). |
@@ -20,6 +63,8 @@ When local authentication is enabled, authenticate using either a session cookie
 | `GET` | `/api/v1/duplicates` | Read-only duplicate media report separating same-inode hardlinks (0 extra bytes) from exact SHA-256 duplicates and media-property matches (`?libraryId=...`). |
 | `POST` | `/api/v1/duplicates/scan` | Compute sampled (default) or full SHA-256 fingerprints & inode keys without modifying any media files (`{ libraryId?, mode?: "sampled" \| "full" }`). |
 | `GET` | `/api/v1/fs/list?path=...` | Server filesystem directory browser for library path pickers. |
+| `POST` | `/api/v1/system/help-command` | Run a strictly allowlisted FFmpeg or HandBrakeCLI help query (`{ tool: "ffmpeg" \| "handbrake", topic, target? }`). Arbitrary shell execution is rejected with HTTP 400. |
+| `GET` | `/api/v1/system/tuning` | Return live catalog tier (`standard`, `medium`, `large` at 100k+ files), SQLite footprint, and tuning recommendations. |
 
 ### Reading storage history
 
@@ -91,10 +136,14 @@ Read `affected` and `results` even on HTTP 200. Each distinct ID returns `fileId
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/api/v1/jobs` | List recent jobs (`limit`, `status`, `fileId`). |
+| `GET` | `/api/v1/jobs` | List paginated jobs (`limit`, `offset`, `status`, `fileId`, `libraryId`, `jobType`, `nodeId`); includes `X-Total-Count` response header. |
+| `GET` | `/api/v1/jobs/storage` | Report retained `.log` file count, total bytes on disk, and hidden-report statistics count. |
 | `GET` | `/api/v1/jobs/search-logs` | Search retained filenames, error summaries, command previews and log lines (`q`, `status`, `libraryId`, `jobType`, `limit`, `cursor`). |
 | `GET` | `/api/v1/jobs/{id}` | Get a single job record including `qualityMetrics` and `commandPreview`. |
+| `DELETE` | `/api/v1/jobs/{id}` | Delete a single non-running job report (`?removeStats=true\|false`; HTTP 409 if running). |
+| `POST` | `/api/v1/jobs/delete` | Bulk-delete non-running job reports by `jobIds`, filter (`status`, `libraryId`, `jobType`, `before`), or `all: true`, optionally removing statistical contribution (`removeStats`). |
 | `GET` | `/api/v1/jobs/{id}/log` | Read persisted job log output. |
+| `GET` | `/api/v1/jobs/{id}/download` | Export a complete plain-text job report including metadata header and execution log (`?anonymize=true` redacts filenames). |
 | `POST` | `/api/v1/jobs/{id}/cancel` | Cancel a running embedded or remote job immediately. |
 
 ### Searching retained reports
@@ -195,7 +244,20 @@ All three fields are nonnegative integers and default to zero (disabled). Relay 
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/api/v1/system/capabilities` | Host media binaries (`ffmpeg`, `ffprobe`, `vmaf`, `HandBrakeCLI`, `mkvmerge`) & verified hardware encoders. |
+| `GET` | `/api/v1/system/capabilities` | Host media binaries (`ffmpeg`, `ffprobe`, `vmaf`, `HandBrakeCLI`, `mkvmerge`, `ccextractor`) & verified hardware encoders. |
+| `GET` | `/api/v1/system/runtime` | Effective home/data/logs/cache/updates paths, host/port/`uiPort`/`basePath`, timezone, resolved tool paths, and TLS policy. |
+| `GET` | `/api/v1/system/version` | Server version, web bundle version (`version.json`), mismatch indicator, and minimum compatible node version. |
+| `GET` | `/api/v1/system/processes` | Server PID/memory/uptime and active descendant/tracked media encoder helper processes (admin only). |
+| `POST` | `/api/v1/system/restart` | Gracefully cancel embedded jobs, terminate tracked media helpers, and restart the Helm server (admin only). |
+| `POST` | `/api/v1/system/restart-ui` | Independently restart the dedicated `--ui-port` listener without interrupting worker jobs (admin only). |
+| `POST` | `/api/v1/nodes/version-check` | Evaluate fleet or candidate node version compatibility against the running server. |
+| `GET` | `/api/v1/updater/status` | Updater state, staged release, rollback history, fleet version alignments, and auto-update policy (admin only). |
+| `PUT` | `/api/v1/updater/policy` | Configure scheduled auto-update window, channel, drain alignment, and rollback retention plan (admin only). |
+| `POST` | `/api/v1/updater/check` | Query the configured release catalog (`HELM_UPDATE_INDEX_URL` or GitHub Releases) for available versions & release notes (admin only). |
+| `POST` | `/api/v1/updater/packages` | List platform-matched release packages and SHA-256 digests for a target version/OS/arch (admin only). |
+| `POST` | `/api/v1/updater/install` | Download, verify SHA-256 checksum, and stage a specific release binary/archive (admin only; disabled in containers). |
+| `POST` | `/api/v1/updater/relaunch` | Drain active workers, align idle mismatched remote nodes, and relaunch into a staged release or roll back (`rollback: true`) (admin only). |
+| `POST` | `/api/v1/updater/reset` | Reset stalled updater state, restore drain-paused nodes, and remove partial `.part` downloads (admin only). |
 | `GET` / `PUT` | `/api/v1/system/settings` | Get or update global settings (including `queue_order`: `oldest_first`, `newest_first`, `largest_first`, `smallest_first`, `path_asc`, `path_desc`, `bitrate_desc`, `modified_newest`; `PUT` requires admin). |
 | `POST` | `/api/v1/system/backup` | Create a manual hot SQLite backup (`helm-*.db`, admin only). |
 | `GET` | `/api/v1/system/backups` | List available backups with `kind` (`manual`, `scheduled`, `pre_restore`, admin only). |
@@ -217,3 +279,77 @@ All three fields are nonnegative integers and default to zero (disabled). Relay 
 | `DELETE` | `/api/v1/auth/users/{id}` | Delete a user (admin only). |
 | `GET` / `POST` | `/api/v1/auth/api-keys` | List or create scoped API keys (admin only). |
 | `DELETE` | `/api/v1/auth/api-keys/{id}` | Revoke and delete an API key (admin only). |
+
+## Filtered queue actions and export
+
+Use `GET /api/v1/files` with `audioCodec`, `minBitrateBps`, `maxBitrateBps`, `minDurationSecs` and `maxDurationSecs` alongside the existing library, status and media filters. Bounds are inclusive whole numbers. `GET /api/v1/files/export.csv` exports the matching IDs in ID order across all pages from one database snapshot. Exports over 64 MiB require narrower filters.
+
+Send the following body to `POST /api/v1/files/selection` to preview across pages.
+
+```json
+{"filters":{"status":"queued","audioCodec":"opus"},"action":"skip"}
+```
+
+The response includes the matching count, eligible count, example paths and a preview token. Repeat the request with the returned `previewToken` at the top level to apply it. A changed selection returns HTTP 409 and leaves all records untouched. An empty filters object matches the entire index.
+
+Available actions are `skip`, `requeue`, `health_check`, `skip_health` and `reset_priority`. Held, busy, reserved, staged, quarantined and intake records are protected. Skipping a pending health check returns it to unscanned and leaves transcode status unchanged. Use `POST /api/v1/files/bulk` with explicit file IDs for selected rows.
+
+### Staged review and publication recovery
+
+`GET /api/v1/staging/selection` accepts the file browser filters and returns a snapshot of staged IDs, timestamps, paths and sizes across pages. Pass the exact `expectedStagedAt` map and `fileIds` to `POST /api/v1/files/bulk` in batches of up to 200. Each result is independent. Refresh before retrying anything unconfirmed.
+
+- `reviewed` records the review time without publishing or changing expiry.
+- `approve` verifies and publishes the cache. Retry after repairing a missing destination using the same staged version.
+- `reject` discards the cache and skips the file. `fail` discards it and records an error.
+- `requeue_staged` discards the cache before queueing a fresh encode. If cleanup fails the candidate stays staged.
+
+Use `helm ctl staged list [--library ID] [--search TEXT]`, `staged get ID`, `staged approve ID`, `staged reject ID` or `staged verdict ACTION ID...`. The CLI snapshots the current IDs and timestamps before submitting the first verdict.
+
+### Cache inspection
+
+Administrators can open **Files → Staged → Browse caches** or use `helm ctl cache list` (`GET /api/v1/system/cache`). Aliases share a listing. Cleanup is restricted to unlinked regular Helm job files at least 24 hours old on Unix, outside protected roots. Active jobs, staged outputs, handoffs, unfamiliar names, symbolic links and hard links are protected.
+
+`helm ctl cache clean` previews eligible files. Use `cache clean --apply` for a fresh sweep or `cache delete TOKEN` for one listed file. The API accepts an array of 1–1000 inventory tokens under `tokens` via POST to the same endpoint. Refresh after a conflict. Each file is claimed and checked again before deletion. Inspect the individual results for failures.
+
+The global `keep_failed_outputs` setting preserves failed local Quick Profile and server-side remote encoder outputs for diagnosis. These consume cache space until cleaned. Explicit verdicts, transient relay parts and internal Flow scratch files retain their normal cleanup rules.
+
+### Source files and recovery
+
+On a server with authentication enabled, administrators can download indexed sources and move idle media from the Files inspector. `GET /api/v1/files/{id}/download` streams the original. `POST /api/v1/files/{id}/move` takes `relativePath` and `expectedUpdatedAt` from the selected file. Use the same extension under the same canonical source root. A move retains the file ID and job history. It changes only the selected file. Links, stale rows, excluded locations, occupied names and pending work are protected. Moves use the existing publication journal and require Unix file identity support.
+
+Use `helm ctl file` with the following subcommands. The plural `files` also works.
+
+| Command | Effect |
+|---|---|
+| `upload LIBRARY LOCAL_PATH [--root INDEX] [--subdir DIR]` | Stream a new file to a configured source, then index it. Root indexes start at zero. |
+| `download ID LOCAL_PATH` | Stream to a temporary file and publish without replacing an existing local file. |
+| `move ID RELATIVE_PATH` | Rename or move under the source root. |
+| `set ID priority N` or `set ID status queued` | Update the queue priority or choose queued, hold or skipped. |
+| `forget ID` | Remove an idle index entry while keeping the original on disk. A later scan can add it again. |
+| `quarantine ID [--reason TEXT]` | Move media into the library's quarantine directory. |
+| `restore ID` | Restore the quarantined file if its original path is available. |
+| `delete ID --confirm` | Permanently remove an already quarantined file and its record. |
+
+Set `max_pending_outputs` in system settings or the cache browser to cap staged plus running transcodes across all caches. Zero disables this global limit. Per-cache limits and free space reserves still apply. No running task is cancelled when the limit is lowered.
+
+In the inspector, metadata suggestions replace existing standalone video codec, audio codec and height tags in the filename. Audio suggestions require a single codec. Check the editable preview before confirming. Directory names, the extension and companion files are left alone.
+
+## Job performance
+
+Open **Analytics → Job performance** or query `GET /api/v1/stats/query`. The link action copies the filters and a rolling time window. Export writes the displayed groups to CSV. Refresh updates the window against the server clock.
+
+```sh
+helm ctl stats query --range 7d --group-by library --job-type transcode --limit 20 --json
+```
+
+| Parameter | Accepted values |
+|---|---|
+| `range` | `1h`, `24h` (default), `7d`, `30d`, `90d`, `180d`, `365d` |
+| `groupBy` | `node` (default), `library`, `jobType`, `day`, `hour` |
+| `libraryId`, `nodeId` | Optional IDs. The CLI uses `--library` and `--node`. |
+| `jobType` | `transcode` or `health_check`. Omit for both. |
+| `limit` | 1–200 groups, default 20. Totals always include the full selection. |
+
+The response compares two adjacent windows of equal duration. The start is inclusive and the end exclusive. Time groups use UTC and show the most recent nonempty buckets. Other groups are ordered by descending attempts. Check `truncated` before relying on a complete group list.
+
+Completed and staged jobs count as successful attempts. Their input sizes contribute to throughput. A larger output counts as growth for a successful transcode even if the user later rejects it. For committed savings use the storage ledger. Failures divided by successes plus failures give the failure rate. Cancellations count toward attempts and elapsed times. Durations use valid start and finish timestamps with a midpoint median and nearest-rank 95th percentile. Statistics resets apply and automation work is excluded.

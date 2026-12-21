@@ -1,6 +1,34 @@
 export type MediaEngine = 'ffmpeg' | 'handbrake' | 'mkvtoolnix';
 export type HwAccelPreference = 'auto' | 'nvenc' | 'vaapi' | 'qsv' | 'amf' | 'videotoolbox' | 'cpu';
-export type HealthCheckMode = 'off' | 'quick' | 'thorough';
+export type HealthCheckMode = 'off' | 'quick' | 'thorough' | 'both';
+export type QuickHealthEngine = 'ffprobe' | 'handbrake';
+export type HealthHwBackend =
+  | 'auto'
+  | 'cuda'
+  | 'qsv'
+  | 'vaapi'
+  | 'd3d11va'
+  | 'videotoolbox'
+  | 'rkmpp';
+
+export interface HealthCheckPolicy {
+  enabled: boolean;
+  quickEnabled: boolean;
+  thoroughEnabled: boolean;
+  quickEngine: QuickHealthEngine;
+  allowCpuWorkers: boolean;
+  allowGpuWorkers: boolean;
+  gpuFallbackToCpu: boolean;
+}
+
+export interface NodeHealthCheckConfig {
+  cpuInputArgs: string[];
+  cpuOutputArgs: string[];
+  gpuInputArgs: string[];
+  gpuOutputArgs: string[];
+  vaapiDevice?: string | null;
+  hwaccelBackend: HealthHwBackend;
+}
 export type FileStatus = 'queued' | 'processing' | 'staged' | 'completed' | 'skipped' | 'error' | 'hold';
 export type HealthStatus = 'unscanned' | 'queued' | 'healthy' | 'corrupted' | 'error';
 export type JobType = 'transcode' | 'health_check';
@@ -16,9 +44,48 @@ export type QueueOrder =
   | 'bitrate_desc'
   | 'modified_newest';
 
+export type BasicCommandMode = 'structured' | 'preset_only' | 'custom_args';
+export type CodecFilterMode = 'exclude' | 'include';
+
+export interface CodecFilterRule {
+  codec: string;
+  enabled: boolean;
+  comment?: string | null;
+}
+
+export interface BasicProcessingFilter {
+  videoCodecsMode: CodecFilterMode;
+  videoCodecs: CodecFilterRule[];
+  videoSizeMinMb?: number | null;
+  videoSizeMaxMb?: number | null;
+  videoHeightMin?: number | null;
+  videoHeightMax?: number | null;
+  videoWidthMin?: number | null;
+  videoWidthMax?: number | null;
+  audioCodecsMode: CodecFilterMode;
+  audioCodecs: CodecFilterRule[];
+  audioSizeMinMb?: number | null;
+  audioSizeMaxMb?: number | null;
+}
+
+export interface AudioTranscodePolicy {
+  enabled: boolean;
+  targetCodec: string;
+  targetContainer: string;
+  bitrate?: string | null;
+  channels?: number | null;
+  sampleRate?: number | null;
+  skipIfAlreadyTargetCodec: boolean;
+  customArgsOnly: boolean;
+  inputArgs: string[];
+  extraArgs: string[];
+}
+
 export interface TranscodeProfile {
+  bilingualEpisode?: boolean;
   enabled: boolean;
   engine: MediaEngine;
+  commandMode?: BasicCommandMode;
   targetCodec: string;
   targetContainer: string;
   hwAccel: HwAccelPreference;
@@ -31,9 +98,13 @@ export interface TranscodeProfile {
   rejectIfLarger: boolean;
   durationTolerancePct: number;
   durationToleranceSecs: number | null;
+  inputArgs?: string[];
   extraArgs: string[];
   handbrakePreset: string | null;
+  handbrakePresetJson?: string | null;
   mkvKeepLanguages: string[];
+  filter?: BasicProcessingFilter;
+  audioPolicy?: AudioTranscodePolicy;
 }
 
 export type StagingExpireAction = 'reject' | 'approve';
@@ -63,6 +134,7 @@ export interface Library {
   schedule: boolean[];
   healthCheckMode: HealthCheckMode;
   healthCheckGpu?: boolean;
+  healthCheckPolicy?: HealthCheckPolicy | null;
   transcodeProfile: TranscodeProfile;
   flowId: string | null;
   priority: number;
@@ -97,6 +169,7 @@ export interface CreateLibraryRequest {
   schedule?: boolean[];
   healthCheckMode?: HealthCheckMode;
   healthCheckGpu?: boolean;
+  healthCheckPolicy?: HealthCheckPolicy;
   transcodeProfile?: TranscodeProfile;
   flowId?: string | null;
   priority?: number;
@@ -155,6 +228,7 @@ export interface MediaFile {
   probeJson: Record<string, unknown> | null;
   stagedCachePath: string | null;
   stagedSizeBytes: number | null;
+  stagedReviewedAt?: string | null;
   stagedAt?: string | null;
   stagedQualityMetrics?: QualityMetricsSummary | null;
   quarantinedPath?: string | null;
@@ -218,14 +292,185 @@ export interface NodeCapabilities {
   handbrakeVersion: string | null;
   mkvpropeditVersion: string | null;
   mkvmergeVersion: string | null;
+  ccextractorVersion?: string | null;
   vmafVersion?: string | null;
+  toolPaths?: Record<string, string>;
   hwEncoders: string[];
   gpus: string[];
   cpuCores: number;
   totalMemoryBytes: number;
 }
 
+export interface SystemVersionInfo {
+  serverVersion: string;
+  webBundleVersion: string | null;
+  versionMismatch: boolean;
+  minCompatibleNodeVersion: string;
+  protocolVersion: number;
+  inContainer: boolean;
+  os: string;
+  arch: string;
+}
+
+export interface RuntimeInfo {
+  version: string;
+  webBundleVersion: string | null;
+  versionMismatch: boolean;
+  os: string;
+  arch: string;
+  pid: number;
+  uptimeSecs: number;
+  timezone: string;
+  scheduleSlot: number;
+  host: string;
+  port: number;
+  uiPort: number | null;
+  uiRestartCount: number;
+  basePath: string;
+  internalWorker: boolean;
+  inContainer: boolean;
+  containerRole: string | null;
+  paths: {
+    homeDir: string;
+    configFile: string | null;
+    dataDir: string;
+    dbPath: string;
+    logsDir: string;
+    cacheDir: string;
+    updatesDir: string;
+    webDir: string | null;
+  };
+  tools: {
+    overrides: Record<string, string | null>;
+    resolvedPaths: Record<string, string>;
+    versions: Record<string, string | null>;
+  };
+  tlsPolicy: {
+    strictCertificateValidation: boolean;
+    insecureOptOutSupported: boolean;
+    customCaCert: string | null;
+    rejectedInsecureEnv: string[];
+    guidance: string;
+  };
+}
+
+export interface ProcessInfoResponse {
+  server: {
+    pid: number;
+    name: string;
+    memoryBytes: number;
+    virtualMemoryBytes?: number;
+    cpuUsagePct?: number;
+    uptimeSecs: number;
+    version: string;
+    os?: string;
+    arch?: string;
+  };
+  children: Array<{
+    pid: number;
+    parentPid: number;
+    name: string;
+    command: string;
+    trackedMediaHelper: boolean;
+    elapsedSecs: number;
+    memoryBytes: number;
+    cpuUsagePct: number;
+  }>;
+  trackedHelperCount: number;
+  activeWorkerCount: number;
+}
+
+export interface ReleasePackage {
+  os: string;
+  arch: string;
+  fileName: string;
+  url: string;
+  sha256: string;
+  sizeBytes: number;
+  kind: string;
+}
+
+export interface ReleaseEntry {
+  version: string;
+  publishedAt: string | null;
+  prerelease: boolean;
+  notes: string;
+  packages?: ReleasePackage[];
+  packagesCount?: number;
+}
+
+export interface AutoUpdatePolicy {
+  enabled: boolean;
+  channel: 'stable' | 'prerelease';
+  windowStartHour: number;
+  windowEndHour: number;
+  autoStage: boolean;
+  autoRelaunch: boolean;
+  alignNodesAfterDrain: boolean;
+  rollbackPlan: {
+    keepPreviousVersions: number;
+    healthCheckTimeoutSecs: number;
+    autoRollbackOnFailure: boolean;
+  };
+}
+
+export interface UpdaterStatusResponse {
+  state: {
+    status: string;
+    activeVersion: string;
+    latestAvailable: string | null;
+    stagedVersion: string | null;
+    stagedBinaryPath: string | null;
+    stagedWebDir: string | null;
+    stagedSha256: string | null;
+    previousVersion: string | null;
+    previousBinaryPath: string | null;
+    history: Array<{
+      version: string;
+      binaryPath: string;
+      webDir: string | null;
+      sha256: string | null;
+      installedAt: string;
+    }>;
+    cachedReleases: ReleaseEntry[];
+    lastCheckedAt: string | null;
+    lastUpdatedAt: string | null;
+    lastError: string | null;
+  };
+  policy: AutoUpdatePolicy;
+  serverVersion: string;
+  webBundleVersion: string | null;
+  versionMismatch: boolean;
+  inContainer: boolean;
+  indexUrl: string;
+  updatesDir: string;
+  updateAvailable: boolean;
+  rollbackAvailable: boolean;
+  nodeAlignments: Array<{
+    nodeId: string;
+    name: string;
+    isEmbedded: boolean;
+    status: string;
+    version: string;
+    os: string;
+    arch: string;
+    compatible: boolean;
+    alignmentStatus: string;
+    reason: string;
+  }>;
+}
+
+export type HourlySlots = Partial<Record<'transcodeCpu' | 'transcodeGpu' | 'healthCheck' | 'healthCheckGpu', number | null>>;
+
 export interface WorkerLimits {
+  excludedLibraryIds: string[];
+  gpuAcceptsCpu: boolean;
+  awakeWorking: boolean;
+  awakeConnected: boolean;
+  awakeGraceSecs: number;
+  hourlySlots: HourlySlots[];
+  scheduleDisabled: boolean;
+  maxGpuJobs: number;
   transcodeCpu: number;
   transcodeGpu: number;
   healthCheck: number;
@@ -241,6 +486,10 @@ export interface PathMapping {
 }
 
 export interface NodeMetrics {
+  processMemoryBytes: number;
+  peakProcessMemoryBytes: number;
+  processUptimeSecs: number;
+  inhibitor: string;
   cpuUsagePct: number;
   memoryUsedBytes: number;
   memoryTotalBytes: number;
@@ -261,6 +510,7 @@ export interface NodeRecord {
   storageMode: StorageMode;
   capabilities: NodeCapabilities;
   workerLimits: WorkerLimits;
+  healthCheckConfig?: NodeHealthCheckConfig;
   pathMappings: PathMapping[];
   allowedLibraryIds: string[];
   tags: string[];
@@ -678,7 +928,7 @@ export type LiveEvent =
 
 // ─── Phase 4: Plugins, Integrations, Auth & Backups ──────────────────────────
 
-export type PluginRuntime = 'python3' | 'bash' | 'node' | 'executable';
+export type PluginRuntime = 'python3' | 'bash' | 'node' | 'classic' | 'flowjs' | 'executable';
 
 export interface PluginRecord {
   id: string;
@@ -714,8 +964,10 @@ export type IntegrationKind =
   | 'radarr'
   | 'plex'
   | 'jellyfin'
+  | 'autoscan'
   | 'discord'
   | 'slack'
+  | 'apprise'
   | 'webhook';
 
 export interface IntegrationRecord {
@@ -751,6 +1003,14 @@ export interface UserRecord {
   createdAt: string;
   updatedAt: string;
   lastLoginAt: string | null;
+  mustChangePassword?: boolean;
+  ssoOnly?: boolean;
+}
+
+export interface ResetUserPasswordResponse {
+  user: UserRecord;
+  temporaryPassword: string;
+  mustChangePassword: boolean;
 }
 
 export type ApiKeyScope = 'read' | 'write' | 'admin';
@@ -765,6 +1025,7 @@ export interface ApiKeyRecord {
   lastUsedAt: string | null;
   revoked: boolean;
   createdAt: string;
+  envManaged?: boolean;
 }
 
 export interface CreateApiKeyResponse {
@@ -772,13 +1033,24 @@ export interface CreateApiKeyResponse {
   record: ApiKeyRecord;
 }
 
+export interface PublicSsoProvider {
+  id: string;
+  kind: string;
+  name: string;
+  loginUrl: string;
+}
+
 export interface AuthStatusResponse {
   authEnabled: boolean;
   hasUsers: boolean;
   authenticated: boolean;
   user: UserRecord | null;
+  authMethod?: string | null;
+  authProvider?: string | null;
+  authProviderName?: string | null;
   oidcEnabled?: boolean;
   oidcProviderName?: string | null;
+  ssoProviders?: PublicSsoProvider[];
 }
 
 export interface OidcConfigView {
@@ -795,6 +1067,9 @@ export interface OidcConfigView {
   defaultRole: UserRole;
   autoProvisionUsers: boolean;
   syncRoleOnLogin: boolean;
+  requireVerifiedEmail: boolean;
+  allowNewSignins?: boolean;
+  envManaged?: boolean;
 }
 
 export interface UpdateOidcConfigRequest {
@@ -812,6 +1087,88 @@ export interface UpdateOidcConfigRequest {
   defaultRole: UserRole;
   autoProvisionUsers: boolean;
   syncRoleOnLogin: boolean;
+  requireVerifiedEmail: boolean;
+  allowNewSignins?: boolean;
+}
+
+export type SsoProviderKind = 'google' | 'entra' | 'github' | 'oidc';
+
+export interface SsoProviderView {
+  id: string;
+  kind: SsoProviderKind;
+  enabled: boolean;
+  allowNewSignins: boolean;
+  configured: boolean;
+  envManaged: boolean;
+  displayName: string;
+  issuerUrl: string;
+  effectiveIssuerUrl: string;
+  tenantId: string;
+  apiBaseUrl: string;
+  clientId: string;
+  hasClientSecret: boolean;
+  redirectUri: string;
+  scopes: string;
+  roleClaim: string;
+  adminGroups: string[];
+  operatorGroups: string[];
+  defaultRole: UserRole;
+  autoProvisionUsers: boolean;
+  syncRoleOnLogin: boolean;
+  requireVerifiedEmail: boolean;
+}
+
+export interface UpdateSsoProviderRequest {
+  kind?: SsoProviderKind;
+  enabled?: boolean;
+  allowNewSignins?: boolean;
+  displayName?: string;
+  issuerUrl?: string;
+  tenantId?: string;
+  apiBaseUrl?: string;
+  clientId?: string;
+  clientSecret?: string;
+  clearClientSecret?: boolean;
+  redirectUri?: string;
+  scopes?: string;
+  roleClaim?: string;
+  adminGroups?: string[];
+  operatorGroups?: string[];
+  defaultRole?: UserRole;
+  autoProvisionUsers?: boolean;
+  syncRoleOnLogin?: boolean;
+  requireVerifiedEmail?: boolean;
+}
+
+export interface GoogleOAuthImportResponse {
+  clientId: string;
+  hasClientSecret: boolean;
+  redirectUris: string[];
+  expectedCallbackUrl: string;
+  callbackMatched: boolean;
+  warnings: string[];
+  applied: boolean;
+  provider: SsoProviderView | null;
+}
+
+export interface LinkedSsoIdentity {
+  providerId: string;
+  issuer: string;
+  email: string | null;
+}
+
+export interface PendingSsoAssignment {
+  providerId: string;
+  email: string;
+}
+
+export interface UserLoginMethodsView {
+  password: boolean;
+  ssoOnly: boolean;
+  mustChangePassword: boolean;
+  canDisablePassword: boolean;
+  providers: LinkedSsoIdentity[];
+  pendingProviders: PendingSsoAssignment[];
 }
 
 export type BackupKind = 'manual' | 'scheduled' | 'pre_restore';
@@ -848,7 +1205,47 @@ export interface RunScheduledBackupResponse {
   status: BackupScheduleStatus;
 }
 
+export type BackupRunState = 'idle' | 'running' | 'completed' | 'failed' | 'stale';
+export type BackupOperationKind = 'backup' | 'restore';
+
+export interface BackupStatusResponse {
+  state: BackupRunState;
+  inProgress: boolean;
+  stale: boolean;
+  canReset: boolean;
+  staleReason?: string | null;
+  runId?: string | null;
+  operation?: BackupOperationKind | null;
+  kind?: BackupKind | null;
+  backupName?: string | null;
+  stage?: string | null;
+  startedAt?: string | null;
+  updatedAt?: string | null;
+  completedAt?: string | null;
+  bytesWritten?: number | null;
+  estimatedTotalBytes?: number | null;
+  progressPct: number;
+  sizeBytes?: number | null;
+  prunedCount: number;
+  error?: string | null;
+  orphanedTempFiles: string[];
+  backupCount: number;
+  lastCompletedName?: string | null;
+  lastCompletedKind?: BackupKind | null;
+  lastCompletedAt?: string | null;
+  lastCompletedSizeBytes?: number | null;
+}
+
+export interface ResetBackupStatusResponse {
+  ok: boolean;
+  reset: boolean;
+  previousState: BackupRunState;
+  cleanedTempFiles: string[];
+  status: BackupStatusResponse;
+}
+
 export interface RegistryPluginStatus {
+  digest: string;
   slug: string;
   name: string;
   version: string;
@@ -927,7 +1324,7 @@ export interface CacheCapacity {
   blockedReason: string | null;
 }
 
-export type StagingDecision = 'approve' | 'reject' | 'fail';
+export type StagingDecision = 'reviewed' | 'requeue_staged' | 'approve' | 'reject' | 'fail';
 
 export interface StagingResult {
   fileId: string;
@@ -935,4 +1332,89 @@ export interface StagingResult {
   status?: FileStatus;
   cleanupPending?: boolean;
   error?: string;
+}
+
+export interface McpPermissions {
+  allowRead: boolean;
+  allowWrite: boolean;
+  allowDestructive: boolean;
+  allowVariables: boolean;
+  allowRawApi: boolean;
+}
+
+export type McpSettingsPatch = Partial<McpPermissions & { enabled: boolean }>;
+
+export interface McpSettings extends McpPermissions {
+  enabled: boolean;
+  locks: {
+    enabled: boolean;
+    permissions: boolean;
+    enabledEnvVar: string;
+    permissionsEnvVar: string;
+  };
+  hasSeededMcpToken: boolean;
+  endpoint: string;
+  toolCount: number;
+  effectiveTools: { name: string; category: string; description: string }[];
+}
+
+interface MonitoredServerCounters {
+  totalFiles: number;
+  queuedTranscode: number;
+  processing: number;
+  staged: number;
+  completed: number;
+  transcodeErrors: number;
+  healthQueued: number;
+  healthErrors: number;
+  activeJobs: number;
+  totalNodes: number;
+  onlineNodes: number;
+  spaceSavedBytes: number;
+}
+
+export interface MonitoredServer extends MonitoredServerCounters {
+  id: string;
+  name: string;
+  url: string | null;
+  isLocal: boolean;
+  enabled: boolean;
+  reachable: boolean;
+  version: string | null;
+  uptimeSecs: number | null;
+  error: string | null;
+  checkedAt: string;
+}
+
+export interface MultiServerSummary {
+  generatedAt: string;
+  totals: MonitoredServerCounters & {
+    serverCount: number;
+    onlineServers: number;
+    offlineServers: number;
+  };
+  servers: MonitoredServer[];
+}
+
+export interface AddRemoteServerRequest {
+  name: string;
+  url: string;
+  enabled: boolean;
+  apiKey?: string;
+}
+
+export interface SampleClip {
+  fileId: string;
+  sourcePath: string;
+  samplePath: string;
+  fileName: string;
+  requestedDurationSecs: number;
+  startSecs: number;
+  actualDurationSecs: number | null;
+  sizeBytes: number;
+  videoCodec: string | null;
+  container: string | null;
+  streamCopied: boolean;
+  sourceIntact: boolean;
+  createdAt: string;
 }

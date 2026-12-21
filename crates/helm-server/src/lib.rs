@@ -1,11 +1,34 @@
 pub mod auth;
+mod automation_controls;
+mod automation_notifications;
 pub mod automations;
+pub mod backup_status;
+mod cache;
+pub mod dashboards;
+mod file_recovery;
+pub mod help_console;
 pub mod cron;
+pub mod diagnostics;
+pub mod external;
 pub mod nodes_ws;
 pub mod oidc;
+pub mod openapi;
 pub mod phase4_routes;
+mod library_config;
+pub mod library_maintenance;
+mod node_controls;
+mod library_status;
+mod source_probe;
 mod report_search;
+mod plugin_stacks;
+mod plugin_repository;
+pub mod mcp;
+pub mod sample;
 pub mod scanner;
+pub mod servers;
+pub mod runtime;
+pub mod system_ops;
+pub mod updater;
 
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
@@ -24,6 +47,7 @@ use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
 use futures_util::stream::Stream;
+use futures_util::FutureExt;
 use helm_core::*;
 use helm_db::{AdjustmentOutcome, Database, FileQuery};
 use helm_flow::{
@@ -49,14 +73,54 @@ use crate::scanner::FolderWatchManager;
 pub struct ServerConfig {
     pub host: String,
     pub port: u16,
+    pub ui_port: Option<u16>,
+    pub base_path: String,
+    pub home_dir: Option<PathBuf>,
+    pub config_file: Option<PathBuf>,
     pub data_dir: PathBuf,
+    pub logs_dir: Option<PathBuf>,
+    pub cache_dir: Option<PathBuf>,
+    pub updates_dir: Option<PathBuf>,
     pub web_dir: Option<PathBuf>,
+    pub auth: auth::StartupAuthConfig,
+    pub internal_worker: bool,
+    pub in_container: bool,
+    pub container_role: Option<String>,
+    pub open_browser: bool,
+    pub update_index_url: Option<String>,
+    pub tools: ToolOverrides,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            host: "0.0.0.0".to_string(),
+            port: 8484,
+            ui_port: None,
+            base_path: String::new(),
+            home_dir: None,
+            config_file: None,
+            data_dir: PathBuf::from("./data"),
+            logs_dir: None,
+            cache_dir: None,
+            updates_dir: None,
+            web_dir: None,
+            auth: auth::StartupAuthConfig::default(),
+            internal_worker: true,
+            in_container: false,
+            container_role: None,
+            open_browser: false,
+            update_index_url: None,
+            tools: ToolOverrides::default(),
+        }
+    }
 }
 
 #[derive(Clone, Default)]
 pub struct BackupCoordinator {
     pub lock: Arc<tokio::sync::Mutex<()>>,
     pub wake: Arc<tokio::sync::Notify>,
+    pub tracker: backup_status::BackupStatusTracker,
 }
 
 #[derive(Clone)]
@@ -72,6 +136,8 @@ pub struct AppState {
     pub login_limiter: auth::LoginRateLimiter,
     pub backups: BackupCoordinator,
     pub oidc_states: oidc::OidcStateStore,
+    pub auth_runtime: auth::AuthRuntime,
+    pub runtime: Arc<runtime::RuntimeContext>,
 }
 
 async fn seed_initial_starter_templates(db: &Database) -> Result<usize> {
@@ -104,9 +170,47 @@ async fn seed_initial_starter_templates(db: &Database) -> Result<usize> {
 }
 
 pub async fn run_server(cfg: ServerConfig) -> Result<()> {
+    let base_path = runtime::normalize_base_path(&cfg.base_path)?;
+    helm_media::tools::set_tool_overrides(cfg.tools.clone());
+
+    let home_dir = cfg.home_dir.clone().unwrap_or_else(|| cfg.data_dir.clone());
+    let logs_dir = cfg
+        .logs_dir
+        .clone()
+        .unwrap_or_else(|| home_dir.join("logs"));
+    let cache_dir = cfg
+        .cache_dir
+        .clone()
+        .unwrap_or_else(|| home_dir.join("cache"));
+    let updates_dir = cfg
+        .updates_dir
+        .clone()
+        .unwrap_or_else(|| home_dir.join("updates"));
+
     fs::create_dir_all(&cfg.data_dir).await?;
+    fs::create_dir_all(&logs_dir).await?;
+    fs::create_dir_all(&cache_dir).await?;
+    fs::create_dir_all(&updates_dir).await?;
+
     let db_path = cfg.data_dir.join("helm.db");
     let db = Database::connect(&db_path).await?;
+    let active_auth_secret = auth::apply_startup_auth_config(&db, &cfg.auth).await?;
+    let (mcp_token_hash, mcp_env_locks) = auth::parse_startup_mcp_runtime(&cfg.auth)?;
+    if mcp_token_hash.is_some() {
+        info!("Configured independent startup MCP authentication token");
+    }
+    if mcp_env_locks.enabled.is_some() || mcp_env_locks.permissions.is_some() {
+        info!(
+            enabled_locked = mcp_env_locks.enabled.is_some(),
+            permissions_locked = mcp_env_locks.permissions.is_some(),
+            "Loaded environment-locked MCP policy"
+        );
+    }
+    let env_sso_providers = oidc::load_env_sso_providers();
+    if !env_sso_providers.is_empty() {
+        let names: Vec<&str> = env_sso_providers.keys().map(String::as_str).collect();
+        info!(providers = ?names, "Loaded environment-managed SSO provider configuration");
+    }
     let recovered = db.recover_stale_processing().await?;
     if recovered > 0 {
         warn!(recovered, "Recovered interrupted jobs back to queued");
@@ -119,13 +223,18 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
     }
 
     let (events_tx, _) = broadcast::channel::<LiveEvent>(512);
-    let version = env!("CARGO_PKG_VERSION").to_string();
+    let version = std::env::var("HELM_VERSION_OVERRIDE")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
 
-    let workers = WorkerManager::new(
+    let workers = WorkerManager::new_with_options(
         db.clone(),
         events_tx.clone(),
         cfg.data_dir.clone(),
         version.clone(),
+        cfg.internal_worker,
     )
     .await?;
     workers.start_background_loops();
@@ -139,6 +248,30 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
     );
     let _ = watchers.sync_watchers().await;
 
+    let (restart_tx, restart_rx) = tokio::sync::watch::channel(None);
+    let ui_port = cfg.ui_port.filter(|p| *p != cfg.port);
+    let runtime_ctx = Arc::new(runtime::RuntimeContext {
+        host: cfg.host.clone(),
+        port: cfg.port,
+        ui_port,
+        base_path: base_path.clone(),
+        home_dir,
+        config_file: cfg.config_file.clone(),
+        data_dir: cfg.data_dir.clone(),
+        logs_dir,
+        cache_dir,
+        updates_dir,
+        internal_worker: cfg.internal_worker,
+        in_container: cfg.in_container,
+        container_role: cfg.container_role.clone(),
+        update_index_url: cfg.update_index_url.clone(),
+        tools: cfg.tools.clone(),
+        updater_lock: tokio::sync::Mutex::new(()),
+        restart_tx,
+        ui_restart_notify: Arc::new(tokio::sync::Notify::new()),
+        ui_restart_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    });
+
     let state = AppState {
         db,
         workers,
@@ -151,11 +284,25 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
         login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        auth_runtime: auth::AuthRuntime::with_startup(active_auth_secret, env_sso_providers)
+            .with_startup_mcp(mcp_token_hash, mcp_env_locks),
+        runtime: runtime_ctx.clone(),
     };
 
+    updater::reconcile_state_on_startup(&state).await;
+
     spawn_automation_loops(state.clone());
+    plugin_repository::start(state.clone());
     phase4_routes::spawn_integration_event_loop(state.clone());
     phase4_routes::spawn_backup_scheduler_loop(state.clone());
+
+    // Emit server startup event shortly after boot so Startup notification rules receive it
+    let start_events = state.events.clone();
+    let start_ver = state.version.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _ = start_events.send(LiveEvent::ServerStarted { version: start_ver });
+    });
 
     let intake = state.watchers.clone();
     tokio::spawn(async move {
@@ -212,19 +359,185 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
         }
     });
 
-    let app = build_router(state);
-    let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port).parse()?;
-    info!(%addr, data_dir = %cfg.data_dir.display(), "Helm server listening");
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
+    let metrics = Arc::new(dashboards::EndpointMetrics::default());
+    dashboards::spawn_resource_sampler(state.clone(), metrics.clone());
+    let app = build_router_with_metrics(state.clone(), metrics.clone());
+    let listener = runtime::bind_tcp_listener(&cfg.host, cfg.port).await?;
+    let local_addr = listener.local_addr()?;
+    info!(
+        addr = %local_addr,
+        base_path = %base_path,
+        ui_port = ?ui_port,
+        internal_worker = cfg.internal_worker,
+        in_container = cfg.in_container,
+        data_dir = %cfg.data_dir.display(),
+        "Helm server listening"
+    );
+
+    // Optional dedicated UI listener port
+    let mut ui_task_handle = None;
+    if let Some(uport) = ui_port {
+        let ui_state = state.clone();
+        let ui_host = cfg.host.clone();
+        let ui_shutdown_rx = runtime_ctx.subscribe_restart();
+        // Bind initially before returning so any bind conflict fails startup immediately.
+        let initial_ui_listener = runtime::bind_tcp_listener(&ui_host, uport).await?;
+        let bound_ui_addr = initial_ui_listener.local_addr()?;
+        info!(addr = %bound_ui_addr, "Helm dedicated UI listener bound");
+        ui_task_handle = Some(tokio::spawn(async move {
+            let mut next_listener = Some(initial_ui_listener);
+            loop {
+                if ui_shutdown_rx.borrow().is_some() {
+                    break;
+                }
+                let listener = match next_listener.take() {
+                    Some(l) => l,
+                    None => match runtime::bind_tcp_listener(&ui_host, uport).await {
+                        Ok(l) => {
+                            info!(port = uport, "Helm dedicated UI listener rebound after restart");
+                            l
+                        }
+                        Err(err) => {
+                            warn!(%err, port = uport, "Failed to rebind dedicated UI listener; retrying");
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            continue;
+                        }
+                    },
+                };
+                let ui_app = ui_router_with_metrics(ui_state.clone(), metrics.clone());
+                let notify = ui_state.runtime.ui_restart_notify.clone();
+                let mut stop_rx = ui_shutdown_rx.clone();
+                let stop = async move {
+                    tokio::select! {
+                        _ = notify.notified() => {}
+                        _ = stop_rx.wait_for(|request| request.is_some()) => {}
+                    }
+                }.shared();
+                let serve = std::future::IntoFuture::into_future(axum::serve(
+                    listener,
+                    ui_app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(stop.clone()));
+                tokio::pin!(serve);
+                let serve_res = tokio::select! {
+                    result = &mut serve => result,
+                    _ = stop => {
+                        match tokio::time::timeout(Duration::from_secs(3), &mut serve).await {
+                            Ok(result) => result,
+                            Err(_) => {
+                                warn!("UI connections remained open after the managed restart deadline");
+                                Ok(())
+                            }
+                        }
+                    }
+                };
+                if let Err(err) = serve_res {
+                    warn!(%err, "Dedicated UI listener exited with error");
+                }
+                if ui_shutdown_rx.borrow().is_some() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    // Opt-in browser launch once after listener(s) are ready
+    if cfg.open_browser {
+        let launch_port = ui_port.unwrap_or(local_addr.port());
+        let url = runtime::build_local_access_url(&cfg.host, launch_port, &base_path);
+        match runtime::launch_browser_once(&url) {
+            Ok(_) => info!(%url, "Launched browser at startup"),
+            Err(err) => warn!(%err, %url, "Failed to launch browser at startup"),
+        }
+    }
+
+    updater::spawn_auto_update_scheduler(state.clone());
+
+    let mut shutdown_rx = runtime_ctx.subscribe_restart();
+    let serve = std::future::IntoFuture::into_future(axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        let _ = shutdown_rx.wait_for(|request| request.is_some()).await;
+    }));
+    tokio::pin!(serve);
+    let mut restart_waiter = restart_rx.clone();
+    tokio::select! {
+        result = &mut serve => result?,
+        _ = restart_waiter.wait_for(|request| request.is_some()) => {
+            match tokio::time::timeout(Duration::from_secs(3), &mut serve).await {
+                Ok(result) => result?,
+                Err(_) => warn!("HTTP connections remained open after the managed restart deadline"),
+            }
+        }
+    }
+
+    if let Some(handle) = ui_task_handle {
+        let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
+    }
+
+    // Ensure helper child processes are cleanly terminated on managed restart.
+    let _ = state.workers.cancel_all_embedded_jobs().await;
+    let terminated = helm_media::process_registry::terminate_tracked_processes();
+    if terminated > 0 {
+        info!(terminated, "Terminated active media helper processes before restart");
+    }
+
+    if let Some(req) = restart_rx.borrow().clone() {
+        let restart_mode = std::env::var("HELM_RESTART_MODE").unwrap_or_default();
+        if cfg.in_container || restart_mode.eq_ignore_ascii_case("exit") {
+            info!(
+                reason = %req.reason,
+                "Exiting cleanly for container/supervisor restart"
+            );
+            return Ok(());
+        }
+        let target_exe = match req.target_binary {
+            Some(path) if path.is_file() => path,
+            _ => std::env::current_exe()?,
+        };
+        info!(
+            reason = %req.reason,
+            executable = %target_exe.display(),
+            "Re-executing Helm server binary for managed restart"
+        );
+        let mut cmd = std::process::Command::new(&target_exe);
+        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        let has_cli_web_dir = args
+            .iter()
+            .any(|a| a == "--web-dir" || a.to_string_lossy().starts_with("--web-dir="));
+        cmd.args(&args);
+        if let Some(web_dir) = req.target_web_dir.filter(|p| p.join("index.html").is_file()) {
+            if !has_cli_web_dir {
+                cmd.env("HELM_WEB_DIR", web_dir);
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            let err = cmd.exec();
+            return Err(anyhow::anyhow!(
+                "Failed to exec '{}' during managed restart: {err}",
+                target_exe.display()
+            ));
+        }
+        #[cfg(not(unix))]
+        {
+            cmd.spawn()?;
+            return Ok(());
+        }
+    }
+
     Ok(())
 }
 
-pub fn build_router(state: AppState) -> Router {
-    let api = Router::new()
+fn build_api_router(state: AppState, include_worker_endpoints: bool, endpoint_metrics: Arc<dashboards::EndpointMetrics>) -> Router<AppState> {
+    let mut api = Router::new()
         .route("/events", get(sse_events))
         .route("/dashboard", get(get_dashboard))
         .route("/analytics", get(get_analytics))
+        .route("/stats/query", get(query_performance))
         .route(
             "/stats/space-saved",
             get(storage_history).post(add_storage_change),
@@ -239,6 +552,13 @@ pub fn build_router(state: AppState) -> Router {
                 .patch(update_library)
                 .delete(delete_library),
         )
+        .route("/libraries/{id}/clone", post(library_config::clone_library))
+        .route("/libraries/{id}/copy-settings", post(library_config::copy_settings))
+        .route("/libraries/priorities", patch(library_config::update_priorities))
+        .route("/libraries/{id}/status", get(library_status::get_library_status))
+        .route("/config-history", get(library_config::deleted))
+        .route("/config-history/{kind}/{id}/{revision}/recover", post(library_config::recover))
+        .route("/libraries/{id}/probe", post(source_probe::probe))
         .route("/libraries/{id}/scan", post(trigger_library_scan))
         .route("/libraries/{id}/revisions", get(list_library_revisions))
         .route(
@@ -247,11 +567,18 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/files", get(list_files))
         .route("/files/bulk", post(bulk_file_action))
+        .route("/files/selection", post(file_selection))
+        .route("/files/export.csv", get(export_files))
+        .route("/system/cache", get(cache::list).post(cache::clean))
+        .route("/staging/selection", get(staged_selection))
         .route("/staging/capacity", get(staging_capacity))
         .route("/files/{id}", get(get_file).delete(delete_file))
+        .route("/files/{id}/move", post(file_recovery::move_file))
+        .route("/files/{id}/download", get(file_recovery::download))
         .route("/files/{id}/requeue", post(requeue_file))
         .route("/files/{id}/health-check", post(queue_health_check))
         .route("/files/{id}/rescan", post(rescan_file))
+        .route("/files/{id}/sample", post(sample::create_file_sample))
         .route("/files/{id}/release-intake", post(release_intake))
         .route("/files/{id}/priority", patch(update_file_priority))
         .route("/files/{id}/verdict", post(file_staging_verdict))
@@ -264,9 +591,18 @@ pub fn build_router(state: AppState) -> Router {
             post(restore_quarantined_file_handler),
         )
         .route("/jobs", get(list_jobs))
+        .route("/jobs/storage", get(report_search::job_reports_storage))
+        .route("/jobs/delete", post(report_search::delete_bulk_job_reports))
         .route("/jobs/search-logs", get(report_search::search_job_logs))
-        .route("/jobs/{id}", get(get_job))
+        .route(
+            "/jobs/{id}",
+            get(get_job).delete(report_search::delete_single_job_report),
+        )
         .route("/jobs/{id}/log", get(get_job_log))
+        .route(
+            "/jobs/{id}/download",
+            get(report_search::download_job_report),
+        )
         .route("/jobs/{id}/cancel", post(cancel_job))
         .route("/blocks", get(list_blocks))
         .route("/flows", get(list_flows).post(create_flow))
@@ -290,12 +626,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/automation-runs", get(list_all_automation_runs))
         .route(
             "/automations/{id}",
-            patch(update_automation).delete(delete_automation),
+            get(automation_controls::get).patch(update_automation).delete(delete_automation),
         )
+        .route("/automation-runs/{id}/items", get(automation_controls::details))
+        .route("/automation-runs/clear", post(automation_controls::clear))
         .route("/automations/{id}/run", post(run_automation_now))
         .route("/automations/{id}/runs", get(list_automation_runs_by_id))
         .route("/nodes", get(list_nodes))
-        .route("/nodes/ws", get(nodes_ws::node_ws_upgrade))
+        .route("/nodes/version-check", post(system_ops::check_nodes_version))
         .route(
             "/nodes/tokens",
             get(list_enrollment_tokens).post(create_enrollment_token),
@@ -311,24 +649,53 @@ pub fn build_router(state: AppState) -> Router {
         .route("/nodes/{id}", patch(update_node).delete(delete_node))
         .route("/nodes/{id}/redetect", post(redetect_node))
         .route("/nodes/{id}/test-mappings", post(test_node_mappings))
-        .route(
-            "/relay/jobs/{job_id}/source",
-            get(nodes_ws::relay_download_source),
-        )
-        .route(
-            "/relay/jobs/{job_id}/output",
-            put(nodes_ws::relay_upload_output).layer(DefaultBodyLimit::disable()),
-        )
         .route("/system/capabilities", get(get_capabilities))
+        .route("/system/runtime", get(runtime::get_runtime_info))
+        .route("/system/version", get(system_ops::get_system_version))
+        .route("/system/processes", get(system_ops::get_process_info))
+        .route("/system/restart", post(system_ops::restart_server))
+        .route("/system/restart-ui", post(system_ops::restart_ui))
+        .route("/updater/status", get(updater::get_updater_status))
+        .route("/updater/policy", put(updater::put_updater_policy))
+        .route("/updater/check", post(updater::check_updates))
+        .route("/updater/packages", post(updater::list_update_packages))
+        .route("/updater/install", post(updater::install_update))
+        .route("/updater/relaunch", post(updater::relaunch_update))
+        .route("/updater/reset", post(updater::reset_updater_state))
         .route("/system/settings", get(get_settings).put(put_settings))
+        .route("/system/settings/schema", get(diagnostics::get_settings_schema))
+        .route(
+            "/system/time",
+            get(diagnostics::get_server_time).post(diagnostics::get_server_time),
+        )
+        .route("/system/debug", get(diagnostics::get_system_debug))
+        .route(
+            "/system/debug/{category}",
+            get(diagnostics::get_system_debug_category),
+        )
+        .route(
+            "/system/db-status",
+            get(diagnostics::get_db_statuses).post(diagnostics::get_db_statuses),
+        )
+        .route("/system/db-smoke", get(diagnostics::get_db_smoke))
+        .route("/system/db-export", post(diagnostics::db_export_readonly))
+        .route("/system/tool-help/{tool}", get(diagnostics::get_tool_help))
         .route(
             "/system/variables",
             get(get_global_variables).put(put_global_variables),
         )
         .route("/system/waiting-reasons", get(get_waiting_reasons))
         .route("/handoffs", get(list_active_handoffs))
-        .route("/system/backup", post(create_backup))
+        .route("/system/backup", post(backup_status::create_backup))
         .route("/system/backups", get(phase4_routes::list_backups))
+        .route(
+            "/system/backups/status",
+            get(backup_status::get_backup_status),
+        )
+        .route(
+            "/system/backups/reset-status",
+            post(backup_status::reset_backup_status),
+        )
         .route(
             "/system/backups/schedule",
             get(phase4_routes::get_backup_schedule).put(phase4_routes::put_backup_schedule),
@@ -353,6 +720,9 @@ pub fn build_router(state: AppState) -> Router {
             "/plugins",
             get(phase4_routes::list_plugins).post(phase4_routes::create_plugin),
         )
+        .route("/plugins/repository", get(plugin_repository::status).post(plugin_repository::update)
+            .layer(DefaultBodyLimit::max(4 * 1024 * 1024 + 1024)))
+        .route("/plugins/stacks/{id}", get(plugin_stacks::read).put(plugin_stacks::save))
         .route("/plugins/registry", get(phase4_routes::list_plugin_registry))
         .route(
             "/plugins/registry/{slug}/install",
@@ -363,6 +733,7 @@ pub fn build_router(state: AppState) -> Router {
             patch(phase4_routes::update_plugin).delete(phase4_routes::delete_plugin),
         )
         .route("/plugins/{id}/test", post(phase4_routes::test_plugin))
+        .route("/plugins/{id}/details", post(phase4_routes::plugin_details))
         .route(
             "/integrations",
             get(phase4_routes::list_integrations).post(phase4_routes::create_integration),
@@ -375,7 +746,33 @@ pub fn build_router(state: AppState) -> Router {
             "/integrations/{id}/test",
             post(phase4_routes::test_integration_handler),
         )
+        .route("/notifications", get(phase4_routes::get_notifications_config))
+        .route(
+            "/notifications/discord",
+            put(phase4_routes::update_discord_notification),
+        )
+        .route(
+            "/notifications/test",
+            post(phase4_routes::test_notification_handler),
+        )
+        .route("/external/inform", post(external::external_inform))
+        .route("/external/autoscan", post(external::external_autoscan))
+        .route("/external/status", get(external::external_widget_status))
+        .route("/mcp", post(mcp::handle_mcp_rpc))
+        .route(
+            "/mcp/settings",
+            get(mcp::get_mcp_settings).put(mcp::update_mcp_settings),
+        )
+        .route(
+            "/servers",
+            get(servers::list_remote_servers).post(servers::add_remote_server),
+        )
+        .route("/servers/summary", get(servers::get_servers_summary))
+        .route("/servers/{id}", delete(servers::delete_remote_server))
         .route("/auth/status", get(auth::get_auth_status))
+        .route("/auth/verify", get(auth::verify_auth_token))
+        .route("/openapi.json", get(openapi::get_openapi_spec))
+        .route("/docs", get(openapi::get_interactive_docs))
         .route("/auth/setup", post(auth::setup_initial_admin))
         .route("/auth/login", post(auth::login))
         .route("/auth/logout", post(auth::logout))
@@ -385,28 +782,219 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/auth/oidc/login", get(oidc::oidc_login))
         .route("/auth/oidc/callback", get(oidc::oidc_callback))
+        .route("/auth/sso/providers", get(oidc::list_sso_providers))
+        .route(
+            "/auth/sso/providers/public",
+            get(oidc::list_public_sso_providers),
+        )
+        .route(
+            "/auth/sso/providers/google/import-json",
+            post(oidc::import_google_oauth_json),
+        )
+        .route(
+            "/auth/sso/providers/{provider}",
+            put(oidc::update_sso_provider),
+        )
+        .route(
+            "/auth/sso/{provider}/login",
+            get(oidc::sso_provider_login_get).post(oidc::sso_provider_login_post),
+        )
+        .route(
+            "/auth/sso/{provider}/callback",
+            get(oidc::sso_provider_callback),
+        )
+        .route(
+            "/auth/sso/{provider}/link",
+            get(oidc::sso_provider_link_get)
+                .post(oidc::sso_provider_link_post)
+                .delete(oidc::sso_provider_unlink),
+        )
+        .route(
+            "/auth/sso/{provider}/unlink",
+            post(oidc::sso_provider_unlink),
+        )
+        .route("/auth/me/login-methods", get(auth::me_login_methods))
+        .route(
+            "/auth/password-login/disable",
+            post(auth::disable_own_password_login),
+        )
+        .route(
+            "/auth/password-login/enable",
+            post(auth::enable_own_password_login),
+        )
         .route("/auth/change-password", post(auth::change_password))
         .route("/auth/mode", post(auth::set_auth_mode))
         .route("/auth/users", get(auth::list_users).post(auth::create_user))
-        .route("/auth/users/{id}", delete(auth::delete_user))
+        .route("/auth/users/{id}", delete(auth::delete_user).patch(auth::set_user_role).get(auth::get_user))
+        .route(
+            "/auth/users/{id}/login-methods",
+            get(auth::login_methods).put(auth::update_user_login_methods),
+        )
+        .route(
+            "/auth/users/{id}/sso/{provider}",
+            delete(auth::admin_unlink_user_sso),
+        )
+        .route("/auth/users/{id}/reset-password", post(auth::reset_user_password))
         .route(
             "/auth/api-keys",
             get(auth::list_api_keys).post(auth::create_api_key),
         )
-        .route("/auth/api-keys/{id}", delete(auth::delete_api_key))
+        .route("/auth/api-keys/{id}", delete(auth::delete_api_key).patch(auth::rename_api_key))
         .route("/fs/list", get(list_directory))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            auth::auth_middleware,
-        ));
+        .merge(library_maintenance::routes())
+        .merge(node_controls::routes())
+        .merge(dashboards::routes())
+        .merge(help_console::routes());
+
+    let api_v2 = Router::new()
+        .route("/status", get(external::external_widget_status))
+        .route("/is-server-alive", post(external::is_server_alive))
+        .route("/get-time-now", post(diagnostics::get_server_time))
+        .route("/debug", get(diagnostics::get_system_debug))
+        .route(
+            "/debug-vars/{category}",
+            get(diagnostics::get_system_debug_category),
+        )
+        .route("/get-db-statuses", post(diagnostics::get_db_statuses))
+        .route("/rust/db-smoke", get(diagnostics::get_db_smoke))
+        .route("/cruddb", post(diagnostics::db_export_readonly))
+        .route("/create-sample", post(sample::create_sample_v2))
+        .route("/mcp", post(mcp::handle_mcp_rpc))
+        .route("/mcp-settings", get(mcp::get_mcp_settings))
+        .route("/admin/mcp-settings", post(mcp::update_mcp_settings));
+
+    if include_worker_endpoints {
+        api = api
+            .route("/nodes/ws", get(nodes_ws::node_ws_upgrade))
+            .route(
+                "/relay/jobs/{job_id}/source",
+                get(nodes_ws::relay_download_source),
+            )
+            .route(
+                "/relay/jobs/{job_id}/output",
+                put(nodes_ws::relay_upload_output).layer(DefaultBodyLimit::disable()),
+            );
+    } else {
+        api = api
+            .route("/nodes/ws", get(serve_worker_port_only))
+            .route("/relay/jobs/{job_id}/source", get(serve_worker_port_only))
+            .route("/relay/jobs/{job_id}/output", put(serve_worker_port_only));
+    }
 
     Router::new()
-        .route("/health", get(health))
         .nest("/api/v1", api)
-        .fallback(serve_web_asset)
+        .nest("/api/v2", api_v2)
+        .layer(middleware::from_fn_with_state(state, auth::auth_middleware))
+        .layer(middleware::from_fn(dashboards::track_endpoint_latency))
+        .layer(axum::Extension(endpoint_metrics))
+}
+
+pub fn build_router(state: AppState) -> Router {
+    build_router_with_metrics(state, Arc::default())
+}
+
+fn build_router_with_metrics(state: AppState, metrics: Arc<dashboards::EndpointMetrics>) -> Router {
+    let api = build_api_router(state.clone(), true, metrics);
+    let base_path = state.runtime.base_path.clone();
+    let separate_ui = state.runtime.ui_port.is_some();
+
+    let mut inner = Router::new()
+        .route("/health", get(health))
+        .merge(api);
+
+    if separate_ui {
+        inner = inner
+            .route("/", get(serve_api_port_notice))
+            .fallback(serve_api_port_notice);
+    } else {
+        inner = inner
+            .route("/", get(serve_web_asset))
+            .fallback(serve_web_asset);
+    }
+
+    let router = if base_path.is_empty() {
+        inner
+    } else {
+        let trailing = format!("{base_path}/");
+        let base_root = if separate_ui {
+            get(serve_api_port_notice)
+        } else {
+            get(serve_web_asset)
+        };
+        Router::new()
+            .route("/health", get(health))
+            .route(&trailing, base_root)
+            .nest(&base_path, inner)
+    };
+
+    router
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+/// Router for the optional dedicated UI listener port (`--ui-port`). Serves the Web UI,
+/// `/health`, and console `/api/v1/*` routes while keeping remote worker WebSocket and relay
+/// endpoints isolated on the main server port.
+pub fn build_ui_router(state: AppState) -> Router {
+    ui_router_with_metrics(state, Arc::default())
+}
+
+fn ui_router_with_metrics(state: AppState, metrics: Arc<dashboards::EndpointMetrics>) -> Router {
+    let api = build_api_router(state.clone(), false, metrics);
+    let base_path = state.runtime.base_path.clone();
+    let combined = Router::new()
+        .route("/", get(serve_web_asset))
+        .route("/health", get(health))
+        .merge(api)
+        .fallback(serve_web_asset);
+
+    let router = if base_path.is_empty() {
+        combined
+    } else {
+        let trailing = format!("{base_path}/");
+        Router::new()
+            .route("/health", get(health))
+            .route(&trailing, get(serve_web_asset))
+            .nest(&base_path, combined)
+    };
+
+    router
+        .layer(CorsLayer::permissive())
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+async fn serve_worker_port_only(State(state): State<AppState>) -> Response {
+    (
+        StatusCode::MISDIRECTED_REQUEST,
+        Json(json!({
+            "error": format!(
+                "Worker signaling and relay traffic must connect to the main server port ({}), not the dedicated UI port.",
+                state.runtime.port
+            ),
+            "serverPort": state.runtime.port,
+        })),
+    )
+        .into_response()
+}
+
+async fn serve_api_port_notice(State(state): State<AppState>, uri: Uri) -> Response {
+    if uri.path().starts_with("/api/") {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "Not found" }))).into_response();
+    }
+    let ui_port = state.runtime.ui_port.unwrap_or(state.runtime.port);
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({
+            "error": format!(
+                "Web UI is served on dedicated UI port {ui_port} (this port serves API and worker traffic)."
+            ),
+            "uiPort": ui_port,
+            "basePath": state.runtime.base_path,
+        })),
+    )
+        .into_response()
 }
 
 // ─── Error helper ────────────────────────────────────────────────────────────
@@ -422,6 +1010,12 @@ impl ApiError {
     }
     pub fn conflict(msg: impl std::fmt::Display) -> Self {
         Self(StatusCode::CONFLICT, msg.to_string())
+    }
+    pub fn forbidden(msg: impl Into<String>) -> Self {
+        Self(StatusCode::FORBIDDEN, msg.into())
+    }
+    pub fn internal(msg: impl Into<String>) -> Self {
+        Self(StatusCode::INTERNAL_SERVER_ERROR, msg.into())
     }
 }
 
@@ -473,15 +1067,22 @@ async fn health(State(state): State<AppState>, headers: HeaderMap) -> Json<serde
     let (slot, timezone) = helm_worker::current_schedule_slot_and_tz();
     let mut obj = json!({
         "serverScheduleSlot": slot,
+        "serverTime": chrono::Local::now().to_rfc3339(),
         "serverTimezone": timezone,
         "ok": true,
         "name": "helm",
         "version": state.version,
         "uptimeSecs": state.started_at.elapsed().as_secs(),
         "authEnabled": auth_enabled,
+        "internalWorker": state.runtime.internal_worker,
+        "inContainer": state.runtime.in_container,
+        "basePath": state.runtime.base_path,
+        "uiPort": state.runtime.ui_port,
     });
     if show_data_dir {
         obj["dataDir"] = json!(state.data_dir.to_string_lossy());
+        obj["homeDir"] = json!(state.runtime.home_dir.to_string_lossy());
+        obj["logsDir"] = json!(state.runtime.logs_dir.to_string_lossy());
     }
     Json(obj)
 }
@@ -530,6 +1131,16 @@ async fn list_active_handoffs(
 struct AnalyticsQuery {
     range: Option<String>,
     library_id: Option<String>,
+}
+
+async fn query_performance(
+    State(state): State<AppState>,
+    Query(q): Query<helm_db::PerformanceQuery>,
+) -> ApiResult<helm_db::Performance> {
+    if q.window().is_none() {
+        return Err(ApiError::bad_request("Invalid range, grouping, job type or row limit"));
+    }
+    Ok(Json(state.db.performance(&q, chrono::Utc::now()).await?))
 }
 
 async fn get_analytics(
@@ -1025,6 +1636,17 @@ async fn create_library(
     State(state): State<AppState>,
     Json(req): Json<CreateLibraryRequest>,
 ) -> ApiResult<Library> {
+    let lib = {
+        let _guard = state.workers.lock_state().await;
+        insert_library(&state, req).await?
+    };
+    let _ = state.watchers.sync_watchers().await;
+    state.workers.notify_work();
+    Ok(Json(lib))
+}
+
+// Caller holds the worker state lock through reference checks and insertion.
+async fn insert_library(state: &AppState, mut req: CreateLibraryRequest) -> Result<Library, ApiError> {
     validate_scanner(req.scanner_threads, req.intake_delay_secs)?;
     if req.name.trim().is_empty() {
         return Err(ApiError::bad_request("Library name is required"));
@@ -1062,8 +1684,21 @@ async fn create_library(
         req.output_dir.as_deref(),
         req.quarantine_dir.as_deref(),
     )?;
+    req.transcode_profile.normalize();
+    req.transcode_profile
+        .validate_library_policy(
+            req.staging_mode,
+            req.staging_auto_expire_hours,
+            req.flow_id.as_deref(),
+        )
+        .map_err(ApiError::bad_request)?;
     if let Err(msg) = req.transcode_profile.validate() {
         return Err(ApiError::bad_request(msg));
+    }
+    if let Some(ref policy) = req.health_check_policy {
+        if let Err(msg) = policy.validate() {
+            return Err(ApiError::bad_request(msg));
+        }
     }
     if let Some(fid) = req.flow_id.as_deref().filter(|s| !s.trim().is_empty()) {
         if state.db.get_flow(fid).await?.is_none() {
@@ -1071,20 +1706,13 @@ async fn create_library(
         }
     }
 
-    let lib = {
-        // A new library can tighten the limits of a cache already used by other libraries.
-        let _guard = state.workers.lock_state().await;
-        state.db.create_library(req).await?
-    };
-    let _ = state.watchers.sync_watchers().await;
-    state.workers.notify_work();
-    Ok(Json(lib))
+    Ok(state.db.create_library(req).await?)
 }
 
 async fn apply_validated_library_update(
     state: &AppState,
     id: &str,
-    req: UpdateLibraryRequest,
+    mut req: UpdateLibraryRequest,
     custom_summary: Option<&str>,
 ) -> ApiResult<Library> {
     let _scan = state.watchers.library_lock(id).await.lock_owned().await;
@@ -1094,6 +1722,25 @@ async fn apply_validated_library_update(
         .get_library(id)
         .await?
         .ok_or_else(|| ApiError::not_found("Library not found"))?;
+    if let Some(profile) = req.transcode_profile.as_mut() {
+        profile.normalize();
+    }
+    validate_update(state, &existing, &req).await?;
+    let lib = {
+        state
+            .db
+            .update_library_with_summary(id, req, custom_summary)
+            .await?
+            .ok_or_else(|| ApiError::not_found("Library not found"))?
+    };
+    drop(guard);
+    let _ = state.watchers.sync_watchers().await;
+    state.workers.notify_work();
+    Ok(Json(lib))
+}
+
+async fn validate_update(state: &AppState, existing: &Library, req: &UpdateLibraryRequest) -> Result<(), ApiError> {
+    let id = &existing.id;
     if let Some(name) = req.name.as_deref() {
         if name.trim().is_empty() {
             return Err(ApiError::bad_request("Library name is required"));
@@ -1177,27 +1824,43 @@ async fn apply_validated_library_update(
             ));
         }
     }
+    let next_profile = req
+        .transcode_profile
+        .as_ref()
+        .unwrap_or(&existing.transcode_profile);
+    if existing.transcode_profile.bilingual_episode != next_profile.bilingual_episode
+        && (state.workers.is_library_active(id).await
+            || state.db.has_active_flow_handoffs(id).await?
+            || state.db.has_staged_files(id).await?)
+    {
+        return Err(ApiError::conflict(
+            "Finish active jobs, Flow handoffs and staged reviews before switching bilingual episode mode",
+        ));
+    }
+    next_profile
+        .validate_library_policy(
+            req.staging_mode.unwrap_or(existing.staging_mode),
+            req.staging_auto_expire_hours
+                .unwrap_or(existing.staging_auto_expire_hours),
+            req.flow_id.as_ref().unwrap_or(&existing.flow_id).as_deref(),
+        )
+        .map_err(ApiError::bad_request)?;
     if let Some(profile) = &req.transcode_profile {
         if let Err(msg) = profile.validate() {
             return Err(ApiError::bad_request(msg));
         }
     }
-    let lib = {
-        if let Some(Some(fid)) = &req.flow_id {
-            if !fid.trim().is_empty() && state.db.get_flow(fid).await?.is_none() {
-                return Err(ApiError::bad_request(format!("Flow '{fid}' does not exist")));
-            }
+    if let Some(ref policy) = req.health_check_policy {
+        if let Err(msg) = policy.validate() {
+            return Err(ApiError::bad_request(msg));
         }
-        state
-            .db
-            .update_library_with_summary(id, req, custom_summary)
-            .await?
-            .ok_or_else(|| ApiError::not_found("Library not found"))?
-    };
-    drop(guard);
-    let _ = state.watchers.sync_watchers().await;
-    state.workers.notify_work();
-    Ok(Json(lib))
+    }
+    if let Some(Some(fid)) = &req.flow_id {
+        if !fid.trim().is_empty() && state.db.get_flow(fid).await?.is_none() {
+            return Err(ApiError::bad_request(format!("Flow '{fid}' does not exist")));
+        }
+    }
+    Ok(())
 }
 
 async fn update_library(
@@ -1212,13 +1875,13 @@ async fn list_library_revisions(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Vec<ConfigRevisionRecord>> {
-    if state.db.get_library(&id).await?.is_none() {
-        return Err(ApiError::not_found("Library not found"));
-    }
     let revs = state
         .db
         .list_config_revisions(ConfigEntityType::Library, &id, 50)
         .await?;
+    if revs.is_empty() && state.db.get_library(&id).await?.is_none() {
+        return Err(ApiError::not_found("Library not found"));
+    }
     Ok(Json(revs))
 }
 
@@ -1236,6 +1899,7 @@ async fn restore_library_revision(
             "Stored library revision #{revision} snapshot is incompatible: {e}"
         ))
     })?;
+    let restored_health_policy = snapshot.effective_health_policy();
     let req = UpdateLibraryRequest {
         name: Some(snapshot.name),
         source_paths: Some(snapshot.source_paths),
@@ -1260,6 +1924,7 @@ async fn restore_library_revision(
         schedule: Some(snapshot.schedule),
         health_check_mode: Some(snapshot.health_check_mode),
         health_check_gpu: Some(snapshot.health_check_gpu),
+        health_check_policy: Some(restored_health_policy),
         transcode_profile: Some(snapshot.transcode_profile),
         flow_id: Some(snapshot.flow_id),
         priority: Some(snapshot.priority),
@@ -1276,6 +1941,7 @@ async fn delete_library(
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<serde_json::Value> {
     {
+        let _scan = state.watchers.library_lock(&id).await.lock_owned().await;
         let _guard = state.workers.lock_state().await;
         if state.workers.is_library_active(&id).await {
             return Err(ApiError::conflict(
@@ -1323,11 +1989,16 @@ async fn trigger_library_scan(
 
 // Files
 #[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct FilesQueryParams {
     library_id: Option<String>,
     status: Option<String>,
     health_status: Option<String>,
+    audio_codec: Option<String>,
+    min_bitrate_bps: Option<i64>,
+    max_bitrate_bps: Option<i64>,
+    min_duration_secs: Option<i64>,
+    max_duration_secs: Option<i64>,
     search: Option<String>,
     video_codec: Option<String>,
     container: Option<String>,
@@ -1367,6 +2038,71 @@ async fn list_files(
     State(state): State<AppState>,
     Query(q): Query<FilesQueryParams>,
 ) -> ApiResult<PagedResult<MediaFile>> {
+    Ok(Json(state.db.list_files(file_query(q)?).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SelectionRequest {
+    filters: FilesQueryParams,
+    action: helm_db::SelectionAction,
+    preview_token: Option<String>,
+}
+
+async fn file_selection(
+    State(state): State<AppState>,
+    Json(req): Json<SelectionRequest>,
+) -> ApiResult<helm_db::SelectionPreview> {
+    let query = file_query(req.filters)?;
+    let _guard = if req.preview_token.is_some() {
+        Some(state.workers.lock_state().await)
+    } else {
+        None
+    };
+    let locked = state.workers.locked_file_ids().await;
+    let result = state
+        .db
+        .file_selection(query, req.action, &locked, req.preview_token.as_deref())
+        .await?
+        .ok_or_else(|| {
+            ApiError::conflict("Matching files changed. Preview the selection again.")
+        })?;
+    if result.affected > 0 {
+        state.workers.notify_work();
+    }
+    Ok(Json(result))
+}
+
+async fn export_files(
+    State(state): State<AppState>,
+    Query(q): Query<FilesQueryParams>,
+) -> Result<Response, ApiError> {
+    let csv = state.db.export_file_selection(&file_query(q)?).await?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=helm-files.csv",
+            ),
+        ],
+        csv,
+    )
+        .into_response())
+}
+
+fn file_query(q: FilesQueryParams) -> Result<FileQuery, ApiError> {
+    for (name, min, max) in [
+        ("bitrate", q.min_bitrate_bps, q.max_bitrate_bps),
+        ("duration", q.min_duration_secs, q.max_duration_secs),
+    ] {
+        if min.is_some_and(|n| n < 0)
+            || max.is_some_and(|n| n < 0)
+            || min.zip(max).is_some_and(|(a, b)| a > b)
+        {
+            return Err(ApiError::bad_request(format!("Invalid {name} range")));
+        }
+    }
     if let Some(hdr) = q.hdr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         if !matches!(
             hdr.to_ascii_lowercase().as_str(),
@@ -1377,7 +2113,12 @@ async fn list_files(
             )));
         }
     }
-    if let Some(sb) = q.sort_by.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(sb) = q
+        .sort_by
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if !matches!(
             sb.to_ascii_lowercase().as_str(),
             "updated_at"
@@ -1392,12 +2133,15 @@ async fn list_files(
                 | "quarantined_at"
                 | "queue_order"
         ) {
-            return Err(ApiError::bad_request(format!(
-                "Invalid sortBy '{sb}'"
-            )));
+            return Err(ApiError::bad_request(format!("Invalid sortBy '{sb}'")));
         }
     }
-    if let Some(sd) = q.sort_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(sd) = q
+        .sort_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if !matches!(sd.to_ascii_lowercase().as_str(), "asc" | "desc") {
             return Err(ApiError::bad_request(format!(
                 "Invalid sortDir '{sd}' (expected 'asc' or 'desc')"
@@ -1421,14 +2165,18 @@ async fn list_files(
     }
     let min_size_bytes = match q.min_size_mb {
         Some(mb) if !mb.is_finite() || mb < 0.0 => {
-            return Err(ApiError::bad_request("minSizeMb must be a non-negative finite number"));
+            return Err(ApiError::bad_request(
+                "minSizeMb must be a non-negative finite number",
+            ));
         }
         Some(mb) => Some(((mb * 1024.0 * 1024.0).ceil()).min(i64::MAX as f64) as i64),
         None => None,
     };
     let max_size_bytes = match q.max_size_mb {
         Some(mb) if !mb.is_finite() || mb < 0.0 => {
-            return Err(ApiError::bad_request("maxSizeMb must be a non-negative finite number"));
+            return Err(ApiError::bad_request(
+                "maxSizeMb must be a non-negative finite number",
+            ));
         }
         Some(mb) => Some(((mb * 1024.0 * 1024.0).floor()).min(i64::MAX as f64) as i64),
         None => None,
@@ -1459,33 +2207,35 @@ async fn list_files(
             ));
         }
     }
-    let res = state
-        .db
-        .list_files(FileQuery {
-            library_id: q.library_id,
-            status: q.status,
-            health_status: q.health_status,
-            search: q.search,
-            video_codec: q.video_codec,
-            container: q.container,
-            hdr: q.hdr,
-            audio_language: q.audio_language,
-            min_audio_channels: q.min_audio_channels,
-            max_audio_channels: q.max_audio_channels,
-            closed_captions: q.closed_captions,
-            min_height: q.min_height,
-            max_height: q.max_height,
-            min_size_bytes,
-            max_size_bytes,
-            path_prefix: q.path_prefix,
-            quarantined: q.quarantined,
-            sort_by: q.sort_by,
-            sort_dir: q.sort_dir,
-            limit: q.limit,
-            offset: q.offset,
-        })
-        .await?;
-    Ok(Json(res))
+    Ok(FileQuery {
+        audio_codec: q.audio_codec,
+        min_bitrate_bps: q.min_bitrate_bps,
+        max_bitrate_bps: q.max_bitrate_bps,
+        min_duration_secs: q.min_duration_secs,
+        max_duration_secs: q.max_duration_secs,
+
+        library_id: q.library_id,
+        status: q.status,
+        health_status: q.health_status,
+        search: q.search,
+        video_codec: q.video_codec,
+        container: q.container,
+        hdr: q.hdr,
+        audio_language: q.audio_language,
+        min_audio_channels: q.min_audio_channels,
+        max_audio_channels: q.max_audio_channels,
+        closed_captions: q.closed_captions,
+        min_height: q.min_height,
+        max_height: q.max_height,
+        min_size_bytes,
+        max_size_bytes,
+        path_prefix: q.path_prefix,
+        quarantined: q.quarantined,
+        sort_by: q.sort_by,
+        sort_dir: q.sort_dir,
+        limit: q.limit,
+        offset: q.offset,
+    })
 }
 
 async fn update_file_priority(
@@ -1714,6 +2464,13 @@ async fn delete_quarantined_file_handler(
     Ok(Json(json!({ "deleted": true })))
 }
 
+async fn staged_selection(
+    State(state): State<AppState>,
+    Query(q): Query<FilesQueryParams>,
+) -> ApiResult<Vec<serde_json::Value>> {
+    Ok(Json(state.db.staged_selection(file_query(q)?).await?))
+}
+
 async fn staging_capacity(
     State(state): State<AppState>,
 ) -> ApiResult<Vec<helm_worker::capacity::CacheCapacity>> {
@@ -1768,7 +2525,7 @@ async fn review_staged_batch(
                 affected += 1;
                 results.push(json!({
                     "fileId": id, "ok": true, "status": file.status,
-                    "cleanupPending": file.staged_cache_path.is_some(),
+                    "cleanupPending": file.status != FileStatus::Staged && file.staged_cache_path.is_some(),
                 }));
             }
             Err(err) => results.push(json!({"fileId": id, "ok": false, "error": err.to_string()})),
@@ -1782,6 +2539,8 @@ async fn bulk_file_action(
     Json(req): Json<BulkFileActionRequest>,
 ) -> ApiResult<serde_json::Value> {
     let decision = match req.action.as_str() {
+        "reviewed" => Some(StagingDecision::Reviewed),
+        "requeue_staged" => Some(StagingDecision::Requeue),
         "approve" => Some(StagingDecision::Approve),
         "reject" => Some(StagingDecision::Reject),
         "fail" => Some(StagingDecision::Fail),
@@ -1814,7 +2573,7 @@ async fn bulk_file_action(
 
     let valid_action = matches!(
         req.action.as_str(),
-        "requeue" | "skip" | "hold" | "health_check" | "delete"
+        "requeue" | "skip" | "hold" | "health_check" | "skip_health" | "delete"
     );
     if !valid_action {
         return Err(ApiError::bad_request(format!(
@@ -1885,6 +2644,11 @@ async fn bulk_file_action(
                         affected += 1;
                     }
                 }
+                "skip_health" => {
+                    if state.db.skip_pending_health(id).await? {
+                        affected += 1;
+                    }
+                }
                 "health_check" => {
                     state
                         .db
@@ -1916,8 +2680,13 @@ async fn bulk_file_action(
 struct JobsQueryParams {
     #[serde(default = "default_job_limit")]
     limit: i64,
+    #[serde(default)]
+    offset: i64,
     status: Option<String>,
     file_id: Option<String>,
+    library_id: Option<String>,
+    job_type: Option<String>,
+    node_id: Option<String>,
 }
 
 fn default_job_limit() -> i64 {
@@ -1927,12 +2696,25 @@ fn default_job_limit() -> i64 {
 async fn list_jobs(
     State(state): State<AppState>,
     Query(q): Query<JobsQueryParams>,
-) -> ApiResult<Vec<Job>> {
-    let jobs = state
+) -> Result<Response, ApiError> {
+    let (jobs, total) = state
         .db
-        .list_jobs(q.limit, q.status.as_deref(), q.file_id.as_deref())
+        .list_jobs_filtered(&helm_db::JobListFilter {
+            limit: q.limit,
+            offset: q.offset,
+            status: q.status,
+            file_id: q.file_id,
+            library_id: q.library_id,
+            job_type: q.job_type,
+            node_id: q.node_id,
+            include_hidden: false,
+        })
         .await?;
-    Ok(Json(jobs))
+    let mut resp = Json(jobs).into_response();
+    if let Ok(val) = axum::http::HeaderValue::from_str(&total.to_string()) {
+        resp.headers_mut().insert("X-Total-Count", val);
+    }
+    Ok(resp)
 }
 
 async fn get_job(
@@ -2016,13 +2798,17 @@ async fn create_flow(
     State(state): State<AppState>,
     Json(req): Json<CreateFlowRequest>,
 ) -> ApiResult<FlowRecord> {
+    let _guard = state.workers.lock_state().await;
+    insert_flow(&state, req).await
+}
+
+async fn insert_flow(state: &AppState, req: CreateFlowRequest) -> ApiResult<FlowRecord> {
     if req.name.trim().is_empty() {
         return Err(ApiError::bad_request("Flow name is required"));
     }
     if let Err(msg) = validate_flow_graph(&req.graph) {
         return Err(ApiError::bad_request(msg));
     }
-    let _guard = state.workers.lock_state().await;
     if !referenced_sub_flow_ids(&req.graph).is_empty() {
         let all_flows: HashMap<String, FlowRecord> = state
             .db
@@ -2064,7 +2850,12 @@ async fn update_flow(
     let flow = state
         .db
         .update_flow(&id, req)
-        .await?
+        .await
+        .map_err(|err| if err.is::<helm_db::FlowEditConflict>() {
+            ApiError::conflict(err)
+        } else {
+            ApiError::from(err)
+        })?
         .ok_or_else(|| ApiError::not_found("Flow not found"))?;
     Ok(Json(flow))
 }
@@ -2212,13 +3003,13 @@ async fn list_flow_revisions(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Vec<ConfigRevisionRecord>> {
-    if state.db.get_flow(&id).await?.is_none() {
-        return Err(ApiError::not_found("Flow not found"));
-    }
     let revs = state
         .db
         .list_config_revisions(ConfigEntityType::Flow, &id, 50)
         .await?;
+    if revs.is_empty() && state.db.get_flow(&id).await?.is_none() {
+        return Err(ApiError::not_found("Flow not found"));
+    }
     Ok(Json(revs))
 }
 
@@ -2649,15 +3440,19 @@ async fn validate_profile_bundle(
         (profile, None, None)
     };
 
+    profile.normalize();
     if let Err(msg) = profile.validate() {
         return Err(ApiError::bad_request(msg));
     }
-    profile.normalize();
 
     let mut warnings = Vec::new();
-    if !profile.extra_args.is_empty() {
+    if !profile.extra_args.is_empty()
+        || !profile.input_args.is_empty()
+        || !profile.audio_policy.extra_args.is_empty()
+        || !profile.audio_policy.input_args.is_empty()
+    {
         warnings.push(
-            "Profile includes custom extraArgs; review them before enabling on production libraries."
+            "Profile includes custom arguments; review them before enabling on production libraries."
                 .to_string(),
         );
     }
@@ -2766,6 +3561,9 @@ async fn update_automation(
         .get_automation(&id)
         .await?
         .ok_or_else(|| ApiError::not_found("Automation not found"))?;
+    if req.name.as_ref().is_some_and(|name| name.trim().is_empty()) {
+        return Err(ApiError::bad_request("Automation name is required"));
+    }
     let next_trigger = req.trigger_type.as_deref().unwrap_or(&existing.trigger_type);
     let next_trigger_cfg = req
         .trigger_config
@@ -2774,6 +3572,7 @@ async fn update_automation(
     let next_action = req.action_type.as_deref().unwrap_or(&existing.action_type);
     let next_lib: Option<&str> = match &req.target_library_id {
         Some(opt) => opt.as_deref(),
+        None if req.target_library_ids.is_some() => None,
         None => existing.target_library_id.as_deref(),
     };
     let next_libs: Vec<String> = match &req.target_library_ids {
@@ -2825,20 +3624,44 @@ async fn delete_automation(
 ) -> ApiResult<serde_json::Value> {
     let deleted = state.db.delete_automation(&id).await?;
     if !deleted {
+        if state.db.get_automation(&id).await?.is_some() {
+            return Err(ApiError::conflict("Cannot delete an automation while a run is active"));
+        }
         return Err(ApiError::not_found("Automation not found"));
     }
     Ok(Json(json!({ "deleted": true })))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RunTargets {
+    library_id: Option<String>,
+    node_id: Option<String>,
+}
+
 async fn run_automation_now(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
+    Query(target): Query<RunTargets>,
+    body: axum::body::Bytes,
 ) -> ApiResult<serde_json::Value> {
-    let auto = state
+    let mut auto = state
         .db
         .get_automation(&id)
         .await?
         .ok_or_else(|| ApiError::not_found("Automation not found"))?;
+    // Reject malformed bodies and null targets rather than accidentally widening a run.
+    let launch: automation_controls::Launch = if body.is_empty() {
+        Default::default()
+    } else {
+        let value: serde_json::Value = serde_json::from_slice(&body)
+            .map_err(|e| ApiError::bad_request(format!("Invalid launch JSON: {e}")))?;
+        if !value.as_object().is_some_and(|o| o.values().all(|v| !v.is_null())) {
+            return Err(ApiError::bad_request("Provide a JSON object with non-null launch options"));
+        }
+        serde_json::from_value(value).map_err(|e| ApiError::bad_request(e.to_string()))?
+    };
+    launch.apply(&state, &mut auto, target).await?;
     let (run, message) = execute_automation(&state, &auto, "api")
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
@@ -2850,6 +3673,7 @@ async fn run_automation_now(
 }
 
 // Nodes & Enrollment Tokens
+
 async fn list_nodes(State(state): State<AppState>) -> ApiResult<Vec<NodeRecord>> {
     Ok(Json(state.db.list_nodes().await?))
 }
@@ -2857,7 +3681,7 @@ async fn list_nodes(State(state): State<AppState>) -> ApiResult<Vec<NodeRecord>>
 async fn update_node(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
-    Json(req): Json<UpdateNodeRequest>,
+    Json(mut req): Json<UpdateNodeRequest>,
 ) -> ApiResult<NodeRecord> {
     if let Some(ref sched) = req.schedule {
         if sched.len() != 168 {
@@ -2865,6 +3689,40 @@ async fn update_node(
                 "Node schedule must contain exactly 168 hourly booleans (7 days x 24 hours)",
             ));
         }
+    }
+    if let Some(ref mut hc) = req.health_check_config {
+        if let Err(msg) = hc.validate_and_normalize() {
+            return Err(ApiError::bad_request(msg));
+        }
+    }
+    if let Some(hours) = req
+        .worker_limits
+        .as_ref()
+        .and_then(|patch| patch.hourly_slots.as_ref())
+    {
+        if !hours.is_empty() && hours.len() != 168 {
+            return Err(ApiError::bad_request(
+                "hourlySlots must contain 168 hours or be empty",
+            ));
+        }
+        if hours.iter().any(|h| {
+            [
+                h.transcode_cpu,
+                h.transcode_gpu,
+                h.health_check,
+                h.health_check_gpu,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|n| n > 32)
+        }) {
+            return Err(ApiError::bad_request(
+                "Hourly worker counts must be between 0 and 32",
+            ));
+        }
+    }
+    if req.worker_limits.as_ref().and_then(|v| v.awake_grace_secs).is_some_and(|n| n>86400) {
+        return Err(ApiError::bad_request("Sleep grace must be 0 to 86400 seconds"));
     }
     // Serialize read-modify-write patches and delivery with registration and dispatch.
     let _guard = state.workers.lock_state().await;
@@ -2967,8 +3825,13 @@ async fn get_capabilities(State(state): State<AppState>) -> ApiResult<NodeCapabi
 fn filter_public_settings(
     mut map: serde_json::Map<String, serde_json::Value>,
 ) -> serde_json::Map<String, serde_json::Value> {
-    // Never expose secret-bearing auth settings via the generic settings endpoint.
+    // Never expose secret-bearing auth, MCP, or remote server settings via the generic settings endpoint.
     map.remove("oidc_config");
+    map.remove("plugin_repository_v1");
+    map.remove("sso_providers");
+    map.remove("auth_signing_secret_digest");
+    map.remove(mcp::MCP_SETTINGS_KEY);
+    map.remove(servers::REMOTE_SERVERS_SETTING_KEY);
     map
 }
 
@@ -2985,9 +3848,64 @@ async fn put_settings(
     Json(mut body): Json<serde_json::Map<String, serde_json::Value>>,
 ) -> ApiResult<serde_json::Map<String, serde_json::Value>> {
     let mut notify_workers = false;
-    if body.contains_key("oidc_config") {
+    if body.get("media_priority").is_some_and(|v| !matches!(v.as_u64(), Some(0..=2))) {
+        return Err(ApiError::bad_request("media_priority must be 0, 1 or 2"));
+    }
+    if body.get("worker_stall_secs").is_some_and(|v| !matches!(v.as_u64(), Some(0 | 60..=86400))) {
+        return Err(ApiError::bad_request("worker_stall_secs must be 0 (disabled) or 60 to 86400"));
+    }
+    if body.get("use_node_priority").is_some_and(|v| !v.is_boolean()) {
+        return Err(ApiError::bad_request("use_node_priority must be a boolean"));
+    }
+    if body.contains_key("use_node_priority") { notify_workers = true; }
+    if body.get("dispatch_paused").is_some_and(|value| !value.is_boolean()) {
+        return Err(ApiError::bad_request("dispatch_paused must be a boolean"));
+    }
+    if let Some(limit) = body.get("max_pending_outputs") {
+        if !limit.as_u64().is_some_and(|n| n <= 1_000_000) {
+            return Err(ApiError::bad_request("max_pending_outputs must be an integer from 0 to 1000000"));
+        }
+        notify_workers = true;
+    }
+    if body.get("keep_failed_outputs").is_some_and(|value| !value.is_boolean()) {
+        return Err(ApiError::bad_request("keep_failed_outputs must be a boolean"));
+    }
+    if let Some(theme) = body.get("ui_theme") {
+        if !matches!(theme.as_str(), Some("dark" | "light")) {
+            return Err(ApiError::bad_request("ui_theme must be 'dark' or 'light'"));
+        }
+    }
+    if let Some(lang) = body.get("ui_language") {
+        if !matches!(
+            lang.as_str(),
+            Some("en" | "es" | "fr" | "de" | "pt" | "it" | "nl" | "ja" | "zh")
+        ) {
+            return Err(ApiError::bad_request(
+                "ui_language must be one of en, es, fr, de, pt, it, nl, ja, zh",
+            ));
+        }
+    }
+    if body.contains_key("auth_enabled") {
+        return Err(ApiError::bad_request("Use the authentication mode endpoint"));
+    }
+    if body.contains_key("oidc_config") || body.contains_key("sso_providers") {
         return Err(ApiError::bad_request(
-            "OIDC configuration must be managed via /api/v1/auth/oidc/config",
+            "SSO/OIDC configuration must be managed via /api/v1/auth/sso or /api/v1/auth/oidc/config",
+        ));
+    }
+    if body.contains_key("auth_signing_secret_digest") {
+        return Err(ApiError::bad_request(
+            "Internal authentication signing state is managed automatically by Helm",
+        ));
+    }
+    if body.contains_key(mcp::MCP_SETTINGS_KEY) {
+        return Err(ApiError::bad_request(
+            "MCP settings must be managed via /api/v1/mcp/settings",
+        ));
+    }
+    if body.contains_key(servers::REMOTE_SERVERS_SETTING_KEY) {
+        return Err(ApiError::bad_request(
+            "Remote Helm server connections must be managed via /api/v1/servers",
         ));
     }
     if let Some(raw_order) = body.get("queue_order") {
@@ -3000,7 +3918,7 @@ async fn put_settings(
         body.insert("queue_order".to_string(), json!(parsed.as_str()));
         notify_workers = true;
     }
-    if body.contains_key("backup_schedule_state") || body.contains_key("starter_templates_seeded") {
+    if body.contains_key("library_stats_baselines") || body.contains_key("plugin_repository_v1") || body.contains_key("backup_schedule_state") || body.contains_key("starter_templates_seeded") {
         return Err(ApiError::bad_request(
             "Internal system state settings are managed automatically by Helm",
         ));
@@ -3015,6 +3933,20 @@ async fn put_settings(
     } else {
         None
     };
+    if let Some(paused) = body.remove("dispatch_paused") {
+        // Acknowledge the pause only after any claim already in progress has finished.
+        let _guard = state.workers.lock_state().await;
+        state.db.set_setting("dispatch_paused", &paused).await?;
+        notify_workers = true;
+    }
+    if let Some(priority) = body.remove("media_priority") {
+        let _guard = state.workers.lock_state().await;
+        state.db.set_setting("media_priority", &priority).await?;
+        helm_media::process_priority::set_media_priority(priority.as_u64().unwrap_or(0) as u8);
+        for node in state.db.list_nodes().await? {
+            state.workers.push_node_config_update(&node).await;
+        }
+    }
     for (k, v) in body {
         state.db.set_setting(&k, &v).await?;
     }
@@ -3027,24 +3959,6 @@ async fn put_settings(
     Ok(Json(filter_public_settings(
         state.db.list_settings().await?,
     )))
-}
-
-async fn create_backup(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
-    let _backup_guard = state.backups.lock.lock().await;
-    let backups_dir = state.data_dir.join("backups");
-    let stamp = Utc::now().format("%Y%m%d-%H%M%S");
-    let suffix = &Uuid::new_v4().simple().to_string()[..6];
-    let name = format!("helm-{stamp}-{suffix}.db");
-    let dest = backups_dir.join(&name);
-    let size = state.db.backup_to(&dest).await?;
-    Ok(Json(json!({
-        "ok": true,
-        "name": name,
-        "kind": "manual",
-        "path": dest.to_string_lossy(),
-        "sizeBytes": size,
-        "createdAt": Utc::now().to_rfc3339(),
-    })))
 }
 
 // Filesystem browser
@@ -3172,7 +4086,16 @@ async fn serve_web_asset(State(state): State<AppState>, uri: Uri) -> Response {
             .into_response();
     };
 
-    let req_path = uri.path();
+    let raw_path = uri.path();
+    let req_path = if !state.runtime.base_path.is_empty() {
+        raw_path
+            .strip_prefix(&state.runtime.base_path)
+            .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+            .map(|rest| if rest.is_empty() { "/" } else { rest })
+            .unwrap_or(raw_path)
+    } else {
+        raw_path
+    };
     if req_path.starts_with("/api/") {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "Not found" }))).into_response();
     }
@@ -3187,6 +4110,20 @@ async fn serve_web_asset(State(state): State<AppState>, uri: Uri) -> Response {
     match fs::read(&target).await {
         Ok(bytes) => {
             let mime = mime_guess::from_path(&target).first_or_octet_stream();
+            if target.file_name().and_then(|n| n.to_str()) == Some("index.html") {
+                if let Ok(html) = String::from_utf8(bytes.clone()) {
+                    let injected =
+                        runtime::inject_base_path_into_index_html(&html, &state.runtime.base_path);
+                    return (
+                        [
+                            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                            (header::CACHE_CONTROL, "no-store"),
+                        ],
+                        injected,
+                    )
+                        .into_response();
+                }
+            }
             ([(header::CONTENT_TYPE, mime.as_ref())], bytes).into_response()
         }
         Err(_) => (
@@ -3332,6 +4269,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Off,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: profile,
                 flow_id: None,
                 priority: 0,
@@ -3368,6 +4306,8 @@ mod tests {
             login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        auth_runtime: auth::AuthRuntime::default(),
+        runtime: runtime::RuntimeContext::for_tests(&data_dir),
         };
 
         let app = build_router(state.clone());
@@ -3398,6 +4338,8 @@ mod tests {
                 data_dir: node_data.clone(),
                 cache_dir: node_cache.clone(),
                 version: "0.1.0-test".into(),
+                ca_cert: None,
+                in_container: false,
             },
         ));
 
@@ -3540,6 +4482,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Off,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 0,
@@ -3690,6 +4633,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Off,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: hb_profile,
                 flow_id: None,
                 priority: 0,
@@ -3963,6 +4907,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Off,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: quick_mkv,
                 flow_id: Some(mp4_flow.id.clone()),
                 priority: 0,
@@ -4197,6 +5142,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Off,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: Some(stage_only_flow.id.clone()),
                 priority: 0,
@@ -4316,6 +5262,8 @@ mod tests {
             login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        auth_runtime: auth::AuthRuntime::default(),
+        runtime: runtime::RuntimeContext::for_tests(&data_dir),
         };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4601,6 +5549,8 @@ mod tests {
             login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        auth_runtime: auth::AuthRuntime::default(),
+        runtime: runtime::RuntimeContext::for_tests(dir.path()),
         };
         let app = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4738,6 +5688,8 @@ mod tests {
             login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        auth_runtime: auth::AuthRuntime::default(),
+        runtime: runtime::RuntimeContext::for_tests(dir.path()),
         };
         let app = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4940,6 +5892,8 @@ mod tests {
             login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        auth_runtime: auth::AuthRuntime::default(),
+        runtime: runtime::RuntimeContext::for_tests(dir.path()),
         };
         let app = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4959,7 +5913,7 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(reg.len(), 8);
+        assert_eq!(reg.len(), 9);
         assert!(reg.iter().all(|r| !r.installed));
 
         let inst_resp = client
@@ -5150,7 +6104,7 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(presets.len(), 4);
+        assert_eq!(presets.len(), 5);
 
         let val_ok: ValidateProfileResponse = client
             .post(format!("{base}/api/v1/profiles/validate"))
@@ -5253,6 +6207,8 @@ mod tests {
             login_limiter: auth::LoginRateLimiter::default(),
         backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        auth_runtime: auth::AuthRuntime::default(),
+        runtime: runtime::RuntimeContext::for_tests(dir.path()),
         };
         let app = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5273,6 +6229,7 @@ mod tests {
 
         let node_url = format!("{base}/api/v1/nodes/{}", helm_worker::EMBEDDED_NODE_ID);
         for limits in [
+            json!({"hourlySlots": vec![json!({"healthCheck": 0}); 168], "maxGpuJobs": 2, "scheduleDisabled": true}),
             json!({"relayDownloadMbps": 15, "relayUploadMbps": 5, "minFreeVramMb": 512}),
             json!({"transcodeGpu": 2, "transcodeCpu": 1, "healthCheck": 2}),
             json!({"relayUploadMbps": 0}),
@@ -5281,6 +6238,22 @@ mod tests {
                 .send().await.unwrap().error_for_status().unwrap();
         }
         let limits = db.get_node(helm_worker::EMBEDDED_NODE_ID).await.unwrap().unwrap().worker_limits;
+        assert!(limits.schedule_disabled);
+        assert_eq!(limits.hourly_slots[167].health_check, Some(0));
+        assert_eq!(limits.max_gpu_jobs, 2);
+        for hours in [vec![json!({})], vec![json!({"healthCheckGpu":33}); 168]] {
+            let response = client.patch(&node_url).json(&json!({"workerLimits":{"hourlySlots": hours}}))
+                .send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        let settings = format!("{base}/api/v1/system/settings");
+        let bad = client.put(&settings).json(&json!({"dispatch_paused":"false"})).send().await.unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        for paused in [true, false] {
+            client.put(&settings).json(&json!({"dispatch_paused": paused})).send().await.unwrap()
+                .error_for_status().unwrap();
+            assert_eq!(db.get_setting("dispatch_paused").await.unwrap(), Some(json!(paused)));
+        }
         assert_eq!(limits.transcode_gpu, 2);
         assert_eq!(limits.relay_download_mbps, 15);
         assert_eq!(limits.relay_upload_mbps, 0);
@@ -5405,6 +6378,17 @@ mod tests {
         )
         .await
         .unwrap();
+        // A preset transition must wait for review of outstanding candidates.
+        let switched = client
+            .patch(format!("{base}/api/v1/libraries/{}", lib.id))
+            .json(&json!({
+                "transcodeProfile": TranscodeProfile::bilingual_episode(),
+                "stagingAutoExpireHours": 0
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(switched.status(), StatusCode::CONFLICT);
         // Backdate staged_at by 2 hours so it exceeds the 1-hour expiry threshold
         let two_hours_ago = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
         db.set_file_staged_at(&file_a.id, &two_hours_ago)
@@ -5884,6 +6868,8 @@ mod tests {
             login_limiter: auth::LoginRateLimiter::default(),
             backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        auth_runtime: auth::AuthRuntime::default(),
+        runtime: runtime::RuntimeContext::for_tests(dir.path()),
         };
         let app = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5926,14 +6912,22 @@ mod tests {
             .unwrap()
             .error_for_status()
             .unwrap();
+        let old_stamp = db.get_flow(&seeded_ids[2]).await.unwrap().unwrap().updated_at;
         client
             .patch(format!("{base}/api/v1/flows/{}", seeded_ids[2]))
-            .json(&json!({ "description": "Description-only edit" }))
+            .json(&json!({ "description": "Description-only edit", "expectedUpdatedAt": old_stamp }))
             .send()
             .await
             .unwrap()
             .error_for_status()
             .unwrap();
+        // A metadata-only edit leaves the graph version unchanged.
+        let stale = client
+            .patch(format!("{base}/api/v1/flows/{}", seeded_ids[2]))
+            .json(&json!({ "description": "Stale edit", "expectedUpdatedAt": old_stamp }))
+            .send().await.unwrap();
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+        assert_eq!(db.get_flow(&seeded_ids[2]).await.unwrap().unwrap().description, "Description-only edit");
 
         let tpl_statuses: Vec<FlowTemplateStatus> = client
             .get(format!("{base}/api/v1/flows/templates"))
@@ -6624,6 +7618,8 @@ mod tests {
             login_limiter: auth::LoginRateLimiter::default(),
             backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        auth_runtime: auth::AuthRuntime::default(),
+        runtime: runtime::RuntimeContext::for_tests(dir.path()),
         };
         let app = build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6994,6 +7990,276 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bilingual_automation_review_and_overlap_guard() {
+        let tmp = TempDir::new().unwrap();
+        let media_dir = tmp.path().join("media");
+        let cache_dir = tmp.path().join("cache");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let clip_path = media_dir.join("sample.mkv");
+        std::fs::write(&clip_path, b"not-even-encoded-skipped-by-var").unwrap();
+
+        let db = Database::connect(&tmp.path().join("helm.db")).await.unwrap();
+        let (events_tx, _) = broadcast::channel::<LiveEvent>(256);
+        let workers = WorkerManager::new(
+            db.clone(),
+            events_tx.clone(),
+            tmp.path().to_path_buf(),
+            "test".into(),
+        )
+        .await
+        .unwrap();
+        let watchers = FolderWatchManager::new(
+            db.clone(),
+            events_tx.clone(),
+            Arc::new(|| {}),
+            workers.clone(),
+        );
+        let state = AppState {
+            auth_runtime: Default::default(),
+            runtime: crate::runtime::RuntimeContext::for_tests(tmp.path()),
+            db: db.clone(),
+            workers: workers.clone(),
+            watchers: watchers.clone(),
+            events: events_tx.clone(),
+            web_dir: None,
+            data_dir: tmp.path().to_path_buf(),
+            version: "test".into(),
+            started_at: Instant::now(),
+            login_limiter: auth::LoginRateLimiter::default(),
+            backups: BackupCoordinator::default(),
+        oidc_states: oidc::OidcStateStore::default(),
+        };
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 1. Set global variables via API
+        let vars_res: GlobalVariablesPayload = client
+            .put(format!("{base}/api/v1/system/variables"))
+            .json(&json!({ "variables": { "mode": "nightly", "owner": "global" } }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(vars_res.variables.get("mode").map(String::as_str), Some("nightly"));
+
+        // 2. Create paused library with library variable override + 1 file
+        let lib: Library = client
+            .post(format!("{base}/api/v1/libraries"))
+            .json(&json!({
+                "name": "Nightly Lib",
+                "sourcePaths": [media_dir.to_string_lossy()],
+                "cacheDir": cache_dir.to_string_lossy(),
+                "paused": true,
+                "healthCheckMode": "off",
+                "variables": { "owner": "lib-override" }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(lib.variables.get("owner").map(String::as_str), Some("lib-override"));
+
+        let (file, _) = db.upsert_scanned_file(helm_db::UpsertScannedFile {
+            library_id: lib.id.clone(),
+            abs_path: clip_path.to_string_lossy().into_owned(),
+            relative_path: "sample.mkv".into(),
+            file_name: "sample.mkv".into(),
+            extension: "mkv".into(),
+            size_bytes: 31,
+            mtime_ms: 0,
+            initial_status: FileStatus::Queued,
+            initial_health_status: HealthStatus::Unscanned,
+            container: Some("matroska".into()),
+            video_codec: Some("h264".into()),
+            video_width: Some(1920),
+            video_height: Some(1080),
+            video_bit_depth: Some(8),
+            hdr_format: None,
+            audio_codecs: vec!["aac".into()],
+            subtitle_codecs: vec![],
+            duration_secs: Some(10.0),
+            bitrate_bps: Some(1000),
+            probe_json: None,
+        })
+        .await
+        .unwrap();
+
+        // 3. Create a Flow that checks var.owner == "lib-override" and skips cleanly (works without FFmpeg!)
+        let flow: FlowRecord = client
+            .post(format!("{base}/api/v1/flows"))
+            .json(&json!({
+                "name": "Nightly Var Check",
+                "description": "Tests variables in scheduled run_flow",
+                "graph": {
+                    "nodes": [
+                        {"id": "in", "blockType": "input_file", "label": "Input", "position": {"x": 0, "y": 0}, "config": {}},
+                        {"id": "cv", "blockType": "check_variable", "label": "Check Owner", "position": {"x": 200, "y": 0}, "config": {"key": "owner", "operator": "equals", "value": "lib-override"}},
+                        {"id": "sk", "blockType": "stop_skip", "label": "Done", "position": {"x": 400, "y": 0}, "config": {"reason": "matched-{{var.mode}}-{{var.owner}}"}}
+                    ],
+                    "edges": [
+                        {"id": "e1", "source": "in", "sourceHandle": "out", "target": "cv", "targetHandle": "in"},
+                        {"id": "e2", "source": "cv", "sourceHandle": "true", "target": "sk", "targetHandle": "in"}
+                    ]
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // 4. Invalid cron expression must be rejected with 400
+        let bad_cron = client
+            .post(format!("{base}/api/v1/automations"))
+            .json(&json!({
+                "name": "Bad Cron",
+                "triggerType": "cron",
+                "triggerConfig": { "cron": "99 * * * *" },
+                "actionType": "run_flow",
+                "targetLibraryIds": [lib.id],
+                "flowId": flow.id
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_cron.status(), StatusCode::BAD_REQUEST);
+
+        // 5. Create valid cron run_flow automation targeting the embedded node with allowOverlap=false
+        let auto: AutomationRecord = client
+            .post(format!("{base}/api/v1/automations"))
+            .json(&json!({
+                "name": "Nightly Flow",
+                "triggerType": "cron",
+                "triggerConfig": { "cron": "0 3 * * *" },
+                "actionType": "run_flow",
+                "targetLibraryIds": [lib.id],
+                "targetNodeIds": [helm_worker::EMBEDDED_NODE_ID],
+                "flowId": flow.id,
+                "actionConfig": { "fileScope": "queued" },
+                "allowOverlap": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(auto.trigger_type, "cron");
+        assert_eq!(auto.action_type, "run_flow");
+        assert!(!auto.allow_overlap);
+
+        // 6. Trigger via API -> creates a running AutomationRun; triggering again immediately while
+        //    running must record a `skipped_overlap` run instead of overlapping!
+        let run_url = format!("{base}/api/v1/automations/{}/run", auto.id);
+        let trigger = async || {
+            client
+                .post(&run_url)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        };
+        let run1 = trigger().await;
+        assert_eq!(run1["run"]["status"], "running");
+        assert_eq!(run1["run"]["totalFiles"], 1);
+
+        let run2 = trigger().await;
+        assert_eq!(run2["run"]["status"], "skipped_overlap");
+
+        // The automation carries its own Flow. Switch the paused library after enqueue
+        // and before dispatch, then trigger the same automation again in bilingual mode.
+        let library_url = format!("{base}/api/v1/libraries/{}", lib.id);
+        client
+            .patch(&library_url)
+            .json(&json!({
+                "transcodeProfile": TranscodeProfile::bilingual_episode(),
+                "stagingMode": true,
+                "stagingAutoExpireHours": 0
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let wait_for_run = async |run: &serde_json::Value| {
+            let id = run["run"]["id"].as_str().unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let runs: Vec<AutomationRunRecord> = client
+                        .get(format!("{base}/api/v1/automations/{}/runs", auto.id))
+                        .send()
+                        .await
+                        .unwrap()
+                        .json()
+                        .await
+                        .unwrap();
+                    if let Some(run) = runs
+                        .into_iter()
+                        .find(|r| r.id == id && r.finished_at.is_some())
+                    {
+                        break run;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .unwrap()
+        };
+        workers.start_background_loops();
+        workers.notify_work();
+        let first = wait_for_run(&run1).await;
+        let second = wait_for_run(&trigger().await).await;
+        for result in [first, second] {
+            assert_eq!(result.status, "error");
+            assert_eq!(result.failed_files, 1);
+        }
+        assert!(db
+            .list_jobs(1, None, Some(&file.id))
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            db.get_file(&file.id).await.unwrap().unwrap().status,
+            FileStatus::Queued
+        );
+        assert_eq!(
+            std::fs::read(&clip_path).unwrap(),
+            b"not-even-encoded-skipped-by-var"
+        );
+
+        // Restore the original profile. Normal Flow automations must still work.
+        client
+            .patch(&library_url)
+            .json(&json!({ "transcodeProfile": lib.transcode_profile }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let allowed = wait_for_run(&trigger().await).await;
+        assert_eq!(allowed.status, "ok");
+        assert_eq!(allowed.skipped_files, 1);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
     async fn cron_flow_automation_variables_and_overlap_guard_end_to_end() {
         let tmp = TempDir::new().unwrap();
         let media_dir = tmp.path().join("media");
@@ -7031,6 +8297,8 @@ mod tests {
             login_limiter: auth::LoginRateLimiter::default(),
             backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        auth_runtime: auth::AuthRuntime::default(),
+        runtime: runtime::RuntimeContext::for_tests(tmp.path()),
         };
         let app = build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7138,7 +8406,7 @@ mod tests {
             .unwrap();
         assert_eq!(bad_cron.status(), StatusCode::BAD_REQUEST);
 
-        // 5. Create valid cron run_flow automation targeting the embedded node with allowOverlap=false
+        // 5. Create a cron run_flow automation with unrestricted nodes with allowOverlap=false
         let auto: AutomationRecord = client
             .post(format!("{base}/api/v1/automations"))
             .json(&json!({
@@ -7147,9 +8415,9 @@ mod tests {
                 "triggerConfig": { "cron": "0 3 * * *" },
                 "actionType": "run_flow",
                 "targetLibraryIds": [lib.id],
-                "targetNodeIds": [helm_worker::EMBEDDED_NODE_ID],
+                "targetNodeIds": [],
                 "flowId": flow.id,
-                "actionConfig": { "fileScope": "queued" },
+                "actionConfig": { "fileScope": "queued", "payload":{"mode":"regular","crf":15} },
                 "allowOverlap": false
             }))
             .send()
@@ -7162,10 +8430,26 @@ mod tests {
         assert_eq!(auto.action_type, "run_flow");
         assert!(!auto.allow_overlap);
 
+        let url = format!("{base}/api/v1/automations/{}/run", auto.id);
+        for query in ["libraryId=unknown", "nodeId=unknown", "libraryId=", "nodId=other"] {
+            let response = client.post(format!("{url}?{query}")).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        assert!(db.list_queued_automation_run_items(10).await.unwrap().is_empty());
+        let settings = format!("{base}/api/v1/system/settings");
+        client.put(&settings).json(&json!({"dispatch_paused": true})).send().await.unwrap()
+            .error_for_status().unwrap();
         // 6. Trigger via API -> creates a running AutomationRun; triggering again immediately while
         //    running must record a `skipped_overlap` run instead of overlapping!
-        let run1: serde_json::Value = client
-            .post(format!("{base}/api/v1/automations/{}/run", auto.id))
+        for invalid in [json!({"targetNodeNames":["absent"]}), json!({"targetNodeIds": []}),
+            json!({"libraryIds":null}), json!({"libraryIds":["unconfigured"]}), json!({"bypassWorkerLimits":true})] {
+            let response = client.post(&url).json(&invalid).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        let embedded = db.get_node(helm_worker::EMBEDDED_NODE_ID).await.unwrap().unwrap();
+        let run1: serde_json::Value = client.post(&url)
+            .json(&json!({"libraryIds":[lib.id],"targetNodeNames":[embedded.name],
+                "executeImmediately":true,"bypassWorkerLimits":true,"payload":{"mode":"override"}}))
             .send()
             .await
             .unwrap()
@@ -7174,6 +8458,9 @@ mod tests {
             .unwrap();
         assert_eq!(run1["run"]["status"], "running");
         assert_eq!(run1["run"]["totalFiles"], 1);
+        assert_eq!(run1["run"]["targetNodeIds"], json!([helm_worker::EMBEDDED_NODE_ID]));
+        assert_eq!(run1["run"]["targetLibraryIds"], json!([lib.id]));
+        assert!(db.get_automation(&auto.id).await.unwrap().unwrap().target_node_ids.is_empty());
 
         let run2: serde_json::Value = client
             .post(format!("{base}/api/v1/automations/{}/run", auto.id))
@@ -7188,6 +8475,23 @@ mod tests {
         // 7. Start workers and wait for the dispatched automation item to complete on embedded node
         workers.start_background_loops();
         workers.notify_work();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let waiting = db.list_queued_automation_run_items(10).await.unwrap();
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].allowed_node_ids, [helm_worker::EMBEDDED_NODE_ID]);
+        assert_eq!(waiting[0].launch_priority, 2);
+        let mut snapshot = lib.clone();
+        db.apply_automation_payload(&waiting[0].id, &mut snapshot).await.unwrap();
+        assert_eq!(snapshot.variables["automation.payload.mode"], "override");
+        assert_eq!(snapshot.variables["automation.payload.crf"], "15");
+        assert_eq!(db.get_automation(&auto.id).await.unwrap().unwrap().action_config["payload"]["mode"], "regular");
+        assert_eq!(db.clear_automation_history(&[waiting[0].run_id.clone()], false).await.unwrap(), 0);
+        assert!(!db.delete_automation(&auto.id).await.unwrap());
+        client.patch(format!("{base}/api/v1/nodes/{}", embedded.id))
+            .json(&json!({"workerLimits":{"transcodeCpu":0,"transcodeGpu":0}}))
+            .send().await.unwrap().error_for_status().unwrap();
+        client.put(&settings).json(&json!({"dispatch_paused": false})).send().await.unwrap()
+            .error_for_status().unwrap();
         let mut finished_ok = false;
         for _ in 0..40 {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -7205,6 +8509,35 @@ mod tests {
             }
         }
         assert!(finished_ok, "run_flow automation item should execute on embedded node and finalize automation_runs");
+        let rows: Vec<serde_json::Value> = client.get(format!("{base}/api/v1/automation-runs/{}/items", waiting[0].run_id))
+            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["status"], "skipped");
+        assert_eq!(rows[0]["file"], "sample.mkv");
+        assert!(rows[0]["elapsedMs"].is_number());
+        let job_id = rows[0]["jobId"].as_str().unwrap();
+        let deleted: serde_json::Value = client.post(format!("{base}/api/v1/automation-runs/clear"))
+            .json(&json!({"runIds":[waiting[0].run_id]})).send().await.unwrap().json().await.unwrap();
+        assert_eq!(deleted["deleted"], 1);
+        assert!(db.get_job(job_id).await.unwrap().is_some());
+
+        // Metadata-only runs reuse the variable-and-skip Flow without a media job.
+        client.patch(format!("{base}/api/v1/automations/{}", auto.id))
+            .json(&json!({"actionConfig":{"executionMode":"per_node"}}))
+            .send().await.unwrap().error_for_status().unwrap();
+        let response: serde_json::Value = client.post(&url).send().await.unwrap()
+            .error_for_status().unwrap().json().await.unwrap();
+        let notification = &response["run"];
+        assert_eq!(notification["completedFiles"], 1);
+        let reports = db.automation_run_details(notification["id"].as_str().unwrap(), -1)
+            .await.unwrap();
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0]["jobId"].is_null());
+        assert_eq!(reports[0]["node"], embedded.name);
+        client.patch(format!("{base}/api/v1/nodes/{}", embedded.id))
+            .json(&json!({"workerLimits":{"excludedLibraryIds":[lib.id]}}))
+            .send().await.unwrap().error_for_status().unwrap();
+        assert_eq!(client.post(&url).send().await.unwrap().status(), StatusCode::BAD_REQUEST);
 
         server_task.abort();
     }
@@ -7247,6 +8580,8 @@ mod tests {
             login_limiter: auth::LoginRateLimiter::default(),
             backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        auth_runtime: auth::AuthRuntime::default(),
+        runtime: runtime::RuntimeContext::for_tests(tmp.path()),
         };
         let app = build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7390,6 +8725,20 @@ mod tests {
             "expected both mid-flow handoff waiting reason and gpu_health waiting reason"
         );
 
+        // Waiting handoffs have a pinned Flow even after the file returns to queued.
+        let switch = client
+            .patch(format!("{base}/api/v1/libraries/{}", lib.id))
+            .json(&json!({
+                "flowId": null,
+                "transcodeProfile": TranscodeProfile::bilingual_episode(),
+                "stagingMode": true,
+                "stagingAutoExpireHours": 0
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(switch.status(), StatusCode::CONFLICT);
+
         // 5. Add 'finalizer' tag to embedded node -> waiting handoff resumes, preserves leg1='done',
         //    and finishes cleanly (FileStatus::Skipped)!
         client
@@ -7462,6 +8811,8 @@ mod tests {
             login_limiter: auth::LoginRateLimiter::default(),
             backups: BackupCoordinator::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        auth_runtime: auth::AuthRuntime::default(),
+        runtime: runtime::RuntimeContext::for_tests(tmp.path()),
         };
         let app = build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7796,6 +9147,7 @@ mod tests {
                                 // Intentionally collide with local 'admin' username to verify anti-hijack
                                 "preferred_username": "admin",
                                 "email": "ops@example.test",
+                                "email_verified": true,
                                 "groups": ["media-operators"],
                             }))
                             .unwrap(),
@@ -7848,6 +9200,8 @@ mod tests {
             login_limiter: auth::LoginRateLimiter::default(),
             backups: BackupCoordinator::default(),
             oidc_states: oidc::OidcStateStore::default(),
+            auth_runtime: auth::AuthRuntime::default(),
+            runtime: runtime::RuntimeContext::for_tests(tmp.path()),
         };
         let app = build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7904,6 +9258,7 @@ mod tests {
                 "defaultRole": "viewer",
                 "autoProvisionUsers": true,
                 "syncRoleOnLogin": true,
+                "requireVerifiedEmail": true,
             }))
             .send()
             .await
@@ -7912,6 +9267,7 @@ mod tests {
         let cfg_view: OidcConfigView = cfg_resp.json().await.unwrap();
         assert!(cfg_view.enabled);
         assert!(cfg_view.has_client_secret);
+        assert!(cfg_view.require_verified_email);
         assert_eq!(cfg_view.provider_name, "Authentik");
 
         // Public /auth/status advertises OIDC without revealing secrets
@@ -8161,5 +9517,1323 @@ mod tests {
 
         server_task.abort();
         idp_task.abort();
+    }
+
+    #[tokio::test]
+    async fn startup_auth_provisioning_recovery_temp_password_and_reserved_keys_end_to_end() {
+        let tmp = TempDir::new().unwrap();
+        let db = Database::connect(&tmp.path().join("helm.db")).await.unwrap();
+
+        // 1. HELM_AUTH_MODE=required on empty DB must lock down protected endpoints immediately
+        let secret1 = "test-signing-secret-alpha-0123456789";
+        let startup_key = "hlm_key_startup_preconfigured_1234567890";
+        let active_secret = auth::apply_startup_auth_config(
+            &db,
+            &auth::StartupAuthConfig {
+                auth_mode: Some("required".into()),
+                auth_secret: Some(secret1.into()),
+                api_key: Some(startup_key.into()),
+                api_key_name: Some("Deploy Key".into()),
+                api_key_scope: Some("read".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(db.is_auth_enabled().await.unwrap());
+        assert_eq!(db.count_users().await.unwrap(), 0);
+
+        let (events_tx, _) = broadcast::channel(64);
+        let workers = WorkerManager::new(
+            db.clone(),
+            events_tx.clone(),
+            tmp.path().to_path_buf(),
+            "0.1.0-test".into(),
+        )
+        .await
+        .unwrap();
+        let wake = workers.clone();
+        let watchers = FolderWatchManager::new(
+            db.clone(),
+            events_tx.clone(),
+            Arc::new(move || wake.notify_work()),
+            workers.clone(),
+        );
+        let state = AppState {
+            runtime: crate::runtime::RuntimeContext::for_tests(tmp.path()),
+            db: db.clone(),
+            workers: workers.clone(),
+            watchers: watchers.clone(),
+            events: events_tx.clone(),
+            data_dir: tmp.path().to_path_buf(),
+            web_dir: None,
+            started_at: Instant::now(),
+            version: "0.1.0-test".into(),
+            login_limiter: auth::LoginRateLimiter::default(),
+            backups: BackupCoordinator::default(),
+            oidc_states: oidc::OidcStateStore::default(),
+            auth_runtime: auth::AuthRuntime::with_signing_secret(active_secret),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, build_router(state)).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+
+        // Unauthenticated read is blocked even with 0 users when HELM_AUTH_MODE=required
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/dashboard"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        // Preconfigured startup read API key works immediately
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/dashboard"))
+                .header("X-Api-Key", startup_key)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        // Read-scoped startup key cannot mutate
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/auth/users"))
+                .header("X-Api-Key", startup_key)
+                .json(&json!({ "username": "nope", "password": "password123", "role": "viewer" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // 2. Seed initial admin password via startup config; verify signed cookie works & survives same secret
+        auth::apply_startup_auth_config(
+            &db,
+            &auth::StartupAuthConfig {
+                admin_username: Some("owner".into()),
+                admin_password: Some("InitialSeedPass123!".into()),
+                auth_secret: Some(secret1.into()),
+                api_key: Some(startup_key.into()),
+                api_key_name: Some("Deploy Key".into()),
+                api_key_scope: Some("read".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let login_resp = client
+            .post(format!("{base}/api/v1/auth/login"))
+            .header(header::ORIGIN, &base)
+            .json(&json!({ "username": "owner", "password": "InitialSeedPass123!" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login_resp.status(), StatusCode::OK);
+        let admin_cookie = login_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(
+            admin_cookie.contains('.'),
+            "signed session cookie must include HMAC signature suffix"
+        );
+
+        // Change owner password; re-applying startup seed must NOT overwrite the changed password
+        let ch_resp = client
+            .post(format!("{base}/api/v1/auth/change-password"))
+            .header(header::ORIGIN, &base)
+            .header(header::COOKIE, &admin_cookie)
+            .json(&json!({
+                "currentPassword": "InitialSeedPass123!",
+                "newPassword": "ChangedOwnerPass456!"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ch_resp.status(), StatusCode::OK);
+
+        auth::apply_startup_auth_config(
+            &db,
+            &auth::StartupAuthConfig {
+                admin_username: Some("owner".into()),
+                admin_password: Some("InitialSeedPass123!".into()),
+                auth_secret: Some(secret1.into()),
+                api_key: Some(startup_key.into()),
+                api_key_name: Some("Deploy Key".into()),
+                api_key_scope: Some("read".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        // Old seed password fails; changed password still works
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/auth/login"))
+                .header(header::ORIGIN, &base)
+                .json(&json!({ "username": "owner", "password": "InitialSeedPass123!" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/auth/login"))
+                .header(header::ORIGIN, &base)
+                .json(&json!({ "username": "owner", "password": "ChangedOwnerPass456!" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        // 3. Reserved internal node key names & env-managed key protection
+        for bad_name in ["internal-node", "Embedded-Node", "internal:worker", "system:root"] {
+            let bad_key = client
+                .post(format!("{base}/api/v1/auth/api-keys"))
+                .header(header::ORIGIN, &base)
+                .header(header::COOKIE, &admin_cookie)
+                .json(&json!({ "name": bad_name, "scope": "read" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                bad_key.status(),
+                StatusCode::BAD_REQUEST,
+                "reserved name '{bad_name}' must be rejected"
+            );
+        }
+        let keys: Vec<ApiKeyRecord> = client
+            .get(format!("{base}/api/v1/auth/api-keys"))
+            .header(header::COOKIE, &admin_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let env_key = keys.iter().find(|k| k.env_managed).expect("env-managed key");
+        assert_eq!(
+            client
+                .patch(format!("{base}/api/v1/auth/api-keys/{}", env_key.id))
+                .header(header::ORIGIN, &base)
+                .header(header::COOKIE, &admin_cookie)
+                .json(&json!({ "name": "Renamed Env Key" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            client
+                .delete(format!("{base}/api/v1/auth/api-keys/{}", env_key.id))
+                .header(header::ORIGIN, &base)
+                .header(header::COOKIE, &admin_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+
+        // 4. Create viewer, log in, issue admin temporary password -> revokes viewer session + forces password change
+        let viewer: UserRecord = client
+            .post(format!("{base}/api/v1/auth/users"))
+            .header(header::ORIGIN, &base)
+            .header(header::COOKIE, &admin_cookie)
+            .json(&json!({ "username": "alice", "password": "AliceOldPassword1!", "role": "viewer" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let alice_login = client
+            .post(format!("{base}/api/v1/auth/login"))
+            .header(header::ORIGIN, &base)
+            .json(&json!({ "username": "alice", "password": "AliceOldPassword1!" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(alice_login.status(), StatusCode::OK);
+        let alice_old_cookie = alice_login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        let reset_res: ResetUserPasswordResponse = client
+            .post(format!("{base}/api/v1/auth/users/{}/reset-password", viewer.id))
+            .header(header::ORIGIN, &base)
+            .header(header::COOKIE, &admin_cookie)
+            .json(&json!({ "requireChange": true }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(reset_res.must_change_password);
+        assert!(reset_res.temporary_password.len() >= 16);
+
+        // Old session revoked & old password rejected
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/dashboard"))
+                .header(header::COOKIE, &alice_old_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/auth/login"))
+                .header(header::ORIGIN, &base)
+                .json(&json!({ "username": "alice", "password": "AliceOldPassword1!" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Sign in with temp password -> blocked from /dashboard until password changed
+        let alice_temp_login = client
+            .post(format!("{base}/api/v1/auth/login"))
+            .header(header::ORIGIN, &base)
+            .json(&json!({ "username": "alice", "password": reset_res.temporary_password }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(alice_temp_login.status(), StatusCode::OK);
+        let alice_temp_cookie = alice_temp_login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/dashboard"))
+                .header(header::COOKIE, &alice_temp_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        // Self-service password change clears mustChangePassword and unlocks dashboard
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/auth/change-password"))
+                .header(header::ORIGIN, &base)
+                .header(header::COOKIE, &alice_temp_cookie)
+                .json(&json!({
+                    "currentPassword": reset_res.temporary_password,
+                    "newPassword": "AliceBrandNewPass99!"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/dashboard"))
+                .header(header::COOKIE, &alice_temp_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        // 5. Signing secret rotation revokes active sessions; HELM_RESET_ADMIN_PASSWORD recovers owner
+        auth::apply_startup_auth_config(
+            &db,
+            &auth::StartupAuthConfig {
+                auth_secret: Some("rotated-signing-secret-beta-9876543210".into()),
+                admin_username: Some("owner".into()),
+                reset_admin_password: Some("RecoveredAdminPass789!".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/dashboard"))
+                .header(header::COOKIE, &alice_temp_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/auth/login"))
+                .header(header::ORIGIN, &base)
+                .json(&json!({ "username": "owner", "password": "RecoveredAdminPass789!" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        // Generic /system/settings never leaks auth_signing_secret_digest
+        let settings_map = db.list_settings().await.unwrap();
+        let filtered = filter_public_settings(settings_map);
+        assert!(!filtered.contains_key("auth_signing_secret_digest"));
+        assert!(!filtered.contains_key("sso_providers"));
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn multi_provider_sso_google_import_github_oauth_linking_and_last_method_protection() {
+        use axum::Form;
+        use std::collections::BTreeMap;
+
+        // 1. Start a local mock GitHub OAuth 2.0 server (token + /api/user + /api/user/emails)
+        let gh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gh_addr = gh_listener.local_addr().unwrap();
+        let gh_base = format!("http://{gh_addr}");
+
+        let gh_router = Router::new()
+            .route(
+                "/login/oauth/access_token",
+                post(|Form(params): Form<HashMap<String, String>>| async move {
+                    let code = params.get("code").cloned().unwrap_or_default();
+                    if code == "gh-code-alice" {
+                        Json(json!({ "access_token": "gh_tok_alice", "token_type": "bearer" }))
+                    } else if code == "gh-code-bob" {
+                        Json(json!({ "access_token": "gh_tok_bob", "token_type": "bearer" }))
+                    } else {
+                        Json(json!({ "error": "bad_verification_code" }))
+                    }
+                }),
+            )
+            .route(
+                "/api/user",
+                get(|headers: HeaderMap| async move {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth == "Bearer gh_tok_alice" {
+                        Json(json!({ "id": 7701, "login": "alice-gh", "name": "Alice GH", "email": null }))
+                    } else {
+                        Json(json!({ "id": 7702, "login": "bob-gh", "name": "Bob GH", "email": "bob@example.test" }))
+                    }
+                }),
+            )
+            .route(
+                "/api/user/emails",
+                get(|headers: HeaderMap| async move {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth == "Bearer gh_tok_alice" {
+                        Json(json!([
+                            { "email": "alice@example.test", "primary": true, "verified": true }
+                        ]))
+                    } else {
+                        Json(json!([
+                            { "email": "bob@example.test", "primary": true, "verified": true }
+                        ]))
+                    }
+                }),
+            );
+        let gh_task = tokio::spawn(async move {
+            axum::serve(gh_listener, gh_router).await.unwrap();
+        });
+
+        // 2. Start Helm server with an env-managed Microsoft Entra provider
+        let tmp = TempDir::new().unwrap();
+        let db = Database::connect(&tmp.path().join("helm.db")).await.unwrap();
+        let mut env_providers = BTreeMap::new();
+        let mut entra_env = SsoProviderStoredConfig::default_for("entra", SsoProviderKind::Entra);
+        entra_env.enabled = true;
+        entra_env.allow_new_signins = true;
+        entra_env.tenant_id = "contoso-tenant-guid".into();
+        entra_env.client_id = "entra-env-client".into();
+        entra_env.client_secret = "entra-env-secret".into();
+        env_providers.insert("entra".to_string(), entra_env);
+
+        let (events_tx, _) = broadcast::channel(64);
+        let workers = WorkerManager::new(
+            db.clone(),
+            events_tx.clone(),
+            tmp.path().to_path_buf(),
+            "0.1.0-test".into(),
+        )
+        .await
+        .unwrap();
+        let wake = workers.clone();
+        let watchers = FolderWatchManager::new(
+            db.clone(),
+            events_tx.clone(),
+            Arc::new(move || wake.notify_work()),
+            workers.clone(),
+        );
+        let state = AppState {
+            runtime: crate::runtime::RuntimeContext::for_tests(tmp.path()),
+            db: db.clone(),
+            workers,
+            watchers,
+            events: events_tx,
+            data_dir: tmp.path().to_path_buf(),
+            web_dir: None,
+            started_at: Instant::now(),
+            version: "0.1.0-test".into(),
+            login_limiter: auth::LoginRateLimiter::default(),
+            backups: BackupCoordinator::default(),
+            oidc_states: oidc::OidcStateStore::default(),
+            auth_runtime: auth::AuthRuntime::with_startup(None, env_providers),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, build_router(state)).await.unwrap();
+        });
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        // Setup initial admin
+        let setup = client
+            .post(format!("{base}/api/v1/auth/setup"))
+            .header(header::ORIGIN, &base)
+            .json(&json!({ "username": "owner", "password": "OwnerPassword123!" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(setup.status(), StatusCode::OK);
+        let admin_cookie = setup
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        // 3. Verify env-managed Entra provider is surfaced as read-only and rejects edits (409)
+        let providers: Vec<SsoProviderView> = client
+            .get(format!("{base}/api/v1/auth/sso/providers"))
+            .header(header::COOKIE, &admin_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let entra_view = providers.iter().find(|p| p.id == "entra").unwrap();
+        assert!(entra_view.env_managed);
+        assert_eq!(
+            entra_view.effective_issuer_url,
+            "https://login.microsoftonline.com/contoso-tenant-guid/v2.0"
+        );
+        assert_eq!(
+            client
+                .put(format!("{base}/api/v1/auth/sso/providers/entra"))
+                .header(header::ORIGIN, &base)
+                .header(header::COOKIE, &admin_cookie)
+                .json(&json!({ "enabled": false }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+
+        // 4. Google OAuth JSON import detects mismatched callback URL and warns, then imports matched JSON
+        let bad_google: GoogleOAuthImportResponse = client
+            .post(format!("{base}/api/v1/auth/sso/providers/google/import-json"))
+            .header(header::ORIGIN, &base)
+            .header(header::COOKIE, &admin_cookie)
+            .json(&json!({
+                "credentialsJson": {
+                    "web": {
+                        "client_id": "google-client-123.apps.googleusercontent.com",
+                        "client_secret": "GOCSPX-secret-value",
+                        "redirect_uris": ["https://wrong.example.com/callback"]
+                    }
+                },
+                "apply": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!bad_google.callback_matched);
+        assert!(!bad_google.warnings.is_empty());
+
+        let expected_google_cb = format!("{base}/api/v1/auth/sso/google/callback");
+        let good_google: GoogleOAuthImportResponse = client
+            .post(format!("{base}/api/v1/auth/sso/providers/google/import-json"))
+            .header(header::ORIGIN, &base)
+            .header(header::COOKIE, &admin_cookie)
+            .json(&json!({
+                "credentialsJson": {
+                    "web": {
+                        "client_id": "google-client-123.apps.googleusercontent.com",
+                        "client_secret": "GOCSPX-secret-value",
+                        "redirect_uris": [expected_google_cb]
+                    }
+                },
+                "apply": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(good_google.callback_matched);
+        assert!(good_google.applied);
+        assert!(good_google.provider.unwrap().has_client_secret);
+
+        // Enable Google with allowNewSignins=false -> hidden from public login choices while Entra stays visible
+        assert_eq!(
+            client
+                .put(format!("{base}/api/v1/auth/sso/providers/google"))
+                .header(header::ORIGIN, &base)
+                .header(header::COOKIE, &admin_cookie)
+                .json(&json!({ "enabled": true, "allowNewSignins": false }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let pub_providers: Vec<PublicSsoProvider> = client
+            .get(format!("{base}/api/v1/auth/sso/providers/public"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(pub_providers.iter().any(|p| p.id == "entra"));
+        assert!(!pub_providers.iter().any(|p| p.id == "google"));
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/auth/sso/google/login"))
+                .header(header::ORIGIN, &base)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // 5. Configure GitHub OAuth pointing at mock server + create SSO-only viewer bound to alice@example.test
+        let gh_save = client
+            .put(format!("{base}/api/v1/auth/sso/providers/github"))
+            .header(header::ORIGIN, &base)
+            .header(header::COOKIE, &admin_cookie)
+            .json(&json!({
+                "enabled": true,
+                "allowNewSignins": true,
+                "issuerUrl": gh_base,
+                "apiBaseUrl": format!("{gh_base}/api"),
+                "clientId": "gh-client-id",
+                "clientSecret": "gh-client-secret",
+                "redirectUri": format!("{base}/api/v1/auth/sso/github/callback"),
+                "autoProvisionUsers": false,
+                "requireVerifiedEmail": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gh_save.status(), StatusCode::OK);
+
+        let alice: UserRecord = client
+            .post(format!("{base}/api/v1/auth/users"))
+            .header(header::ORIGIN, &base)
+            .header(header::COOKIE, &admin_cookie)
+            .json(&json!({
+                "username": "alice",
+                "role": "viewer",
+                "passwordLoginEnabled": false,
+                "ssoOnly": true,
+                "ssoAssignments": [{ "providerId": "github", "email": "alice@example.test" }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(alice.sso_only);
+
+        // Sign in as Alice via GitHub OAuth -> fulfills pending assignment and signs into existing `alice` account!
+        let gh_login = client
+            .get(format!("{base}/api/v1/auth/sso/github/login"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gh_login.status(), StatusCode::FOUND);
+        let gh_loc = gh_login
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let gh_q: HashMap<String, String> = url::Url::parse(gh_loc)
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect();
+        let gh_state = gh_q.get("state").unwrap().clone();
+        let gh_state_cookie = gh_login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        let gh_cb = client
+            .get(format!(
+                "{base}/api/v1/auth/sso/github/callback?code=gh-code-alice&state={gh_state}"
+            ))
+            .header(header::COOKIE, &gh_state_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gh_cb.status(), StatusCode::FOUND);
+        assert_eq!(gh_cb.headers().get(header::LOCATION).unwrap(), "/");
+        let alice_cookie = gh_cb
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .filter_map(|s| s.split(';').next())
+            .find(|kv| kv.starts_with("helm_session="))
+            .unwrap()
+            .to_string();
+
+        // Check /auth/status shows identity + authMethod=sso + authProvider=github
+        let alice_status: AuthStatusResponse = client
+            .get(format!("{base}/api/v1/auth/status"))
+            .header(header::COOKIE, &alice_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(alice_status.user.as_ref().unwrap().id, alice.id);
+        assert_eq!(alice_status.auth_method.as_deref(), Some("sso"));
+        assert_eq!(alice_status.auth_provider.as_deref(), Some("github"));
+
+        // Enforce SSO-only: Alice CANNOT re-enable local password login (403)
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/auth/password-login/enable"))
+                .header(header::ORIGIN, &base)
+                .header(header::COOKIE, &alice_cookie)
+                .json(&json!({ "newPassword": "ShouldBeBlocked123!" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Last-login-method protection: Alice CANNOT unlink her only GitHub provider (409)
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/auth/sso/github/unlink"))
+                .header(header::ORIGIN, &base)
+                .header(header::COOKIE, &alice_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+
+        // 6. Create local user Bob -> link GitHub to Bob -> disable Bob's local password -> re-enable -> unlink GitHub
+        let _bob: UserRecord = client
+            .post(format!("{base}/api/v1/auth/users"))
+            .header(header::ORIGIN, &base)
+            .header(header::COOKIE, &admin_cookie)
+            .json(&json!({ "username": "bob", "password": "BobLocalPass123!", "role": "operator" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let bob_login = client
+            .post(format!("{base}/api/v1/auth/login"))
+            .header(header::ORIGIN, &base)
+            .json(&json!({ "username": "bob", "password": "BobLocalPass123!" }))
+            .send()
+            .await
+            .unwrap();
+        let bob_cookie = bob_login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        // Bob cannot disable password before linking an SSO provider (409)
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/auth/password-login/disable"))
+                .header(header::ORIGIN, &base)
+                .header(header::COOKIE, &bob_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+
+        // Start interactive link flow for Bob -> GitHub callback links without creating a new user
+        let link_start = client
+            .post(format!("{base}/api/v1/auth/sso/github/link"))
+            .header(header::ORIGIN, &base)
+            .header(header::COOKIE, &bob_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(link_start.status(), StatusCode::OK);
+        let link_state_cookie = link_start
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let link_body: serde_json::Value = link_start.json().await.unwrap();
+        let link_q: HashMap<String, String> = url::Url::parse(
+            link_body["authorizationUrl"].as_str().unwrap(),
+        )
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect();
+        let link_state = link_q.get("state").unwrap().clone();
+
+        let link_cb = client
+            .get(format!(
+                "{base}/api/v1/auth/sso/github/callback?code=gh-code-bob&state={link_state}"
+            ))
+            .header(header::COOKIE, format!("{bob_cookie}; {link_state_cookie}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(link_cb.status(), StatusCode::FOUND);
+        assert!(link_cb
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("sso_linked=github"));
+
+        // Now Bob disables local password login -> old password fails, owner local login still works
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/auth/password-login/disable"))
+                .header(header::ORIGIN, &base)
+                .header(header::COOKIE, &bob_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/auth/login"))
+                .header(header::ORIGIN, &base)
+                .json(&json!({ "username": "bob", "password": "BobLocalPass123!" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        // Owner's local login is unaffected
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/auth/login"))
+                .header(header::ORIGIN, &base)
+                .json(&json!({ "username": "owner", "password": "OwnerPassword123!" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        // Bob signs back in via GitHub, re-enables local password, then unlinks GitHub cleanly!
+        let bob_gh_login = client
+            .get(format!("{base}/api/v1/auth/sso/github/login"))
+            .send()
+            .await
+            .unwrap();
+        let bob_gh_state = url::Url::parse(
+            bob_gh_login
+                .headers()
+                .get(header::LOCATION)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+        let bob_gh_state_cookie = bob_gh_login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let bob_gh_cb = client
+            .get(format!(
+                "{base}/api/v1/auth/sso/github/callback?code=gh-code-bob&state={bob_gh_state}"
+            ))
+            .header(header::COOKIE, &bob_gh_state_cookie)
+            .send()
+            .await
+            .unwrap();
+        let bob_sso_cookie = bob_gh_cb
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .filter_map(|s| s.split(';').next())
+            .find(|kv| kv.starts_with("helm_session="))
+            .unwrap()
+            .to_string();
+
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/auth/password-login/enable"))
+                .header(header::ORIGIN, &base)
+                .header(header::COOKIE, &bob_sso_cookie)
+                .json(&json!({ "newPassword": "BobRestoredPass456!" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        // Unlinking GitHub now succeeds because local password is active!
+        let after_unlink: UserLoginMethodsView = client
+            .post(format!("{base}/api/v1/auth/sso/github/unlink"))
+            .header(header::ORIGIN, &base)
+            .header(header::COOKIE, &bob_sso_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(after_unlink.password);
+        assert!(after_unlink.providers.is_empty());
+
+        server_task.abort();
+        gh_task.abort();
+    }
+
+    #[tokio::test]
+    async fn rbac_api_key_scopes_verify_and_interactive_openapi_docs() {
+        let tmp = TempDir::new().unwrap();
+        let db = Database::connect(&tmp.path().join("helm.db")).await.unwrap();
+        let (events_tx, _) = broadcast::channel(64);
+        let workers = WorkerManager::new(
+            db.clone(),
+            events_tx.clone(),
+            tmp.path().to_path_buf(),
+            "0.1.0-test".into(),
+        )
+        .await
+        .unwrap();
+        let wake = workers.clone();
+        let watchers = FolderWatchManager::new(
+            db.clone(),
+            events_tx.clone(),
+            Arc::new(move || wake.notify_work()),
+            workers.clone(),
+        );
+        let state = AppState {
+            runtime: crate::runtime::RuntimeContext::for_tests(tmp.path()),
+            db: db.clone(),
+            workers,
+            watchers,
+            events: events_tx,
+            data_dir: tmp.path().to_path_buf(),
+            web_dir: None,
+            started_at: Instant::now(),
+            version: "0.1.0-test".into(),
+            login_limiter: auth::LoginRateLimiter::default(),
+            backups: BackupCoordinator::default(),
+            oidc_states: oidc::OidcStateStore::default(),
+            auth_runtime: auth::AuthRuntime::default(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, build_router(state)).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+
+        // Setup admin, operator, viewer, plus read/write/admin API keys
+        let setup = client
+            .post(format!("{base}/api/v1/auth/setup"))
+            .header(header::ORIGIN, &base)
+            .json(&json!({ "username": "admin1", "password": "AdminPassword123!" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(setup.status(), StatusCode::OK);
+        let admin_cookie = setup
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        for (uname, role) in [("op1", "operator"), ("view1", "viewer")] {
+            assert_eq!(
+                client
+                    .post(format!("{base}/api/v1/auth/users"))
+                    .header(header::ORIGIN, &base)
+                    .header(header::COOKIE, &admin_cookie)
+                    .json(&json!({ "username": uname, "password": "UserPassword123!", "role": role }))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::OK
+            );
+        }
+        let login_cookie = |uname: &str| {
+            let client = client.clone();
+            let base = base.clone();
+            let uname = uname.to_string();
+            async move {
+                let r = client
+                    .post(format!("{base}/api/v1/auth/login"))
+                    .header(header::ORIGIN, &base)
+                    .json(&json!({ "username": uname, "password": "UserPassword123!" }))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), StatusCode::OK);
+                r.headers()
+                    .get(header::SET_COOKIE)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .split(';')
+                    .next()
+                    .unwrap()
+                    .to_string()
+            }
+        };
+        let op_cookie = login_cookie("op1").await;
+        let view_cookie = login_cookie("view1").await;
+
+        let mk_key = |name: &str, scope: &str| {
+            let client = client.clone();
+            let base = base.clone();
+            let admin_cookie = admin_cookie.clone();
+            let name = name.to_string();
+            let scope = scope.to_string();
+            async move {
+                let r: CreateApiKeyResponse = client
+                    .post(format!("{base}/api/v1/auth/api-keys"))
+                    .header(header::ORIGIN, &base)
+                    .header(header::COOKIE, &admin_cookie)
+                    .json(&json!({ "name": name, "scope": scope }))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                r.api_key
+            }
+        };
+        let read_key = mk_key("Read CI", "read").await;
+        let write_key = mk_key("Write CI", "write").await;
+        let admin_key = mk_key("Admin CI", "admin").await;
+
+        // 1. Unauthenticated requests blocked on /auth/verify, /openapi.json, /docs, /nodes/tokens
+        for path in [
+            "/api/v1/auth/verify",
+            "/api/v1/openapi.json",
+            "/api/v1/docs",
+            "/api/v1/nodes/tokens",
+        ] {
+            assert_eq!(
+                client
+                    .get(format!("{base}{path}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::UNAUTHORIZED,
+                "unauthenticated GET {path} must return 401"
+            );
+        }
+
+        // 2. /auth/verify works for valid session cookies and API keys
+        let v_view: serde_json::Value = client
+            .get(format!("{base}/api/v1/auth/verify"))
+            .header(header::COOKIE, &view_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(v_view["valid"], true);
+        assert_eq!(v_view["scope"], "read");
+        assert_eq!(v_view["user"]["username"], "view1");
+
+        let v_key: serde_json::Value = client
+            .get(format!("{base}/api/v1/auth/verify"))
+            .header("X-Api-Key", &write_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(v_key["valid"], true);
+        assert_eq!(v_key["authMethod"], "api_key");
+        assert_eq!(v_key["scope"], "write");
+
+        // 3. Interactive API Docs (/docs) & OpenAPI spec (/openapi.json) work with signed-in viewer session
+        let spec_resp = client
+            .get(format!("{base}/api/v1/openapi.json"))
+            .header(header::COOKIE, &view_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(spec_resp.status(), StatusCode::OK);
+        let spec_json: serde_json::Value = spec_resp.json().await.unwrap();
+        assert_eq!(spec_json["openapi"], "3.1.0");
+        assert!(spec_json["paths"]["/dashboard"]["get"].is_object());
+        assert!(spec_json["paths"]["/auth/verify"]["get"].is_object());
+
+        let docs_resp = client
+            .get(format!("{base}/api/v1/docs"))
+            .header(header::COOKIE, &view_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(docs_resp.status(), StatusCode::OK);
+        let docs_html = docs_resp.text().await.unwrap();
+        assert!(docs_html.contains("Helm Interactive API Docs"));
+        assert!(docs_html.contains("credentials: 'same-origin'"));
+
+        // 4. Node enrollment tokens are strictly admin-only (blocked for viewer, operator, read key, write key)
+        for (label, hdr_name, hdr_val) in [
+            ("viewer cookie", header::COOKIE.as_str(), view_cookie.as_str()),
+            ("operator cookie", header::COOKIE.as_str(), op_cookie.as_str()),
+            ("read key", "X-Api-Key", read_key.as_str()),
+            ("write key", "X-Api-Key", write_key.as_str()),
+        ] {
+            assert_eq!(
+                client
+                    .get(format!("{base}/api/v1/nodes/tokens"))
+                    .header(hdr_name, hdr_val)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN,
+                "{label} must not list /nodes/tokens"
+            );
+            assert_eq!(
+                client
+                    .post(format!("{base}/api/v1/nodes/tokens"))
+                    .header(header::ORIGIN, &base)
+                    .header(hdr_name, hdr_val)
+                    .json(&json!({ "label": "hijack" }))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN,
+                "{label} must not create /nodes/tokens"
+            );
+        }
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/nodes/tokens"))
+                .header("X-Api-Key", &admin_key)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        // 5. Filesystem browsing (/fs/list, /fs/check) blocked for viewer/read key, allowed for operator/write/admin
+        let check_dir = tmp.path().to_string_lossy().to_string();
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/fs/list"))
+                .query(&[("path", &check_dir)])
+                .header(header::COOKIE, &view_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/fs/list"))
+                .query(&[("path", &check_dir)])
+                .header("X-Api-Key", &read_key)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/fs/list"))
+                .query(&[("path", &check_dir)])
+                .header(header::COOKIE, &op_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/fs/check"))
+                .query(&[("path", &check_dir)])
+                .header("X-Api-Key", &write_key)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        // 6. Operator/write key blocked from admin SSO/users/api-keys/backups while viewer self-service works
+        for admin_path in [
+            "/api/v1/auth/users",
+            "/api/v1/auth/api-keys",
+            "/api/v1/auth/sso/providers",
+            "/api/v1/system/backups",
+        ] {
+            assert_eq!(
+                client
+                    .get(format!("{base}{admin_path}"))
+                    .header(header::COOKIE, &op_cookie)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN,
+                "operator must not access {admin_path}"
+            );
+            assert_eq!(
+                client
+                    .get(format!("{base}{admin_path}"))
+                    .header("X-Api-Key", &write_key)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN,
+                "write key must not access {admin_path}"
+            );
+        }
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/auth/me/login-methods"))
+                .header(header::COOKIE, &view_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        server_task.abort();
     }
 }

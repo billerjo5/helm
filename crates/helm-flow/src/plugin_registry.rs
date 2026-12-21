@@ -439,6 +439,19 @@ print(json.dumps({
 }))
 "#.into(),
         },
+        RegistryPluginEntry {
+            slug: "hevc-recipes".into(),
+            name: "10-bit HEVC · quality, size or bitrate".into(),
+            version: "1.0.0".into(),
+            category: "transcode".into(),
+            tags: vec!["ffmpeg".into(), "video".into(), "hevc".into(), "mkv".into()],
+            description: "Copy streams, chapters and fonts. Set recipe to medium-18, medium-12, medium-15, slow-15, slow-16, fast-800mb, medium-600mb or medium-2330k. Remove preview to encode.".into(),
+            author: "Helm".into(),
+            runtime: PluginRuntime::Python3,
+            timeout_secs: 600,
+            sample_config: json!({"recipe":"medium-18","preview":true}),
+            script: include_str!("../../../scripts/hevc_recipes.py").into(),
+        },
     ]
 }
 
@@ -452,6 +465,13 @@ pub fn find_registry_plugin(slug: &str) -> Option<RegistryPluginEntry> {
 /// Curated Quick Transcode Profile presets for 1-click library configuration & export.
 pub fn curated_profile_presets() -> Vec<CuratedProfilePreset> {
     vec![
+        CuratedProfilePreset {
+            id: "bilingual-episode".into(),
+            name: "Bilingual episode (JA/EN, manual review)".into(),
+            category: "archival".into(),
+            description: "10-bit HEVC MKV, Japanese and English AAC, English subtitles, chapters and attachments. Requires manual staging.".into(),
+            profile: TranscodeProfile::bilingual_episode(),
+        },
         CuratedProfilePreset {
             id: "hevc-balanced-4k".into(),
             name: "HEVC Balanced (Auto HW Accel, CQ 24)".into(),
@@ -472,9 +492,11 @@ pub fn curated_profile_presets() -> Vec<CuratedProfilePreset> {
                 reject_if_larger: true,
                 duration_tolerance_pct: 2.0,
                 duration_tolerance_secs: None,
+                bilingual_episode: false,
                 extra_args: vec![],
                 handbrake_preset: None,
                 mkv_keep_languages: vec![],
+                ..Default::default()
             },
         },
         CuratedProfilePreset {
@@ -497,9 +519,11 @@ pub fn curated_profile_presets() -> Vec<CuratedProfilePreset> {
                 reject_if_larger: true,
                 duration_tolerance_pct: 2.0,
                 duration_tolerance_secs: None,
+                bilingual_episode: false,
                 extra_args: vec![],
                 handbrake_preset: None,
                 mkv_keep_languages: vec![],
+                ..Default::default()
             },
         },
         CuratedProfilePreset {
@@ -522,9 +546,11 @@ pub fn curated_profile_presets() -> Vec<CuratedProfilePreset> {
                 reject_if_larger: true,
                 duration_tolerance_pct: 2.0,
                 duration_tolerance_secs: None,
+                bilingual_episode: false,
                 extra_args: vec![],
                 handbrake_preset: None,
                 mkv_keep_languages: vec![],
+                ..Default::default()
             },
         },
         CuratedProfilePreset {
@@ -547,9 +573,11 @@ pub fn curated_profile_presets() -> Vec<CuratedProfilePreset> {
                 reject_if_larger: false,
                 duration_tolerance_pct: 2.0,
                 duration_tolerance_secs: None,
+                bilingual_episode: false,
                 extra_args: vec![],
                 handbrake_preset: None,
                 mkv_keep_languages: vec![],
+                ..Default::default()
             },
         },
     ]
@@ -570,7 +598,7 @@ mod tests {
     #[test]
     fn curated_registry_entries_and_profile_presets_are_valid() {
         let entries = curated_plugin_registry();
-        assert_eq!(entries.len(), 8);
+        assert_eq!(entries.len(), 9);
         let mut slugs = HashSet::new();
         for e in &entries {
             validate_plugin_slug(&e.slug).unwrap();
@@ -582,7 +610,7 @@ mod tests {
         }
 
         let presets = curated_profile_presets();
-        assert_eq!(presets.len(), 4);
+        assert_eq!(presets.len(), 5);
         let mut ids = HashSet::new();
         for p in &presets {
             assert!(ids.insert(p.id.clone()), "duplicate preset {}", p.id);
@@ -601,6 +629,7 @@ mod tests {
         std::fs::create_dir_all(&cache_dir).unwrap();
 
         let sample_file = PluginFileContext {
+            ff_probe_data: None,
             id: "f-sample".into(),
             file_name: "Blade.Runner.2049.2160p.REMUX.mkv".into(),
             abs_path: "/nonexistent/Blade.Runner.2049.2160p.REMUX.mkv".into(),

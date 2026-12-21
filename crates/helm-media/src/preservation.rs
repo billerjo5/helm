@@ -3,7 +3,9 @@
 use std::path::Path;
 
 use anyhow::{anyhow, ensure, Result};
-use helm_core::{MediaEngine, NodeCapabilities, TranscodeProfile};
+use helm_core::{
+    canonical_audio_codec, BasicCommandMode, MediaEngine, NodeCapabilities, TranscodeProfile,
+};
 use serde_json::Value;
 
 use crate::{
@@ -114,6 +116,7 @@ pub struct OutputPlan<'a> {
     profile: &'a TranscodeProfile,
     tracks: &'a TrackProcessingPlan,
     inventory: TrackInventory,
+    episode: Option<crate::episode::EpisodePlan<'a>>,
 }
 
 impl<'a> OutputPlan<'a> {
@@ -124,7 +127,10 @@ impl<'a> OutputPlan<'a> {
     ) -> Result<Self> {
         profile.validate().map_err(anyhow::Error::msg)?;
         let inventory = parse_track_inventory(&input.raw_json);
-        if profile.engine == MediaEngine::Ffmpeg {
+        let is_custom_or_preset = profile.command_mode != BasicCommandMode::Structured;
+        let is_audio_only =
+            inventory.video.iter().all(|v| v.attached_pic) && !inventory.audio.is_empty();
+        if profile.engine == MediaEngine::Ffmpeg && !is_custom_or_preset {
             for (i, arg) in profile.extra_args.iter().enumerate() {
                 let key = arg.split(':').next().unwrap_or_default();
                 let explicit_font_map = !profile.strip_attachments
@@ -142,7 +148,7 @@ impl<'a> OutputPlan<'a> {
                     "FFmpeg option '{arg}' overrides the verified track plan. Use the profile or Flow track settings instead.");
             }
         }
-        if !profile.strip_attachments {
+        if !profile.strip_attachments && !is_custom_or_preset {
             if let Some(first) = attachments(&input.raw_json)?.first() {
                 ensure!(
                     profile.target_container.eq_ignore_ascii_case("mkv")
@@ -152,11 +158,15 @@ impl<'a> OutputPlan<'a> {
                 );
             }
             ensure!(
-                !inventory.video.iter().any(|v| v.attached_pic) || profile.engine == MediaEngine::Mkvtoolnix,
+                !inventory.video.iter().any(|v| v.attached_pic)
+                    || profile.engine == MediaEngine::Mkvtoolnix
+                    || (is_audio_only && profile.audio_policy.enabled),
                 "Source has embedded cover art. Use MKVToolNix to preserve it or explicitly strip attachments."
             );
         }
         if profile.engine == MediaEngine::Ffmpeg
+            && !is_custom_or_preset
+            && !is_audio_only
             && !profile.strip_subtitles
             && profile.target_container.eq_ignore_ascii_case("mp4")
         {
@@ -172,6 +182,10 @@ impl<'a> OutputPlan<'a> {
             profile,
             tracks,
             inventory,
+            episode: profile
+                .bilingual_episode
+                .then(|| crate::episode::EpisodePlan::new(input))
+                .transpose()?,
         })
     }
 
@@ -181,6 +195,9 @@ impl<'a> OutputPlan<'a> {
         dst: &Path,
         caps: &NodeCapabilities,
     ) -> Result<(BuiltCommand, Vec<String>)> {
+        if let Some(episode) = &self.episode {
+            return Ok((episode.command(src, dst)?, Vec::new()));
+        }
         if self.profile.engine == MediaEngine::Ffmpeg {
             return Ok(build_ffmpeg_command_with_tracks(
                 src,
@@ -213,11 +230,20 @@ impl<'a> OutputPlan<'a> {
             p.strip_attachments,
             meta.is_some_and(|m| m.strip_chapters),
         )?;
+        if let Some(episode) = &self.episode {
+            return episode.verify(output);
+        }
         let got = parse_track_inventory(&output.raw_json);
-        if p.engine != MediaEngine::Ffmpeg {
-            // MKVToolNix can select languages. HandBrake is asked for all tracks.
+        let standalone_audio = p.audio_policy.enabled
+            && self.inventory.video.iter().all(|v| v.attached_pic)
+            && !self.inventory.audio.is_empty();
+        let custom = p.command_mode != BasicCommandMode::Structured;
+        if standalone_audio || custom || p.engine != MediaEngine::Ffmpeg {
+            // A preset can choose codecs, but dropping tracks still needs explicit permission.
             let keep = |lang: &String| {
-                p.engine != MediaEngine::Mkvtoolnix
+                standalone_audio
+                    || custom
+                    || p.engine != MediaEngine::Mkvtoolnix
                     || p.mkv_keep_languages.is_empty()
                     || p.mkv_keep_languages
                         .iter()
@@ -245,6 +271,21 @@ impl<'a> OutputPlan<'a> {
                 "Subtitle count, language or order changed during {:?}",
                 p.engine
             );
+            if standalone_audio && !p.audio_policy.custom_args_only {
+                let target = canonical_audio_codec(&p.audio_policy.target_codec);
+                for (src, dst) in self.inventory.audio.iter().zip(&got.audio) {
+                    let expected = if target == "copy" {
+                        canonical_audio_codec(&src.codec)
+                    } else {
+                        target.clone()
+                    };
+                    ensure!(
+                        canonical_audio_codec(&dst.codec) == expected,
+                        "Audio codec mismatch: expected {expected}, found {}",
+                        dst.codec
+                    );
+                }
+            }
             return Ok(());
         }
         let mkv = p.target_container.eq_ignore_ascii_case("mkv");
@@ -490,6 +531,31 @@ mod tests {
             .await
             .unwrap()
             .probe
+    }
+
+    #[tokio::test]
+    async fn custom_encodes_still_require_all_source_tracks_attachments_and_chapters() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, input) = fixture(dir.path()).await;
+        let profile = TranscodeProfile {
+            command_mode: BasicCommandMode::CustomArgs,
+            extra_args: vec!["-c".into(), "copy".into()],
+            ..copy_profile()
+        };
+        let tracks = TrackProcessingPlan::default();
+        let plan = OutputPlan::new(&input, &profile, &tracks).unwrap();
+        plan.check_layout(&input).unwrap();
+        let mut missing = input.clone();
+        missing.raw_json["chapters"] = json!([]);
+        assert!(plan.check_layout(&missing).is_err());
+        for kind in ["attachment", "audio", "subtitle", "video"] {
+            let mut missing = input.clone();
+            missing.raw_json["streams"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|s| s["codec_type"] != kind);
+            assert!(plan.check_layout(&missing).is_err(), "missing {kind}");
+        }
     }
 
     #[tokio::test]

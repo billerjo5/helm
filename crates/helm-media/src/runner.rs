@@ -3,12 +3,13 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
-use helm_core::{HealthCheckMode, HwAccelPreference, MediaEngine, NodeCapabilities, TranscodeProfile};
+use helm_core::{
+    custom_args_require_gpu, BasicCommandMode, HwAccelPreference, MediaEngine,
+    NodeCapabilities, TranscodeProfile,
+};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 
-use crate::probe::probe_file;
 use crate::tracks::{
     append_track_and_metadata_ffmpeg_args, resolve_track_mapping, TrackInventory,
     TrackProcessingPlan,
@@ -16,6 +17,7 @@ use crate::tracks::{
 
 #[derive(Debug, Clone)]
 pub struct RunProgress {
+    pub written_bytes: Option<u64>,
     pub progress_pct: f64,
     pub fps: f64,
     pub speed: f64,
@@ -141,16 +143,22 @@ pub fn resolve_handbrake_video_encoder(
 
 /// Exact single source of truth for whether a transcode profile will run on GPU on a given node.
 pub fn profile_uses_gpu(profile: &TranscodeProfile, caps: &NodeCapabilities) -> bool {
-    match profile.engine {
-        MediaEngine::Mkvtoolnix => false,
-        MediaEngine::Ffmpeg => {
-            resolve_ffmpeg_video_encoder(&profile.target_codec, profile.hw_accel, caps).1
-        }
-        MediaEngine::Handbrake => {
-            resolve_handbrake_video_encoder(&profile.target_codec, profile.hw_accel, caps)
-                .map(|(_, gpu)| gpu)
-                .unwrap_or(false)
-        }
+    if custom_args_require_gpu(profile) {
+        return true;
+    }
+    match profile.command_mode {
+        BasicCommandMode::CustomArgs | BasicCommandMode::PresetOnly => false,
+        BasicCommandMode::Structured => match profile.engine {
+            MediaEngine::Mkvtoolnix => false,
+            MediaEngine::Ffmpeg => {
+                resolve_ffmpeg_video_encoder(&profile.target_codec, profile.hw_accel, caps).1
+            }
+            MediaEngine::Handbrake => {
+                resolve_handbrake_video_encoder(&profile.target_codec, profile.hw_accel, caps)
+                    .map(|(_, gpu)| gpu)
+                    .unwrap_or(false)
+            }
+        },
     }
 }
 
@@ -187,9 +195,6 @@ pub fn build_ffmpeg_command_with_tracks(
     inventory: Option<&TrackInventory>,
     track_plan: Option<&TrackProcessingPlan>,
 ) -> (BuiltCommand, Vec<String>) {
-    let (vcodec, uses_gpu) =
-        resolve_ffmpeg_video_encoder(&profile.target_codec, profile.hw_accel, caps);
-
     let mut args = vec![
         "-y".to_string(),
         "-hide_banner".to_string(),
@@ -200,8 +205,50 @@ pub fn build_ffmpeg_command_with_tracks(
         "0.5".to_string(),
     ];
 
-    if vcodec.ends_with("_vaapi") {
+    if profile.command_mode == BasicCommandMode::CustomArgs {
+        for inp in &profile.input_args {
+            if !inp.trim().is_empty() {
+                args.push(inp.clone());
+            }
+        }
+        args.extend(["-i".to_string(), input.to_string_lossy().to_string()]);
+        for extra in &profile.extra_args {
+            if !extra.trim().is_empty() {
+                args.push(extra.clone());
+            }
+        }
+        args.push(output.to_string_lossy().to_string());
+        let preview = format!("ffmpeg {}", shell_join(&args));
+        return (
+            BuiltCommand {
+                binary: "ffmpeg".to_string(),
+                args,
+                preview,
+                uses_gpu: custom_args_require_gpu(profile),
+            },
+            Vec::new(),
+        );
+    }
+
+    let is_audio_only = inventory.is_some_and(|inv| {
+        inv.video.iter().all(|v| v.attached_pic) && !inv.audio.is_empty()
+    });
+
+    let (vcodec, resolved_gpu) = if is_audio_only {
+        ("none".to_string(), false)
+    } else {
+        resolve_ffmpeg_video_encoder(&profile.target_codec, profile.hw_accel, caps)
+    };
+    let uses_gpu = resolved_gpu || custom_args_require_gpu(profile);
+
+    if !is_audio_only && vcodec.ends_with("_vaapi") {
         args.extend(["-vaapi_device".to_string(), "/dev/dri/renderD128".to_string()]);
+    }
+
+    for inp in &profile.input_args {
+        if !inp.trim().is_empty() {
+            args.push(inp.clone());
+        }
     }
 
     args.extend(["-i".to_string(), input.to_string_lossy().to_string()]);
@@ -226,6 +273,8 @@ pub fn build_ffmpeg_command_with_tracks(
             &profile.audio_mode,
             &profile.target_container,
         );
+    } else if is_audio_only {
+        args.extend(["-vn".to_string(), "-map".to_string(), "0:a".to_string()]);
     } else {
         // Map all real video streams. Uppercase V excludes attached pictures.
         args.extend([
@@ -254,7 +303,7 @@ pub fn build_ffmpeg_command_with_tracks(
     let mut extra_vf_parts: Vec<String> = Vec::new();
     let mut vaapi_ten_bit = false;
     let mut filtered_extra: Vec<String> = Vec::with_capacity(profile.extra_args.len());
-    if vcodec.ends_with("_vaapi") {
+    if !is_audio_only && vcodec.ends_with("_vaapi") {
         let mut i = 0;
         while i < profile.extra_args.len() {
             let a = profile.extra_args[i].as_str();
@@ -300,49 +349,51 @@ pub fn build_ffmpeg_command_with_tracks(
         }
     }
 
-    args.extend(["-c:v".to_string(), vcodec.clone()]);
+    if !is_audio_only {
+        args.extend(["-c:v".to_string(), vcodec.clone()]);
 
-    if vcodec != "copy" {
-        let q = profile.quality.to_string();
-        if vcodec.ends_with("_nvenc") {
-            let preset = if profile.preset.starts_with('p') {
-                profile.preset.clone()
+        if vcodec != "copy" {
+            let q = profile.quality.to_string();
+            if vcodec.ends_with("_nvenc") {
+                let preset = if profile.preset.starts_with('p') {
+                    profile.preset.clone()
+                } else {
+                    "p5".to_string()
+                };
+                args.extend([
+                    "-preset".to_string(),
+                    preset,
+                    "-rc".to_string(),
+                    "vbr".to_string(),
+                    "-cq".to_string(),
+                    q,
+                    "-b:v".to_string(),
+                    "0".to_string(),
+                ]);
+            } else if vcodec.ends_with("_vaapi") {
+                args.extend(["-qp".to_string(), q]);
+            } else if vcodec.ends_with("_qsv") {
+                args.extend(["-global_quality".to_string(), q]);
+            } else if vcodec == "libsvtav1" {
+                args.extend(["-crf".to_string(), q, "-preset".to_string(), "6".to_string()]);
             } else {
-                "p5".to_string()
-            };
-            args.extend([
-                "-preset".to_string(),
-                preset,
-                "-rc".to_string(),
-                "vbr".to_string(),
-                "-cq".to_string(),
-                q,
-                "-b:v".to_string(),
-                "0".to_string(),
-            ]);
-        } else if vcodec.ends_with("_vaapi") {
-            args.extend(["-qp".to_string(), q]);
-        } else if vcodec.ends_with("_qsv") {
-            args.extend(["-global_quality".to_string(), q]);
-        } else if vcodec == "libsvtav1" {
-            args.extend(["-crf".to_string(), q, "-preset".to_string(), "6".to_string()]);
-        } else {
-            let lower_preset = profile.preset.trim().to_lowercase();
-            let sw_preset = match lower_preset.as_str() {
-                "" | "p5" => "medium",
-                "p1" | "p2" => "ultrafast",
-                "p3" => "veryfast",
-                "p4" => "fast",
-                "p6" => "slow",
-                "p7" => "slower",
-                other => other,
-            };
-            args.extend([
-                "-crf".to_string(),
-                q,
-                "-preset".to_string(),
-                sw_preset.to_string(),
-            ]);
+                let lower_preset = profile.preset.trim().to_lowercase();
+                let sw_preset = match lower_preset.as_str() {
+                    "" | "p5" => "medium",
+                    "p1" | "p2" => "ultrafast",
+                    "p3" => "veryfast",
+                    "p4" => "fast",
+                    "p6" => "slow",
+                    "p7" => "slower",
+                    other => other,
+                };
+                args.extend([
+                    "-crf".to_string(),
+                    q,
+                    "-preset".to_string(),
+                    sw_preset.to_string(),
+                ]);
+            }
         }
     }
 
@@ -381,7 +432,7 @@ pub fn build_ffmpeg_command_with_tracks(
             }
         }
 
-        if !profile.strip_subtitles {
+        if !is_audio_only && !profile.strip_subtitles {
             if profile.target_container.eq_ignore_ascii_case("mp4") {
                 args.extend(["-c:s".to_string(), "mov_text".to_string()]);
             } else {
@@ -454,98 +505,7 @@ pub fn build_handbrake_command(
     profile: &TranscodeProfile,
     caps: &NodeCapabilities,
 ) -> Result<BuiltCommand> {
-    let (encoder, uses_gpu) =
-        resolve_handbrake_video_encoder(&profile.target_codec, profile.hw_accel, caps)?;
-
-    let mut args = vec![
-        "--json".to_string(),
-        "-i".to_string(),
-        input.to_string_lossy().to_string(),
-        "-o".to_string(),
-        output.to_string_lossy().to_string(),
-    ];
-
-    if let Some(preset) = &profile.handbrake_preset {
-        if !preset.trim().is_empty() {
-            args.extend(["--preset".to_string(), preset.clone()]);
-        }
-    }
-
-    args.extend([
-        "-e".to_string(),
-        encoder,
-        "-q".to_string(),
-        profile.quality.to_string(),
-    ]);
-
-    if profile.target_container.eq_ignore_ascii_case("mkv") {
-        args.extend(["-f".to_string(), "av_mkv".to_string()]);
-    } else if profile.target_container.eq_ignore_ascii_case("mp4") {
-        args.extend(["-f".to_string(), "av_mp4".to_string()]);
-    }
-
-    // Honor audio mode explicitly so presets do not silently override user selection
-    match profile.audio_mode.as_str() {
-        "aac_stereo" => {
-            args.extend([
-                "--all-audio".to_string(),
-                "-E".to_string(),
-                "av_aac".to_string(),
-                "-6".to_string(),
-                "stereo".to_string(),
-                "-B".to_string(),
-                "192".to_string(),
-            ]);
-        }
-        "aac_51" => {
-            args.extend([
-                "--all-audio".to_string(),
-                "-E".to_string(),
-                "av_aac".to_string(),
-                "-6".to_string(),
-                "5point1".to_string(),
-                "-B".to_string(),
-                "384".to_string(),
-            ]);
-        }
-        "opus" => {
-            args.extend([
-                "--all-audio".to_string(),
-                "-E".to_string(),
-                "opus".to_string(),
-                "-B".to_string(),
-                "160".to_string(),
-            ]);
-        }
-        _ => {
-            args.extend([
-                "--all-audio".to_string(),
-                "-E".to_string(),
-                "copy".to_string(),
-            ]);
-        }
-    }
-
-    // Honor subtitle stripping explicitly
-    if profile.strip_subtitles {
-        args.extend(["--subtitle".to_string(), "none".to_string()]);
-    } else {
-        args.push("--all-subtitles".to_string());
-    }
-
-    for extra in &profile.extra_args {
-        if !extra.trim().is_empty() {
-            args.push(extra.clone());
-        }
-    }
-
-    let preview = format!("HandBrakeCLI {}", shell_join(&args));
-    Ok(BuiltCommand {
-        binary: "HandBrakeCLI".to_string(),
-        args,
-        preview,
-        uses_gpu,
-    })
+    crate::basic_runner::build_handbrake_command_with_preset_file(input, output, profile, caps, None)
 }
 
 pub fn build_mkvmerge_command(
@@ -553,26 +513,30 @@ pub fn build_mkvmerge_command(
     output: &Path,
     profile: &TranscodeProfile,
 ) -> Result<BuiltCommand> {
-    if !profile.target_container.eq_ignore_ascii_case("mkv") {
+    if !profile.target_container.eq_ignore_ascii_case("mkv")
+        && !profile.target_container.eq_ignore_ascii_case("mka")
+    {
         return Err(anyhow!(
-            "MKVToolNix only outputs Matroska (.mkv); refusing target container '{}'",
+            "MKVToolNix only outputs Matroska (.mkv or .mka); refusing target container '{}'",
             profile.target_container
         ));
     }
 
     let mut args = vec!["-o".to_string(), output.to_string_lossy().to_string()];
 
-    if profile.strip_attachments {
-        args.push("--no-attachments".into());
-    }
-    if profile.strip_subtitles {
-        args.push("--no-subtitles".to_string());
-    }
-    if !profile.mkv_keep_languages.is_empty() {
-        let langs = profile.mkv_keep_languages.join(",");
-        args.extend(["--audio-tracks".to_string(), langs.clone()]);
-        if !profile.strip_subtitles {
-            args.extend(["--subtitle-tracks".to_string(), langs]);
+    if profile.command_mode != BasicCommandMode::CustomArgs {
+        if profile.strip_attachments {
+            args.push("--no-attachments".into());
+        }
+        if profile.strip_subtitles {
+            args.push("--no-subtitles".to_string());
+        }
+        if !profile.mkv_keep_languages.is_empty() {
+            let langs = profile.mkv_keep_languages.join(",");
+            args.extend(["--audio-tracks".to_string(), langs.clone()]);
+            if !profile.strip_subtitles {
+                args.extend(["--subtitle-tracks".to_string(), langs]);
+            }
         }
     }
 
@@ -761,13 +725,14 @@ pub async fn detect_black_bars_crop(
             "null".to_string(),
             "-".to_string(),
         ]);
-        let mut child = Command::new("ffmpeg")
+        let mut child = crate::process_priority::media_command("ffmpeg")
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
             .context("failed to spawn ffmpeg for cropdetect")?;
+        let _tracked = crate::process_registry::track_child(child.id(), "ffmpeg", "ffmpeg cropdetect");
         let stderr = child.stderr.take().expect("stderr piped");
         let stderr_task = tokio::spawn(async move {
             let mut found = Vec::new();
@@ -941,13 +906,14 @@ pub async fn measure_loudnorm_pass1_stream(
         shell_join(&args)
     ));
 
-    let mut child = Command::new("ffmpeg")
+    let mut child = crate::process_priority::media_command("ffmpeg")
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .context("failed to spawn ffmpeg for loudnorm pass-1")?;
+    let _tracked = crate::process_registry::track_child(child.id(), "ffmpeg", "ffmpeg loudnorm pass-1");
     let stderr = child.stderr.take().expect("stderr piped");
     let stderr_task = tokio::spawn(async move {
         let mut buf = String::new();
@@ -1036,13 +1002,14 @@ pub async fn run_transcode_with_guard(
 ) -> Result<RunOutcome> {
     let _ = log_tx.send(format!("$ {}", built.preview));
 
-    let mut child = Command::new(&built.binary)
+    let mut child = crate::process_priority::media_command(&built.binary)
         .args(&built.args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("failed to spawn {}", built.binary))?;
+    let _tracked = crate::process_registry::track_child(child.id(), &built.binary, &built.preview);
 
     let stdout = child.stdout.take().expect("stdout piped");
     let stderr = child.stderr.take().expect("stderr piped");
@@ -1114,6 +1081,7 @@ pub async fn run_transcode_with_guard(
                     if let Some(pct) = parse_mkvmerge_progress_line(&line) {
                         check_guard(pct, &mut last_size_check);
                         let _ = prog_tx.send(RunProgress {
+                            written_bytes: None,
                             progress_pct: pct,
                             fps: 0.0,
                             speed: 0.0,
@@ -1185,292 +1153,11 @@ pub async fn run_transcode_with_guard(
     })
 }
 
-/// Typed health-check error distinguishing confirmed media corruption from operational/storage
-/// errors (such as missing files, unreadable mounts, or missing binaries) and cancellation.
-#[derive(Debug)]
-pub enum HealthCheckError {
-    Corrupted(String),
-    Operational(String),
-    Cancelled,
-}
-
-impl std::fmt::Display for HealthCheckError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Corrupted(msg) => write!(f, "{msg}"),
-            Self::Operational(msg) => write!(f, "{msg}"),
-            Self::Cancelled => write!(f, "Health check cancelled by user"),
-        }
-    }
-}
-
-impl std::error::Error for HealthCheckError {}
-
-/// Returns `true` only when a health-check failure represents confirmed stream/container
-/// corruption (never for spawn failures, storage/mount errors, or cancellation).
-pub fn is_confirmed_health_corruption(err: &anyhow::Error) -> bool {
-    matches!(
-        err.downcast_ref::<HealthCheckError>(),
-        Some(HealthCheckError::Corrupted(_))
-    )
-}
-
-/// Returns `true` when a health-check failure was caused by user cancellation.
-pub fn is_health_check_cancelled(err: &anyhow::Error) -> bool {
-    matches!(
-        err.downcast_ref::<HealthCheckError>(),
-        Some(HealthCheckError::Cancelled)
-    )
-}
-
-// Unknown process failures (including unsupported codecs) must never trigger a move.
-fn has_decode_corruption(summary: &str) -> bool {
-    let msg = summary.to_ascii_lowercase();
-    !["input/output error", "no such file", "permission denied", "stale file handle",
-      "transport endpoint", "cannot allocate memory", "decoder not found"]
-        .iter().any(|s| msg.contains(s))
-        && ["invalid data found when processing input", "corrupt decoded frame",
-            "packet corrupt", "invalid nal unit", "error while decoding mb", "crc mismatch",
-            "file ended prematurely", "invalid frame header"]
-            .iter().any(|s| msg.contains(s))
-}
-
-/// Select a verified FFmpeg `-hwaccel` decode backend for GPU-backed thorough health checks.
-pub fn select_hwaccel_for_health_decode(caps: &NodeCapabilities) -> Option<&'static str> {
-    if caps.hw_encoders.iter().any(|e| e.ends_with("_nvenc")) {
-        Some("cuda")
-    } else if caps.hw_encoders.iter().any(|e| e.ends_with("_qsv")) {
-        Some("qsv")
-    } else if caps.hw_encoders.iter().any(|e| e.ends_with("_vaapi")) {
-        Some("vaapi")
-    } else if caps.hw_encoders.iter().any(|e| e.ends_with("_videotoolbox")) {
-        Some("videotoolbox")
-    } else if caps.hw_encoders.iter().any(|e| e.ends_with("_amf")) {
-        Some("d3d11va")
-    } else {
-        None
-    }
-}
-
-pub async fn run_health_check(
-    input: &Path,
-    mode: HealthCheckMode,
-    duration_secs: Option<f64>,
-    progress_tx: mpsc::UnboundedSender<RunProgress>,
-    log_tx: mpsc::UnboundedSender<String>,
-    cancel_rx: watch::Receiver<bool>,
-) -> Result<()> {
-    run_health_check_with_hwaccel(input, mode, None, duration_secs, progress_tx, log_tx, cancel_rx)
-        .await
-}
-
-pub async fn run_health_check_with_hwaccel(
-    input: &Path,
-    mode: HealthCheckMode,
-    hwaccel: Option<&str>,
-    duration_secs: Option<f64>,
-    progress_tx: mpsc::UnboundedSender<RunProgress>,
-    log_tx: mpsc::UnboundedSender<String>,
-    cancel_rx: watch::Receiver<bool>,
-) -> Result<()> {
-    let _ = log_tx.send(format!(
-        "[helm] Running {:?} health check{} on {}",
-        mode,
-        hwaccel
-            .map(|h| format!(" (GPU decode: {h})"))
-            .unwrap_or_default(),
-        input.display()
-    ));
-
-    // Verify file accessibility before probing so storage/mount outages are classified as
-    // operational errors rather than media corruption.
-    if let Err(err) = tokio::fs::File::open(input).await {
-        return Err(HealthCheckError::Operational(format!(
-            "Source file inaccessible for health check ({}): {err}",
-            input.display()
-        ))
-        .into());
-    }
-
-    let probed = probe_file(input).await;
-    if *cancel_rx.borrow() {
-        return Err(HealthCheckError::Cancelled.into());
-    }
-    let probe = match probed {
-        Ok(p) => p,
-        Err(err) => {
-            let msg = err.to_string();
-            if err.is::<crate::probe::InvalidMediaData>() {
-                return Err(HealthCheckError::Corrupted(msg).into());
-            }
-            return Err(HealthCheckError::Operational(msg).into());
-        }
-    };
-    if probe.video_codec.is_none() && probe.audio_codecs.is_empty() {
-        return Err(HealthCheckError::Corrupted(
-            "No playable video or audio streams found".to_string(),
-        )
-        .into());
-    }
-
-    if matches!(mode, HealthCheckMode::Quick | HealthCheckMode::Off) {
-        let _ = progress_tx.send(RunProgress {
-            progress_pct: 100.0,
-            fps: 0.0,
-            speed: 0.0,
-            eta_secs: Some(0.0),
-            step: "Quick probe passed".to_string(),
-        });
-        let _ = log_tx.send("[helm] Quick health check passed (valid streams & container)".to_string());
-        return Ok(());
-    }
-
-    if let Some(hw) = hwaccel.filter(|s| !s.trim().is_empty()) {
-        match run_thorough_decode_pass(
-            input,
-            Some(hw),
-            duration_secs,
-            progress_tx.clone(),
-            log_tx.clone(),
-            cancel_rx.clone(),
-        )
-        .await
-        {
-            Ok(()) => return Ok(()),
-            Err(err) if is_health_check_cancelled(&err) || is_confirmed_health_corruption(&err) => {
-                return Err(err);
-            }
-            Err(err) => {
-                // Hardware decoder unsupported for codec/pixel format or GPU busy: fall back to
-                // CPU thorough decode so healthy files are never falsely flagged as corrupted.
-                let _ = log_tx.send(format!(
-                    "[helm] GPU health decode ({hw}) failed operationally ({err}); falling back to CPU thorough decode"
-                ));
-            }
-        }
-    }
-
-    run_thorough_decode_pass(input, None, duration_secs, progress_tx, log_tx, cancel_rx).await
-}
-
-async fn run_thorough_decode_pass(
-    input: &Path,
-    hwaccel: Option<&str>,
-    duration_secs: Option<f64>,
-    progress_tx: mpsc::UnboundedSender<RunProgress>,
-    log_tx: mpsc::UnboundedSender<String>,
-    mut cancel_rx: watch::Receiver<bool>,
-) -> Result<()> {
-    let mut args = vec![
-        "-v".to_string(),
-        "error".to_string(),
-        "-nostdin".to_string(),
-        "-progress".to_string(),
-        "pipe:1".to_string(),
-        "-stats_period".to_string(),
-        "0.5".to_string(),
-    ];
-    if let Some(hw) = hwaccel {
-        args.push("-hwaccel".to_string());
-        args.push(hw.to_string());
-    }
-    args.extend([
-        "-i".to_string(),
-        input.to_string_lossy().to_string(),
-        "-f".to_string(),
-        "null".to_string(),
-        "-".to_string(),
-    ]);
-    let _ = log_tx.send(format!("$ ffmpeg {}", shell_join(&args)));
-
-    let mut child = Command::new("ffmpeg")
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            anyhow::Error::from(HealthCheckError::Operational(format!(
-                "failed to spawn ffmpeg for thorough health check: {e}"
-            )))
-        })?;
-
-    let stdout = child.stdout.take().expect("stdout piped");
-    let stderr = child.stderr.take().expect("stderr piped");
-
-    let log_tx_err = log_tx.clone();
-    let stderr_task = tokio::spawn(async move {
-        let mut errors = Vec::new();
-        let mut reader = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = reader.next_line().await {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                let _ = log_tx_err.send(format!("[decode error] {trimmed}"));
-                if errors.len() < 10 {
-                    errors.push(trimmed.to_string());
-                }
-            }
-        }
-        errors
-    });
-
-    let step_label = match hwaccel {
-        Some(hw) => format!("Health check (GPU {hw} decode)"),
-        None => "Health check (full decode)".to_string(),
-    };
-    let stdout_task = tokio::spawn(async move {
-        let mut reader = BufReader::new(stdout).lines();
-        let mut state = FfmpegProgressState::default();
-        while let Ok(Some(line)) = reader.next_line().await {
-            if let Some(p) = state.feed_line(&line, duration_secs, &step_label) {
-                let _ = progress_tx.send(p);
-            }
-        }
-    });
-
-    let status = tokio::select! {
-        res = child.wait() => res.map_err(|e| {
-            anyhow::Error::from(HealthCheckError::Operational(format!("wait on ffmpeg failed: {e}")))
-        })?,
-        _ = wait_for_cancel(&mut cancel_rx) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            let _ = stdout_task.await;
-            let _ = stderr_task.await;
-            return Err(HealthCheckError::Cancelled.into());
-        }
-    };
-
-    let _ = stdout_task.await;
-    let errors = stderr_task.await.unwrap_or_default();
-
-    if !status.success() || !errors.is_empty() {
-        let summary = if errors.is_empty() {
-            format!("ffmpeg exited with {}", status.code().unwrap_or(-1))
-        } else {
-            errors.join(" | ")
-        };
-        if status.code().is_none() || !has_decode_corruption(&summary)
-            || tokio::fs::File::open(input).await.is_err()
-        {
-            return Err(HealthCheckError::Operational(format!(
-                "Could not complete health check: {summary}"
-            )).into());
-        }
-        return Err(HealthCheckError::Corrupted(format!(
-            "Health check failed: {summary}"
-        ))
-        .into());
-    }
-
-    let _ = log_tx.send(format!(
-        "[helm] Thorough health check{} passed with zero decode errors",
-        hwaccel
-            .map(|h| format!(" (GPU {h})"))
-            .unwrap_or_default()
-    ));
-    Ok(())
-}
+pub use crate::health::{
+    has_decode_corruption, is_confirmed_health_corruption, is_health_check_cancelled,
+    run_health_check, run_health_check_with_hwaccel, select_hwaccel_for_health_decode,
+    HealthCheckError,
+};
 
 async fn wait_for_cancel(rx: &mut watch::Receiver<bool>) {
     if *rx.borrow() {
@@ -1486,6 +1173,7 @@ async fn wait_for_cancel(rx: &mut watch::Receiver<bool>) {
 
 #[derive(Default)]
 pub struct FfmpegProgressState {
+    pub written_bytes: Option<u64>,
     pub fps: f64,
     pub speed: f64,
     pub out_time_us: i64,
@@ -1512,6 +1200,7 @@ impl FfmpegProgressState {
                     self.speed = n;
                 }
             }
+            "total_size" => self.written_bytes = val.parse().ok(),
             "out_time_us" | "out_time_ms" => {
                 if let Ok(n) = val.parse::<i64>() {
                     self.out_time_us = n;
@@ -1534,6 +1223,7 @@ impl FfmpegProgressState {
                 };
 
                 return Some(RunProgress {
+                    written_bytes: self.written_bytes,
                     progress_pct: pct,
                     fps: self.fps,
                     speed: self.speed,
@@ -1557,6 +1247,7 @@ pub fn parse_handbrake_progress_json(raw: &str) -> Option<RunProgress> {
         .unwrap_or(0.0);
     let eta = working.get("ETASeconds").and_then(|e| e.as_f64());
     Some(RunProgress {
+        written_bytes: None,
         progress_pct: (frac * 100.0).clamp(0.0, 100.0),
         fps,
         speed: 0.0,
@@ -1572,7 +1263,7 @@ pub fn parse_mkvmerge_progress_line(line: &str) -> Option<f64> {
     num.parse::<f64>().ok().map(|p| p.clamp(0.0, 100.0))
 }
 
-fn shell_join(args: &[String]) -> String {
+pub(crate) fn shell_join(args: &[String]) -> String {
     args.iter()
         .map(|a| {
             if a.contains(' ') || a.contains('"') || a.contains('\'') {
@@ -1588,6 +1279,7 @@ fn shell_join(args: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use helm_core::HealthCheckMode;
 
     #[tokio::test]
     async fn health_check_distinguishes_bad_input_from_operational_failures() {

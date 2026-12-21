@@ -1,3 +1,4 @@
+import { ConfigurationTools } from '../components/ConfigurationTools';
 import { ScheduleGrid } from '../components/ScheduleGrid';
 import { useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -6,6 +7,7 @@ import {
   Check,
   Copy,
   Download,
+  ExternalLink,
   Folder,
   FolderSearch,
   History,
@@ -20,14 +22,24 @@ import { helmApi } from '../api/helm';
 import { useLiveEvents } from '../hooks/useLiveEvents';
 import type {
   HealthCheckMode,
-  HwAccelPreference,
+  HealthCheckPolicy,
   Library,
-  MediaEngine,
   ProfileBundle,
   QueueOrder,
   StagingExpireAction,
   TranscodeProfile,
 } from '../types/helm';
+import {
+  LibraryHealthCheckSection,
+  defaultHealthCheckPolicy,
+  policyToLegacyHealthFields,
+  resolveLibraryHealthPolicy,
+} from '../components/LibraryHealthCheckSection';
+import {
+  BasicPolicyEditor,
+  DEFAULT_AUDIO_POLICY,
+  DEFAULT_BASIC_FILTER,
+} from '../components/BasicPolicyEditor';
 import {
   Badge,
   Button,
@@ -41,14 +53,21 @@ import {
   Textarea,
 } from '../components/ui';
 import { DirectoryPickerModal } from '../components/DirectoryPickerModal';
+import {
+  LibrariesGlobalToolbar,
+  LibraryMaintenancePanel,
+  SourcePathWarnings,
+} from '../components/LibraryMaintenance';
 import { RevisionHistoryModal } from '../components/RevisionHistoryModal';
 import { useToast } from '../components/Toast';
 
 
 
 const DEFAULT_PROFILE: TranscodeProfile = {
+  bilingualEpisode: false,
   enabled: true,
   engine: 'ffmpeg',
+  commandMode: 'structured',
   targetCodec: 'hevc',
   targetContainer: 'mkv',
   hwAccel: 'auto',
@@ -61,10 +80,36 @@ const DEFAULT_PROFILE: TranscodeProfile = {
   rejectIfLarger: true,
   durationTolerancePct: 5,
   durationToleranceSecs: null,
+  inputArgs: [],
   extraArgs: [],
   handbrakePreset: 'Fast 1080p30',
+  handbrakePresetJson: null,
   mkvKeepLanguages: [],
+  filter: { ...DEFAULT_BASIC_FILTER },
+  audioPolicy: { ...DEFAULT_AUDIO_POLICY },
 };
+
+function mergeProfile(incoming?: Partial<TranscodeProfile>): TranscodeProfile {
+  return {
+    ...DEFAULT_PROFILE,
+    ...(incoming ?? {}),
+    inputArgs: [...(incoming?.inputArgs ?? [])],
+    extraArgs: [...(incoming?.extraArgs ?? [])],
+    mkvKeepLanguages: [...(incoming?.mkvKeepLanguages ?? [])],
+    filter: {
+      ...DEFAULT_BASIC_FILTER,
+      ...(incoming?.filter ?? {}),
+      videoCodecs: [...(incoming?.filter?.videoCodecs ?? [])],
+      audioCodecs: [...(incoming?.filter?.audioCodecs ?? [])],
+    },
+    audioPolicy: {
+      ...DEFAULT_AUDIO_POLICY,
+      ...(incoming?.audioPolicy ?? {}),
+      inputArgs: [...(incoming?.audioPolicy?.inputArgs ?? [])],
+      extraArgs: [...(incoming?.audioPolicy?.extraArgs ?? [])],
+    },
+  };
+}
 
 const QUEUE_ORDER_LABELS: Record<QueueOrder, string> = {
   oldest_first: 'Oldest Added (FIFO)',
@@ -113,6 +158,7 @@ interface LibraryDraft {
   schedule: boolean[];
   healthCheckMode: HealthCheckMode;
   healthCheckGpu: boolean;
+  healthCheckPolicy: HealthCheckPolicy;
   transcodeProfile: TranscodeProfile;
   flowId: string;
   priorityText: string;
@@ -151,7 +197,8 @@ function toDraft(lib?: Library): LibraryDraft {
       schedule: Array(168).fill(true),
       healthCheckMode: 'quick',
       healthCheckGpu: false,
-      transcodeProfile: { ...DEFAULT_PROFILE },
+      healthCheckPolicy: defaultHealthCheckPolicy(),
+      transcodeProfile: mergeProfile(),
       flowId: '',
       priorityText: '0',
       queueOrder: '',
@@ -184,7 +231,8 @@ function toDraft(lib?: Library): LibraryDraft {
     schedule: lib.schedule.length === 168 ? [...lib.schedule] : Array(168).fill(true),
     healthCheckMode: lib.healthCheckMode,
     healthCheckGpu: Boolean(lib.healthCheckGpu),
-    transcodeProfile: { ...DEFAULT_PROFILE, ...lib.transcodeProfile },
+    healthCheckPolicy: resolveLibraryHealthPolicy(lib),
+    transcodeProfile: mergeProfile(lib.transcodeProfile),
     flowId: lib.flowId ?? '',
     priorityText: String(lib.priority ?? 0),
     queueOrder: lib.queueOrder ?? '',
@@ -193,7 +241,11 @@ function toDraft(lib?: Library): LibraryDraft {
   };
 }
 
-export function LibrariesPage() {
+export function LibrariesPage({
+  onOpenFlow,
+}: {
+  onOpenFlow?: (flowId: string) => void;
+} = {}) {
   const qc = useQueryClient();
   const { notify } = useToast();
   const { scanStates } = useLiveEvents();
@@ -255,6 +307,11 @@ export function LibrariesPage() {
 
   const handleSave = async () => {
     if (!draft) return;
+    if (draft.transcodeProfile.bilingualEpisode &&
+        (draft.flowId || !draft.stagingMode || Number(draft.stagingAutoExpireHoursText) !== 0)) {
+      notify('error', 'Bilingual episodes require staging, no auto-expiry and no assigned Flow.');
+      return;
+    }
     const sources = draft.sourcePaths.map((s) => s.trim()).filter(Boolean);
     if (!draft.name.trim() || sources.length === 0 || !draft.cacheDir.trim()) {
       notify('error', 'Name, at least one source path, and cache directory are required');
@@ -324,6 +381,7 @@ export function LibrariesPage() {
         schedule: draft.schedule,
         healthCheckMode: draft.healthCheckMode,
         healthCheckGpu: draft.healthCheckGpu,
+        healthCheckPolicy: draft.healthCheckPolicy,
         transcodeProfile: draft.transcodeProfile,
         flowId: draft.flowId.trim() || null,
         priority: parsedPriority,
@@ -416,7 +474,11 @@ export function LibrariesPage() {
 
   const setProfile = (patch: Partial<TranscodeProfile>) => {
     setDraft((prev) =>
-      prev ? { ...prev, transcodeProfile: { ...prev.transcodeProfile, ...patch } } : prev,
+      prev ? {
+        ...prev,
+        ...(patch.bilingualEpisode ? { stagingMode: true, stagingAutoExpireHoursText: '0' } : {}),
+        transcodeProfile: { ...prev.transcodeProfile, ...patch },
+      } : prev,
     );
   };
 
@@ -434,7 +496,9 @@ export function LibrariesPage() {
             </Button>
           }
         />
+        <LibrariesGlobalToolbar libraries={libraries} scanStates={scanStates} canWrite={canWrite} />
         <div className="p-3 space-y-2">
+          {canWrite && <ConfigurationTools key={selectedLib?.id ?? 'empty'} library={selectedLib} libraries={libraries} />}
           {libraries.length === 0 ? (
             <EmptyState
               icon={<Layers className="h-5 w-5" />}
@@ -549,6 +613,13 @@ export function LibrariesPage() {
             />
 
             <div className="p-4 space-y-6">
+              {selectedLib && (
+                <LibraryMaintenancePanel
+                  library={selectedLib}
+                  scanState={scanStates[selectedLib.id]}
+                  canWrite={canWrite}
+                />
+              )}
               {/* Basics & Paths */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div>
@@ -560,34 +631,19 @@ export function LibrariesPage() {
                     onChange={(e) => setDraft({ ...draft, name: e.target.value })}
                   />
                 </div>
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-400 mb-1">
-                    Health Check Mode
-                  </label>
-                  <Select
-                    value={draft.healthCheckMode}
-                    onChange={(e) =>
-                      setDraft({ ...draft, healthCheckMode: e.target.value as HealthCheckMode })
-                    }
-                  >
-                    <option value="quick">Quick (ffprobe container & stream validation)</option>
-                    <option value="thorough">Thorough (Full FFmpeg frame decode)</option>
-                    <option value="off">Off</option>
-                  </Select>
-                  {draft.healthCheckMode === 'thorough' && (
-                    <label className="mt-2 flex items-center gap-2 text-[11px] text-slate-300">
-                      <Switch
-                        checked={draft.healthCheckGpu}
-                        onChange={(v) => setDraft({ ...draft, healthCheckGpu: v })}
-                      />
-                      <span>
-                        Use GPU Health Workers{' '}
-                        <span className="text-slate-500">
-                          (hardware decode via GPU Health slots with safe CPU fallback)
-                        </span>
-                      </span>
-                    </label>
-                  )}
+                <div className="md:col-span-2">
+                  <LibraryHealthCheckSection
+                    policy={draft.healthCheckPolicy}
+                    onChange={(nextPolicy) => {
+                      const legacy = policyToLegacyHealthFields(nextPolicy);
+                      setDraft({
+                        ...draft,
+                        healthCheckPolicy: nextPolicy,
+                        healthCheckMode: legacy.healthCheckMode,
+                        healthCheckGpu: legacy.healthCheckGpu,
+                      });
+                    }}
+                  />
                 </div>
                 <div>
                   <label className="block text-[11px] font-medium text-slate-400 mb-1">
@@ -775,6 +831,7 @@ export function LibrariesPage() {
                     )}
                   </div>
                 ))}
+                <SourcePathWarnings paths={draft.sourcePaths} />
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -1018,17 +1075,30 @@ export function LibrariesPage() {
                   </div>
                   {draft.flowId && <Badge variant="cyan">Flow Active</Badge>}
                 </div>
-                <Select
-                  value={draft.flowId}
-                  onChange={(e) => setDraft({ ...draft, flowId: e.target.value })}
-                >
-                  <option value="">Use Built-In Transcode Profile (Quick Mode)</option>
-                  {flows.map((f) => (
-                    <option key={f.id} value={f.id}>
-                      Flow: {f.name} (v{f.version})
-                    </option>
-                  ))}
-                </Select>
+                <div className="flex items-center gap-2">
+                  <Select
+                    value={draft.flowId}
+                    onChange={(e) => setDraft({ ...draft, flowId: e.target.value })}
+                  >
+                    <option value="">Use Built-In Transcode Profile (Quick Mode)</option>
+                    {flows.map((f) => (
+                      <option key={f.id} value={f.id}>
+                        Flow: {f.name} (v{f.version})
+                      </option>
+                    ))}
+                  </Select>
+                  {draft.flowId && onOpenFlow && (
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      className="shrink-0"
+                      onClick={() => onOpenFlow(draft.flowId)}
+                      title="Open the assigned Flow graph in Flow Studio"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" /> Open Flow
+                    </Button>
+                  )}
+                </div>
               </div>
 
               {/* Transcode Profile */}
@@ -1055,7 +1125,7 @@ export function LibrariesPage() {
                       onChange={(e) => {
                         const preset = profilePresets.find((p) => p.id === e.target.value);
                         if (preset) {
-                          setProfile({ ...DEFAULT_PROFILE, ...preset.profile });
+                          setProfile(mergeProfile(preset.profile));
                           notify('success', 'Applied profile preset', preset.name);
                         }
                       }}
@@ -1098,141 +1168,21 @@ export function LibrariesPage() {
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div>
-                    <label className="block text-[11px] text-slate-400 mb-1">Media Engine</label>
-                    <Select
-                      value={draft.transcodeProfile.engine}
-                      onChange={(e) => {
-                        const nextEngine = e.target.value as MediaEngine;
-                        const patch: Partial<TranscodeProfile> = { engine: nextEngine };
-                        if (nextEngine === 'mkvtoolnix') {
-                          patch.targetContainer = 'mkv';
-                        } else if (
-                          nextEngine === 'handbrake' &&
-                          draft.transcodeProfile.targetCodec === 'copy'
-                        ) {
-                          patch.targetCodec = 'hevc';
-                        }
-                        setProfile(patch);
-                      }}
-                    >
-                      <option value="ffmpeg">FFmpeg</option>
-                      <option value="handbrake">HandBrakeCLI</option>
-                      <option value="mkvtoolnix">MKVToolNix (Remux / Track Filter)</option>
-                    </Select>
+                {draft.transcodeProfile.bilingualEpisode ? (
+                  <div className="space-y-1 text-xs text-slate-300">
+                    <p className="font-semibold text-cyan-300">Bilingual episode · manual staging · no auto-expiry</p>
+                    <p>MKV · 10-bit HEVC · CPU medium CRF 14 · 1 second duration limit. Output can grow.</p>
+                    <p>Keeps Japanese and English audio in order at AAC 192 kb/s. Japanese is the default when present.</p>
+                    <p>Keeps English subtitles, including enm titles containing the word “English”, plus chapters and attachments.</p>
+                    <p>Other audio and subtitles are removed. Choose another preset to customize settings.</p>
+                    {draft.flowId && <p className="text-amber-300">Clear the assigned Flow before saving.</p>}
                   </div>
-
-                  <div>
-                    <label className="block text-[11px] text-slate-400 mb-1">Target Codec</label>
-                    <Select
-                      value={draft.transcodeProfile.targetCodec}
-                      onChange={(e) => setProfile({ targetCodec: e.target.value })}
-                      disabled={draft.transcodeProfile.engine === 'mkvtoolnix'}
-                    >
-                      <option value="hevc">HEVC (H.265)</option>
-                      <option value="av1">AV1</option>
-                      <option value="h264">H.264 (AVC)</option>
-                      {draft.transcodeProfile.engine !== 'handbrake' && (
-                        <option value="copy">Copy (Remux only)</option>
-                      )}
-                    </Select>
-                  </div>
-
-                  <div>
-                    <label className="block text-[11px] text-slate-400 mb-1">Container</label>
-                    <Select
-                      value={draft.transcodeProfile.targetContainer}
-                      onChange={(e) => setProfile({ targetContainer: e.target.value })}
-                      disabled={draft.transcodeProfile.engine === 'mkvtoolnix'}
-                    >
-                      <option value="mkv">MKV</option>
-                      {draft.transcodeProfile.engine !== 'mkvtoolnix' && (
-                        <option value="mp4">MP4</option>
-                      )}
-                    </Select>
-                  </div>
-
-                  <div>
-                    <label className="block text-[11px] text-slate-400 mb-1">
-                      Hardware Acceleration
-                    </label>
-                    <Select
-                      value={draft.transcodeProfile.hwAccel}
-                      onChange={(e) =>
-                        setProfile({ hwAccel: e.target.value as HwAccelPreference })
-                      }
-                      disabled={draft.transcodeProfile.engine === 'mkvtoolnix'}
-                    >
-                      <option value="auto">Auto (NVENC → VAAPI → QSV → CPU)</option>
-                      <option value="nvenc">NVIDIA NVENC</option>
-                      <option value="vaapi">Linux VAAPI</option>
-                      <option value="qsv">Intel QSV</option>
-                      <option value="amf">AMD AMF</option>
-                      <option value="videotoolbox">Apple VideoToolbox</option>
-                      <option value="cpu">CPU Software Only</option>
-                    </Select>
-                  </div>
-
-                  <div>
-                    <label className="block text-[11px] text-slate-400 mb-1">
-                      Quality (CRF / CQ)
-                    </label>
-                    <Input
-                      type="number"
-                      min={10}
-                      max={45}
-                      value={draft.transcodeProfile.quality}
-                      onChange={(e) => setProfile({ quality: Number(e.target.value) || 24 })}
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-[11px] text-slate-400 mb-1">Audio Mode</label>
-                    <Select
-                      value={draft.transcodeProfile.audioMode}
-                      onChange={(e) => setProfile({ audioMode: e.target.value })}
-                    >
-                      <option value="copy">Copy Original Audio</option>
-                      <option value="aac_stereo">AAC Stereo (192k)</option>
-                      <option value="aac_51">AAC 5.1 (384k)</option>
-                      <option value="opus">Opus (160k)</option>
-                    </Select>
-                  </div>
-                </div>
-
-                {draft.transcodeProfile.engine === 'handbrake' && (
-                  <div>
-                    <label className="block text-[11px] text-slate-400 mb-1">
-                      HandBrakeCLI Preset Name
-                    </label>
-                    <Input
-                      value={draft.transcodeProfile.handbrakePreset ?? ''}
-                      onChange={(e) => setProfile({ handbrakePreset: e.target.value })}
-                      placeholder="Fast 1080p30"
-                    />
-                  </div>
+                ) : (
+                <BasicPolicyEditor profile={draft.transcodeProfile} onChange={setProfile} />
                 )}
-
-                <div className="flex flex-wrap gap-5">
-                  <Switch
-                    checked={draft.transcodeProfile.skipIfAlreadyTargetCodec}
-                    onChange={(v) => setProfile({ skipIfAlreadyTargetCodec: v })}
-                    label="Skip if already target codec & container"
-                  />
-                  <Switch
-                    checked={draft.transcodeProfile.rejectIfLarger}
-                    onChange={(v) => setProfile({ rejectIfLarger: v })}
-                    label="Reject output if larger than original"
-                  />
-                  <Switch
-                    checked={draft.transcodeProfile.stripSubtitles}
-                    onChange={(v) => setProfile({ stripSubtitles: v })}
-                    label="Strip subtitle tracks"
-                  />
-                </div>
               </div>
 
+              {!draft.transcodeProfile.bilingualEpisode && (
               <div className="rounded-xl border border-slate-800 bg-inset p-4 space-y-4">
                 <div>
                   <div className="text-xs font-semibold text-slate-100">Output checks</div>
@@ -1283,12 +1233,42 @@ export function LibrariesPage() {
                 </div>
               </div>
 
+              )}
+
               {/* Filters */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-[11px] font-medium text-slate-400 mb-1">
-                    Included Extensions (comma-separated)
-                  </label>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="block text-[11px] font-medium text-slate-400">
+                      Included Extensions (comma-separated)
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const existing = draft.containerFilterText
+                          .split(',')
+                          .map((s) => s.trim().toLowerCase())
+                          .filter(Boolean);
+                        const merged = Array.from(
+                          new Set([
+                            ...existing,
+                            'mp3',
+                            'flac',
+                            'm4a',
+                            'ogg',
+                            'opus',
+                            'wav',
+                            'aac',
+                            'mka',
+                          ]),
+                        );
+                        setDraft({ ...draft, containerFilterText: merged.join(', ') });
+                      }}
+                      className="text-[10px] font-mono text-emerald-300 hover:text-emerald-200 cursor-pointer"
+                    >
+                      + Add audio extensions
+                    </button>
+                  </div>
                   <Input
                     className="font-mono"
                     value={draft.containerFilterText}
@@ -1496,7 +1476,7 @@ export function LibrariesPage() {
                   ) {
                     return;
                   }
-                  setProfile({ ...DEFAULT_PROFILE, ...res.profile });
+                  setProfile(mergeProfile(res.profile));
                   setProfileImportOpen(false);
                   notify(
                     'success',

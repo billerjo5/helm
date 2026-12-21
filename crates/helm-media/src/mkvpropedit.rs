@@ -249,14 +249,16 @@ pub async fn run_mkvpropedit(
 
     let _ = log_tx.send(format!("[helm:mkvpropedit] $ {}", built.preview));
 
-    let mut child = Command::new(&built.binary)
+    let resolved_bin = crate::tools::resolve_tool_by_name(&built.binary);
+    let mut child = Command::new(&resolved_bin)
         .args(&built.args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(allow_cancel_kill)
         .spawn()
-        .with_context(|| format!("failed to spawn {}", built.binary))?;
+        .with_context(|| format!("failed to spawn {}", resolved_bin))?;
+    let _tracked = crate::process_registry::track_child(child.id(), &resolved_bin, &built.preview);
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();

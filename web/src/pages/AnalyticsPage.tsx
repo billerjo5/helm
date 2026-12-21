@@ -1,3 +1,16 @@
+import { PerformancePanel } from '../components/PerformancePanel';
+import {
+  AnnualSummaryWidget,
+  InventoryDistributionsWidget,
+  LibraryEtaWidget,
+  NodeLibraryMatrixWidget,
+  RecentFailuresWidget,
+  ResourceHistoryWidget,
+  TargetCodecProgressWidget,
+  WorkerHistoryWidget,
+} from '../components/AnalyticsWidgets';
+import { readFilters } from '../lib/performance';
+import { DuplicateComparison } from '../components/DuplicateComparison';
 import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -24,7 +37,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { helmApi } from '../api/helm';
-import type { DuplicateGroup } from '../types/helm';
+import type { DuplicateGroup, Job } from '../types/helm';
 import {
   Badge,
   Button,
@@ -39,13 +52,16 @@ import { formatBytes } from '../lib/format';
 
 const COLORS = ['#22d3ee', '#34d399', '#a78bfa', '#fbbf24', '#fb7185', '#60a5fa', '#94a3b8'];
 
-export function AnalyticsPage() {
+export function AnalyticsPage({ onOpenJobLog }: { onOpenJobLog?: (job: Job) => void }) {
   const qc = useQueryClient();
   const { notify } = useToast();
 
-  const [tab, setTab] = useState<'analytics' | 'duplicates'>('analytics');
+  const [tab, setTab] = useState<'analytics' | 'performance' | 'inventory' | 'resources' | 'annual' | 'duplicates'>(() =>
+    location.hash.startsWith('#performance?') ? 'performance' : 'analytics',
+  );
   const [range, setRange] = useState<'7d' | '30d' | '90d' | 'all'>('30d');
-  const [libraryId, setLibraryId] = useState<string>('');
+  const [libraryId, setLibraryId] = useState(() => readFilters(location.hash).libraryId);
+  const [comparison, setComparison] = useState<DuplicateGroup | null>(null);
   const [scanningMode, setScanningMode] = useState<'sampled' | 'full' | null>(null);
 
   const { data: libraries = [] } = useQuery({
@@ -56,6 +72,7 @@ export function AnalyticsPage() {
   const { data } = useQuery({
     queryKey: ['analytics', range, libraryId],
     queryFn: () => helmApi.analytics({ range, libraryId: libraryId || undefined }),
+    enabled: tab === 'analytics',
     refetchInterval: 15000,
   });
 
@@ -103,12 +120,15 @@ export function AnalyticsPage() {
                 <Badge variant={badgeVariant}>{g.kind.replace(/_/g, ' ')}</Badge>
                 <span className="text-xs font-semibold text-slate-100">{g.label}</span>
               </div>
+              {g.files.length >= 2 && (
+                <Button variant="secondary" size="xs" onClick={() => setComparison(g)}>Compare files</Button>
+              )}
               <Badge variant={g.reclaimableBytes > 0 ? 'amber' : 'neutral'}>
                 {g.reclaimableBytes > 0
                   ? `Est. reclaimable: ${formatBytes(g.reclaimableBytes)}`
                   : g.kind === 'sampled_hash'
                     ? 'Candidate (run Full SHA-256 to verify)'
-                    : '0 extra bytes (shared inode)'}
+                    : g.kind === 'hardlink' ? 'Shared storage' : 'No estimated savings'}
               </Badge>
             </div>
             <div className="divide-y divide-slate-800/70">
@@ -140,15 +160,28 @@ export function AnalyticsPage() {
 
   return (
     <div className="space-y-5">
+      {comparison && <DuplicateComparison group={comparison} onClose={() => setComparison(null)} />}
       {/* Top Toolbar: Tabs + Range + Library + CSV Export */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-panel px-4 py-3">
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           <Button
             variant={tab === 'analytics' ? 'primary' : 'ghost'}
             size="sm"
             onClick={() => setTab('analytics')}
           >
             <BarChart3 className="h-3.5 w-3.5" /> Historical Analytics
+          </Button>
+          <Button variant={tab === 'performance' ? 'primary' : 'ghost'} size="sm" onClick={() => setTab('performance')}>
+            Job Performance
+          </Button>
+          <Button variant={tab === 'inventory' ? 'primary' : 'ghost'} size="sm" onClick={() => setTab('inventory')}>
+            Inventory &amp; Matrix
+          </Button>
+          <Button variant={tab === 'resources' ? 'primary' : 'ghost'} size="sm" onClick={() => setTab('resources')}>
+            Resources &amp; Workers
+          </Button>
+          <Button variant={tab === 'annual' ? 'primary' : 'ghost'} size="sm" onClick={() => setTab('annual')}>
+            Annual Recap
           </Button>
           <Button
             variant={tab === 'duplicates' ? 'primary' : 'ghost'}
@@ -161,11 +194,13 @@ export function AnalyticsPage() {
 
         <div className="flex flex-wrap items-center gap-2">
           <Select
+            aria-label="Library filter"
             value={libraryId}
             onChange={(e) => setLibraryId(e.target.value)}
             className="w-44"
           >
             <option value="">All Libraries</option>
+            {libraryId && !libraries.some(l => l.id === libraryId) && <option value={libraryId}>{libraryId}</option>}
             {libraries.map((l) => (
               <option key={l.id} value={l.id}>
                 {l.name}
@@ -204,7 +239,26 @@ export function AnalyticsPage() {
         </div>
       </div>
 
-      {tab === 'analytics' ? (
+      {tab === 'performance' ? (
+        <PerformancePanel libraryId={libraryId} />
+      ) : tab === 'inventory' ? (
+        <div className="space-y-5">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            <TargetCodecProgressWidget libraryId={libraryId || undefined} />
+            <LibraryEtaWidget libraryId={libraryId || undefined} />
+          </div>
+          <InventoryDistributionsWidget libraryId={libraryId || undefined} />
+          <NodeLibraryMatrixWidget libraryId={libraryId || undefined} />
+          <RecentFailuresWidget libraryId={libraryId || undefined} onOpenJobLog={onOpenJobLog} />
+        </div>
+      ) : tab === 'resources' ? (
+        <div className="space-y-5">
+          <ResourceHistoryWidget />
+          <WorkerHistoryWidget />
+        </div>
+      ) : tab === 'annual' ? (
+        <AnnualSummaryWidget />
+      ) : tab === 'analytics' ? (
         !data || (data.totalFiles === 0 && !data.historySeries?.length && data.legacyEstimateBytes == null) ? (
           <Panel>
             <EmptyState
@@ -504,9 +558,9 @@ export function AnalyticsPage() {
                 icon={<Copy className="h-4 w-4" />}
               />
               <StatCard
-                label="Media Property Matches"
+                label="Possible matches"
                 value={dupReport?.totalPropertyDuplicateGroups ?? 0}
-                sub="Same normalized title + duration"
+                sub="Similar metadata or sampled hashes"
                 accent={(dupReport?.totalPropertyDuplicateGroups ?? 0) > 0 ? 'amber' : 'slate'}
                 icon={<BarChart3 className="h-4 w-4" />}
               />
@@ -543,8 +597,8 @@ export function AnalyticsPage() {
 
           <Panel>
             <PanelHeader
-              title="Media Property Matches (Different Encodes / Containers)"
-              subtitle="Files sharing the same normalized title and duration (±2s) across distinct inodes"
+              title="Possible matches"
+              subtitle="Sampled fingerprints or a similar title and duration suggest a match. Verify with a full hash scan."
             />
             <div className="p-4">
               {renderDuplicateGroupList(

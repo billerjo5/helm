@@ -10,9 +10,9 @@ use helm_core::*;
 use helm_db::hash_secret_token;
 use helm_flow::{execute_flow_with_context, FlowExecutionOutcome, FlowRuntimeContext};
 use helm_media::{
-    OutputPlan, TrackProcessingPlan, detect_capabilities, is_confirmed_health_corruption,
-    is_health_check_cancelled, run_health_check_with_hwaccel, run_transcode,
-    select_hwaccel_for_health_decode, probe_file,
+    detect_capabilities, is_confirmed_health_corruption, is_health_check_cancelled,
+    resolve_health_hw_decoder, run_health_check_with_options, run_transcode,
+    HealthCheckRunOptions,
 };
 use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, RANGE};
 use serde::{Deserialize, Serialize};
@@ -26,7 +26,7 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::telemetry::query_gpu_metrics;
-use crate::{evaluate_local_path_checks, normalize_codec};
+use crate::evaluate_local_path_checks;
 
 const TRANSFER_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -44,6 +44,121 @@ pub struct RemoteNodeConfig {
     pub data_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub version: String,
+    pub ca_cert: Option<PathBuf>,
+    pub in_container: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeHealthStatus {
+    pub connected: bool,
+    pub server_url: String,
+    pub node_id: Option<String>,
+    pub node_name: String,
+    pub version: String,
+    pub pid: u32,
+    pub updated_at: String,
+    pub last_error: Option<String>,
+}
+
+pub fn node_health_file_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("node-health.json")
+}
+
+async fn write_node_health(data_dir: &Path, status: &NodeHealthStatus) {
+    let path = node_health_file_path(data_dir);
+    let tmp = path.with_extension(format!("json.tmp-{}", Uuid::new_v4().simple()));
+    if let Ok(body) = serde_json::to_string_pretty(status) {
+        if fs::write(&tmp, body).await.is_ok() {
+            let _ = fs::rename(&tmp, &path).await;
+        } else {
+            let _ = fs::remove_file(&tmp).await;
+        }
+    }
+}
+
+/// Validate that a running remote node is actively connected to its Helm server.
+pub fn check_node_health(data_dir: &Path, max_age_secs: u64) -> Result<NodeHealthStatus> {
+    let path = node_health_file_path(data_dir);
+    let raw = std::fs::read_to_string(&path).with_context(|| {
+        format!(
+            "Node health file not found at {} (node may not be running or has not connected yet)",
+            path.display()
+        )
+    })?;
+    let status: NodeHealthStatus =
+        serde_json::from_str(&raw).context("Parsing node health status file")?;
+    if !status.connected {
+        let reason = status
+            .last_error
+            .as_deref()
+            .unwrap_or("disconnected from server");
+        return Err(anyhow!(
+            "Node '{}' is not connected to {} ({reason})",
+            status.node_name,
+            status.server_url
+        ));
+    }
+    let updated = chrono::DateTime::parse_from_rfc3339(&status.updated_at)
+        .context("Invalid timestamp in node health file")?
+        .with_timezone(&chrono::Utc);
+    let age_secs = (chrono::Utc::now() - updated).num_seconds().max(0) as u64;
+    if age_secs > max_age_secs {
+        return Err(anyhow!(
+            "Node '{}' heartbeat is stale ({age_secs}s old > {max_age_secs}s limit)",
+            status.node_name
+        ));
+    }
+    if status.pid > 0 {
+        let mut sys = System::new();
+        let target = sysinfo::Pid::from_u32(status.pid);
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[target]), true);
+        if sys.process(target).is_none() {
+            return Err(anyhow!(
+                "Node '{}' process (pid {}) is no longer running",
+                status.node_name,
+                status.pid
+            ));
+        }
+    }
+    Ok(status)
+}
+
+/// On Windows, connecting to wildcard bind addresses (`0.0.0.0` or `[::]`) fails with
+/// `WSAEADDRNOTAVAIL`. Repair them to explicit loopback targets (`127.0.0.1` / `[::1]`) and
+/// emit a clear warning message.
+pub fn repair_wildcard_connect_url(raw: &str, is_windows: bool) -> (String, Option<String>) {
+    let trimmed = normalize_server_http_url(raw);
+    let Ok(mut parsed) = url::Url::parse(&trimmed) else {
+        return (trimmed, None);
+    };
+    let replacement = match parsed.host_str() {
+        Some("0.0.0.0") => Some(("0.0.0.0", "127.0.0.1")),
+        Some("[::]") | Some("::") => Some(("[::]", "[::1]")),
+        _ => None,
+    };
+    let Some((orig, target)) = replacement else {
+        return (trimmed, None);
+    };
+    if !is_windows {
+        return (
+            trimmed,
+            Some(format!(
+                "Wildcard connect host '{orig}' detected; prefer an explicit loopback or LAN address"
+            )),
+        );
+    }
+    if parsed.set_host(Some(target)).is_ok() {
+        let repaired = normalize_server_http_url(parsed.as_str());
+        (
+            repaired,
+            Some(format!(
+                "Wildcard connect host '{orig}' is not routable on Windows; repaired connect target to '{target}'"
+            )),
+        )
+    } else {
+        (trimmed, None)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,7 +349,10 @@ fn resolve_auth_credentials(
 
 /// Run the standalone remote Helm worker node agent with automatic reconnect.
 pub async fn run_remote_node(cfg: RemoteNodeConfig) -> Result<()> {
-    let http_base = normalize_server_http_url(&cfg.server_url);
+    let (http_base, repair_warning) = repair_wildcard_connect_url(&cfg.server_url, cfg!(windows));
+    if let Some(msg) = repair_warning {
+        warn!("{msg}");
+    }
     let ws_url = derive_ws_url(&http_base)?;
     fs::create_dir_all(&cfg.data_dir).await?;
     fs::create_dir_all(&cfg.cache_dir).await?;
@@ -257,16 +375,38 @@ pub async fn run_remote_node(cfg: RemoteNodeConfig) -> Result<()> {
         name = %hostname,
         server = %http_base,
         storage_mode = ?cfg.storage_mode,
+        in_container = cfg.in_container,
+        ca_cert = ?cfg.ca_cert,
         hw_encoders = ?caps.hw_encoders,
         gpus = ?caps.gpus,
         "Starting Helm remote worker node"
     );
 
-    let http_client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .build()?;
+    let http_client = crate::tls::build_http_client(
+        cfg.ca_cert.as_deref(),
+        None,
+        Some(Duration::from_secs(15)),
+        false,
+    )?;
+    let ws_connector = crate::tls::build_ws_connector(cfg.ca_cert.as_deref())?;
 
-    let mut backoff_secs = 1u64;
+    write_node_health(
+        &cfg.data_dir,
+        &NodeHealthStatus {
+            connected: false,
+            server_url: http_base.clone(),
+            node_id: None,
+            node_name: hostname.clone(),
+            version: cfg.version.clone(),
+            pid: std::process::id(),
+            updated_at: chrono::Utc::now().to_rfc3339(),
+            last_error: Some("connecting".to_string()),
+        },
+    )
+    .await;
+
+    let reconnect = crate::controls::reconnect_secs()?;
+    let mut backoff_secs = reconnect.unwrap_or(1);
     let mut skip_persisted_once = false;
 
     loop {
@@ -287,6 +427,7 @@ pub async fn run_remote_node(cfg: RemoteNodeConfig) -> Result<()> {
         match run_single_ws_session(
             &ws_url,
             &http_base,
+            &cfg.data_dir,
             &creds_path,
             &hostname,
             resolved,
@@ -295,10 +436,45 @@ pub async fn run_remote_node(cfg: RemoteNodeConfig) -> Result<()> {
             &cfg.version,
             shared_caps.clone(),
             http_client.clone(),
+            ws_connector.clone(),
         )
         .await
         {
+            Ok(SessionExit::Stop { restart }) => {
+                write_node_health(
+                    &cfg.data_dir,
+                    &NodeHealthStatus {
+                        connected: false,
+                        server_url: http_base.clone(),
+                        node_id: None,
+                        node_name: hostname.clone(),
+                        version: cfg.version.clone(),
+                        pid: std::process::id(),
+                        updated_at: chrono::Utc::now().to_rfc3339(),
+                        last_error: Some("stopped by server".to_string()),
+                    },
+                )
+                .await;
+                if restart {
+                    crate::controls::restart_agent()?;
+                }
+                return Ok(());
+            }
             Ok(SessionExit::AuthRejected(msg)) => {
+                write_node_health(
+                    &cfg.data_dir,
+                    &NodeHealthStatus {
+                        connected: false,
+                        server_url: http_base.clone(),
+                        node_id: None,
+                        node_name: hostname.clone(),
+                        version: cfg.version.clone(),
+                        pid: std::process::id(),
+                        updated_at: chrono::Utc::now().to_rfc3339(),
+                        last_error: Some(format!("auth rejected: {msg}")),
+                    },
+                )
+                .await;
                 if fallback_to_cli_on_reject {
                     warn!(
                         error = %msg,
@@ -310,8 +486,22 @@ pub async fn run_remote_node(cfg: RemoteNodeConfig) -> Result<()> {
                 return Err(anyhow!("Server rejected node authentication: {msg}"));
             }
             Ok(SessionExit::Disconnected { was_welcomed }) => {
+                write_node_health(
+                    &cfg.data_dir,
+                    &NodeHealthStatus {
+                        connected: false,
+                        server_url: http_base.clone(),
+                        node_id: None,
+                        node_name: hostname.clone(),
+                        version: cfg.version.clone(),
+                        pid: std::process::id(),
+                        updated_at: chrono::Utc::now().to_rfc3339(),
+                        last_error: Some("disconnected from server".to_string()),
+                    },
+                )
+                .await;
                 if was_welcomed {
-                    backoff_secs = 1;
+                    backoff_secs = reconnect.unwrap_or(1);
                 }
                 warn!(
                     retry_in_secs = backoff_secs,
@@ -319,6 +509,20 @@ pub async fn run_remote_node(cfg: RemoteNodeConfig) -> Result<()> {
                 );
             }
             Err(err) => {
+                write_node_health(
+                    &cfg.data_dir,
+                    &NodeHealthStatus {
+                        connected: false,
+                        server_url: http_base.clone(),
+                        node_id: None,
+                        node_name: hostname.clone(),
+                        version: cfg.version.clone(),
+                        pid: std::process::id(),
+                        updated_at: chrono::Utc::now().to_rfc3339(),
+                        last_error: Some(err.to_string()),
+                    },
+                )
+                .await;
                 warn!(
                     error = %err,
                     retry_in_secs = backoff_secs,
@@ -328,11 +532,12 @@ pub async fn run_remote_node(cfg: RemoteNodeConfig) -> Result<()> {
         }
 
         tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
-        backoff_secs = (backoff_secs * 2).min(10);
+        backoff_secs = reconnect.unwrap_or((backoff_secs * 2).min(10));
     }
 }
 
 enum SessionExit {
+    Stop { restart: bool },
     AuthRejected(String),
     Disconnected { was_welcomed: bool },
 }
@@ -341,6 +546,7 @@ enum SessionExit {
 async fn run_single_ws_session(
     ws_url: &str,
     http_base: &str,
+    data_dir: &Path,
     creds_path: &Path,
     node_name: &str,
     auth: ResolvedAuth,
@@ -349,10 +555,12 @@ async fn run_single_ws_session(
     version: &str,
     shared_caps: Arc<RwLock<NodeCapabilities>>,
     http_client: reqwest::Client,
+    ws_connector: Option<tokio_tungstenite::Connector>,
 ) -> Result<SessionExit> {
-    let (ws_stream, _) = tokio_tungstenite::connect_async(ws_url)
-        .await
-        .with_context(|| format!("connecting to {ws_url}"))?;
+    let (ws_stream, _) =
+        tokio_tungstenite::connect_async_tls_with_config(ws_url, None, false, ws_connector)
+            .await
+            .with_context(|| format!("connecting to {ws_url}"))?;
 
     let (mut ws_sink, mut ws_source) = ws_stream.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<NodeToServerMsg>();
@@ -367,6 +575,7 @@ async fn run_single_ws_session(
 
     // Send Hello handshake immediately
     let hello = NodeToServerMsg::Hello {
+        provision: Some(crate::controls::provision_from_env()?),
         node_id: node_id_opt,
         name: node_name.to_string(),
         token: auth_token.clone(),
@@ -385,7 +594,9 @@ async fn run_single_ws_session(
         http: http_client,
         upload: RelayRate::new(0),
     };
+    let (limits_tx, limits_rx) = watch::channel(WorkerLimits::default());
     let mut was_welcomed = false;
+    let welcomed_node_id: Option<String>;
     let first_msg = tokio::time::timeout(Duration::from_secs(15), ws_source.next())
         .await
         .map_err(|_| anyhow!("Timed out waiting for server Welcome handshake"))?;
@@ -403,7 +614,24 @@ async fn run_single_ws_session(
                     ..
                 } => {
                     http_client.upload.set(worker_limits.relay_upload_mbps);
+                    helm_media::process_priority::set_media_priority(worker_limits.media_priority);
+                    limits_tx.send_replace(worker_limits.clone());
                     was_welcomed = true;
+                    welcomed_node_id = Some(node_id.clone());
+                    write_node_health(
+                        data_dir,
+                        &NodeHealthStatus {
+                            connected: true,
+                            server_url: http_base.to_string(),
+                            node_id: Some(node_id.clone()),
+                            node_name: node_name.to_string(),
+                            version: version.to_string(),
+                            pid: std::process::id(),
+                            updated_at: chrono::Utc::now().to_rfc3339(),
+                            last_error: None,
+                        },
+                    )
+                    .await;
                     if let Some(tok) = node_token {
                         let creds = PersistedCredentials {
                             server_url: http_base.to_string(),
@@ -511,8 +739,15 @@ async fn run_single_ws_session(
     let hb_tx = out_tx.clone();
     let hb_cancels = active_cancels.clone();
     let hb_gpu = cached_gpu.clone();
+    let hb_data_dir = data_dir.to_path_buf();
+    let hb_server_url = http_base.to_string();
+    let hb_node_id = welcomed_node_id.clone();
+    let hb_node_name = node_name.to_string();
+    let hb_version = version.to_string();
     let hb_task = tokio::spawn(async move {
         let mut sys = System::new_all();
+        let mut peak = 0;
+        let mut inhibitor = crate::inhibitor::Inhibitor::default();
         loop {
             sys.refresh_cpu_usage();
             sys.refresh_memory();
@@ -526,6 +761,8 @@ async fn run_single_ws_session(
                 gpu_vram_used_mb,
                 gpu_vram_total_mb,
                 active_workers: active_job_ids.len() as u32,
+                inhibitor: inhibitor.tick(&limits_rx.borrow(), !active_job_ids.is_empty()),
+                ..crate::controls::process_metrics(&mut sys, &mut peak)
             };
             if hb_tx
                 .send(NodeToServerMsg::Heartbeat {
@@ -536,6 +773,20 @@ async fn run_single_ws_session(
             {
                 break;
             }
+            write_node_health(
+                &hb_data_dir,
+                &NodeHealthStatus {
+                    connected: true,
+                    server_url: hb_server_url.clone(),
+                    node_id: hb_node_id.clone(),
+                    node_name: hb_node_name.clone(),
+                    version: hb_version.clone(),
+                    pid: std::process::id(),
+                    updated_at: chrono::Utc::now().to_rfc3339(),
+                    last_error: None,
+                },
+            )
+            .await;
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
     });
@@ -545,6 +796,7 @@ async fn run_single_ws_session(
     let mut ping_interval = tokio::time::interval(WS_PING_INTERVAL);
     ping_interval.tick().await; // consume immediate first tick
     let mut auth_rejected: Option<String> = None;
+    let mut stop = None;
 
     loop {
         tokio::select! {
@@ -584,7 +836,16 @@ async fn run_single_ws_session(
                                 ..
                             } => {
                                 http_client.upload.set(worker_limits.relay_upload_mbps);
+                                helm_media::process_priority::set_media_priority(worker_limits.media_priority);
+                                limits_tx.send_replace(worker_limits.clone());
                                 info!(?worker_limits, ?storage_mode, paused, "Applied server config update");
+                            }
+                            ServerToNodeMsg::StopAgent { restart } => {
+                                if active_cancels.read().await.is_empty() {
+                                    stop = Some(restart);
+                                    break;
+                                }
+                                warn!("Refused shutdown with an active assignment");
                             }
                             ServerToNodeMsg::AssignJob { assignment } => {
                                 let job_id = assignment.job_id.clone();
@@ -679,6 +940,9 @@ async fn run_single_ws_session(
     gpu_task.abort();
     writer_handle.abort();
 
+    if let Some(restart) = stop {
+        return Ok(SessionExit::Stop { restart });
+    }
     if let Some(message) = auth_rejected {
         return Ok(SessionExit::AuthRejected(message));
     }
@@ -707,6 +971,7 @@ async fn execute_remote_assignment(
         while let Some(p) = prx.recv().await {
             if last_sent.elapsed() >= Duration::from_millis(500) || p.progress_pct >= 100.0 {
                 let _ = ws_p.send(NodeToServerMsg::JobProgress {
+                    written_bytes: p.written_bytes,
                     job_id: jid_p.clone(),
                     file_id: fid_p.clone(),
                     progress_pct: p.progress_pct,
@@ -845,6 +1110,7 @@ async fn run_remote_job_inner(
                     file.file_name, expected_download_size
                 ));
                 let _ = ws_tx.send(NodeToServerMsg::JobProgress {
+                    written_bytes: None,
                     job_id: job_id.clone(),
                     file_id: file.id.clone(),
                     progress_pct: 0.0,
@@ -912,23 +1178,29 @@ async fn execute_local_media_work(
     let lib = &assignment.library;
 
     if assignment.job_type == JobType::HealthCheck {
-        let hwaccel = if assignment.uses_gpu {
-            select_hwaccel_for_health_decode(caps)
+        let hw_resolution = if assignment.uses_gpu {
+            resolve_health_hw_decoder(caps, &assignment.node_health_check_config)
         } else {
             None
         };
-        return match run_health_check_with_hwaccel(
+        let opts = HealthCheckRunOptions {
+            policy: lib.effective_health_policy(),
+            node_config: assignment.node_health_check_config.clone(),
+            use_gpu: assignment.uses_gpu,
+            hw_resolution,
+            duration_secs: file.duration_secs,
+            ..Default::default()
+        };
+        return match run_health_check_with_options(
             local_src,
-            lib.health_check_mode,
-            hwaccel,
-            file.duration_secs,
+            opts,
             ptx,
             ltx,
             cancel_rx,
         )
         .await
         {
-            Ok(()) => Ok(RemoteJobResult::HealthOk),
+            Ok(_) => Ok(RemoteJobResult::HealthOk),
             Err(err) => {
                 let msg = err.to_string();
                 if is_health_check_cancelled(&err) {
@@ -1208,29 +1480,28 @@ async fn execute_local_media_work(
 
     // Quick transcode profile path
     let profile = &lib.transcode_profile;
-    if profile.skip_if_already_target_codec && profile.engine != MediaEngine::Mkvtoolnix {
-        let current_codec = file.video_codec.as_deref().unwrap_or("").to_lowercase();
-        let target_codec = normalize_codec(&profile.target_codec);
-        let current_ext = file.extension.to_lowercase();
-        let target_ext = profile.target_container.to_lowercase();
-        if normalize_codec(&current_codec) == target_codec && current_ext == target_ext {
+    let prepared = crate::basic_exec::prepare_basic_run(
+        job_id,
+        file,
+        local_src,
+        local_cache,
+        profile,
+        caps,
+    )
+    .await?;
+    let run_plan = match prepared {
+        crate::basic_exec::PreparedBasicRun::Skip { reason } => {
             return Ok(RemoteJobResult::Skipped {
-                reason: format!("Already {current_codec}/{current_ext}"),
+                reason,
                 post_webhooks: vec![],
                 quality_metrics: None,
             });
         }
-    }
-
-    let ext = profile.target_container.trim().trim_start_matches('.');
-    let ext = if ext.is_empty() { "mkv" } else { ext };
-    let cache_output = local_cache.join(format!("helm-{job_id}.{ext}"));
-
-    let source_probe = probe_file(local_src).await?;
-    let tracks = TrackProcessingPlan::default();
-    let plan = OutputPlan::new(&source_probe, profile, &tracks)?;
-    let (built, _) = plan.command(local_src, &cache_output, caps)?;
+        crate::basic_exec::PreparedBasicRun::Run(plan) => plan,
+    };
+    let cache_output = run_plan.cache_output.clone();
     let _ = ws_tx.send(NodeToServerMsg::JobProgress {
+        written_bytes: None,
         job_id: job_id.clone(),
         file_id: file.id.clone(),
         progress_pct: 0.0,
@@ -1238,12 +1509,12 @@ async fn execute_local_media_work(
         speed: 0.0,
         eta_secs: None,
         current_step: "Starting transcode".to_string(),
-        command_preview: Some(built.preview.clone()),
+        command_preview: Some(run_plan.built.preview.clone()),
     });
 
     if let Err(err) = run_transcode(
-        &built,
-        profile.engine,
+        &run_plan.built,
+        run_plan.engine,
         file.duration_secs,
         ptx,
         ltx.clone(),
@@ -1255,7 +1526,7 @@ async fn execute_local_media_work(
         return Err(err);
     }
 
-    let verified = match plan.verify(&cache_output, assignment.source_size_bytes).await {
+    let verified = match crate::basic_exec::verify_basic_run(&run_plan, assignment.source_size_bytes).await {
         Ok(v) => v,
         Err(err) => {
             let _ = fs::remove_file(&cache_output).await;
@@ -1266,10 +1537,10 @@ async fn execute_local_media_work(
     deliver_transcode_output(
         assignment,
         &cache_output,
-        ext,
+        &run_plan.target_container,
         verified.size_bytes,
         lib.staging_mode,
-        Some(built.preview),
+        Some(run_plan.built.preview.clone()),
         None,
         vec![],
         http_base,
@@ -1324,6 +1595,7 @@ async fn deliver_transcode_output(
                 "[helm:relay] Uploading encoded output ({size_bytes} bytes) back to server..."
             ));
             let _ = ws_tx.send(NodeToServerMsg::JobProgress {
+                written_bytes: None,
                 job_id: assignment.job_id.clone(),
                 file_id: assignment.file.id.clone(),
                 progress_pct: 99.0,
@@ -1810,6 +2082,7 @@ mod tests {
         let exit = run_single_ws_session(
             &ws_url,
             &http_base,
+            dir.path(),
             &creds_path,
             "legacy-worker",
             resolved,
@@ -1818,6 +2091,7 @@ mod tests {
             "0.3.0-test",
             Arc::new(RwLock::new(NodeCapabilities::default())),
             reqwest::Client::new(),
+            None,
         )
         .await
         .unwrap();
@@ -1909,6 +2183,8 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             cache_dir,
             version: "0.3.0-test".into(),
+            ca_cert: None,
+            in_container: false,
         };
         let agent = tokio::spawn(run_remote_node(cfg));
 
@@ -2039,5 +2315,104 @@ mod tests {
         server.abort();
         assert!(res.is_err());
         assert!(res.unwrap_err().to_string().contains("incomplete"));
+    }
+
+    #[test]
+    fn windows_wildcard_connect_host_is_repaired_with_warning() {
+        let (repaired_v4, warn_v4) = repair_wildcard_connect_url("http://0.0.0.0:8484/media/tools", true);
+        assert_eq!(repaired_v4, "http://127.0.0.1:8484/media/tools");
+        assert!(warn_v4.unwrap().contains("127.0.0.1"));
+
+        let (repaired_v6, warn_v6) = repair_wildcard_connect_url("https://[::]:8484", true);
+        assert_eq!(repaired_v6, "https://[::1]:8484");
+        assert!(warn_v6.unwrap().contains("[::1]"));
+
+        // Non-Windows keeps original host while still emitting guidance
+        let (linux_v4, warn_linux) = repair_wildcard_connect_url("http://0.0.0.0:8484", false);
+        assert_eq!(linux_v4, "http://0.0.0.0:8484");
+        assert!(warn_linux.is_some());
+
+        // Explicit IPv6 literal is preserved and derives clean ws URL
+        let (lit_v6, warn_lit) = repair_wildcard_connect_url("http://[::1]:8484/media/tools/", true);
+        assert_eq!(lit_v6, "http://[::1]:8484/media/tools");
+        assert!(warn_lit.is_none());
+        assert_eq!(
+            derive_ws_url(&lit_v6).unwrap(),
+            "ws://[::1]:8484/media/tools/api/v1/nodes/ws"
+        );
+    }
+
+    #[tokio::test]
+    async fn node_healthcheck_passes_when_connected_and_fails_when_disconnected_or_stale() {
+        let dir = TempDir::new().unwrap();
+        assert!(check_node_health(dir.path(), 45).is_err());
+
+        write_node_health(
+            dir.path(),
+            &NodeHealthStatus {
+                connected: true,
+                server_url: "http://127.0.0.1:8484".into(),
+                node_id: Some("node-1".into()),
+                node_name: "test-node".into(),
+                version: "0.1.0".into(),
+                pid: std::process::id(),
+                updated_at: chrono::Utc::now().to_rfc3339(),
+                last_error: None,
+            },
+        )
+        .await;
+        let ok = check_node_health(dir.path(), 45).unwrap();
+        assert!(ok.connected);
+        assert_eq!(ok.node_id.as_deref(), Some("node-1"));
+
+        write_node_health(
+            dir.path(),
+            &NodeHealthStatus {
+                connected: false,
+                server_url: "http://127.0.0.1:8484".into(),
+                node_id: Some("node-1".into()),
+                node_name: "test-node".into(),
+                version: "0.1.0".into(),
+                pid: std::process::id(),
+                updated_at: chrono::Utc::now().to_rfc3339(),
+                last_error: Some("server closed".into()),
+            },
+        )
+        .await;
+        assert!(check_node_health(dir.path(), 45).is_err());
+
+        // Stale heartbeat must fail even when connected=true
+        write_node_health(
+            dir.path(),
+            &NodeHealthStatus {
+                connected: true,
+                server_url: "http://127.0.0.1:8484".into(),
+                node_id: Some("node-1".into()),
+                node_name: "test-node".into(),
+                version: "0.1.0".into(),
+                pid: std::process::id(),
+                updated_at: (chrono::Utc::now() - chrono::Duration::seconds(120)).to_rfc3339(),
+                last_error: None,
+            },
+        )
+        .await;
+        assert!(check_node_health(dir.path(), 45).is_err());
+
+        // Non-existent PID must fail even with a fresh heartbeat
+        write_node_health(
+            dir.path(),
+            &NodeHealthStatus {
+                connected: true,
+                server_url: "http://127.0.0.1:8484".into(),
+                node_id: Some("node-1".into()),
+                node_name: "test-node".into(),
+                version: "0.1.0".into(),
+                pid: u32::MAX - 1,
+                updated_at: chrono::Utc::now().to_rfc3339(),
+                last_error: None,
+            },
+        )
+        .await;
+        assert!(check_node_health(dir.path(), 45).is_err());
     }
 }

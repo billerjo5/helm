@@ -3,8 +3,22 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 use std::str::FromStr;
 
+mod automation_history;
+mod cache;
+mod file_selection;
+pub use file_selection::*;
+mod library_maintenance;
+mod library_status;
+mod access;
+mod dashboards;
+pub use dashboards::*;
+mod performance;
+pub use performance::*;
 mod phase4;
 mod storage;
+pub use access::{is_reserved_internal_key_name, SessionAuthRecord};
+pub use library_maintenance::*;
+pub use library_status::*;
 pub use storage::*;
 
 use anyhow::{Context, Result};
@@ -14,6 +28,16 @@ use sha2::{Digest, Sha256};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
+
+#[derive(Debug)]
+pub struct FlowEditConflict;
+
+impl std::fmt::Display for FlowEditConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This Flow changed since you opened it. Duplicate your draft or reload the latest revision.")
+    }
+}
+impl std::error::Error for FlowEditConflict {}
 
 pub fn hash_secret_token(token: &str) -> String {
     let mut hasher = Sha256::new();
@@ -44,10 +68,43 @@ pub struct Database {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct JobListFilter {
+    pub limit: i64,
+    pub offset: i64,
+    pub status: Option<String>,
+    pub file_id: Option<String>,
+    pub library_id: Option<String>,
+    pub job_type: Option<String>,
+    pub node_id: Option<String>,
+    pub include_hidden: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct JobDeleteFilter {
+    pub job_ids: Option<Vec<String>>,
+    pub status: Option<String>,
+    pub library_id: Option<String>,
+    pub job_type: Option<String>,
+    pub before: Option<String>,
+    pub remove_stats: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct JobDeletePlan {
+    pub deleted_ids: Vec<String>,
+    pub skipped_running: usize,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct FileQuery {
     pub library_id: Option<String>,
     pub status: Option<String>,
     pub health_status: Option<String>,
+    pub audio_codec: Option<String>,
+    pub min_bitrate_bps: Option<i64>,
+    pub max_bitrate_bps: Option<i64>,
+    pub min_duration_secs: Option<i64>,
+    pub max_duration_secs: Option<i64>,
     pub search: Option<String>,
     pub video_codec: Option<String>,
     pub container: Option<String>,
@@ -388,6 +445,132 @@ impl Database {
         &self.pool
     }
 
+    pub async fn db_status_report(&self) -> Result<serde_json::Value> {
+        const TABLES: &[&str] = &[
+            "libraries",
+            "media_files",
+            "jobs",
+            "nodes",
+            "flows",
+            "automations",
+            "automation_runs",
+            "plugins",
+            "integrations",
+            "users",
+            "api_keys",
+            "settings",
+            "config_revisions",
+            "storage_changes",
+        ];
+        let mut collections = Vec::with_capacity(TABLES.len());
+        for &table in TABLES {
+            let query = format!("SELECT COUNT(*) FROM {table}");
+            let count: i64 = sqlx::query_scalar(&query)
+                .fetch_one(&self.pool)
+                .await
+                .unwrap_or(-1);
+            collections.push(serde_json::json!({
+                "collection": table,
+                "ready": count >= 0,
+                "count": count,
+            }));
+        }
+        let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap_or_else(|_| "unknown".into());
+        let page_count: i64 = sqlx::query_scalar("PRAGMA page_count")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap_or(0);
+        let page_size: i64 = sqlx::query_scalar("PRAGMA page_size")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap_or(0);
+        let migrations_applied: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap_or(0);
+        Ok(serde_json::json!({
+            "ok": true,
+            "engine": "sqlite",
+            "journalMode": journal_mode,
+            "pageCount": page_count,
+            "pageSize": page_size,
+            "dbSizeBytes": page_count.saturating_mul(page_size),
+            "migrationsApplied": migrations_applied,
+            "collections": collections,
+        }))
+    }
+
+    pub async fn db_smoke_report(&self) -> Result<serde_json::Value> {
+        const TABLES: &[&str] = &[
+            "libraries",
+            "media_files",
+            "jobs",
+            "nodes",
+            "flows",
+            "automations",
+            "plugins",
+            "integrations",
+            "users",
+            "api_keys",
+            "settings",
+            "config_revisions",
+            "storage_changes",
+        ];
+        let quick_check: String = sqlx::query_scalar("PRAGMA quick_check")
+            .fetch_one(&self.pool)
+            .await?;
+        let mig_rows = sqlx::query(
+            "SELECT version, description, success FROM _sqlx_migrations ORDER BY version ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut failed_migrations = Vec::new();
+        let mut latest_version: Option<i64> = None;
+        let mut latest_description: Option<String> = None;
+        for row in &mig_rows {
+            let ver: i64 = row.get("version");
+            let desc: String = row.get("description");
+            let ok: bool = row.get("success");
+            if !ok {
+                failed_migrations.push(ver);
+            }
+            latest_version = Some(ver);
+            latest_description = Some(desc);
+        }
+        let mut tables_verified = Vec::new();
+        let mut missing_tables = Vec::new();
+        for &table in TABLES {
+            let exists: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+            )
+            .bind(table)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap_or(0);
+            if exists > 0 {
+                tables_verified.push(table);
+            } else {
+                missing_tables.push(table);
+            }
+        }
+        let ok = quick_check.eq_ignore_ascii_case("ok")
+            && failed_migrations.is_empty()
+            && missing_tables.is_empty();
+        Ok(serde_json::json!({
+            "ok": ok,
+            "integrity": quick_check,
+            "migrationsApplied": mig_rows.len(),
+            "failedMigrations": failed_migrations,
+            "latestVersion": latest_version,
+            "latestDescription": latest_description,
+            "tablesVerified": tables_verified,
+            "missingTables": missing_tables,
+        }))
+    }
+
     pub async fn backup_to(&self, dest: &Path) -> Result<u64> {
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
@@ -577,6 +760,11 @@ impl Database {
         } else {
             default_schedule()
         };
+        let health_policy = req.health_check_policy.unwrap_or_else(|| {
+            HealthCheckPolicy::from_legacy(req.health_check_mode, req.health_check_gpu)
+        });
+        let health_check_mode = health_policy.effective_mode();
+        let health_check_gpu = health_policy.effective_gpu();
         let lib = Library {
             id,
             name: req.name,
@@ -603,8 +791,9 @@ impl Database {
                 .filter(|s| !s.is_empty()),
             auto_quarantine_corrupted: req.auto_quarantine_corrupted,
             schedule,
-            health_check_mode: req.health_check_mode,
-            health_check_gpu: req.health_check_gpu,
+            health_check_mode,
+            health_check_gpu,
+            health_check_policy: Some(health_policy),
             transcode_profile: req.transcode_profile,
             flow_id: req.flow_id,
             priority: req.priority.clamp(-1000, 1000),
@@ -625,9 +814,9 @@ impl Database {
                 scan_on_start, scanner_threads, paused, staging_mode,
                 max_staged_files, min_cache_free_mib, staging_auto_expire_hours, staging_expire_action,
                 quarantine_dir, auto_quarantine_corrupted,
-                schedule_json, health_check_mode, health_check_gpu, transcode_profile_json, flow_id,
+                schedule_json, health_check_mode, health_check_gpu, health_check_policy_json, transcode_profile_json, flow_id,
                 priority, queue_order, required_node_tags_json, variables_json, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&lib.id)
@@ -654,6 +843,7 @@ impl Database {
         .bind(serde_json::to_string(&lib.schedule)?)
         .bind(lib.health_check_mode.as_str())
         .bind(if lib.health_check_gpu { 1i64 } else { 0i64 })
+        .bind(serde_json::to_string(&lib.effective_health_policy())?)
         .bind(serde_json::to_string(&lib.transcode_profile)?)
         .bind(&lib.flow_id)
         .bind(lib.priority)
@@ -691,9 +881,37 @@ impl Database {
         req: UpdateLibraryRequest,
         custom_summary: Option<&str>,
     ) -> Result<Option<Library>> {
-        let Some(before) = self.get_library(id).await? else {
-            return Ok(None);
-        };
+        let mut libs = self.update_libraries_atomically(vec![(id.to_owned(), req)], custom_summary).await?;
+        Ok(libs.pop())
+    }
+
+    /// The server holds all affected scan locks and the worker state lock through validation
+    /// and commit. A missing destination rolls back the entire batch, including its history.
+    pub async fn update_libraries_atomically(
+        &self,
+        updates: Vec<(String, UpdateLibraryRequest)>,
+        custom_summary: Option<&str>,
+    ) -> Result<Vec<Library>> {
+        let mut tx = self.pool.begin().await?;
+        let mut results = Vec::with_capacity(updates.len());
+        for (id, req) in updates {
+            let Some(row) = sqlx::query("SELECT * FROM libraries WHERE id = ?")
+                .bind(&id).fetch_optional(&mut *tx).await? else {
+                return Ok(Vec::new());
+            };
+            results.push(Self::update_library_tx(&mut tx, row_to_library(&row)?, req, custom_summary).await?);
+        }
+        tx.commit().await?;
+        Ok(results)
+    }
+
+    async fn update_library_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        before: Library,
+        req: UpdateLibraryRequest,
+        custom_summary: Option<&str>,
+    ) -> Result<Library> {
+        let id = &before.id;
         let mut lib = before.clone();
 
         if let Some(v) = req.name { lib.name = v; }
@@ -731,8 +949,15 @@ impl Database {
                 lib.schedule = v;
             }
         }
-        if let Some(v) = req.health_check_mode { lib.health_check_mode = v; }
-        if let Some(v) = req.health_check_gpu { lib.health_check_gpu = v; }
+        let mut health_policy = lib.effective_health_policy();
+        if let Some(v) = req.health_check_policy {
+            health_policy = v;
+        } else if req.health_check_mode.is_some() || req.health_check_gpu.is_some() {
+            health_policy.apply_legacy_patch(req.health_check_mode, req.health_check_gpu);
+        }
+        lib.health_check_mode = health_policy.effective_mode();
+        lib.health_check_gpu = health_policy.effective_gpu();
+        lib.health_check_policy = Some(health_policy);
         if let Some(v) = req.transcode_profile { lib.transcode_profile = v; }
         if let Some(v) = req.flow_id { lib.flow_id = v; }
         if let Some(v) = req.priority { lib.priority = v.clamp(-1000, 1000); }
@@ -741,7 +966,6 @@ impl Database {
         if let Some(v) = req.variables { lib.variables = sanitize_variables(v); }
         lib.updated_at = Utc::now().to_rfc3339();
 
-        let mut tx = self.pool.begin().await?;
         sqlx::query(
             r#"
             UPDATE libraries SET
@@ -752,7 +976,7 @@ impl Database {
                 max_staged_files = ?, min_cache_free_mib = ?,
                 staging_auto_expire_hours = ?, staging_expire_action = ?,
                 quarantine_dir = ?, auto_quarantine_corrupted = ?,
-                schedule_json = ?, health_check_mode = ?, health_check_gpu = ?, transcode_profile_json = ?,
+                schedule_json = ?, health_check_mode = ?, health_check_gpu = ?, health_check_policy_json = ?, transcode_profile_json = ?,
                 flow_id = ?, priority = ?, queue_order = ?, required_node_tags_json = ?, variables_json = ?, updated_at = ?
             WHERE id = ?
             "#,
@@ -780,6 +1004,7 @@ impl Database {
         .bind(serde_json::to_string(&lib.schedule)?)
         .bind(lib.health_check_mode.as_str())
         .bind(if lib.health_check_gpu { 1i64 } else { 0i64 })
+        .bind(serde_json::to_string(&lib.effective_health_policy())?)
         .bind(serde_json::to_string(&lib.transcode_profile)?)
         .bind(&lib.flow_id)
         .bind(lib.priority)
@@ -788,17 +1013,17 @@ impl Database {
         .bind(serde_json::to_string(&lib.variables)?)
         .bind(&lib.updated_at)
         .bind(&lib.id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
 
         if intake_changed {
             sqlx::query("UPDATE media_files SET intake_check_ms = 0 WHERE library_id = ? AND intake_since_ms IS NOT NULL")
-                .bind(id).execute(&mut *tx).await?;
+                .bind(id).execute(&mut **tx).await?;
         }
 
         let before_snap = serde_json::to_string(&before)?;
         ensure_baseline_revision_tx(
-            &mut tx,
+            tx,
             ConfigEntityType::Library,
             &before.id,
             &before.name,
@@ -811,7 +1036,7 @@ impl Database {
             .unwrap_or_else(|| summarize_library_diff(&before, &lib));
         let after_snap = serde_json::to_string(&lib)?;
         record_config_revision_tx(
-            &mut tx,
+            tx,
             ConfigEntityType::Library,
             &lib.id,
             &lib.name,
@@ -820,8 +1045,7 @@ impl Database {
             &lib.updated_at,
         )
         .await?;
-        tx.commit().await?;
-        Ok(Some(lib))
+        Ok(lib)
     }
 
     pub async fn restore_library_snapshot(
@@ -854,6 +1078,7 @@ impl Database {
             schedule: Some(snapshot.schedule.clone()),
             health_check_mode: Some(snapshot.health_check_mode),
             health_check_gpu: Some(snapshot.health_check_gpu),
+            health_check_policy: Some(snapshot.effective_health_policy()),
             transcode_profile: Some(snapshot.transcode_profile.clone()),
             flow_id: Some(snapshot.flow_id.clone()),
             priority: Some(snapshot.priority),
@@ -876,16 +1101,17 @@ impl Database {
 
     pub async fn delete_library(&self, id: &str) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
+        // Capture legacy records that predate revision history as well.
+        if let Some(row) = sqlx::query("SELECT * FROM libraries WHERE id = ?")
+            .bind(id).fetch_optional(&mut *tx).await? {
+            let snapshot = row_to_library(&row)?;
+            record_config_revision_tx(&mut tx, ConfigEntityType::Library, id, &snapshot.name,
+                "Deleted", &serde_json::to_string(&snapshot)?, &Utc::now().to_rfc3339()).await?;
+        }
         let res = sqlx::query("DELETE FROM libraries WHERE id = ?")
             .bind(id)
             .execute(&mut *tx)
             .await?;
-        if res.rows_affected() > 0 {
-            sqlx::query("DELETE FROM config_revisions WHERE entity_type = 'library' AND entity_id = ?")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
-        }
         tx.commit().await?;
         if res.rows_affected() > 0 {
             let _ = self.reconcile_orphaned_automation_runs(false).await;
@@ -1259,10 +1485,7 @@ impl Database {
             .unwrap_or(QueueOrder::OldestFirst))
     }
 
-    pub async fn list_files(&self, query: FileQuery) -> Result<PagedResult<MediaFile>> {
-        let limit = if query.limit <= 0 { 50 } else { query.limit.min(500) };
-        let offset = query.offset.max(0);
-
+    fn file_predicate(query: &FileQuery) -> (String, Vec<SqlBind>) {
         let mut where_clauses = vec!["1=1".to_string()];
         let mut binds: Vec<SqlBind> = Vec::new();
 
@@ -1416,7 +1639,51 @@ impl Database {
             }
         }
 
-        let where_sql = where_clauses.join(" AND ");
+        if let Some(codec) = query
+            .audio_codec
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            where_clauses.push(
+                "EXISTS (SELECT 1 FROM json_each(f.audio_codecs_json) WHERE lower(value) = ?)"
+                    .into(),
+            );
+            binds.push(SqlBind::Text(codec.to_ascii_lowercase()));
+        }
+        for (column, min, max) in [
+            ("bitrate_bps", query.min_bitrate_bps, query.max_bitrate_bps),
+            (
+                "duration_secs",
+                query.min_duration_secs,
+                query.max_duration_secs,
+            ),
+        ] {
+            if let Some(lo) = min {
+                where_clauses.push(format!("f.{column} >= ?"));
+                binds.push(SqlBind::Int(lo));
+            }
+            if let Some(hi) = max {
+                where_clauses.push(format!("f.{column} <= ?"));
+                binds.push(SqlBind::Int(hi));
+            }
+        }
+        if query
+            .sort_by
+            .as_deref()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("queue_order"))
+            && query.status.as_deref() == Some("queued")
+        {
+            where_clauses.push(UNRESERVED.into());
+        }
+        (where_clauses.join(" AND "), binds)
+    }
+
+    pub async fn list_files(&self, query: FileQuery) -> Result<PagedResult<MediaFile>> {
+        let limit = if query.limit <= 0 { 50 } else { query.limit.min(500) };
+        let offset = query.offset.max(0);
+
+        let (where_sql, binds) = Self::file_predicate(&query);
         let count_sql = format!(
             "SELECT COUNT(*) FROM media_files f JOIN libraries l ON l.id = f.library_id WHERE {where_sql}"
         );
@@ -1448,40 +1715,19 @@ impl Database {
         };
 
         if sort_key == "queue_order" {
-            let mut preview_where = where_sql.clone();
-            if query.status.as_deref() == Some("queued") {
-                preview_where.push_str(
-                    " AND f.id NOT IN (SELECT file_id FROM flow_handoffs WHERE status IN ('waiting', 'running')) AND f.id NOT IN (SELECT file_id FROM automation_run_items WHERE status IN ('queued', 'running', 'handed_off'))",
-                );
-            }
-            let preview_total: i64 = if preview_where != where_sql {
-                let csql = format!(
-                    "SELECT COUNT(*) FROM media_files f JOIN libraries l ON l.id = f.library_id WHERE {preview_where}"
-                );
-                let mut cq = sqlx::query_scalar::<_, i64>(&csql);
-                for b in &binds {
-                    cq = match b {
-                        SqlBind::Text(s) => cq.bind(s),
-                        SqlBind::Int(n) => cq.bind(*n),
-                    };
-                }
-                cq.fetch_one(&self.pool).await?
-            } else {
-                total
-            };
             let items = self
                 .list_files_in_queue_order(
-                    &preview_where,
+                    &where_sql,
                     &binds,
                     query.library_id.as_deref().filter(|s| !s.is_empty()),
-                    preview_total,
+                    total,
                     limit,
                     offset,
                 )
                 .await?;
             return Ok(PagedResult {
                 items,
-                total: preview_total,
+                total,
                 limit,
                 offset,
             });
@@ -1862,7 +2108,7 @@ impl Database {
     ) -> Result<()> {
         let normalized_sha256 = normalize_staged_sha256(staged_output_sha256)?;
         let now = Utc::now().to_rfc3339();
-        sqlx::query(
+        let result = sqlx::query(
             r#"
             UPDATE media_files SET
                 status = 'staged',
@@ -1874,11 +2120,11 @@ impl Database {
                 staged_event_id = COALESCE('job:' || ?, 'stage:' || hex(randomblob(16))),
                 staged_node_id = (SELECT node_id FROM jobs WHERE id = ?),
                 staged_worker_type = (SELECT worker_slot FROM jobs WHERE id = ?),
-                staged_at = ?,
+                staged_at = ?, staged_reviewed_at = NULL,
                 staged_quality_metrics_json = NULL,
                 last_error = NULL,
                 updated_at = ?
-            WHERE id = ?
+            WHERE id = ? AND pending_move_json IS NULL AND quarantined_path IS NULL
             "#,
         )
         .bind(cache_path)
@@ -1894,6 +2140,16 @@ impl Database {
         .bind(id)
         .execute(&self.pool)
         .await?;
+        anyhow::ensure!(result.rows_affected() == 1, "Staging target disappeared or moved");
+        Ok(())
+    }
+
+    pub async fn mark_staged_reviewed(&self, id: &str, version: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let result = sqlx::query("UPDATE media_files SET staged_reviewed_at=COALESCE(staged_reviewed_at,?), updated_at=?
+            WHERE id=? AND status='staged' AND staged_at=? AND quarantined_path IS NULL")
+            .bind(&now).bind(&now).bind(id).bind(version).execute(&self.pool).await?;
+        anyhow::ensure!(result.rows_affected() == 1, "Staged output changed");
         Ok(())
     }
 
@@ -1976,7 +2232,7 @@ impl Database {
                 staged_source_size_bytes = NULL, staged_source_mtime_ms = NULL,
                 staged_output_sha256 = NULL,
                 staged_event_id = NULL, staged_node_id = NULL, staged_worker_type = NULL,
-                staged_at = NULL,
+                staged_at = NULL, staged_reviewed_at = NULL,
                 staged_quality_metrics_json = NULL,
                 output_path = NULL,
                 last_error = NULL,
@@ -2111,7 +2367,7 @@ impl Database {
             UPDATE media_files SET
                 status = 'completed',
                 output_path = ?,
-                staged_cache_path = NULL, staged_at = NULL,
+                staged_cache_path = NULL, staged_at = NULL, staged_reviewed_at = NULL,
                 staged_size_bytes = NULL,
                 staged_source_size_bytes = NULL,
                 staged_source_mtime_ms = NULL,
@@ -2145,7 +2401,7 @@ impl Database {
                 staged_cache_path = CASE WHEN ? THEN NULL ELSE staged_cache_path END,
                 staged_size_bytes = NULL, staged_source_size_bytes = NULL,
                 staged_source_mtime_ms = NULL, staged_output_sha256 = NULL,
-                staged_event_id = NULL, staged_node_id = NULL, staged_worker_type = NULL, staged_at = NULL,
+                staged_event_id = NULL, staged_node_id = NULL, staged_worker_type = NULL, staged_at = NULL, staged_reviewed_at = NULL,
                 staged_quality_metrics_json = NULL, updated_at = ?
             WHERE id = ? AND status = 'staged'"#,
         )
@@ -2203,6 +2459,38 @@ impl Database {
         rows.iter().map(row_to_file).collect()
     }
 
+    /// Reserve both public names in the existing crash-recovery journal. The
+    /// quarantine marker excludes this row from scans, pruning and dispatch.
+    pub async fn begin_library_move(
+        &self,
+        file: &MediaFile,
+        destination: &str,
+        journal: &str,
+    ) -> Result<bool> {
+        let sql = format!(
+            "UPDATE media_files AS f SET pending_move_json=?, move_published=0,
+            quarantined_path=? WHERE id=? AND abs_path=? AND updated_at=?
+            AND status NOT IN ('processing','staged') AND intake_since_ms IS NULL
+            AND staged_cache_path IS NULL AND quarantined_path IS NULL
+            AND pending_move_json IS NULL AND {}
+            AND NOT EXISTS(SELECT 1 FROM media_files WHERE abs_path=? OR output_path=?
+                OR quarantined_path=? OR output_path=f.abs_path)",
+            file_selection::UNRESERVED
+        );
+        let result = sqlx::query(&sql)
+            .bind(journal)
+            .bind(destination)
+            .bind(&file.id)
+            .bind(&file.abs_path)
+            .bind(&file.updated_at)
+            .bind(destination)
+            .bind(destination)
+            .bind(destination)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     /// Record the exact destination before the first rename. Preserve the old status
     /// and any staged output until publication so an aborted move can be undone.
     pub async fn begin_quarantine_move(
@@ -2244,12 +2532,18 @@ impl Database {
         &self, id: &str, journal: &str, restoring: bool, published: bool,
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
+        let journal_value: serde_json::Value = serde_json::from_str(journal)?;
         let changes = match (restoring, published) {
+            (false, true) if journal_value.get("index_move").is_some() =>
+                r#"abs_path = quarantined_path, quarantined_path = NULL,
+                    relative_path = json_extract(?3,'$.index_move.relative'),
+                    file_name = json_extract(?3,'$.index_move.name'),
+                    quarantine_reason = NULL, updated_at = ?1"#,
             // Leave staged_cache_path for the cleanup sweep if interrupted after commit.
             (false, true) => r#"status = 'hold', health_status = 'corrupted',
                 quarantined_at = ?1, updated_at = ?1, staged_size_bytes = NULL, staged_source_size_bytes = NULL,
                 staged_source_mtime_ms = NULL, staged_output_sha256 = NULL,
-                staged_event_id = NULL, staged_node_id = NULL, staged_worker_type = NULL, staged_at = NULL, staged_quality_metrics_json = NULL"#,
+                staged_event_id = NULL, staged_node_id = NULL, staged_worker_type = NULL, staged_at = NULL, staged_reviewed_at = NULL, staged_quality_metrics_json = NULL"#,
             (true, true) => r#"quarantined_path = NULL, quarantined_at = NULL,
                 quarantine_reason = NULL, status = 'hold', health_status = 'unscanned',
                 last_error = NULL, updated_at = ?1"#,
@@ -2412,6 +2706,10 @@ impl Database {
     // ─── Jobs ────────────────────────────────────────────────────────────────
 
     pub async fn insert_job(&self, job: &Job) -> Result<()> {
+        self.insert_dispatched_job(job, None).await
+    }
+
+    pub async fn insert_dispatched_job(&self, job: &Job, automation_item_id: Option<&str>) -> Result<()> {
         sqlx::query(
             r#"
             INSERT INTO jobs (
@@ -2419,8 +2717,8 @@ impl Database {
                 node_id, worker_slot, status, priority,
                 progress_pct, fps, speed, eta_secs, current_step,
                 input_size_bytes, output_size_bytes, command_preview,
-                started_at, finished_at, report_path, error_summary
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                started_at, finished_at, report_path, error_summary, automation_item_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&job.id)
@@ -2445,6 +2743,7 @@ impl Database {
         .bind(&job.finished_at)
         .bind(&job.report_path)
         .bind(&job.error_summary)
+        .bind(automation_item_id)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -2531,33 +2830,157 @@ impl Database {
     }
 
     pub async fn list_jobs(&self, limit: i64, status: Option<&str>, file_id: Option<&str>) -> Result<Vec<Job>> {
-        let limit = if limit <= 0 { 100 } else { limit.min(500) };
-        let mut clauses = vec!["1=1".to_string()];
+        let (jobs, _) = self
+            .list_jobs_filtered(&JobListFilter {
+                limit,
+                offset: 0,
+                status: status.map(str::to_string),
+                file_id: file_id.map(str::to_string),
+                ..JobListFilter::default()
+            })
+            .await?;
+        Ok(jobs)
+    }
+
+    pub async fn list_jobs_filtered(&self, filter: &JobListFilter) -> Result<(Vec<Job>, i64)> {
+        let limit = if filter.limit <= 0 {
+            100
+        } else {
+            filter.limit.min(500)
+        };
+        let offset = filter.offset.max(0);
+        let mut clauses = Vec::new();
         let mut binds: Vec<String> = Vec::new();
 
-        if let Some(st) = status {
-            if !st.is_empty() && st != "all" {
-                clauses.push("status = ?".to_string());
-                binds.push(st.to_string());
-            }
+        if !filter.include_hidden {
+            clauses.push("report_hidden = 0".to_string());
+        } else {
+            clauses.push("1=1".to_string());
         }
-        if let Some(fid) = file_id {
-            if !fid.is_empty() {
-                clauses.push("file_id = ?".to_string());
-                binds.push(fid.to_string());
-            }
+        if let Some(st) = filter.status.as_deref().filter(|s| !s.is_empty() && *s != "all") {
+            clauses.push("status = ?".to_string());
+            binds.push(st.to_string());
+        }
+        if let Some(fid) = filter.file_id.as_deref().filter(|s| !s.is_empty()) {
+            clauses.push("file_id = ?".to_string());
+            binds.push(fid.to_string());
+        }
+        if let Some(lid) = filter.library_id.as_deref().filter(|s| !s.is_empty() && *s != "all") {
+            clauses.push("library_id = ?".to_string());
+            binds.push(lid.to_string());
+        }
+        if let Some(jt) = filter.job_type.as_deref().filter(|s| !s.is_empty() && *s != "all") {
+            clauses.push("job_type = ?".to_string());
+            binds.push(jt.to_string());
+        }
+        if let Some(nid) = filter.node_id.as_deref().filter(|s| !s.is_empty() && *s != "all") {
+            clauses.push("node_id = ?".to_string());
+            binds.push(nid.to_string());
         }
 
+        let where_sql = clauses.join(" AND ");
+        let count_sql = format!("SELECT count(*) FROM jobs WHERE {where_sql}");
+        let mut count_q = sqlx::query_scalar::<_, i64>(&count_sql);
+        for b in &binds {
+            count_q = count_q.bind(b);
+        }
+        let total = count_q.fetch_one(&self.pool).await?;
+
         let sql = format!(
-            "SELECT * FROM jobs WHERE {} ORDER BY started_at DESC LIMIT ?",
-            clauses.join(" AND ")
+            "SELECT * FROM jobs WHERE {where_sql} ORDER BY started_at DESC, id DESC LIMIT ? OFFSET ?"
         );
         let mut q = sqlx::query(&sql);
         for b in &binds {
             q = q.bind(b);
         }
-        q = q.bind(limit);
+        q = q.bind(limit).bind(offset);
         let rows = q.fetch_all(&self.pool).await?;
+        Ok((rows.iter().map(row_to_job).collect(), total))
+    }
+
+    pub async fn delete_job_reports(&self, filter: &JobDeleteFilter) -> Result<JobDeletePlan> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT id, status FROM jobs WHERE report_hidden = 0",
+        );
+        if let Some(ids) = &filter.job_ids {
+            if ids.is_empty() {
+                return Ok(JobDeletePlan::default());
+            }
+            qb.push(" AND id IN (");
+            let mut sep = qb.separated(", ");
+            for id in ids {
+                sep.push_bind(id);
+            }
+            qb.push(")");
+        }
+        if let Some(st) = filter.status.as_deref().filter(|s| !s.is_empty() && *s != "all") {
+            qb.push(" AND status = ").push_bind(st);
+        }
+        if let Some(lid) = filter.library_id.as_deref().filter(|s| !s.is_empty() && *s != "all") {
+            qb.push(" AND library_id = ").push_bind(lid);
+        }
+        if let Some(jt) = filter.job_type.as_deref().filter(|s| !s.is_empty() && *s != "all") {
+            qb.push(" AND job_type = ").push_bind(jt);
+        }
+        if let Some(before) = filter.before.as_deref().filter(|s| !s.is_empty()) {
+            qb.push(" AND julianday(COALESCE(finished_at, started_at)) < julianday(")
+                .push_bind(before)
+                .push(")");
+        }
+
+        let rows = qb.build().fetch_all(&mut *tx).await?;
+        let mut deleted_ids = Vec::new();
+        let mut skipped_running = 0usize;
+        for row in rows {
+            let id: String = row.get("id");
+            let status: String = row.get("status");
+            if status == "running" {
+                skipped_running += 1;
+            } else {
+                deleted_ids.push(id);
+            }
+        }
+
+        for chunk in deleted_ids.chunks(200) {
+            let mut upd = if filter.remove_stats {
+                sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                    "UPDATE jobs SET report_hidden = 1, stats_hidden = 1, report_path = NULL WHERE id IN (",
+                )
+            } else {
+                sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                    "UPDATE jobs SET report_hidden = 1, report_path = NULL WHERE id IN (",
+                )
+            };
+            let mut sep = upd.separated(", ");
+            for id in chunk {
+                sep.push_bind(id);
+            }
+            upd.push(")");
+            upd.build().execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(JobDeletePlan {
+            deleted_ids,
+            skipped_running,
+        })
+    }
+
+    pub async fn count_hidden_report_stats(&self) -> Result<i64> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM jobs WHERE report_hidden = 1 AND stats_hidden = 0",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count)
+    }
+
+    pub async fn list_jobs_for_export(&self, limit: i64, offset: i64) -> Result<Vec<Job>> {
+        let rows = sqlx::query("SELECT * FROM jobs ORDER BY started_at DESC, id DESC LIMIT ? OFFSET ?")
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&self.pool)
+            .await?;
         Ok(rows.iter().map(row_to_job).collect())
     }
 
@@ -2571,7 +2994,7 @@ impl Database {
     ) -> Result<Vec<LogCandidate>> {
         let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
             "SELECT id, started_at, file_name, error_summary, command_preview,
-                    report_path IS NOT NULL AS has_report FROM jobs WHERE 1=1",
+                    report_path IS NOT NULL AS has_report FROM jobs WHERE report_hidden = 0",
         );
         for (clause, value) in [
             (" AND status = ", status),
@@ -2613,7 +3036,9 @@ impl Database {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new("SELECT * FROM jobs WHERE id IN (");
+        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT * FROM jobs WHERE report_hidden = 0 AND id IN (",
+        );
         let mut list = query.separated(", ");
         for id in ids {
             list.push_bind(id);
@@ -2643,9 +3068,9 @@ impl Database {
             r#"
             INSERT INTO nodes (
                 id, name, is_embedded, status, os, arch, version, storage_mode,
-                capabilities_json, worker_limits_json, path_mappings_json,
+                capabilities_json, worker_limits_json, health_check_config_json, path_mappings_json,
                 allowed_library_ids_json, tags_json, paused, schedule_json, priority, last_seen_at, metrics_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 status = excluded.status,
                 os = excluded.os,
@@ -2666,6 +3091,7 @@ impl Database {
         .bind(node.storage_mode.as_str())
         .bind(serde_json::to_string(&node.capabilities)?)
         .bind(serde_json::to_string(&node.worker_limits)?)
+        .bind(serde_json::to_string(&node.health_check_config)?)
         .bind(serde_json::to_string(&node.path_mappings)?)
         .bind(serde_json::to_string(&node.allowed_library_ids)?)
         .bind(serde_json::to_string(&normalize_node_tags(node.tags.clone()))?)
@@ -2700,6 +3126,10 @@ impl Database {
         };
         if let Some(v) = req.name { node.name = v; }
         if let Some(v) = req.worker_limits { v.apply_to(&mut node.worker_limits); }
+        if let Some(mut v) = req.health_check_config {
+            let _ = v.validate_and_normalize();
+            node.health_check_config = v;
+        }
         if let Some(v) = req.path_mappings { node.path_mappings = v; }
         if let Some(v) = req.allowed_library_ids { node.allowed_library_ids = v; }
         if let Some(v) = req.tags { node.tags = normalize_node_tags(v); }
@@ -2715,7 +3145,7 @@ impl Database {
         sqlx::query(
             r#"
             UPDATE nodes SET
-                name = ?, worker_limits_json = ?, path_mappings_json = ?,
+                name = ?, worker_limits_json = ?, health_check_config_json = ?, path_mappings_json = ?,
                 allowed_library_ids_json = ?, tags_json = ?, storage_mode = ?, paused = ?,
                 schedule_json = ?, priority = ?
             WHERE id = ?
@@ -2723,6 +3153,7 @@ impl Database {
         )
         .bind(&node.name)
         .bind(serde_json::to_string(&node.worker_limits)?)
+        .bind(serde_json::to_string(&node.health_check_config)?)
         .bind(serde_json::to_string(&node.path_mappings)?)
         .bind(serde_json::to_string(&node.allowed_library_ids)?)
         .bind(serde_json::to_string(&node.tags)?)
@@ -2852,6 +3283,15 @@ impl Database {
             created_at: now.clone(),
             updated_at: now,
         })
+    }
+
+    pub async fn has_active_flow_handoffs(&self, library_id: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM flow_handoffs WHERE library_id = ? AND status IN ('waiting', 'running'))",
+        )
+        .bind(library_id)
+        .fetch_one(&self.pool)
+        .await?)
     }
 
     pub async fn list_waiting_flow_handoffs(&self, limit: i64) -> Result<Vec<FlowHandoffRecord>> {
@@ -3229,6 +3669,20 @@ impl Database {
 
     // ─── Configuration Revision History ──────────────────────────────────────
 
+    pub async fn deleted_configurations(&self) -> Result<Vec<ConfigRevisionRecord>> {
+        let rows = sqlx::query(
+            r#"SELECT * FROM config_revisions r
+               WHERE r.summary = 'Deleted'
+                 AND NOT EXISTS (SELECT 1 FROM config_revisions newer
+                    WHERE newer.entity_type = r.entity_type AND newer.entity_id = r.entity_id
+                      AND newer.revision > r.revision)
+                 AND NOT EXISTS (SELECT 1 FROM libraries l WHERE l.id = r.entity_id)
+                 AND NOT EXISTS (SELECT 1 FROM flows f WHERE f.id = r.entity_id)
+               ORDER BY r.created_at DESC"#,
+        ).fetch_all(&self.pool).await?;
+        rows.iter().map(row_to_config_revision).collect()
+    }
+
     pub async fn list_config_revisions(
         &self,
         entity_type: ConfigEntityType,
@@ -3315,6 +3769,16 @@ impl Database {
             updated_at: now,
         };
         let mut tx = self.pool.begin().await?;
+        Self::insert_flow_tx(&mut tx, &flow, summary).await?;
+        tx.commit().await?;
+        Ok(flow)
+    }
+
+    async fn insert_flow_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        flow: &FlowRecord,
+        summary: &str,
+    ) -> Result<()> {
         sqlx::query(
             r#"
             INSERT INTO flows (id, name, description, version, graph_json, is_template, template_key, created_at, updated_at)
@@ -3330,12 +3794,12 @@ impl Database {
         .bind(&flow.template_key)
         .bind(&flow.created_at)
         .bind(&flow.updated_at)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
 
-        let snap = serde_json::to_string(&flow)?;
+        let snap = serde_json::to_string(flow)?;
         record_config_revision_tx(
-            &mut tx,
+            tx,
             ConfigEntityType::Flow,
             &flow.id,
             &flow.name,
@@ -3344,8 +3808,63 @@ impl Database {
             &flow.created_at,
         )
         .await?;
+        Ok(())
+    }
+
+    /// Save a private copy. Other libraries and automations may still use the previous graph.
+    pub async fn assign_stack_flow(
+        &self,
+        mut library: Library,
+        graph: helm_core::FlowGraph,
+    ) -> Result<Option<Library>> {
+        let now = Utc::now().to_rfc3339();
+        let flow = FlowRecord {
+            id: Uuid::new_v4().to_string(),
+            name: format!("{} · Plugin stack", library.name),
+            description: "Ordered plugins with staged output".into(),
+            version: 1,
+            graph,
+            is_template: false,
+            template_key: None,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        let mut tx = self.pool.begin().await?;
+        Self::insert_flow_tx(&mut tx, &flow, "Created library stack").await?;
+        let updated = sqlx::query(
+            "UPDATE libraries SET flow_id = ?, updated_at = ? WHERE id = ? AND updated_at = ?",
+        )
+        .bind(&flow.id)
+        .bind(&now)
+        .bind(&library.id)
+        .bind(&library.updated_at)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() != 1 {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        ensure_baseline_revision_tx(
+            &mut tx,
+            ConfigEntityType::Library,
+            &library.id,
+            &library.name,
+            &serde_json::to_string(&library)?,
+            &library.updated_at,
+        ).await?;
+        library.flow_id = Some(flow.id);
+        library.updated_at = now;
+        record_config_revision_tx(
+            &mut tx,
+            ConfigEntityType::Library,
+            &library.id,
+            &library.name,
+            "Assigned plugin stack",
+            &serde_json::to_string(&library)?,
+            &library.updated_at,
+        ).await?;
         tx.commit().await?;
-        Ok(flow)
+        Ok(Some(library))
     }
 
     /// Atomically insert multiple flows (with pre-assigned IDs, e.g. for portable bundle imports
@@ -3418,6 +3937,9 @@ impl Database {
         let Some(before) = self.get_flow(id).await? else {
             return Ok(None);
         };
+        if req.expected_updated_at.as_ref().is_some_and(|stamp| stamp != &before.updated_at) {
+            return Err(FlowEditConflict.into());
+        }
         let mut flow = before.clone();
         let mut bumped = false;
         if let Some(v) = req.name {
@@ -3440,12 +3962,12 @@ impl Database {
         flow.updated_at = Utc::now().to_rfc3339();
 
         let mut tx = self.pool.begin().await?;
-        sqlx::query(
+        let result = sqlx::query(
             r#"
             UPDATE flows SET
                 name = ?, description = ?, version = ?, graph_json = ?,
                 is_template = ?, updated_at = ?
-            WHERE id = ?
+            WHERE id = ? AND updated_at = ?
             "#,
         )
         .bind(&flow.name)
@@ -3455,8 +3977,13 @@ impl Database {
         .bind(if flow.is_template { 1i64 } else { 0i64 })
         .bind(&flow.updated_at)
         .bind(&flow.id)
+        .bind(&before.updated_at)
         .execute(&mut *tx)
         .await?;
+
+        if result.rows_affected() != 1 {
+            return Err(FlowEditConflict.into());
+        }
 
         let before_snap = serde_json::to_string(&before)?;
         ensure_baseline_revision_tx(
@@ -3493,6 +4020,7 @@ impl Database {
         restored_from_rev: i64,
     ) -> Result<Option<FlowRecord>> {
         let req = UpdateFlowRequest {
+            expected_updated_at: None,
             name: Some(snapshot.name.clone()),
             description: Some(snapshot.description.clone()),
             graph: Some(snapshot.graph.clone()),
@@ -3514,16 +4042,17 @@ impl Database {
 
     pub async fn delete_flow(&self, id: &str) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
+        // Capture legacy records that predate revision history as well.
+        if let Some(row) = sqlx::query("SELECT * FROM flows WHERE id = ?")
+            .bind(id).fetch_optional(&mut *tx).await? {
+            let snapshot = row_to_flow(&row)?;
+            record_config_revision_tx(&mut tx, ConfigEntityType::Flow, id, &snapshot.name,
+                "Deleted", &serde_json::to_string(&snapshot)?, &Utc::now().to_rfc3339()).await?;
+        }
         let res = sqlx::query("DELETE FROM flows WHERE id = ?")
             .bind(id)
             .execute(&mut *tx)
             .await?;
-        if res.rows_affected() > 0 {
-            sqlx::query("DELETE FROM config_revisions WHERE entity_type = 'flow' AND entity_id = ?")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
-        }
         tx.commit().await?;
         if res.rows_affected() > 0 {
             let _ = self.reconcile_orphaned_automation_runs(false).await;
@@ -3738,6 +4267,27 @@ impl Database {
         file_scope: &str,
         files: &[MediaFile],
     ) -> Result<AutomationRunRecord> {
+        self.enqueue_automation(automation_id, trigger_source, message, flow_id, target_library_ids,
+            allowed_node_ids, file_scope, files, &serde_json::Value::Null).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn enqueue_automation(
+        &self,
+        automation_id: &str,
+        trigger_source: &str,
+        message: &str,
+        flow_id: &str,
+        target_library_ids: &[String],
+        allowed_node_ids: &[String],
+        file_scope: &str,
+        files: &[MediaFile],
+        options: &serde_json::Value,
+    ) -> Result<AutomationRunRecord> {
+        let immediate = options["executeImmediately"] == true;
+        let priority = if !immediate { 0 } else if options["bypassWorkerLimits"] == true { 2 } else { 1 };
+        let skip_staging = immediate && options["bypassStagedFileLimit"] == true;
+        let payload = options.get("payload").map(|p| p.to_string()).unwrap_or_else(|| "{}".into());
         let now = Utc::now().to_rfc3339();
         let run_id = Uuid::new_v4().to_string();
         let nodes_json = serde_json::to_string(allowed_node_ids)?;
@@ -3750,8 +4300,8 @@ impl Database {
                 id, automation_id, trigger_source, status, message,
                 target_flow_id, target_library_ids_json, target_node_ids_json,
                 total_files, completed_files, failed_files, skipped_files,
-                started_at, finished_at
-            ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, 0, 0, 0, ?, NULL)
+                started_at, finished_at, payload_json
+            ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, 0, 0, 0, ?, NULL, ?)
             "#,
         )
         .bind(&run_id)
@@ -3763,6 +4313,7 @@ impl Database {
         .bind(&nodes_json)
         .bind(total_files)
         .bind(&now)
+        .bind(payload)
         .execute(&mut *tx)
         .await?;
 
@@ -3772,8 +4323,9 @@ impl Database {
                 r#"
                 INSERT INTO automation_run_items (
                     id, run_id, automation_id, file_id, library_id, flow_id,
-                    allowed_node_ids_json, seq, file_scope, status, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
+                    allowed_node_ids_json, seq, file_scope, status, created_at, updated_at,
+                    launch_priority, bypass_staging
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)
                 "#,
             )
             .bind(&item_id)
@@ -3787,6 +4339,8 @@ impl Database {
             .bind(file_scope)
             .bind(&now)
             .bind(&now)
+            .bind(priority)
+            .bind(skip_staging)
             .execute(&mut *tx)
             .await?;
         }
@@ -3984,27 +4538,22 @@ impl Database {
 
     pub async fn list_queued_automation_run_items_page(
         &self,
-        after: Option<(&str, i64, &str)>,
+        after: Option<(i64, &str, i64, &str)>,
         limit: i64,
     ) -> Result<Vec<AutomationRunItem>> {
         let clamped = limit.clamp(1, 5000);
-        let rows = if let Some((created_at, seq, id)) = after {
+        let rows = if let Some((priority, created_at, seq, id)) = after {
             sqlx::query(
                 r#"
                 SELECT * FROM automation_run_items
                 WHERE status = 'queued'
-                  AND (
-                      created_at > ?
-                      OR (created_at = ? AND seq > ?)
-                      OR (created_at = ? AND seq = ? AND id > ?)
-                  )
-                ORDER BY created_at ASC, seq ASC, id ASC
+                  AND (launch_priority < ? OR (launch_priority = ? AND (created_at, seq, id) > (?, ?, ?)))
+                ORDER BY launch_priority DESC, created_at ASC, seq ASC, id ASC
                 LIMIT ?
                 "#,
             )
-            .bind(created_at)
-            .bind(created_at)
-            .bind(seq)
+            .bind(priority)
+            .bind(priority)
             .bind(created_at)
             .bind(seq)
             .bind(id)
@@ -4013,7 +4562,7 @@ impl Database {
             .await?
         } else {
             sqlx::query(
-                "SELECT * FROM automation_run_items WHERE status = 'queued' ORDER BY created_at ASC, seq ASC, id ASC LIMIT ?",
+                "SELECT * FROM automation_run_items WHERE status = 'queued' ORDER BY launch_priority DESC, created_at ASC, seq ASC, id ASC LIMIT ?",
             )
             .bind(clamped)
             .fetch_all(&self.pool)
@@ -4335,7 +4884,7 @@ impl Database {
     }
 
     pub async fn delete_automation(&self, id: &str) -> Result<bool> {
-        let res = sqlx::query("DELETE FROM automations WHERE id = ?")
+        let res = sqlx::query("DELETE FROM automations WHERE id = ? AND NOT EXISTS (SELECT 1 FROM automation_runs WHERE automation_id=automations.id AND status='running')")
             .bind(id)
             .execute(&self.pool)
             .await?;
@@ -4531,13 +5080,7 @@ impl Database {
         }
         let totals = tq.fetch_one(&self.pool).await?;
         let total_size_bytes: i64 = totals.get("total_size_bytes");
-        let legacy_estimate_bytes = sqlx::query_scalar(
-            "SELECT SUM(estimated_bytes) FROM storage_legacy_estimates WHERE ?1 IS NULL OR library_id = ?1",
-        )
-        .bind(lib_filter)
-        .fetch_one(&self.pool)
-        .await?;
-
+        let baselines = self.load_stats_baselines().await?;
         let mut libraries = BTreeMap::new();
         for row in sqlx::query(
             "SELECT l.id, l.name, COUNT(m.id) AS count,
@@ -4561,90 +5104,134 @@ impl Database {
             libraries.insert(stat.library_id.clone(), stat);
         }
 
-        // A job can finish long before its output is approved, or never be
-        // approved. Aggregate attempts and publications on their own clocks.
-        let mut nodes = BTreeMap::new();
-        let mut days = BTreeMap::new();
-        let mut attempted_savings_bytes = 0i64;
-        for row in sqlx::query(
-            "SELECT substr(COALESCE(j.finished_at, j.started_at), 1, 10) AS day,
-                    j.node_id, COALESCE(n.name, j.node_id) AS node_name,
-                    COUNT(*) AS total,
-                    SUM(j.status IN ('completed', 'staged')) AS completed,
-                    SUM(j.status = 'failed') AS failed,
-                    SUM(j.status = 'cancelled') AS cancelled,
-                    SUM(CASE WHEN j.job_type = 'transcode' AND j.status IN ('completed', 'staged')
-                             AND j.output_size_bytes IS NOT NULL
-                             THEN j.input_size_bytes - j.output_size_bytes ELSE 0 END) AS attempted
-             FROM jobs j LEFT JOIN nodes n ON n.id = j.node_id
-             WHERE j.status IN ('completed', 'staged', 'failed', 'cancelled')
-               AND (?1 IS NULL OR COALESCE(j.finished_at, j.started_at) >= ?1)
-               AND (?2 IS NULL OR j.library_id = ?2)
-             GROUP BY day, j.node_id",
-        )
-        .bind(cutoff_iso.as_deref())
-        .bind(lib_filter)
-        .fetch_all(&self.pool)
-        .await?
-        {
-            let node_id: String = row.get("node_id");
-            let node = nodes
-                .entry(node_id.clone())
-                .or_insert_with(|| NodeThroughputStat {
-                    node_id,
-                    node_name: row.get("node_name"),
-                    ..Default::default()
-                });
-            let date: String = row.get("day");
-            let day = days
-                .entry(date.clone())
-                .or_insert_with(|| AnalyticsHistoryPoint {
-                    date,
-                    ..Default::default()
-                });
-            let completed: i64 = row.get("completed");
-            let failed: i64 = row.get("failed");
-            node.total_jobs += row.get::<i64, _>("total");
-            node.completed_jobs += completed;
-            node.failed_jobs += failed;
-            node.cancelled_jobs += row.get::<i64, _>("cancelled");
-            day.completed_jobs += completed;
-            day.failed_jobs += failed;
-            attempted_savings_bytes += row.get::<i64, _>("attempted");
-        }
-
-        let storage = self
-            .storage_report(cutoff_iso.as_deref(), lib_filter, None, None)
+        let (
+            legacy_estimate_bytes,
+            nodes,
+            days,
+            attempted_savings_bytes,
+            reclaimed_bytes,
+            growth_bytes,
+            space_saved_bytes,
+        ) = if !baselines.is_empty() {
+            let agg = self
+                .aggregate_analytics_with_baselines(
+                    cutoff_iso.as_deref(),
+                    lib_filter,
+                    &baselines,
+                    &mut libraries,
+                )
+                .await?;
+            (
+                agg.legacy_estimate_bytes,
+                agg.nodes,
+                agg.days,
+                agg.attempted_savings_bytes,
+                agg.reclaimed_bytes,
+                agg.growth_bytes,
+                agg.space_saved_bytes,
+            )
+        } else {
+            let legacy_estimate_bytes = sqlx::query_scalar(
+                "SELECT SUM(estimated_bytes) FROM storage_legacy_estimates WHERE ?1 IS NULL OR library_id = ?1",
+            )
+            .bind(lib_filter)
+            .fetch_one(&self.pool)
             .await?;
-        for bucket in storage.history {
-            let date = bucket.date;
-            days.entry(date.clone())
-                .or_insert_with(|| AnalyticsHistoryPoint {
-                    date,
-                    ..Default::default()
-                })
-                .space_saved_bytes += bucket.space_saved_bytes;
-            // Report retention and deletion must not hide a publication.
-            let library_id = bucket.library_id;
-            libraries
-                .entry(library_id.clone())
-                .or_insert_with(|| LibrarySavingsStat {
-                    library_name: format!("Removed library ({library_id})"),
-                    library_id,
-                    ..Default::default()
-                })
-                .space_saved_bytes += bucket.space_saved_bytes;
-            if let Some(node_id) = bucket.node_id {
-                nodes
+
+            // A job can finish long before its output is approved, or never be
+            // approved. Aggregate attempts and publications on their own clocks.
+            let mut nodes = BTreeMap::new();
+            let mut days = BTreeMap::new();
+            let mut attempted_savings_bytes = 0i64;
+            for row in sqlx::query(
+                "SELECT substr(COALESCE(j.finished_at, j.started_at), 1, 10) AS day,
+                        j.node_id, COALESCE(n.name, j.node_id) AS node_name,
+                        COUNT(*) AS total,
+                        SUM(j.status IN ('completed', 'staged')) AS completed,
+                        SUM(j.status = 'failed') AS failed,
+                        SUM(j.status = 'cancelled') AS cancelled,
+                        SUM(CASE WHEN j.job_type = 'transcode' AND j.status IN ('completed', 'staged')
+                                 AND j.output_size_bytes IS NOT NULL
+                                 THEN j.input_size_bytes - j.output_size_bytes ELSE 0 END) AS attempted
+                 FROM jobs j LEFT JOIN nodes n ON n.id = j.node_id
+                 WHERE j.automation_item_id IS NULL AND j.status IN ('completed', 'staged', 'failed', 'cancelled')
+                   AND (?1 IS NULL OR COALESCE(j.finished_at, j.started_at) >= ?1)
+                   AND (?2 IS NULL OR j.library_id = ?2)
+                 GROUP BY day, j.node_id",
+            )
+            .bind(cutoff_iso.as_deref())
+            .bind(lib_filter)
+            .fetch_all(&self.pool)
+            .await?
+            {
+                let node_id: String = row.get("node_id");
+                let node = nodes
                     .entry(node_id.clone())
                     .or_insert_with(|| NodeThroughputStat {
-                        node_name: bucket.node_name.unwrap_or_else(|| node_id.clone()),
                         node_id,
+                        node_name: row.get("node_name"),
+                        ..Default::default()
+                    });
+                let date: String = row.get("day");
+                let day = days
+                    .entry(date.clone())
+                    .or_insert_with(|| AnalyticsHistoryPoint {
+                        date,
+                        ..Default::default()
+                    });
+                let completed: i64 = row.get("completed");
+                let failed: i64 = row.get("failed");
+                node.total_jobs += row.get::<i64, _>("total");
+                node.completed_jobs += completed;
+                node.failed_jobs += failed;
+                node.cancelled_jobs += row.get::<i64, _>("cancelled");
+                day.completed_jobs += completed;
+                day.failed_jobs += failed;
+                attempted_savings_bytes += row.get::<i64, _>("attempted");
+            }
+
+            let storage = self
+                .storage_report(cutoff_iso.as_deref(), lib_filter, None, None)
+                .await?;
+            for bucket in storage.history {
+                let date = bucket.date;
+                days.entry(date.clone())
+                    .or_insert_with(|| AnalyticsHistoryPoint {
+                        date,
                         ..Default::default()
                     })
                     .space_saved_bytes += bucket.space_saved_bytes;
+                // Report retention and deletion must not hide a publication.
+                let library_id = bucket.library_id;
+                libraries
+                    .entry(library_id.clone())
+                    .or_insert_with(|| LibrarySavingsStat {
+                        library_name: format!("Removed library ({library_id})"),
+                        library_id,
+                        ..Default::default()
+                    })
+                    .space_saved_bytes += bucket.space_saved_bytes;
+                if let Some(node_id) = bucket.node_id {
+                    nodes
+                        .entry(node_id.clone())
+                        .or_insert_with(|| NodeThroughputStat {
+                            node_name: bucket.node_name.unwrap_or_else(|| node_id.clone()),
+                            node_id,
+                            ..Default::default()
+                        })
+                        .space_saved_bytes += bucket.space_saved_bytes;
+                }
             }
-        }
+            (
+                legacy_estimate_bytes,
+                nodes,
+                days,
+                attempted_savings_bytes,
+                storage.reclaimed_bytes,
+                storage.growth_bytes,
+                storage.space_saved_bytes,
+            )
+        };
 
         let mut by_library: Vec<_> = libraries.into_values().collect();
         by_library.sort_by_key(|l| Reverse(l.space_saved_bytes));
@@ -4688,9 +5275,9 @@ impl Database {
             by_status,
             total_files: totals.get("total_files"),
             total_size_bytes,
-            space_saved_bytes: storage.space_saved_bytes,
-            reclaimed_bytes: storage.reclaimed_bytes,
-            growth_bytes: storage.growth_bytes,
+            space_saved_bytes,
+            reclaimed_bytes,
+            growth_bytes,
             attempted_savings_bytes,
             legacy_estimate_bytes,
             range: normalized_range.to_string(),
@@ -5160,6 +5747,18 @@ fn row_to_library(r: &sqlx::sqlite::SqliteRow) -> Result<Library> {
         schedule,
         health_check_mode: HealthCheckMode::from_str_lossy(r.get("health_check_mode")),
         health_check_gpu: r.try_get::<i64, _>("health_check_gpu").unwrap_or(0) != 0,
+        health_check_policy: Some(
+            r.try_get::<Option<String>, _>("health_check_policy_json")
+                .ok()
+                .flatten()
+                .and_then(|s| serde_json::from_str::<HealthCheckPolicy>(&s).ok())
+                .unwrap_or_else(|| {
+                    HealthCheckPolicy::from_legacy(
+                        HealthCheckMode::from_str_lossy(r.get("health_check_mode")),
+                        r.try_get::<i64, _>("health_check_gpu").unwrap_or(0) != 0,
+                    )
+                }),
+        ),
         transcode_profile,
         flow_id: r.get("flow_id"),
         priority: r.try_get::<i32, _>("priority").unwrap_or(0),
@@ -5250,6 +5849,7 @@ fn row_to_file(r: &sqlx::sqlite::SqliteRow) -> Result<MediaFile> {
         staged_size_bytes: r.get("staged_size_bytes"),
         staged_source_size_bytes: r.get("staged_source_size_bytes"),
         staged_source_mtime_ms: r.get("staged_source_mtime_ms"),
+        staged_reviewed_at: r.try_get("staged_reviewed_at").unwrap_or_default(),
         staged_at: r.try_get::<Option<String>, _>("staged_at").ok().flatten(),
         staged_quality_metrics,
         quarantined_path: r
@@ -5309,6 +5909,12 @@ fn row_to_node(r: &sqlx::sqlite::SqliteRow) -> Result<NodeRecord> {
         serde_json::from_str(r.get("capabilities_json")).unwrap_or_default();
     let worker_limits: WorkerLimits =
         serde_json::from_str(r.get("worker_limits_json")).unwrap_or_default();
+    let health_check_config: NodeHealthCheckConfig = r
+        .try_get::<Option<String>, _>("health_check_config_json")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
     let path_mappings: Vec<PathMapping> =
         serde_json::from_str(r.get("path_mappings_json")).unwrap_or_default();
     let allowed_library_ids: Vec<String> = r
@@ -5343,6 +5949,7 @@ fn row_to_node(r: &sqlx::sqlite::SqliteRow) -> Result<NodeRecord> {
         storage_mode: StorageMode::from_str_lossy(r.get("storage_mode")),
         capabilities,
         worker_limits,
+        health_check_config,
         path_mappings,
         allowed_library_ids,
         tags,
@@ -5576,6 +6183,7 @@ fn summarize_library_diff(before: &Library, after: &Library) -> String {
     }
     if before.health_check_mode != after.health_check_mode
         || before.health_check_gpu != after.health_check_gpu
+        || before.effective_health_policy() != after.effective_health_policy()
     {
         parts.push("health check");
     }
@@ -5738,6 +6346,8 @@ fn row_to_automation_run_item(r: &sqlx::sqlite::SqliteRow) -> Result<AutomationR
     let allowed_node_ids: Vec<String> =
         serde_json::from_str(r.get("allowed_node_ids_json")).unwrap_or_default();
     Ok(AutomationRunItem {
+        launch_priority: r.get("launch_priority"),
+        bypass_staging: r.get("bypass_staging"),
         id: r.get("id"),
         run_id: r.get("run_id"),
         automation_id: r.get("automation_id"),
@@ -5792,6 +6402,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 0,
@@ -5907,6 +6518,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Thorough,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 0,
@@ -6059,6 +6671,7 @@ mod tests {
             storage_mode: StorageMode::Relay,
             capabilities: NodeCapabilities::default(),
             worker_limits: WorkerLimits::default(),
+            health_check_config: NodeHealthCheckConfig::default(),
             path_mappings: vec![],
             allowed_library_ids: vec!["lib-1".into()],
             tags: vec![],
@@ -6107,6 +6720,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 10,
@@ -6142,6 +6756,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: -5,
@@ -6304,6 +6919,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 10,
@@ -6339,6 +6955,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 10,
@@ -6375,6 +6992,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Quick,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 0,
@@ -6571,6 +7189,45 @@ mod tests {
         assert_eq!(capped.len(), MAX_REVISIONS_PER_ENTITY as usize);
         assert_eq!(capped.first().unwrap().revision, 57);
         assert_eq!(capped.last().unwrap().revision, 8);
+    }
+
+    #[tokio::test]
+    async fn upgrade_from_0022_preserves_staged_media_and_reopens() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let path = tmp.path().join("upgrade.db");
+        let opts = SqliteConnectOptions::new().filename(&path).create_if_missing(true);
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(opts).await?;
+        let mut previous = sqlx::migrate!("./migrations");
+        previous.migrations.to_mut().retain(|m| m.version <= 22);
+        previous.run(&pool).await?;
+        sqlx::query(
+            "INSERT INTO libraries (id,name,source_paths_json,cache_dir,container_filter_json,
+             exclude_patterns_json,schedule_json,transcode_profile_json,created_at,updated_at)
+             VALUES ('lib','Upgrade','[]','/cache','[]','[]','[]',?,datetime('now'),datetime('now'))"
+        )
+        .bind(r#"{"enabled":true,"engine":"ffmpeg","targetCodec":"hevc","targetContainer":"mkv",
+            "hwAccel":"auto","quality":22,"preset":"medium","audioMode":"copy","stripSubtitles":false,
+            "skipIfAlreadyTargetCodec":true,"rejectIfLarger":true,"durationTolerancePct":1.0,
+            "extraArgs":[],"mkvKeepLanguages":[]}"#)
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO media_files (id,library_id,abs_path,relative_path,file_name,extension,
+             size_bytes,original_size_bytes,mtime_ms,status,staged_cache_path,staged_size_bytes,created_at,updated_at)
+             VALUES ('file','lib','/media/a.mkv','a.mkv','a.mkv','mkv',123,123,1,'staged','/cache/a.mkv',99,
+             datetime('now'),datetime('now'))"
+        ).execute(&pool).await?;
+        pool.close().await;
+        for _ in 0..2 {
+            let db = Database::connect(&path).await?;
+            let file = db.get_file("file").await?.unwrap();
+            assert_eq!(file.status, FileStatus::Staged);
+            assert_eq!(file.staged_cache_path.as_deref(), Some("/cache/a.mkv"));
+            assert_eq!(file.staged_size_bytes, Some(99));
+            assert_eq!(db.get_library("lib").await?.unwrap().name, "Upgrade");
+            db.pool.close().await;
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -6789,6 +7446,7 @@ mod tests {
                 schedule: default_schedule(),
                 health_check_mode: HealthCheckMode::Off,
                 health_check_gpu: false,
+                health_check_policy: None,
                 transcode_profile: TranscodeProfile::default(),
                 flow_id: None,
                 priority: 0,
@@ -7276,6 +7934,18 @@ mod tests {
             Some(lower_sha.as_str())
         );
 
+        // Even an unguarded maintenance delete cannot orphan the reviewed bytes.
+        assert!(db.delete_file(&file.id).await.is_err());
+        assert!(db.set_file_staged("missing", "/cache/staged/missing.mkv", 1, 2, 3,
+            &lower_sha, None).await.is_err());
+        assert_eq!(db.get_file(&file.id).await.unwrap().unwrap().status, FileStatus::Staged);
+        sqlx::query("INSERT INTO jobs (id, file_id, library_id, file_name, job_type, engine,
+            node_id, worker_slot, status, started_at) VALUES ('active', ?, ?, 'clip.mkv',
+            'transcode', 'ffmpeg', 'node', 'cpu', 'running', '2025-01-01')")
+            .bind(&file.id).bind(&lib.id).execute(&db.pool).await.unwrap();
+        let (names, jobs) = db.cache_reservations().await.unwrap();
+        assert!(names.contains("out.mkv") && jobs.contains("active"));
+
         // Clearing via clear_file_staged must clear staged_output_sha256.
         db.clear_file_staged(&file.id, FileStatus::Skipped, None, true)
             .await
@@ -7365,6 +8035,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(db.get_file_staged_output_sha256(&file.id).await.unwrap(), None);
+
+        // A quarantined file cannot receive a new candidate. Restore first.
+        assert!(db.set_file_staged(&file.id, "/cache/staged/blocked.mkv",
+            1024, 2048, 1_700_000_000_000, &sha2, None).await.is_err());
+        assert!(db.begin_quarantine_move(&file.id, "/quarantine/staged/clip.mkv", None,
+            true, "{}").await.unwrap());
+        db.mark_move_published(&file.id, "{}").await.unwrap();
+        db.finish_quarantine_move(&file.id, "{}", true, true).await.unwrap();
 
         // Simulate an entry staged before migration.
         db.set_file_staged(

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use crate::health::{HealthCheckPolicy, NodeHealthCheckConfig};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +47,7 @@ pub enum HealthCheckMode {
     Off,
     Quick,
     Thorough,
+    Both,
 }
 
 impl HealthCheckMode {
@@ -54,15 +56,38 @@ impl HealthCheckMode {
             Self::Off => "off",
             Self::Quick => "quick",
             Self::Thorough => "thorough",
+            Self::Both => "both",
         }
     }
 
     pub fn from_str_lossy(s: &str) -> Self {
-        match s {
+        match s.trim().to_ascii_lowercase().as_str() {
             "off" => Self::Off,
             "thorough" => Self::Thorough,
+            "both" => Self::Both,
             _ => Self::Quick,
         }
+    }
+
+    pub fn from_checks(quick: bool, thorough: bool) -> Self {
+        match (quick, thorough) {
+            (true, true) => Self::Both,
+            (true, false) => Self::Quick,
+            (false, true) => Self::Thorough,
+            (false, false) => Self::Off,
+        }
+    }
+
+    pub fn runs_quick(&self) -> bool {
+        matches!(self, Self::Quick | Self::Both)
+    }
+
+    pub fn runs_thorough(&self) -> bool {
+        matches!(self, Self::Thorough | Self::Both)
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        !matches!(self, Self::Off)
     }
 }
 
@@ -266,11 +291,15 @@ impl StorageMode {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TranscodeProfile {
+    #[serde(default)]
+    pub bilingual_episode: bool,
     pub enabled: bool,
     pub engine: MediaEngine,
+    #[serde(default)]
+    pub command_mode: crate::BasicCommandMode,
     pub target_codec: String,
     pub target_container: String,
     pub hw_accel: HwAccelPreference,
@@ -285,69 +314,194 @@ pub struct TranscodeProfile {
     pub duration_tolerance_pct: f64,
     #[serde(default)]
     pub duration_tolerance_secs: Option<f64>,
+    #[serde(default)]
+    pub input_args: Vec<String>,
     pub extra_args: Vec<String>,
     pub handbrake_preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handbrake_preset_json: Option<String>,
     pub mkv_keep_languages: Vec<String>,
+    #[serde(default)]
+    pub filter: crate::BasicProcessingFilter,
+    #[serde(default)]
+    pub audio_policy: crate::AudioTranscodePolicy,
 }
 
 impl TranscodeProfile {
+    pub fn bilingual_episode() -> Self {
+        Self {
+            bilingual_episode: true,
+            hw_accel: HwAccelPreference::Cpu,
+            quality: 14,
+            audio_mode: "aac_192".into(),
+            skip_if_already_target_codec: false,
+            reject_if_larger: false,
+            duration_tolerance_secs: Some(1.0),
+            handbrake_preset: None,
+            ..Self::default()
+        }
+    }
+
+    pub fn validate_library_policy(
+        &self,
+        staging: bool,
+        expiry: u32,
+        flow: Option<&str>,
+    ) -> Result<(), String> {
+        if self.bilingual_episode && (!staging || expiry != 0 || flow.is_some()) {
+            return Err("Bilingual episodes require manual staging, no auto-expiry and no assigned Flow.".into());
+        }
+        Ok(())
+    }
+
     pub fn normalize(&mut self) {
         self.target_codec = match self.target_codec.trim().to_ascii_lowercase().as_str() {
             "h265" | "x265" => "hevc".to_string(),
             "avc" | "x264" => "h264".to_string(),
             other => other.to_string(),
         };
-        self.target_container = self
-            .target_container
-            .trim()
-            .trim_start_matches('.')
-            .to_ascii_lowercase();
+        self.target_container = crate::normalize_container_token(&self.target_container);
         self.audio_mode = self.audio_mode.trim().to_ascii_lowercase();
         self.preset = self.preset.trim().to_string();
+        self.input_args.retain(|a| !a.trim().is_empty());
+        self.extra_args.retain(|a| !a.trim().is_empty());
+        self.handbrake_preset = self
+            .handbrake_preset
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        self.handbrake_preset_json = self
+            .handbrake_preset_json
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if self.handbrake_preset.is_none() {
+            if let Some(raw_json) = self.handbrake_preset_json.as_deref() {
+                if let Some(name) = crate::extract_handbrake_preset_name_from_json(raw_json) {
+                    self.handbrake_preset = Some(name);
+                }
+            }
+        }
+        self.filter.normalize();
+        self.audio_policy.normalize();
+    }
+
+    pub fn resolve_target_container(&self, source_ext: &str) -> String {
+        crate::resolve_container_extension(&self.target_container, source_ext, "mkv")
+    }
+
+    pub fn resolve_effective_container(&self, is_audio_only: bool, source_ext: &str) -> String {
+        if is_audio_only && self.audio_policy.enabled {
+            self.audio_policy.resolve_target_container(source_ext)
+        } else {
+            self.resolve_target_container(source_ext)
+        }
+    }
+
+    pub fn effective_handbrake_preset_name(&self) -> Option<String> {
+        self.handbrake_preset
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                self.handbrake_preset_json
+                    .as_deref()
+                    .and_then(crate::extract_handbrake_preset_name_from_json)
+            })
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        let codec = self.target_codec.trim().to_ascii_lowercase();
-        if !matches!(
-            codec.as_str(),
-            "hevc" | "h265" | "x265" | "h264" | "avc" | "x264" | "av1" | "copy"
-        ) {
-            return Err(format!(
-                "Unsupported targetCodec '{}' (expected hevc, h264, av1, or copy).",
-                self.target_codec
-            ));
+        if self.bilingual_episode {
+            let mut preset = Self::bilingual_episode();
+            preset.enabled = self.enabled;
+            if self != &preset {
+                return Err("Bilingual episode settings are fixed. Reapply the preset.".into());
+            }
+            return Ok(());
         }
-        let container = self
-            .target_container
-            .trim()
-            .trim_start_matches('.')
-            .to_ascii_lowercase();
-        if !matches!(container.as_str(), "mkv" | "mp4" | "webm" | "mov" | "m4v") {
+        crate::validate_encoder_args(&self.input_args, &self.extra_args)?;
+        let container = crate::normalize_container_token(&self.target_container);
+        if !crate::is_valid_container_token(&container) {
             return Err(format!(
-                "Unsupported targetContainer '{}' (expected mkv, mp4, webm, mov, or m4v).",
+                "Invalid targetContainer '{}' (expected 1-10 ASCII alphanumeric characters or 'original').",
                 self.target_container
             ));
         }
-        let max_quality = if matches!(codec.as_str(), "av1" | "copy")
-            || self.engine == MediaEngine::Mkvtoolnix
+
+        if let Some(raw_json) = self
+            .handbrake_preset_json
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
-            63
-        } else {
-            51
-        };
-        if self.quality > max_quality {
-            return Err(format!(
-                "Quality ({}) must be between 0 and {} for {}.",
-                self.quality, max_quality, self.target_codec
-            ));
+            crate::validate_handbrake_preset_json(raw_json)?;
         }
-        let audio_mode = self.audio_mode.trim().to_ascii_lowercase();
-        if !matches!(audio_mode.as_str(), "copy" | "aac_stereo" | "aac_51" | "opus") {
-            return Err(format!(
-                "Unsupported audioMode '{}' (expected copy, aac_stereo, aac_51, or opus).",
-                self.audio_mode
-            ));
+
+        match self.command_mode {
+            crate::BasicCommandMode::Structured => {
+                let codec = self.target_codec.trim().to_ascii_lowercase();
+                if !matches!(
+                    codec.as_str(),
+                    "hevc" | "h265" | "x265" | "h264" | "avc" | "x264" | "av1" | "copy"
+                ) {
+                    return Err(format!(
+                        "Unsupported targetCodec '{}' (expected hevc, h264, av1, or copy).",
+                        self.target_codec
+                    ));
+                }
+                let max_quality = if matches!(codec.as_str(), "av1" | "copy")
+                    || self.engine == MediaEngine::Mkvtoolnix
+                {
+                    63
+                } else {
+                    51
+                };
+                if self.quality > max_quality {
+                    return Err(format!(
+                        "Quality ({}) must be between 0 and {} for {}.",
+                        self.quality, max_quality, self.target_codec
+                    ));
+                }
+                let audio_mode = self.audio_mode.trim().to_ascii_lowercase();
+                if !matches!(audio_mode.as_str(), "copy" | "aac_stereo" | "aac_51" | "opus") {
+                    return Err(format!(
+                        "Unsupported audioMode '{}' (expected copy, aac_stereo, aac_51, or opus).",
+                        self.audio_mode
+                    ));
+                }
+                if self.engine == MediaEngine::Handbrake && codec == "copy" {
+                    return Err("HandBrakeCLI does not support video stream copy; choose a video codec or use FFmpeg/MKVToolNix.".to_string());
+                }
+            }
+            crate::BasicCommandMode::PresetOnly => {
+                if self.engine != MediaEngine::Handbrake {
+                    return Err(
+                        "commandMode 'preset_only' is only supported with the HandBrakeCLI engine."
+                            .to_string(),
+                    );
+                }
+                if self.effective_handbrake_preset_name().is_none() {
+                    return Err(
+                        "HandBrake preset_only mode requires handbrakePreset or handbrakePresetJson with a PresetName."
+                            .to_string(),
+                    );
+                }
+            }
+            crate::BasicCommandMode::CustomArgs => {
+                let has_extra = self.extra_args.iter().any(|a| !a.trim().is_empty());
+                let has_input = self.input_args.iter().any(|a| !a.trim().is_empty());
+                if !has_extra && !(self.engine == MediaEngine::Ffmpeg && has_input) {
+                    return Err(
+                        "Custom arguments mode requires at least one argument in extraArgs (or inputArgs for FFmpeg)."
+                            .to_string(),
+                    );
+                }
+            }
         }
+
         if !self.duration_tolerance_pct.is_finite()
             || self.duration_tolerance_pct < 0.0
             || self.duration_tolerance_pct > 100.0
@@ -361,12 +515,13 @@ impl TranscodeProfile {
                 );
             }
         }
-        if self.engine == MediaEngine::Mkvtoolnix && container != "mkv" {
-            return Err("MKVToolNix only produces Matroska (.mkv) outputs; set targetContainer to \"mkv\".".to_string());
+        if self.engine == MediaEngine::Mkvtoolnix
+            && !matches!(container.as_str(), "mkv" | "mka")
+        {
+            return Err("MKVToolNix only produces Matroska (.mkv or .mka) outputs; set targetContainer to \"mkv\".".to_string());
         }
-        if self.engine == MediaEngine::Handbrake && codec == "copy" {
-            return Err("HandBrakeCLI does not support video stream copy; choose a video codec or use FFmpeg/MKVToolNix.".to_string());
-        }
+        self.filter.validate()?;
+        self.audio_policy.validate()?;
         Ok(())
     }
 }
@@ -376,6 +531,7 @@ impl Default for TranscodeProfile {
         Self {
             enabled: true,
             engine: MediaEngine::Ffmpeg,
+            command_mode: crate::BasicCommandMode::Structured,
             target_codec: "hevc".to_string(),
             target_container: "mkv".to_string(),
             hw_accel: HwAccelPreference::Auto,
@@ -388,9 +544,14 @@ impl Default for TranscodeProfile {
             reject_if_larger: true,
             duration_tolerance_pct: 5.0,
             duration_tolerance_secs: None,
+            bilingual_episode: false,
+            input_args: Vec::new(),
             extra_args: Vec::new(),
             handbrake_preset: Some("Fast 1080p30".to_string()),
+            handbrake_preset_json: None,
             mkv_keep_languages: Vec::new(),
+            filter: crate::BasicProcessingFilter::default(),
+            audio_policy: crate::AudioTranscodePolicy::default(),
         }
     }
 }
@@ -505,6 +666,8 @@ pub struct Library {
     pub health_check_mode: HealthCheckMode,
     #[serde(default)]
     pub health_check_gpu: bool,
+    #[serde(default)]
+    pub health_check_policy: Option<HealthCheckPolicy>,
     pub transcode_profile: TranscodeProfile,
     pub flow_id: Option<String>,
     #[serde(default)]
@@ -564,6 +727,8 @@ pub struct CreateLibraryRequest {
     pub health_check_mode: HealthCheckMode,
     #[serde(default)]
     pub health_check_gpu: bool,
+    #[serde(default)]
+    pub health_check_policy: Option<HealthCheckPolicy>,
     #[serde(default)]
     pub transcode_profile: TranscodeProfile,
     pub flow_id: Option<String>,
@@ -629,6 +794,7 @@ pub struct UpdateLibraryRequest {
     pub schedule: Option<Vec<bool>>,
     pub health_check_mode: Option<HealthCheckMode>,
     pub health_check_gpu: Option<bool>,
+    pub health_check_policy: Option<HealthCheckPolicy>,
     pub transcode_profile: Option<TranscodeProfile>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub flow_id: Option<Option<String>>,
@@ -692,6 +858,8 @@ pub struct MediaFile {
     pub staged_source_mtime_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staged_at: Option<String>,
+    #[serde(default)]
+    pub staged_reviewed_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staged_quality_metrics: Option<QualityMetricsSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -818,6 +986,38 @@ impl QualityMetricsSummary {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ToolOverrides {
+    pub ffmpeg: Option<String>,
+    pub ffprobe: Option<String>,
+    pub handbrake: Option<String>,
+    pub mkvpropedit: Option<String>,
+    pub mkvmerge: Option<String>,
+    pub ccextractor: Option<String>,
+}
+
+impl ToolOverrides {
+    /// Merge `self` (higher priority) over `fallback` (lower priority).
+    pub fn merge_over(&self, fallback: &Self) -> Self {
+        let pick = |a: &Option<String>, b: &Option<String>| {
+            a.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| b.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+                .map(str::to_string)
+        };
+        Self {
+            ffmpeg: pick(&self.ffmpeg, &fallback.ffmpeg),
+            ffprobe: pick(&self.ffprobe, &fallback.ffprobe),
+            handbrake: pick(&self.handbrake, &fallback.handbrake),
+            mkvpropedit: pick(&self.mkvpropedit, &fallback.mkvpropedit),
+            mkvmerge: pick(&self.mkvmerge, &fallback.mkvmerge),
+            ccextractor: pick(&self.ccextractor, &fallback.ccextractor),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeCapabilities {
@@ -827,7 +1027,11 @@ pub struct NodeCapabilities {
     pub mkvpropedit_version: Option<String>,
     pub mkvmerge_version: Option<String>,
     #[serde(default)]
+    pub ccextractor_version: Option<String>,
+    #[serde(default)]
     pub vmaf_version: Option<String>,
+    #[serde(default)]
+    pub tool_paths: BTreeMap<String, String>,
     pub hw_encoders: Vec<String>,
     pub gpus: Vec<String>,
     pub cpu_cores: usize,
@@ -836,7 +1040,36 @@ pub struct NodeCapabilities {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct HourlySlots {
+    pub transcode_cpu: Option<u32>,
+    pub transcode_gpu: Option<u32>,
+    pub health_check: Option<u32>,
+    pub health_check_gpu: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorkerLimits {
+    #[serde(default)]
+    pub awake_working: bool,
+    #[serde(default)]
+    pub awake_connected: bool,
+    #[serde(default)]
+    pub awake_grace_secs: u64,
+    #[serde(default)]
+    pub media_priority: u8,
+    #[serde(default)]
+    pub excluded_library_ids: Vec<String>,
+    #[serde(default)]
+    pub gpu_accepts_cpu: bool,
+    /// Sunday first, in server local time. Empty means inherit all base counts.
+    #[serde(default)]
+    pub hourly_slots: Vec<HourlySlots>,
+    #[serde(default)]
+    pub schedule_disabled: bool,
+    /// Zero leaves the independent GPU limits in effect.
+    #[serde(default)]
+    pub max_gpu_jobs: u32,
     pub transcode_cpu: u32,
     pub transcode_gpu: u32,
     pub health_check: u32,
@@ -853,6 +1086,15 @@ pub struct WorkerLimits {
 impl Default for WorkerLimits {
     fn default() -> Self {
         Self {
+            awake_working: false,
+            awake_connected: false,
+            awake_grace_secs: 0,
+            media_priority: 0,
+            excluded_library_ids: Vec::new(),
+            gpu_accepts_cpu: false,
+            hourly_slots: Vec::new(),
+            schedule_disabled: false,
+            max_gpu_jobs: 0,
             transcode_cpu: 1,
             transcode_gpu: 1,
             health_check: 2,
@@ -865,6 +1107,31 @@ impl Default for WorkerLimits {
 }
 
 impl WorkerLimits {
+    /// Apply only to the scheduler's local snapshot. Never persist effective counts.
+    pub fn apply_hour(&mut self, schedule: &[bool], slot: usize) -> bool {
+        if self.schedule_disabled {
+            return true;
+        }
+        if schedule.len() == 168 && schedule.get(slot) == Some(&false) {
+            return false;
+        }
+        if let Some(hour) = self.hourly_slots.get(slot) {
+            self.transcode_cpu = hour.transcode_cpu.unwrap_or(self.transcode_cpu);
+            self.transcode_gpu = hour.transcode_gpu.unwrap_or(self.transcode_gpu);
+            self.health_check = hour.health_check.unwrap_or(self.health_check);
+            self.health_check_gpu = hour.health_check_gpu.unwrap_or(self.health_check_gpu);
+        }
+        true
+    }
+
+    pub fn gpu_slot_open(&self, transcodes: u32, checks: u32) -> bool {
+        self.max_gpu_jobs == 0 || transcodes.saturating_add(checks) < self.max_gpu_jobs
+    }
+
+    pub fn gpu_transcode_open(&self, transcodes: u32, checks: u32) -> bool {
+        transcodes < self.transcode_gpu && self.gpu_slot_open(transcodes, checks)
+    }
+
     pub fn gpu_dispatch_allowed(&self, metrics: &NodeMetrics) -> bool {
         self.min_free_vram_mb == 0
             || metrics.gpu_vram_total_mb.zip(metrics.gpu_vram_used_mb)
@@ -877,6 +1144,14 @@ impl WorkerLimits {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkerLimitsPatch {
+    pub awake_working: Option<bool>,
+    pub awake_connected: Option<bool>,
+    pub awake_grace_secs: Option<u64>,
+    pub excluded_library_ids: Option<Vec<String>>,
+    pub gpu_accepts_cpu: Option<bool>,
+    pub hourly_slots: Option<Vec<HourlySlots>>,
+    pub schedule_disabled: Option<bool>,
+    pub max_gpu_jobs: Option<u32>,
     pub transcode_cpu: Option<u32>,
     pub transcode_gpu: Option<u32>,
     pub health_check: Option<u32>,
@@ -888,6 +1163,18 @@ pub struct WorkerLimitsPatch {
 
 impl WorkerLimitsPatch {
     pub fn apply_to(self, limits: &mut WorkerLimits) {
+        limits.awake_working = self.awake_working.unwrap_or(limits.awake_working);
+        limits.awake_connected = self.awake_connected.unwrap_or(limits.awake_connected);
+        limits.awake_grace_secs = self.awake_grace_secs.unwrap_or(limits.awake_grace_secs);
+        if let Some(ids) = self.excluded_library_ids {
+            limits.excluded_library_ids = ids;
+        }
+        limits.gpu_accepts_cpu = self.gpu_accepts_cpu.unwrap_or(limits.gpu_accepts_cpu);
+        if let Some(hours) = self.hourly_slots {
+            limits.hourly_slots = hours;
+        }
+        limits.schedule_disabled = self.schedule_disabled.unwrap_or(limits.schedule_disabled);
+        limits.max_gpu_jobs = self.max_gpu_jobs.unwrap_or(limits.max_gpu_jobs);
         limits.transcode_cpu = self.transcode_cpu.unwrap_or(limits.transcode_cpu);
         limits.transcode_gpu = self.transcode_gpu.unwrap_or(limits.transcode_gpu);
         limits.health_check = self.health_check.unwrap_or(limits.health_check);
@@ -908,6 +1195,14 @@ pub struct PathMapping {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeMetrics {
+    #[serde(default)]
+    pub inhibitor: String,
+    #[serde(default)]
+    pub process_memory_bytes: u64,
+    #[serde(default)]
+    pub peak_process_memory_bytes: u64,
+    #[serde(default)]
+    pub process_uptime_secs: u64,
     pub cpu_usage_pct: f32,
     pub memory_used_bytes: u64,
     pub memory_total_bytes: u64,
@@ -930,6 +1225,8 @@ pub struct NodeRecord {
     pub storage_mode: StorageMode,
     pub capabilities: NodeCapabilities,
     pub worker_limits: WorkerLimits,
+    #[serde(default)]
+    pub health_check_config: NodeHealthCheckConfig,
     pub path_mappings: Vec<PathMapping>,
     #[serde(default)]
     pub allowed_library_ids: Vec<String>,
@@ -948,6 +1245,7 @@ pub struct NodeRecord {
 pub struct UpdateNodeRequest {
     pub name: Option<String>,
     pub worker_limits: Option<WorkerLimitsPatch>,
+    pub health_check_config: Option<NodeHealthCheckConfig>,
     pub path_mappings: Option<Vec<PathMapping>>,
     pub allowed_library_ids: Option<Vec<String>>,
     pub tags: Option<Vec<String>>,
@@ -1078,6 +1376,8 @@ pub struct CreateFlowRequest {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateFlowRequest {
+    /// Timestamp from the last read. Includes edits that do not bump graph version.
+    pub expected_updated_at: Option<String>,
     pub name: Option<String>,
     pub description: Option<String>,
     pub graph: Option<FlowGraph>,
@@ -1249,6 +1549,11 @@ pub struct AutomationRunRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutomationRunItem {
+    /// 0 = normal, 1 = immediate, 2 = immediate with worker-count override.
+    #[serde(default)]
+    pub launch_priority: i64,
+    #[serde(default)]
+    pub bypass_staging: bool,
     pub id: String,
     pub run_id: String,
     pub automation_id: String,
@@ -1479,6 +1784,8 @@ pub struct BulkFileActionRequest {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StagingDecision {
+    Reviewed,
+    Requeue,
     Approve,
     Reject,
     Fail,
@@ -1560,15 +1867,23 @@ pub enum PluginRuntime {
     Python3,
     Bash,
     Node,
+    Classic,
+    FlowJs,
     Executable,
 }
 
 impl PluginRuntime {
+    pub fn is_commonjs(self) -> bool {
+        matches!(self, Self::Classic | Self::FlowJs)
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Python3 => "python3",
             Self::Bash => "bash",
             Self::Node => "node",
+            Self::Classic => "classic",
+            Self::FlowJs => "flowjs",
             Self::Executable => "executable",
         }
     }
@@ -1578,6 +1893,8 @@ impl PluginRuntime {
             "python" | "python3" => Self::Python3,
             "sh" | "bash" => Self::Bash,
             "node" | "nodejs" | "javascript" => Self::Node,
+            "classic" => Self::Classic,
+            "flowjs" => Self::FlowJs,
             "executable" | "binary" => Self::Executable,
             _ => Self::Python3,
         }
@@ -1588,6 +1905,7 @@ impl PluginRuntime {
             Self::Python3 => "py",
             Self::Bash => "sh",
             Self::Node => "mjs",
+            Self::Classic | Self::FlowJs => "cjs",
             Self::Executable => "bin",
         }
     }
@@ -1710,6 +2028,8 @@ pub enum IntegrationKind {
     Discord,
     Slack,
     Webhook,
+    Autoscan,
+    Apprise,
 }
 
 impl IntegrationKind {
@@ -1722,6 +2042,8 @@ impl IntegrationKind {
             Self::Discord => "discord",
             Self::Slack => "slack",
             Self::Webhook => "webhook",
+            Self::Autoscan => "autoscan",
+            Self::Apprise => "apprise",
         }
     }
 
@@ -1733,8 +2055,91 @@ impl IntegrationKind {
             "jellyfin" => Self::Jellyfin,
             "discord" => Self::Discord,
             "slack" => Self::Slack,
+            "autoscan" => Self::Autoscan,
+            "apprise" => Self::Apprise,
             _ => Self::Webhook,
         }
+    }
+}
+
+/// Canonical notification events supported by Discord, Slack, Webhook, and Apprise rules.
+pub const NOTIFICATION_EVENTS: &[(&str, &str, &str)] = &[
+    ("on_server_started", "Server Started", "system"),
+    ("on_worker_connected", "Worker Connected", "system"),
+    ("on_worker_disconnected", "Worker Disconnected", "system"),
+    ("on_cache_full", "Cache / Staging Full", "system"),
+    ("on_update_ready", "Server Update Ready", "system"),
+    ("on_transcode_success", "Transcode Succeeded", "transcode"),
+    ("on_transcode_failed", "Transcode Failed", "transcode"),
+    ("on_transcode_cancelled", "Transcode Cancelled", "transcode"),
+    ("on_health_success", "Health Check Succeeded", "health"),
+    ("on_health_failed", "Health Check Failed", "health"),
+    ("on_health_cancelled", "Health Check Cancelled", "health"),
+    ("on_staged", "Staged Result Needs Review", "review"),
+    ("on_job_completed", "Any Job Completed", "legacy"),
+    ("on_job_failed", "Any Job Failed", "legacy"),
+    ("on_health_corrupted", "Health Corrupted", "legacy"),
+    ("on_scan_added", "New Files Scanned", "scan"),
+];
+
+pub fn normalize_notification_event(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on_server_started" | "server_started" | "serverstarted" | "server-started" => {
+            Some("on_server_started")
+        }
+        "on_worker_connected"
+        | "worker_connected"
+        | "workerconnected"
+        | "node_connected"
+        | "worker-connected" => Some("on_worker_connected"),
+        "on_worker_disconnected"
+        | "worker_disconnected"
+        | "workerdisconnected"
+        | "node_disconnected"
+        | "worker-disconnected" => Some("on_worker_disconnected"),
+        "on_cache_full" | "cache_full" | "cachefull" | "cache-full" => Some("on_cache_full"),
+        "on_update_ready" | "update_ready" | "updateready" | "server_update" | "update-ready" => {
+            Some("on_update_ready")
+        }
+        "on_transcode_success"
+        | "transcode_success"
+        | "transcodesuccess"
+        | "transcode-success" => Some("on_transcode_success"),
+        "on_transcode_failed"
+        | "transcode_failed"
+        | "transcodefail"
+        | "transcodefailed"
+        | "transcode-failed" => Some("on_transcode_failed"),
+        "on_transcode_cancelled"
+        | "transcode_cancelled"
+        | "transcode_canceled"
+        | "transcodecancelled"
+        | "transcode-cancelled" => Some("on_transcode_cancelled"),
+        "on_health_success"
+        | "health_success"
+        | "healthchecksuccess"
+        | "health-success" => Some("on_health_success"),
+        "on_health_failed"
+        | "health_failed"
+        | "healthcheckfail"
+        | "healthcheckfailed"
+        | "health-failed" => Some("on_health_failed"),
+        "on_health_cancelled"
+        | "health_cancelled"
+        | "health_canceled"
+        | "healthcheckcancelled"
+        | "health-cancelled" => Some("on_health_cancelled"),
+        "on_staged"
+        | "on_review_needed"
+        | "review_needed"
+        | "staged"
+        | "needs_review"
+        | "review-needed" => Some("on_staged"),
+        "on_job_completed" | "job_completed" => Some("on_job_completed"),
+        "on_job_failed" | "job_failed" => Some("on_job_failed"),
+        "on_health_corrupted" | "health_corrupted" => Some("on_health_corrupted"),
+        "on_scan_added" | "scan_added" => Some("on_scan_added"),
+        _ => None,
     }
 }
 
@@ -1852,12 +2257,24 @@ pub struct UserRecord {
     pub created_at: String,
     pub updated_at: String,
     pub last_login_at: Option<String>,
+    #[serde(default)]
+    pub must_change_password: bool,
+    #[serde(default)]
+    pub sso_only: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct UserWithPassword {
     pub user: UserRecord,
     pub password_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetUserPasswordResponse {
+    pub user: UserRecord,
+    pub temporary_password: String,
+    pub must_change_password: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1898,6 +2315,8 @@ pub struct ApiKeyRecord {
     pub last_used_at: Option<String>,
     pub revoked: bool,
     pub created_at: String,
+    #[serde(default)]
+    pub env_managed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1920,6 +2339,15 @@ pub struct CreateApiKeyResponse {
     pub record: ApiKeyRecord,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicSsoProvider {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub login_url: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthStatusResponse {
@@ -1928,9 +2356,17 @@ pub struct AuthStatusResponse {
     pub authenticated: bool,
     pub user: Option<UserRecord>,
     #[serde(default)]
+    pub auth_method: Option<String>,
+    #[serde(default)]
+    pub auth_provider: Option<String>,
+    #[serde(default)]
+    pub auth_provider_name: Option<String>,
+    #[serde(default)]
     pub oidc_enabled: bool,
     #[serde(default)]
     pub oidc_provider_name: Option<String>,
+    #[serde(default)]
+    pub sso_providers: Vec<PublicSsoProvider>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1962,6 +2398,8 @@ pub struct OidcStoredConfig {
     pub auto_provision_users: bool,
     #[serde(default = "default_true")]
     pub sync_role_on_login: bool,
+    #[serde(default)]
+    pub require_verified_email: bool,
 }
 
 fn default_oidc_provider_name() -> String {
@@ -1996,6 +2434,7 @@ impl Default for OidcStoredConfig {
             default_role: default_oidc_default_role(),
             auto_provision_users: true,
             sync_role_on_login: true,
+            require_verified_email: false,
         }
     }
 }
@@ -2016,6 +2455,9 @@ impl OidcStoredConfig {
             default_role: self.default_role,
             auto_provision_users: self.auto_provision_users,
             sync_role_on_login: self.sync_role_on_login,
+            require_verified_email: self.require_verified_email,
+            allow_new_signins: true,
+            env_managed: false,
         }
     }
 }
@@ -2036,6 +2478,12 @@ pub struct OidcConfigView {
     pub default_role: UserRole,
     pub auto_provision_users: bool,
     pub sync_role_on_login: bool,
+    #[serde(default)]
+    pub require_verified_email: bool,
+    #[serde(default = "default_true")]
+    pub allow_new_signins: bool,
+    #[serde(default)]
+    pub env_managed: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2068,6 +2516,367 @@ pub struct UpdateOidcConfigRequest {
     pub auto_provision_users: bool,
     #[serde(default = "default_true")]
     pub sync_role_on_login: bool,
+    #[serde(default)]
+    pub require_verified_email: Option<bool>,
+    #[serde(default)]
+    pub allow_new_signins: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SsoProviderKind {
+    Google,
+    Entra,
+    Github,
+    Oidc,
+}
+
+impl SsoProviderKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Google => "google",
+            Self::Entra => "entra",
+            Self::Github => "github",
+            Self::Oidc => "oidc",
+        }
+    }
+
+    pub fn from_id_or_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "google" => Self::Google,
+            "entra" | "microsoft" | "azure" => Self::Entra,
+            "github" => Self::Github,
+            _ => Self::Oidc,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SsoProviderStoredConfig {
+    pub id: String,
+    pub kind: SsoProviderKind,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub allow_new_signins: bool,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub issuer_url: String,
+    #[serde(default)]
+    pub tenant_id: String,
+    #[serde(default)]
+    pub api_base_url: String,
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub client_secret: String,
+    #[serde(default)]
+    pub redirect_uri: String,
+    #[serde(default)]
+    pub scopes: String,
+    #[serde(default = "default_oidc_role_claim")]
+    pub role_claim: String,
+    #[serde(default)]
+    pub admin_groups: Vec<String>,
+    #[serde(default)]
+    pub operator_groups: Vec<String>,
+    #[serde(default = "default_oidc_default_role")]
+    pub default_role: UserRole,
+    #[serde(default = "default_true")]
+    pub auto_provision_users: bool,
+    #[serde(default = "default_true")]
+    pub sync_role_on_login: bool,
+    #[serde(default)]
+    pub require_verified_email: bool,
+}
+
+impl SsoProviderStoredConfig {
+    pub fn default_for(id: &str, kind: SsoProviderKind) -> Self {
+        match kind {
+            SsoProviderKind::Google => Self {
+                id: id.to_string(),
+                kind,
+                enabled: false,
+                allow_new_signins: true,
+                display_name: "Google".to_string(),
+                issuer_url: "https://accounts.google.com".to_string(),
+                tenant_id: String::new(),
+                api_base_url: String::new(),
+                client_id: String::new(),
+                client_secret: String::new(),
+                redirect_uri: String::new(),
+                scopes: "openid email profile".to_string(),
+                role_claim: "groups".to_string(),
+                admin_groups: Vec::new(),
+                operator_groups: Vec::new(),
+                default_role: UserRole::Viewer,
+                auto_provision_users: true,
+                sync_role_on_login: false,
+                require_verified_email: true,
+            },
+            SsoProviderKind::Entra => Self {
+                id: id.to_string(),
+                kind,
+                enabled: false,
+                allow_new_signins: true,
+                display_name: "Microsoft Entra".to_string(),
+                issuer_url: String::new(),
+                tenant_id: "common".to_string(),
+                api_base_url: String::new(),
+                client_id: String::new(),
+                client_secret: String::new(),
+                redirect_uri: String::new(),
+                scopes: "openid email profile".to_string(),
+                role_claim: "groups".to_string(),
+                admin_groups: Vec::new(),
+                operator_groups: Vec::new(),
+                default_role: UserRole::Viewer,
+                auto_provision_users: true,
+                sync_role_on_login: true,
+                require_verified_email: false,
+            },
+            SsoProviderKind::Github => Self {
+                id: id.to_string(),
+                kind,
+                enabled: false,
+                allow_new_signins: true,
+                display_name: "GitHub".to_string(),
+                issuer_url: "https://github.com".to_string(),
+                tenant_id: String::new(),
+                api_base_url: "https://api.github.com".to_string(),
+                client_id: String::new(),
+                client_secret: String::new(),
+                redirect_uri: String::new(),
+                scopes: "read:user user:email".to_string(),
+                role_claim: String::new(),
+                admin_groups: Vec::new(),
+                operator_groups: Vec::new(),
+                default_role: UserRole::Viewer,
+                auto_provision_users: true,
+                sync_role_on_login: false,
+                require_verified_email: true,
+            },
+            SsoProviderKind::Oidc => Self {
+                id: id.to_string(),
+                kind,
+                enabled: false,
+                allow_new_signins: true,
+                display_name: if id == "oidc" {
+                    "SSO".to_string()
+                } else {
+                    id.to_string()
+                },
+                issuer_url: String::new(),
+                tenant_id: String::new(),
+                api_base_url: String::new(),
+                client_id: String::new(),
+                client_secret: String::new(),
+                redirect_uri: String::new(),
+                scopes: "openid email profile".to_string(),
+                role_claim: "groups".to_string(),
+                admin_groups: Vec::new(),
+                operator_groups: Vec::new(),
+                default_role: UserRole::Viewer,
+                auto_provision_users: true,
+                sync_role_on_login: true,
+                require_verified_email: false,
+            },
+        }
+    }
+
+    pub fn from_legacy_oidc(cfg: &OidcStoredConfig) -> Self {
+        Self {
+            id: "oidc".to_string(),
+            kind: SsoProviderKind::Oidc,
+            enabled: cfg.enabled,
+            allow_new_signins: true,
+            display_name: cfg.provider_name.clone(),
+            issuer_url: cfg.issuer_url.clone(),
+            tenant_id: String::new(),
+            api_base_url: String::new(),
+            client_id: cfg.client_id.clone(),
+            client_secret: cfg.client_secret.clone(),
+            redirect_uri: cfg.redirect_uri.clone(),
+            scopes: cfg.scopes.clone(),
+            role_claim: cfg.role_claim.clone(),
+            admin_groups: cfg.admin_groups.clone(),
+            operator_groups: cfg.operator_groups.clone(),
+            default_role: cfg.default_role,
+            auto_provision_users: cfg.auto_provision_users,
+            sync_role_on_login: cfg.sync_role_on_login,
+            require_verified_email: cfg.require_verified_email,
+        }
+    }
+
+    pub fn to_legacy_oidc(&self) -> OidcStoredConfig {
+        OidcStoredConfig {
+            enabled: self.enabled,
+            provider_name: if self.display_name.trim().is_empty() {
+                "SSO".to_string()
+            } else {
+                self.display_name.clone()
+            },
+            issuer_url: self.issuer_url.clone(),
+            client_id: self.client_id.clone(),
+            client_secret: self.client_secret.clone(),
+            redirect_uri: self.redirect_uri.clone(),
+            scopes: self.scopes.clone(),
+            role_claim: self.role_claim.clone(),
+            admin_groups: self.admin_groups.clone(),
+            operator_groups: self.operator_groups.clone(),
+            default_role: self.default_role,
+            auto_provision_users: self.auto_provision_users,
+            sync_role_on_login: self.sync_role_on_login,
+            require_verified_email: self.require_verified_email,
+        }
+    }
+
+    pub fn effective_issuer_url(&self) -> String {
+        let explicit = self.issuer_url.trim().trim_end_matches('/');
+        if !explicit.is_empty() {
+            return explicit.to_string();
+        }
+        match self.kind {
+            SsoProviderKind::Google => "https://accounts.google.com".to_string(),
+            SsoProviderKind::Entra => {
+                let tenant = self.tenant_id.trim();
+                let t = if tenant.is_empty() { "common" } else { tenant };
+                format!("https://login.microsoftonline.com/{t}/v2.0")
+            }
+            SsoProviderKind::Github => "https://github.com".to_string(),
+            SsoProviderKind::Oidc => String::new(),
+        }
+    }
+
+    pub fn is_configured(&self) -> bool {
+        if self.client_id.trim().is_empty() {
+            return false;
+        }
+        match self.kind {
+            SsoProviderKind::Github => !self.client_secret.trim().is_empty(),
+            _ => !self.effective_issuer_url().is_empty(),
+        }
+    }
+
+    pub fn to_view(&self, env_managed: bool) -> SsoProviderView {
+        SsoProviderView {
+            id: self.id.clone(),
+            kind: self.kind,
+            enabled: self.enabled,
+            allow_new_signins: self.allow_new_signins,
+            configured: self.is_configured(),
+            env_managed,
+            display_name: self.display_name.clone(),
+            issuer_url: self.issuer_url.clone(),
+            effective_issuer_url: self.effective_issuer_url(),
+            tenant_id: self.tenant_id.clone(),
+            api_base_url: self.api_base_url.clone(),
+            client_id: self.client_id.clone(),
+            has_client_secret: !self.client_secret.trim().is_empty(),
+            redirect_uri: self.redirect_uri.clone(),
+            scopes: self.scopes.clone(),
+            role_claim: self.role_claim.clone(),
+            admin_groups: self.admin_groups.clone(),
+            operator_groups: self.operator_groups.clone(),
+            default_role: self.default_role,
+            auto_provision_users: self.auto_provision_users,
+            sync_role_on_login: self.sync_role_on_login,
+            require_verified_email: self.require_verified_email,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SsoProviderView {
+    pub id: String,
+    pub kind: SsoProviderKind,
+    pub enabled: bool,
+    pub allow_new_signins: bool,
+    pub configured: bool,
+    pub env_managed: bool,
+    pub display_name: String,
+    pub issuer_url: String,
+    pub effective_issuer_url: String,
+    pub tenant_id: String,
+    pub api_base_url: String,
+    pub client_id: String,
+    pub has_client_secret: bool,
+    pub redirect_uri: String,
+    pub scopes: String,
+    pub role_claim: String,
+    pub admin_groups: Vec<String>,
+    pub operator_groups: Vec<String>,
+    pub default_role: UserRole,
+    pub auto_provision_users: bool,
+    pub sync_role_on_login: bool,
+    pub require_verified_email: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateSsoProviderRequest {
+    pub kind: Option<SsoProviderKind>,
+    pub enabled: Option<bool>,
+    pub allow_new_signins: Option<bool>,
+    pub display_name: Option<String>,
+    pub issuer_url: Option<String>,
+    pub tenant_id: Option<String>,
+    pub api_base_url: Option<String>,
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    #[serde(default)]
+    pub clear_client_secret: bool,
+    pub redirect_uri: Option<String>,
+    pub scopes: Option<String>,
+    pub role_claim: Option<String>,
+    pub admin_groups: Option<Vec<String>>,
+    pub operator_groups: Option<Vec<String>>,
+    pub default_role: Option<UserRole>,
+    pub auto_provision_users: Option<bool>,
+    pub sync_role_on_login: Option<bool>,
+    pub require_verified_email: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoogleOAuthImportResponse {
+    pub client_id: String,
+    pub has_client_secret: bool,
+    pub redirect_uris: Vec<String>,
+    pub expected_callback_url: String,
+    pub callback_matched: bool,
+    pub warnings: Vec<String>,
+    pub applied: bool,
+    pub provider: Option<SsoProviderView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkedSsoIdentity {
+    pub provider_id: String,
+    pub issuer: String,
+    pub email: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingSsoAssignment {
+    pub provider_id: String,
+    pub email: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserLoginMethodsView {
+    pub password: bool,
+    pub sso_only: bool,
+    pub must_change_password: bool,
+    pub can_disable_password: bool,
+    pub providers: Vec<LinkedSsoIdentity>,
+    pub pending_providers: Vec<PendingSsoAssignment>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -2266,6 +3075,8 @@ pub struct RegistryPluginEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RegistryPluginStatus {
+    #[serde(default)]
+    pub digest: String,
     #[serde(flatten)]
     pub entry: RegistryPluginEntry,
     pub installed: bool,
@@ -2277,6 +3088,7 @@ pub struct RegistryPluginStatus {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallRegistryPluginRequest {
+    pub expected_digest: Option<String>,
     #[serde(default)]
     pub overwrite: bool,
     pub enabled: Option<bool>,
@@ -2394,6 +3206,18 @@ mod tests {
     }
 
     #[test]
+    fn bilingual_policy_is_fixed_and_requires_manual_review() {
+        let mut preset = TranscodeProfile::bilingual_episode();
+        assert!(preset.validate().is_ok());
+        assert!(preset.validate_library_policy(true, 0, None).is_ok());
+        assert!(preset.validate_library_policy(false, 0, None).is_err());
+        assert!(preset.validate_library_policy(true, 1, None).is_err());
+        assert!(preset.validate_library_policy(true, 0, Some("flow")).is_err());
+        preset.quality = 23;
+        assert!(preset.validate().is_err());
+    }
+
+    #[test]
     fn transcode_profile_validates_engine_constraints() {
         let mut mkv_mp4 = TranscodeProfile::default();
         mkv_mp4.engine = MediaEngine::Mkvtoolnix;
@@ -2469,5 +3293,43 @@ mod tests {
             p.duration_tolerance_secs = invalid;
             assert!(p.validate().is_err(), "expected {:?} to fail validation", invalid);
         }
+    }
+}
+
+#[cfg(test)]
+mod worker_schedule_tests {
+    use super::*;
+
+    #[test]
+    fn weekly_limits_preserve_inheritance_and_bypass_without_erasing_entries() {
+        let mut base: WorkerLimits =
+            serde_json::from_str(r#"{"transcodeCpu":2,"transcodeGpu":3,"healthCheck":1}"#).unwrap();
+        assert!(base.gpu_transcode_open(2, 8));
+        let mut week = vec![true; 168];
+        week[0] = false;
+        let hours = vec![serde_json::json!({"transcodeCpu":0,"healthCheckGpu":2}); 168];
+        let patch: WorkerLimitsPatch =
+            serde_json::from_value(serde_json::json!({"hourlySlots":hours,"maxGpuJobs":3}))
+                .unwrap();
+        patch.apply_to(&mut base);
+        assert!(!base.clone().apply_hour(&week, 0));
+        let mut active = base.clone();
+        assert!(active.apply_hour(&week, 167));
+        assert_eq!(
+            (
+                active.transcode_cpu,
+                active.transcode_gpu,
+                active.health_check,
+                active.health_check_gpu
+            ),
+            (0, 3, 1, 2)
+        );
+        assert!(active.gpu_transcode_open(1, 1));
+        assert!(!active.gpu_transcode_open(1, 2));
+        assert!(!active.gpu_slot_open(3, 0));
+        base.schedule_disabled = true;
+        assert!(base.apply_hour(&week, 0));
+        assert_eq!(base.transcode_cpu, 2);
+        assert_eq!(base.hourly_slots.len(), 168);
     }
 }

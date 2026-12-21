@@ -1,17 +1,21 @@
 pub mod agent;
+pub mod controls;
+mod inhibitor;
 pub mod bandwidth;
+pub mod basic_exec;
 pub mod capacity;
 pub mod intake;
 pub mod staged_identity;
 pub mod telemetry;
+pub mod tls;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, ensure, Result};
 use chrono::{Datelike, Duration as ChronoDuration, Timelike, Utc};
 use helm_core::*;
 use helm_db::{generate_secret_token, hash_secret_token, Database, PublicationKind};
@@ -25,9 +29,9 @@ use helm_flow::{
 use helm_media::{
     OutputPlan, TrackProcessingPlan, compute_destination_path, delete_quarantined_file,
     detect_capabilities, is_confirmed_health_corruption, is_health_check_cancelled,
-    plan_quarantine, plan_restore, probe_file, profile_uses_gpu, publish_file_checked,
-    run_health_check_with_hwaccel, run_transcode, select_hwaccel_for_health_decode,
-    verify_output_file, QuarantineMove,
+    node_has_required_health_tools, plan_quarantine, plan_restore, probe_file, profile_uses_gpu,
+    publish_file_checked, resolve_health_hw_decoder, run_health_check_with_options, run_transcode,
+    verify_output_file, HealthCheckRunOptions, QuarantineMove,
 };
 use sysinfo::System;
 use tokio::fs::{self, OpenOptions};
@@ -104,6 +108,9 @@ enum JobControl {
 }
 
 struct ActiveJob {
+    step: controls::Step,
+    acknowledged: bool,
+    retiring: bool,
     node_id: String,
     file_id: String,
     library_id: String,
@@ -116,6 +123,10 @@ struct ActiveJob {
 }
 
 struct RemoteNodeSession {
+    supports_control: bool,
+    stopping: bool,
+    connected_at: Instant,
+    peer: Option<std::net::SocketAddr>,
     download: bandwidth::RelayRate,
     session_id: u64,
     tx: mpsc::UnboundedSender<ServerToNodeMsg>,
@@ -140,12 +151,32 @@ impl Drop for FileLeaseGuard {
     }
 }
 
+/// Pause job dispatch in this process until the drain fails or restart takes over.
+pub struct DispatchDrain {
+    paused: Option<Arc<AtomicBool>>,
+}
+
+impl DispatchDrain {
+    pub fn keep_paused(mut self) {
+        self.paused.take();
+    }
+}
+
+impl Drop for DispatchDrain {
+    fn drop(&mut self) {
+        if let Some(paused) = self.paused.take() {
+            paused.store(false, Ordering::Release);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct WorkerManager {
     db: Database,
     events: broadcast::Sender<LiveEvent>,
     data_dir: PathBuf,
     version: String,
+    internal_worker: bool,
     active_jobs: Arc<RwLock<HashMap<String, ActiveJob>>>,
     remote_nodes: Arc<RwLock<HashMap<String, RemoteNodeSession>>>,
     // Keep old heartbeat writes out of session replacement without waiting on dispatch I/O.
@@ -153,6 +184,7 @@ pub struct WorkerManager {
     next_session_id: Arc<AtomicU64>,
     busy_files: Arc<StdMutex<HashMap<String, String>>>,
     state_lock: Arc<Mutex<()>>,
+    draining: Arc<AtomicBool>,
     cache_sampler: Arc<capacity::CacheSampler>,
     capabilities: Arc<RwLock<NodeCapabilities>>,
     wake: Arc<Notify>,
@@ -165,6 +197,16 @@ impl WorkerManager {
         data_dir: PathBuf,
         version: String,
     ) -> Result<Self> {
+        Self::new_with_options(db, events, data_dir, version, true).await
+    }
+
+    pub async fn new_with_options(
+        db: Database,
+        events: broadcast::Sender<LiveEvent>,
+        data_dir: PathBuf,
+        version: String,
+        internal_worker: bool,
+    ) -> Result<Self> {
         fs::create_dir_all(data_dir.join("reports")).await?;
         let _ = db.mark_all_remote_nodes_offline().await;
 
@@ -176,70 +218,140 @@ impl WorkerManager {
         let existing = db.get_node(EMBEDDED_NODE_ID).await?;
         let hostname = System::host_name().unwrap_or_else(|| "local-host".to_string());
 
-        let node = NodeRecord {
-            id: EMBEDDED_NODE_ID.to_string(),
-            name: existing
-                .as_ref()
-                .map(|n| n.name.clone())
-                .unwrap_or_else(|| format!("{hostname} (Embedded)")),
-            is_embedded: true,
-            status: "online".to_string(),
-            os: std::env::consts::OS.to_string(),
-            arch: std::env::consts::ARCH.to_string(),
-            version: version.clone(),
-            storage_mode: StorageMode::Direct,
-            capabilities: caps.clone(),
-            worker_limits: existing
-                .as_ref()
-                .map(|n| n.worker_limits.clone())
-                .unwrap_or_default(),
-            path_mappings: existing
-                .as_ref()
-                .map(|n| n.path_mappings.clone())
-                .unwrap_or_default(),
-            allowed_library_ids: existing
-                .as_ref()
-                .map(|n| n.allowed_library_ids.clone())
-                .unwrap_or_default(),
-            tags: existing
-                .as_ref()
-                .map(|n| n.tags.clone())
-                .unwrap_or_default(),
-            paused: existing.as_ref().map(|n| n.paused).unwrap_or(false),
-            schedule: existing
-                .as_ref()
-                .map(|n| n.schedule.clone())
-                .unwrap_or_else(default_schedule),
-            priority: existing.as_ref().map(|n| n.priority).unwrap_or(10),
-            last_seen_at: Utc::now().to_rfc3339(),
-            metrics: NodeMetrics::default(),
-        };
-        db.upsert_node(&node).await?;
+        if internal_worker {
+            let node = NodeRecord {
+                id: EMBEDDED_NODE_ID.to_string(),
+                name: std::env::var("HELM_EMBEDDED_NODE_NAME").ok().filter(|s| !s.trim().is_empty())
+                    .or_else(|| existing.as_ref().map(|n| n.name.clone()))
+                    .unwrap_or_else(|| format!("{hostname} (Embedded)")),
+                is_embedded: true,
+                status: "online".to_string(),
+                os: std::env::consts::OS.to_string(),
+                arch: std::env::consts::ARCH.to_string(),
+                version: version.clone(),
+                storage_mode: StorageMode::Direct,
+                capabilities: caps.clone(),
+                worker_limits: existing
+                    .as_ref()
+                    .map(|n| n.worker_limits.clone())
+                    .unwrap_or_default(),
+                health_check_config: existing.as_ref().map(|n| n.health_check_config.clone()).unwrap_or_default(),
+                path_mappings: existing
+                    .as_ref()
+                    .map(|n| n.path_mappings.clone())
+                    .unwrap_or_default(),
+                allowed_library_ids: existing
+                    .as_ref()
+                    .map(|n| n.allowed_library_ids.clone())
+                    .unwrap_or_default(),
+                tags: existing
+                    .as_ref()
+                    .map(|n| n.tags.clone())
+                    .unwrap_or_default(),
+                paused: existing.as_ref().map(|n| n.paused).unwrap_or(false),
+                schedule: existing
+                    .as_ref()
+                    .map(|n| n.schedule.clone())
+                    .unwrap_or_else(default_schedule),
+                priority: existing.as_ref().map(|n| n.priority).unwrap_or(10),
+                last_seen_at: Utc::now().to_rfc3339(),
+                metrics: NodeMetrics::default(),
+            };
+            db.upsert_node(&node).await?;
 
-        info!(
-            node = %node.name,
-            hw_encoders = ?caps.hw_encoders,
-            gpus = ?caps.gpus,
-            "Embedded worker initialized"
-        );
+            info!(
+                node = %node.name,
+                hw_encoders = ?caps.hw_encoders,
+                gpus = ?caps.gpus,
+                "Embedded worker initialized"
+            );
+        } else {
+            if let Some(mut old) = existing {
+                old.status = "offline".to_string();
+                old.metrics = NodeMetrics::default();
+                db.upsert_node(&old).await?;
+            }
+            info!("Starting in server-only mode (--no-internal-worker); embedded worker disabled");
+        }
 
+        let priority = db.get_setting("media_priority").await?.and_then(|v| v.as_u64()).unwrap_or(0);
+        helm_media::process_priority::set_media_priority(priority.min(2) as u8);
         let manager = Self {
             db,
             events,
             data_dir,
             version,
+            internal_worker,
             active_jobs: Arc::new(RwLock::new(HashMap::new())),
             remote_nodes: Arc::new(RwLock::new(HashMap::new())),
             session_metrics: Arc::new(RwLock::new(())),
             next_session_id: Arc::new(AtomicU64::new(1)),
             busy_files: Arc::new(StdMutex::new(HashMap::new())),
             state_lock: Arc::new(Mutex::new(())),
+            draining: Arc::default(),
             cache_sampler: Arc::default(),
             capabilities: Arc::new(RwLock::new(caps)),
             wake: Arc::new(Notify::new()),
         };
         manager.recover_quarantine_moves().await?;
         Ok(manager)
+    }
+
+    pub fn internal_worker_enabled(&self) -> bool {
+        self.internal_worker
+    }
+
+    pub async fn active_job_ids(&self) -> Vec<(String, String)> {
+        self.active_jobs
+            .read()
+            .await
+            .iter()
+            .map(|(jid, job)| (jid.clone(), job.node_id.clone()))
+            .collect()
+    }
+
+    pub async fn cancel_all_embedded_jobs(&self) -> usize {
+        let embedded_ids: Vec<String> = self
+            .active_jobs
+            .read()
+            .await
+            .iter()
+            .filter(|(_, job)| job.node_id == EMBEDDED_NODE_ID)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut count = 0usize;
+        for id in embedded_ids {
+            if self.cancel_job(&id).await {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub async fn begin_dispatch_drain(&self) -> Result<DispatchDrain> {
+        let _guard = self.state_lock.lock().await;
+        ensure!(!self.draining.swap(true, Ordering::AcqRel), "Job dispatch is already draining");
+        Ok(DispatchDrain {
+            paused: Some(self.draining.clone()),
+        })
+    }
+
+    pub async fn restore_paused_nodes(&self, node_ids: &[String]) {
+        for id in node_ids {
+            if let Ok(Some(updated)) = self
+                .db
+                .update_node(
+                    id,
+                    UpdateNodeRequest {
+                        paused: Some(false),
+                        ..Default::default()
+                    },
+                )
+                .await
+            {
+                self.push_node_config_update(&updated).await;
+            }
+        }
     }
 
     pub fn notify_work(&self) {
@@ -466,8 +578,7 @@ impl WorkerManager {
             let libs = self.db.list_libraries().await?;
             let mut seen = HashSet::new();
             for lib in libs {
-                if !node.allowed_library_ids.is_empty()
-                    && !node.allowed_library_ids.iter().any(|id| id == &lib.id)
+                if !controls::accepts_library(&node, &lib.id)
                 {
                     continue;
                 }
@@ -551,7 +662,10 @@ impl WorkerManager {
         if let Some(session) = self.remote_nodes.read().await.get(&node.id) {
             session.download.set(node.worker_limits.relay_download_mbps);
             let _ = session.tx.send(ServerToNodeMsg::ConfigUpdate {
-                worker_limits: node.worker_limits.clone(),
+                worker_limits: WorkerLimits {
+                    media_priority: helm_media::process_priority::media_priority(),
+                    ..node.worker_limits.clone()
+                },
                 path_mappings: node.path_mappings.clone(),
                 storage_mode: node.storage_mode,
                 paused: node.paused,
@@ -567,6 +681,7 @@ impl WorkerManager {
         let remote_target = {
             let guard = self.active_jobs.read().await;
             match guard.get(job_id) {
+                Some(active) if active.finalizing => return false,
                 Some(active) => match &active.control {
                     JobControl::Embedded { cancel_tx } => {
                         let _ = cancel_tx.send(true);
@@ -579,10 +694,9 @@ impl WorkerManager {
         };
         if let Some(node_id) = remote_target {
             if let Some(session) = self.remote_nodes.read().await.get(&node_id) {
-                let _ = session.tx.send(ServerToNodeMsg::CancelJob {
+                return session.tx.send(ServerToNodeMsg::CancelJob {
                     job_id: job_id.to_string(),
-                });
-                return true;
+                }).is_ok();
             }
         }
         false
@@ -597,10 +711,14 @@ impl WorkerManager {
     }
 
     pub fn start_background_loops(&self) {
-        let mgr_tel = self.clone();
-        tokio::spawn(async move {
-            mgr_tel.telemetry_loop().await;
-        });
+        let watchdog = self.clone();
+        tokio::spawn(async move { watchdog.stall_watchdog().await; });
+        if self.internal_worker {
+            let mgr_tel = self.clone();
+            tokio::spawn(async move {
+                mgr_tel.telemetry_loop().await;
+            });
+        }
 
         let mgr_disp = self.clone();
         tokio::spawn(async move {
@@ -637,6 +755,8 @@ impl WorkerManager {
 
     async fn telemetry_loop(&self) {
         let mut sys = System::new_all();
+        let mut peak = 0;
+        let mut inhibitor = inhibitor::Inhibitor::default();
         loop {
             sys.refresh_cpu_usage();
             sys.refresh_memory();
@@ -653,7 +773,10 @@ impl WorkerManager {
                 .count() as u32;
             let (gpu_usage_pct, gpu_vram_used_mb, gpu_vram_total_mb) = query_gpu_metrics().await;
 
+            let limits = self.db.get_node(EMBEDDED_NODE_ID).await.ok().flatten()
+                .map(|node|node.worker_limits).unwrap_or_default();
             let metrics = NodeMetrics {
+                inhibitor: inhibitor.tick(&limits, active_workers > 0),
                 cpu_usage_pct,
                 memory_used_bytes,
                 memory_total_bytes,
@@ -661,6 +784,7 @@ impl WorkerManager {
                 gpu_vram_used_mb,
                 gpu_vram_total_mb,
                 active_workers,
+                ..controls::process_metrics(&mut sys, &mut peak)
             };
 
             let _ = self.db.update_node_metrics(EMBEDDED_NODE_ID, &metrics).await;
@@ -845,9 +969,19 @@ impl WorkerManager {
         // can NEVER race with a worker claiming a file or library.
         let _state_guard = self.state_lock.lock().await;
 
+        if self.draining.load(Ordering::Acquire)
+            || self.db.get_setting("dispatch_paused").await? == Some(serde_json::Value::Bool(true))
+        {
+            return Ok(());
+        }
+
         // Bound the time spent deferring a large backlog under the scheduler lock.
-        let mut deferred = 0;
         let started = Instant::now();
+        let mut deferred = 0;
+        let mut deferral_limit_reached = || {
+            deferred += 1;
+            deferred >= 16 || started.elapsed() >= Duration::from_millis(500)
+        };
         let libraries = self.db.list_libraries().await?;
         let mut capacity = capacity::Capacity::build(&self.db, &libraries, &samples).await?;
         let all_libs_map: HashMap<String, Library> = libraries
@@ -910,20 +1044,21 @@ impl WorkerManager {
 
         // Dispatch across all eligible nodes in priority order (highest priority first).
         let mut nodes = self.db.list_nodes().await?;
+        let priority_enabled = self.db.get_setting("use_node_priority").await? != Some(serde_json::json!(false));
         nodes.sort_by(|a, b| {
-            b.priority
-                .cmp(&a.priority)
+            (if priority_enabled { b.priority.cmp(&a.priority) } else { std::cmp::Ordering::Equal })
                 .then_with(|| b.is_embedded.cmp(&a.is_embedded))
                 .then_with(|| a.name.cmp(&b.name))
         });
 
         let embedded_caps = self.capabilities.read().await.clone();
 
-        for node in nodes {
-            if node.paused || !is_within_schedule(&node.schedule) || node.status != "online" {
+        let (slot, _) = current_schedule_slot_and_tz();
+        for mut node in nodes {
+            if node.paused || node.status != "online" || !node.worker_limits.apply_hour(&node.schedule, slot) {
                 continue;
             }
-            if !node.is_embedded && !self.remote_nodes.read().await.contains_key(&node.id) {
+            if !node.is_embedded && !self.remote_nodes.read().await.get(&node.id).is_some_and(|s| !s.stopping) {
                 continue;
             }
 
@@ -938,8 +1073,7 @@ impl WorkerManager {
             let node_libs: HashMap<String, &Library> = active_libs
                 .iter()
                 .filter(|(lid, lib)| {
-                    if !node.allowed_library_ids.is_empty()
-                        && !node.allowed_library_ids.iter().any(|id| id == *lid)
+                    if !controls::accepts_library(&node, *lid)
                     {
                         return false;
                     }
@@ -994,6 +1128,12 @@ impl WorkerManager {
                 (c, g, hc, hg)
             };
 
+            // CPU work borrowing a GPU slot still occupies that slot next tick.
+            if node.worker_limits.gpu_accepts_cpu {
+                let borrowed = running_cpu.saturating_sub(node.worker_limits.transcode_cpu);
+                running_gpu = running_gpu.saturating_add(borrowed);
+                running_cpu -= borrowed;
+            }
             // 0a. Waiting mid-flow worker handoffs routed by required tags / embedded-server policy.
             // Keyset-paginated so an arbitrarily large blocked batch never starves runnable handoffs behind it.
             if has_waiting_handoffs {
@@ -1003,7 +1143,7 @@ impl WorkerManager {
                 let mut exhausted = false;
                 loop {
                     let has_any_slot = running_cpu < node.worker_limits.transcode_cpu
-                        || (running_gpu < node.worker_limits.transcode_gpu
+                        || (node.worker_limits.gpu_transcode_open(running_gpu, running_health_gpu)
                             && node.worker_limits.gpu_dispatch_allowed(&node.metrics));
                     if !has_any_slot {
                         saw_unclaimed_handoff = true;
@@ -1025,7 +1165,7 @@ impl WorkerManager {
                     cursor = page.last().map(|h| (h.created_at.clone(), h.id.clone()));
                     for h in page {
                         let has_any_slot = running_cpu < node.worker_limits.transcode_cpu
-                            || (running_gpu < node.worker_limits.transcode_gpu
+                            || (node.worker_limits.gpu_transcode_open(running_gpu, running_health_gpu)
                                 && node.worker_limits.gpu_dispatch_allowed(&node.metrics));
                         if !has_any_slot {
                             saw_unclaimed_handoff = true;
@@ -1045,7 +1185,7 @@ impl WorkerManager {
                             saw_unclaimed_handoff = true;
                             continue;
                         }
-                        let Some(lib) = all_libs_map.get(&h.library_id).cloned() else {
+                        let Some(mut lib) = all_libs_map.get(&h.library_id).cloned() else {
                             let _ = self.db.finish_flow_handoff(&h.id, "failed").await;
                             if let Some(ref cp) = h.working_cache_path {
                                 let _ = fs::remove_file(cp).await;
@@ -1063,10 +1203,12 @@ impl WorkerManager {
                             }
                             continue;
                         };
+                        if let Some(id) = h.automation_item_id.as_deref() {
+                            self.db.apply_automation_payload(id, &mut lib).await?;
+                        }
                         // Enforce node-library authorization on every handoff leg!
                         // (Node tag requirement for this leg is explicitly `h.required_tags` from `require_node_tag`.)
-                        if !node.allowed_library_ids.is_empty()
-                            && !node.allowed_library_ids.iter().any(|id| id == &lib.id)
+                        if !controls::accepts_library(&node, &lib.id)
                         {
                             saw_unclaimed_handoff = true;
                             continue;
@@ -1207,7 +1349,7 @@ impl WorkerManager {
                             Some(&h.resume_node_id),
                         );
                         let has_slot = if uses_gpu {
-                            running_gpu < node.worker_limits.transcode_gpu
+                            node.worker_limits.gpu_transcode_open(running_gpu, running_health_gpu)
                                 && node.worker_limits.gpu_dispatch_allowed(&node.metrics)
                         } else {
                             running_cpu < node.worker_limits.transcode_cpu
@@ -1292,14 +1434,14 @@ impl WorkerManager {
             // Keyset-paginated so a large batch targeting another node never starves later items.
             if has_queued_auto_items {
                 const PAGE_SIZE: i64 = 500;
-                let mut cursor: Option<(String, i64, String)> = None;
+                let mut cursor: Option<(i64, String, i64, String)> = None;
                 let mut saw_unclaimed_item = false;
                 let mut exhausted = false;
-                loop {
+                'automation_pages: loop {
                     let has_any_slot = running_cpu < node.worker_limits.transcode_cpu
-                        || (running_gpu < node.worker_limits.transcode_gpu
+                        || (node.worker_limits.gpu_transcode_open(running_gpu, running_health_gpu)
                             && node.worker_limits.gpu_dispatch_allowed(&node.metrics));
-                    if !has_any_slot {
+                    if !has_any_slot && cursor.as_ref().is_some_and(|(priority, ..)| *priority < 2) {
                         saw_unclaimed_item = true;
                         break;
                     }
@@ -1308,7 +1450,7 @@ impl WorkerManager {
                         .list_queued_automation_run_items_page(
                             cursor
                                 .as_ref()
-                                .map(|(c, s, id)| (c.as_str(), *s, id.as_str())),
+                                .map(|(p, c, s, id)| (*p, c.as_str(), *s, id.as_str())),
                             PAGE_SIZE,
                         )
                         .await
@@ -1320,12 +1462,12 @@ impl WorkerManager {
                     let page_len = page.len() as i64;
                     cursor = page
                         .last()
-                        .map(|i| (i.created_at.clone(), i.seq, i.id.clone()));
+                        .map(|i| (i.launch_priority, i.created_at.clone(), i.seq, i.id.clone()));
                     for item in page {
                         let has_any_slot = running_cpu < node.worker_limits.transcode_cpu
-                            || (running_gpu < node.worker_limits.transcode_gpu
+                            || (node.worker_limits.gpu_transcode_open(running_gpu, running_health_gpu)
                                 && node.worker_limits.gpu_dispatch_allowed(&node.metrics));
-                        if !has_any_slot {
+                        if !has_any_slot && item.launch_priority < 2 {
                             saw_unclaimed_item = true;
                             break;
                         }
@@ -1335,7 +1477,7 @@ impl WorkerManager {
                             saw_unclaimed_item = true;
                             continue;
                         }
-                        let Some(lib) = all_libs_map.get(&item.library_id).cloned() else {
+                        let Some(mut lib) = all_libs_map.get(&item.library_id).cloned() else {
                             let _ = self
                                 .db
                                 .complete_automation_run_item(
@@ -1347,8 +1489,29 @@ impl WorkerManager {
                                 .await;
                             continue;
                         };
-                        if !node.allowed_library_ids.is_empty()
-                            && !node.allowed_library_ids.iter().any(|id| id == &lib.id)
+                        // Automations supply their own Flow, even for libraries without
+                        // one assigned. Use the live policy under state_lock before
+                        // routing or claiming work queued under an earlier profile.
+                        if lib.transcode_profile.bilingual_episode {
+                            self.db
+                                .complete_automation_run_item(
+                                    &item.id,
+                                    "failed",
+                                    None,
+                                    Some("Flow automations cannot override manual bilingual episode review"),
+                                )
+                                .await?;
+                            if deferral_limit_reached() {
+                                // Stop automation paging across all nodes for this tick.
+                                // Let ordinary queues run, then reacquire the scheduler
+                                // lock with a fresh library snapshot for the next slice.
+                                has_queued_auto_items = false;
+                                self.notify_work();
+                                break 'automation_pages;
+                            }
+                            continue;
+                        }
+                        if !controls::accepts_library(&node, &lib.id)
                         {
                             saw_unclaimed_item = true;
                             continue;
@@ -1409,12 +1572,22 @@ impl WorkerManager {
                             None,
                         );
                         let has_slot = if uses_gpu {
-                            running_gpu < node.worker_limits.transcode_gpu
+                            node.worker_limits.gpu_transcode_open(running_gpu, running_health_gpu)
                                 && node.worker_limits.gpu_dispatch_allowed(&node.metrics)
                         } else {
                             running_cpu < node.worker_limits.transcode_cpu
                         };
-                        if !has_slot || !capacity.allows(&lib.id) {
+                        // Permit at most one extra slot per class. VRAM, combined GPU
+                        // limits, disk reserves and explicit node pauses still apply.
+                        let extra_slot = item.launch_priority == 2 && if uses_gpu {
+                            running_gpu == node.worker_limits.transcode_gpu
+                                && node.worker_limits.gpu_slot_open(running_gpu, running_health_gpu)
+                                && node.worker_limits.gpu_dispatch_allowed(&node.metrics)
+                        } else {
+                            running_cpu == node.worker_limits.transcode_cpu
+                        };
+                        if (!has_slot && !extra_slot)
+                            || !capacity.allows_automation(&lib.id, item.bypass_staging) {
                             saw_unclaimed_item = true;
                             continue;
                         }
@@ -1439,6 +1612,7 @@ impl WorkerManager {
                             saw_unclaimed_item = true;
                             continue;
                         }
+                        self.db.apply_automation_payload(&item.id, &mut lib).await?;
                         match self
                             .db
                             .claim_automation_run_item_with_file(
@@ -1532,19 +1706,21 @@ impl WorkerManager {
                 }
             }
 
-            // 1. Health checks for this node (separate GPU thorough decode pool + CPU health pool)
-            let can_health =
-                node_caps.ffmpeg_version.is_some() && node_caps.ffprobe_version.is_some();
-            let node_can_gpu_health = can_health
-                && node.worker_limits.health_check_gpu > 0
+            // 1. Health checks for this node (separate GPU thorough decode pool + CPU health pool;
+            //    libraries may allow CPU-only, GPU-only, or both worker classes).
+            let node_can_gpu_health = node.worker_limits.health_check_gpu > 0
                 && node.worker_limits.gpu_dispatch_allowed(&node.metrics)
-                && select_hwaccel_for_health_decode(&node_caps).is_some();
+                && resolve_health_hw_decoder(&node_caps, &node.health_check_config).is_some();
 
             let gpu_health_libs: Vec<(String, i32, QueueOrder)> = if node_can_gpu_health {
                 node_libs
                     .values()
                     .filter(|l| {
-                        l.health_check_mode == HealthCheckMode::Thorough && l.health_check_gpu
+                        let policy = l.effective_health_policy();
+                        policy.enabled
+                            && policy.thorough_enabled
+                            && policy.allow_gpu_workers
+                            && node_has_required_health_tools(&policy, &node_caps)
                     })
                     .map(|l| {
                         (
@@ -1559,6 +1735,7 @@ impl WorkerManager {
             };
 
             while running_health_gpu < node.worker_limits.health_check_gpu
+                && node.worker_limits.gpu_slot_open(running_gpu, running_health_gpu)
                 && !gpu_health_libs.is_empty()
             {
                 let exclude = self.locked_file_ids().await;
@@ -1571,14 +1748,14 @@ impl WorkerManager {
                 };
                 if let Some(lib) = active_libs.get(&file.library_id).cloned() {
                     if !self.intake_ready(&file, &lib, JobType::HealthCheck).await? {
-                        deferred += 1;
-                        if deferred >= 16 || started.elapsed() >= Duration::from_millis(500) {
+                        if deferral_limit_reached() {
                             return Ok(());
                         }
                         continue;
                     }
                     if node.is_embedded {
-                        self.spawn_health_job(file, lib, true).await?;
+                        self.spawn_health_job(file, lib, node.health_check_config.clone(), true)
+                            .await?;
                         running_health_gpu += 1;
                     } else if self.spawn_remote_health_job(&node, file, lib, true).await? {
                         running_health_gpu += 1;
@@ -1588,25 +1765,22 @@ impl WorkerManager {
                 }
             }
 
-            let cpu_health_libs: Vec<(String, i32, QueueOrder)> = if can_health {
-                node_libs
-                    .values()
-                    .filter(|l| {
-                        l.health_check_mode != HealthCheckMode::Off
-                            && !(l.health_check_mode == HealthCheckMode::Thorough
-                                && l.health_check_gpu)
-                    })
-                    .map(|l| {
-                        (
-                            l.id.clone(),
-                            l.priority,
-                            l.queue_order.unwrap_or(global_queue_order),
-                        )
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            let cpu_health_libs: Vec<(String, i32, QueueOrder)> = node_libs
+                .values()
+                .filter(|l| {
+                    let policy = l.effective_health_policy();
+                    policy.enabled
+                        && policy.allow_cpu_workers
+                        && node_has_required_health_tools(&policy, &node_caps)
+                })
+                .map(|l| {
+                    (
+                        l.id.clone(),
+                        l.priority,
+                        l.queue_order.unwrap_or(global_queue_order),
+                    )
+                })
+                .collect();
 
             while running_health_cpu < node.worker_limits.health_check
                 && !cpu_health_libs.is_empty()
@@ -1621,14 +1795,14 @@ impl WorkerManager {
                 };
                 if let Some(lib) = active_libs.get(&file.library_id).cloned() {
                     if !self.intake_ready(&file, &lib, JobType::HealthCheck).await? {
-                        deferred += 1;
-                        if deferred >= 16 || started.elapsed() >= Duration::from_millis(500) {
+                        if deferral_limit_reached() {
                             return Ok(());
                         }
                         continue;
                     }
                     if node.is_embedded {
-                        self.spawn_health_job(file, lib, false).await?;
+                        self.spawn_health_job(file, lib, node.health_check_config.clone(), false)
+                            .await?;
                         running_health_cpu += 1;
                     } else if self.spawn_remote_health_job(&node, file, lib, false).await? {
                         running_health_cpu += 1;
@@ -1696,7 +1870,7 @@ impl WorkerManager {
                 }
             }
 
-            while running_gpu < node.worker_limits.transcode_gpu
+            while node.worker_limits.gpu_transcode_open(running_gpu, running_health_gpu)
                 && !gpu_libs.is_empty()
                 && node.worker_limits.gpu_dispatch_allowed(&node.metrics)
             {
@@ -1714,8 +1888,7 @@ impl WorkerManager {
                 };
                 if let Some(lib) = active_libs.get(&file.library_id).cloned() {
                     if !self.intake_ready(&file, &lib, JobType::Transcode).await? {
-                        deferred += 1;
-                        if deferred >= 16 || started.elapsed() >= Duration::from_millis(500) {
+                        if deferral_limit_reached() {
                             return Ok(());
                         }
                         continue;
@@ -1759,7 +1932,9 @@ impl WorkerManager {
                 }
             }
 
-            while running_cpu < node.worker_limits.transcode_cpu && !cpu_libs.is_empty() {
+            // Only lend idle transcode slots after native GPU work has had first choice.
+            let cpu_limit = controls::cpu_capacity(&node.worker_limits, running_gpu, running_health_gpu);
+            while running_cpu < cpu_limit && !cpu_libs.is_empty() {
                 cpu_libs.retain(|(id, _, _)| capacity.allows(id));
                 if cpu_libs.is_empty() {
                     break;
@@ -1774,8 +1949,7 @@ impl WorkerManager {
                 };
                 if let Some(lib) = active_libs.get(&file.library_id).cloned() {
                     if !self.intake_ready(&file, &lib, JobType::Transcode).await? {
-                        deferred += 1;
-                        if deferred >= 16 || started.elapsed() >= Duration::from_millis(500) {
+                        if deferral_limit_reached() {
                             return Ok(());
                         }
                         continue;
@@ -1823,17 +1997,32 @@ impl WorkerManager {
         Ok(())
     }
 
-    async fn spawn_health_job(&self, file: MediaFile, lib: Library, use_gpu: bool) -> Result<()> {
+    async fn spawn_health_job(
+        &self,
+        file: MediaFile,
+        lib: Library,
+        node_health_config: NodeHealthCheckConfig,
+        use_gpu: bool,
+    ) -> Result<()> {
         let job_id = Uuid::new_v4().to_string();
         let report_path = self.report_path(&job_id);
         let slot = if use_gpu { "health_gpu" } else { "health" }.to_string();
+        let policy = lib.effective_health_policy();
+        let engine = if policy.quick_enabled
+            && !policy.thorough_enabled
+            && policy.quick_engine == QuickHealthEngine::Handbrake
+        {
+            MediaEngine::Handbrake
+        } else {
+            MediaEngine::Ffmpeg
+        };
         let job = Job {
             id: job_id.clone(),
             file_id: file.id.clone(),
             library_id: lib.id.clone(),
             file_name: file.file_name.clone(),
             job_type: JobType::HealthCheck,
-            engine: MediaEngine::Ffmpeg,
+            engine,
             node_id: EMBEDDED_NODE_ID.to_string(),
             worker_slot: slot,
             status: JobStatus::Running,
@@ -1844,7 +2033,7 @@ impl WorkerManager {
             eta_secs: None,
             current_step: format!(
                 "Health check ({:?}{})",
-                lib.health_check_mode,
+                policy.effective_mode(),
                 if use_gpu { " · GPU" } else { "" }
             ),
             input_size_bytes: file.size_bytes,
@@ -1862,6 +2051,9 @@ impl WorkerManager {
         self.active_jobs.write().await.insert(
             job_id.clone(),
             ActiveJob {
+                step: controls::Step::default(),
+                acknowledged: true,
+                retiring: false,
                 node_id: EMBEDDED_NODE_ID.to_string(),
                 file_id: file.id.clone(),
                 library_id: lib.id.clone(),
@@ -1877,18 +2069,28 @@ impl WorkerManager {
 
         let mgr = self.clone();
         tokio::spawn(async move {
-            mgr.execute_health_job(job_id, file, lib, use_gpu, report_path, cancel_rx)
-                .await;
+            mgr.execute_health_job(
+                job_id,
+                file,
+                lib,
+                node_health_config,
+                use_gpu,
+                report_path,
+                cancel_rx,
+            )
+            .await;
         });
 
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_health_job(
         &self,
         job_id: String,
         file: MediaFile,
         lib: Library,
+        node_health_config: NodeHealthCheckConfig,
         use_gpu: bool,
         report_path: PathBuf,
         cancel_rx: watch::Receiver<bool>,
@@ -1900,9 +2102,13 @@ impl WorkerManager {
         let ev_p = self.events.clone();
         let jid_p = job_id.clone();
         let fid_p = file.id.clone();
+        let active = self.active_jobs.clone();
         let prog_task = tokio::spawn(async move {
             let mut last_db = Instant::now() - Duration::from_secs(5);
             while let Some(p) = prx.recv().await {
+                if let Some(job) = active.write().await.get_mut(&jid_p) {
+                    job.step.update(&p.step, p.written_bytes);
+                }
                 let _ = ev_p.send(LiveEvent::JobProgress {
                     job_id: jid_p.clone(),
                     file_id: fid_p.clone(),
@@ -1951,17 +2157,23 @@ impl WorkerManager {
         });
 
         let checked_source = snapshot_source_identity(Path::new(&file.abs_path)).await.ok();
-        let hwaccel = if use_gpu {
+        let hw_resolution = if use_gpu {
             let caps = self.capabilities.read().await;
-            select_hwaccel_for_health_decode(&caps)
+            resolve_health_hw_decoder(&caps, &node_health_config)
         } else {
             None
         };
-        let result = run_health_check_with_hwaccel(
+        let opts = HealthCheckRunOptions {
+            policy: lib.effective_health_policy(),
+            node_config: node_health_config,
+            use_gpu,
+            hw_resolution,
+            duration_secs: file.duration_secs,
+            ..Default::default()
+        };
+        let result = run_health_check_with_options(
             Path::new(&file.abs_path),
-            lib.health_check_mode,
-            hwaccel,
-            file.duration_secs,
+            opts,
             ptx,
             ltx,
             cancel_rx,
@@ -1973,7 +2185,21 @@ impl WorkerManager {
 
         let mut auto_quarantine_reason: Option<String> = None;
         match result {
-            Ok(()) => {
+            Ok(outcome) => {
+                if let Some(cmd) = outcome.commands.last() {
+                    let _ = self
+                        .db
+                        .update_job_progress(
+                            &job_id,
+                            100.0,
+                            0.0,
+                            0.0,
+                            Some(0.0),
+                            "Health check passed",
+                            Some(cmd.as_str()),
+                        )
+                        .await;
+                }
                 let _ = self
                     .db
                     .update_file_health(&file.id, HealthStatus::Healthy, None)
@@ -2096,12 +2322,15 @@ impl WorkerManager {
             quality_metrics: None,
         };
 
-        self.db.insert_job(&job).await?;
+        self.db.insert_dispatched_job(&job, automation_item_id.as_deref()).await?;
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let handoff_id = resume_handoff.as_ref().map(|h| h.id.clone());
         self.active_jobs.write().await.insert(
             job_id.clone(),
             ActiveJob {
+                step: controls::Step::default(),
+                acknowledged: true,
+                retiring: false,
                 node_id: EMBEDDED_NODE_ID.to_string(),
                 file_id: file.id.clone(),
                 library_id: lib.id.clone(),
@@ -2158,9 +2387,13 @@ impl WorkerManager {
         let ev_p = self.events.clone();
         let jid_p = job_id.clone();
         let fid_p = file.id.clone();
+        let active = self.active_jobs.clone();
         let prog_task = tokio::spawn(async move {
             let mut last_db = Instant::now() - Duration::from_secs(5);
             while let Some(p) = prx.recv().await {
+                if let Some(job) = active.write().await.get_mut(&jid_p) {
+                    job.step.update(&p.step, p.written_bytes);
+                }
                 let _ = ev_p.send(LiveEvent::JobProgress {
                     job_id: jid_p.clone(),
                     file_id: fid_p.clone(),
@@ -2748,34 +2981,28 @@ impl WorkerManager {
             };
         }
 
-        // Check if already matching target codec & container
-        if profile.skip_if_already_target_codec && profile.engine != MediaEngine::Mkvtoolnix {
-            let current_codec = file.video_codec.as_deref().unwrap_or("").to_lowercase();
-            let target_codec = normalize_codec(&profile.target_codec);
-            let current_ext = file.extension.to_lowercase();
-            let target_ext = profile.target_container.to_lowercase();
-            if normalize_codec(&current_codec) == target_codec && current_ext == target_ext {
-                let _ = ltx.send(format!(
-                    "[helm] Skipping {} — already {current_codec}/{current_ext}",
-                    file.file_name
-                ));
+        // Basic / Quick transcode profile path
+        let cache_dir = PathBuf::from(&lib.cache_dir);
+        let prepared = crate::basic_exec::prepare_basic_run(
+            job_id,
+            file,
+            Path::new(&file.abs_path),
+            &cache_dir,
+            profile,
+            caps,
+        )
+        .await?;
+        let run_plan = match prepared {
+            crate::basic_exec::PreparedBasicRun::Skip { reason } => {
+                let _ = ltx.send(format!("[helm] Skipping {} — {reason}", file.file_name));
                 self.db
                     .update_file_status(&file.id, FileStatus::Skipped, None)
                     .await?;
                 return Ok((JobStatus::Completed, Some(file.size_bytes), None));
             }
-        }
-
-        let cache_dir = PathBuf::from(&lib.cache_dir);
-        fs::create_dir_all(&cache_dir).await?;
-        let ext = profile.target_container.trim().trim_start_matches('.');
-        let ext = if ext.is_empty() { "mkv" } else { ext };
-        let cache_output = cache_dir.join(format!("helm-{job_id}.{ext}"));
-
-        let source_probe = probe_file(Path::new(&file.abs_path)).await?;
-        let tracks = TrackProcessingPlan::default();
-        let plan = OutputPlan::new(&source_probe, profile, &tracks)?;
-        let (built, _) = plan.command(Path::new(&file.abs_path), &cache_output, caps)?;
+            crate::basic_exec::PreparedBasicRun::Run(plan) => plan,
+        };
+        let cache_output = run_plan.cache_output.clone();
         self.db
             .update_job_progress(
                 job_id,
@@ -2784,13 +3011,13 @@ impl WorkerManager {
                 0.0,
                 None,
                 "Starting transcode",
-                Some(&built.preview),
+                Some(&run_plan.built.preview),
             )
             .await?;
 
         let run_res = run_transcode(
-            &built,
-            profile.engine,
+            &run_plan.built,
+            run_plan.engine,
             file.duration_secs,
             ptx,
             ltx.clone(),
@@ -2799,15 +3026,15 @@ impl WorkerManager {
         .await;
 
         if let Err(err) = run_res {
-            let _ = fs::remove_file(&cache_output).await;
+            self.cleanup_failed_output(&cache_output).await;
             return Err(err);
         }
 
         let _ = ltx.send("[helm] Verifying encoded output with ffprobe...".to_string());
-        let verified = match plan.verify(&cache_output, source_size).await {
+        let verified = match crate::basic_exec::verify_basic_run(&run_plan, source_size).await {
             Ok(v) => v,
             Err(err) => {
-                let _ = fs::remove_file(&cache_output).await;
+                self.cleanup_failed_output(&cache_output).await;
                 return Err(err);
             }
         };
@@ -2816,7 +3043,7 @@ impl WorkerManager {
         if self.db.get_file(&file.id).await?.is_none()
             || self.db.get_library(&lib.id).await?.is_none()
         {
-            let _ = fs::remove_file(&cache_output).await;
+            self.cleanup_failed_output(&cache_output).await;
             return Err(anyhow!(
                 "File or library record was removed while job was running; discarding output"
             ));
@@ -2850,7 +3077,7 @@ impl WorkerManager {
                 Some(job_id),
                 lib,
                 &cache_output,
-                &profile.target_container,
+                &run_plan.target_container,
                 verified.size_bytes,
                 &verified.probe,
                 source_size,
@@ -2859,7 +3086,7 @@ impl WorkerManager {
             )
             .await
         {
-            let _ = fs::remove_file(&cache_output).await;
+            self.cleanup_failed_output(&cache_output).await;
             return Err(err);
         }
 
@@ -2871,7 +3098,10 @@ impl WorkerManager {
     /// routing requirements cannot be satisfied by any currently online eligible worker node.
     pub async fn compute_waiting_reasons(&self) -> Result<Vec<RoutingWaitingReason>> {
         let libraries = self.db.list_libraries().await?;
-        let nodes = self.db.list_nodes().await?;
+        let (slot, _) = current_schedule_slot_and_tz();
+        let nodes: Vec<_> = self.db.list_nodes().await?.into_iter().filter_map(|mut node| {
+            node.worker_limits.apply_hour(&node.schedule, slot).then_some(node)
+        }).collect();
         let queued_by_lib = self.db.queued_counts_by_library().await?;
         let handoffs = self.db.list_waiting_flow_handoffs(100).await?;
         let embedded_caps = self.capabilities.read().await.clone();
@@ -2884,7 +3114,6 @@ impl WorkerManager {
             .iter()
             .filter(|n| {
                 !n.paused
-                    && is_within_schedule(&n.schedule)
                     && n.status == "online"
                     && (n.is_embedded || connected_remote.contains(&n.id))
             })
@@ -2913,8 +3142,7 @@ impl WorkerManager {
             let matching_nodes: Vec<&(&NodeRecord, NodeCapabilities)> = eligible_nodes
                 .iter()
                 .filter(|(n, _)| {
-                    (n.allowed_library_ids.is_empty()
-                        || n.allowed_library_ids.iter().any(|id| id == &lib.id))
+                    controls::accepts_library(n, &lib.id)
                         && node_matches_required_tags(&n.tags, &lib.required_node_tags)
                 })
                 .collect();
@@ -2934,24 +3162,65 @@ impl WorkerManager {
                 continue;
             }
 
-            if q_health > 0
-                && lib.health_check_mode == HealthCheckMode::Thorough
-                && lib.health_check_gpu
-            {
-                let has_gpu_health = matching_nodes.iter().any(|(n, caps)| {
-                    n.worker_limits.health_check_gpu > 0
-                        && n.worker_limits.gpu_dispatch_allowed(&n.metrics)
-                        && select_hwaccel_for_health_decode(caps).is_some()
-                });
-                if !has_gpu_health {
-                    reasons.push(RoutingWaitingReason {
-                        kind: "gpu_health".to_string(),
-                        scope_id: lib.id.clone(),
-                        scope_name: lib.name.clone(),
-                        required_tags: lib.required_node_tags.clone(),
-                        queued_count: q_health,
-                        reason: "Thorough GPU health checks enabled, but no eligible online node has GPU Health slots > 0 with verified hardware decode (or free VRAM threshold is unmet)".to_string(),
+            let policy = lib.effective_health_policy();
+            if q_health > 0 && policy.enabled {
+                let has_gpu_health = policy.thorough_enabled
+                    && policy.allow_gpu_workers
+                    && matching_nodes.iter().any(|(n, caps)| {
+                        node_has_required_health_tools(&policy, caps)
+                            && n.worker_limits.health_check_gpu > 0
+                            && n.worker_limits.gpu_dispatch_allowed(&n.metrics)
+                            && resolve_health_hw_decoder(caps, &n.health_check_config).is_some()
                     });
+                let has_cpu_health = policy.allow_cpu_workers
+                    && matching_nodes.iter().any(|(n, caps)| {
+                        node_has_required_health_tools(&policy, caps)
+                            && n.worker_limits.health_check > 0
+                    });
+                if !has_gpu_health && !has_cpu_health {
+                    if policy.thorough_enabled
+                        && policy.allow_gpu_workers
+                        && !policy.allow_cpu_workers
+                    {
+                        reasons.push(RoutingWaitingReason {
+                            kind: "gpu_health".to_string(),
+                            scope_id: lib.id.clone(),
+                            scope_name: lib.name.clone(),
+                            required_tags: lib.required_node_tags.clone(),
+                            queued_count: q_health,
+                            reason: "Thorough GPU health checks enabled, but no eligible online node has GPU Health slots > 0 with verified hardware decode (or free VRAM threshold is unmet)".to_string(),
+                        });
+                    } else if !matching_nodes
+                        .iter()
+                        .any(|(_, caps)| node_has_required_health_tools(&policy, caps))
+                    {
+                        let missing = if policy.quick_enabled
+                            && policy.quick_engine == QuickHealthEngine::Handbrake
+                        {
+                            "HandBrakeCLI (and FFmpeg/ffprobe if thorough checks are also enabled)"
+                        } else {
+                            "FFmpeg/ffprobe"
+                        };
+                        reasons.push(RoutingWaitingReason {
+                            kind: "health_tools".to_string(),
+                            scope_id: lib.id.clone(),
+                            scope_name: lib.name.clone(),
+                            required_tags: lib.required_node_tags.clone(),
+                            queued_count: q_health,
+                            reason: format!(
+                                "Health checks waiting for an eligible online node with {missing}"
+                            ),
+                        });
+                    } else {
+                        reasons.push(RoutingWaitingReason {
+                            kind: "health_slots".to_string(),
+                            scope_id: lib.id.clone(),
+                            scope_name: lib.name.clone(),
+                            required_tags: lib.required_node_tags.clone(),
+                            queued_count: q_health,
+                            reason: "Health checks waiting for an eligible online node with open CPU or GPU Health slots".to_string(),
+                        });
+                    }
                 }
             }
         }
@@ -2996,6 +3265,14 @@ impl WorkerManager {
         }
 
         Ok(reasons)
+    }
+
+    async fn cleanup_failed_output(&self, path: &Path) {
+        if matches!(self.db.get_setting("keep_failed_outputs").await, Ok(Some(value)) if value == true) {
+            warn!(path = %path.display(), "Retaining failed cache output for diagnostics");
+            return;
+        }
+        let _ = fs::remove_file(path).await;
     }
 
     pub async fn apply_staging_verdict(&self, file_id: &str, approve: bool) -> Result<MediaFile> {
@@ -3056,8 +3333,18 @@ impl WorkerManager {
             .ok_or_else(|| anyhow!("File has no staged output in cache"))?;
         let cache_path = PathBuf::from(cache_str);
 
+        if decision == StagingDecision::Reviewed {
+            self.db.mark_staged_reviewed(file_id, file.staged_at.as_deref()
+                .ok_or_else(|| anyhow!("Missing staged output timestamp"))?).await?;
+            let _ = self.events.send(LiveEvent::FileUpdated {
+                file_id: file.id.clone(), library_id: file.library_id.clone(),
+            });
+            return self.db.get_file(file_id).await?.ok_or_else(|| anyhow!("File disappeared"));
+        }
+
         if decision != StagingDecision::Approve {
             let (status, error) = match decision {
+                StagingDecision::Requeue => (FileStatus::Queued, None),
                 StagingDecision::Fail => (
                     FileStatus::Error,
                     Some("Staged output marked failed during review"),
@@ -3065,6 +3352,10 @@ impl WorkerManager {
                 _ => (FileStatus::Skipped, None),
             };
             let cleared_cache = remove_file_if_exists(&cache_path).await;
+            // A new encode would overwrite our only reference to a pending cleanup.
+            if decision == StagingDecision::Requeue && !cleared_cache {
+                return Err(anyhow!("Could not discard the cache file. Fix access and retry."));
+            }
             self.db
                 .clear_file_staged(&file.id, status, error, cleared_cache)
                 .await?;
@@ -3299,13 +3590,130 @@ impl WorkerManager {
         }
     }
 
+    pub async fn move_library_file(
+        &self,
+        file_id: &str,
+        expected_updated_at: &str,
+        relative: &Path,
+    ) -> Result<MediaFile, WorkerOpError> {
+        let lease = self.acquire_file_lease(file_id).await?;
+        let file = self
+            .db
+            .get_file(file_id)
+            .await?
+            .ok_or_else(|| WorkerOpError::NotFound("File not found".into()))?;
+        if file.updated_at != expected_updated_at
+            || file.intake.is_some()
+            || file.status == FileStatus::Staged
+            || file.quarantined_path.is_some()
+            || file.staged_cache_path.is_some()
+        {
+            return Err(WorkerOpError::Conflict(
+                "File changed or is reserved".into(),
+            ));
+        }
+        if relative.components().any(|c| {
+            !matches!(c, std::path::Component::Normal(_))
+                || c.as_os_str().to_string_lossy().starts_with('.')
+        }) || relative.extension().is_none()
+            || relative.extension() != Path::new(&file.abs_path).extension()
+        {
+            return Err(WorkerOpError::BadRequest(
+                "Choose a relative path with the original extension".into(),
+            ));
+        }
+        let libraries = self.db.list_libraries().await?;
+        let lib = libraries
+            .iter()
+            .find(|l| l.id == file.library_id)
+            .ok_or_else(|| WorkerOpError::NotFound("Library not found".into()))?;
+        let source = Path::new(&file.abs_path);
+        let root = lib
+            .source_paths
+            .iter()
+            .map(Path::new)
+            .find(|p| p.join(&file.relative_path) == source)
+            .ok_or_else(|| WorkerOpError::BadRequest("Rescan to confirm this source root".into()))?;
+        let dest = root.join(relative);
+        if dest == source
+            || lib.exclude_patterns.iter().any(|p| {
+                !p.trim().is_empty()
+                    && dest
+                        .to_string_lossy()
+                        .to_lowercase()
+                        .contains(&p.trim().to_lowercase())
+            })
+        {
+            return Err(WorkerOpError::BadRequest(
+                "Destination unchanged or excluded".into(),
+            ));
+        }
+        let canonical = fs::canonicalize(root).await.map_err(anyhow::Error::from)?;
+        if canonical != root {
+            return Err(WorkerOpError::BadRequest(
+                "Moves require a canonical absolute source root".into(),
+            ));
+        }
+        let mut excluded = Vec::new();
+        for library in &libraries {
+            excluded.push(library.cache_dir.clone());
+            excluded.extend(library.quarantine_dir.clone());
+            excluded.extend(library.output_dir.clone());
+        }
+        for path in excluded {
+            if path.trim().is_empty() {
+                continue;
+            }
+            let resolved = match fs::canonicalize(&path).await {
+                Ok(p) => p,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => PathBuf::from(path),
+                Err(e) => return Err(WorkerOpError::Internal(e.into())),
+            };
+            if dest.starts_with(&resolved) || source.starts_with(&resolved) {
+                return Err(WorkerOpError::BadRequest(
+                    "Path overlaps a cache, quarantine or output directory".into(),
+                ));
+            }
+        }
+        let plan = helm_media::plan_library_move(source, root, relative)
+            .await
+            .map_err(classify_quarantine_fs_err)?;
+        let stamp = intake::SourceStamp::read(source, true).await?;
+        if !stamp.matches(&file) || stamp.hardlinks.is_some() {
+            return Err(WorkerOpError::Conflict(
+                "Source changed or has multiple links".into(),
+            ));
+        }
+        let manager = self.clone();
+        tokio::spawn(async move {
+            let _lease = lease;
+            manager.execute_quarantine_move(&file, plan, None).await?;
+            let _ = manager.events.send(LiveEvent::FileUpdated {
+                file_id: file.id.clone(),
+                library_id: file.library_id.clone(),
+            });
+            manager
+                .db
+                .get_file(&file.id)
+                .await?
+                .ok_or_else(|| WorkerOpError::NotFound("File disappeared".into()))
+        })
+        .await
+        .map_err(anyhow::Error::from)?
+    }
+
     async fn execute_quarantine_move(
         &self, file: &MediaFile, plan: QuarantineMove, reason: Option<&str>,
     ) -> Result<(), WorkerOpError> {
         let journal = serde_json::to_string(&plan).map_err(anyhow::Error::from)?;
         let path = plan.quarantine_path().to_str()
             .ok_or_else(|| WorkerOpError::BadRequest("Invalid quarantine path".into()))?;
-        if !self.db.begin_quarantine_move(&file.id, path, reason, plan.restoring, &journal).await? {
+        let reserved = if plan.index_move.is_some() {
+            self.db.begin_library_move(file, path, &journal).await?
+        } else {
+            self.db.begin_quarantine_move(&file.id, path, reason, plan.restoring, &journal).await?
+        };
+        if !reserved {
             return Err(WorkerOpError::Conflict("File changed or another move is pending".into()));
         }
         let operation = plan.clone();
@@ -3891,13 +4299,22 @@ impl WorkerManager {
             (None, None)
         };
 
+        let policy = lib.effective_health_policy();
+        let engine = if policy.quick_enabled
+            && !policy.thorough_enabled
+            && policy.quick_engine == QuickHealthEngine::Handbrake
+        {
+            MediaEngine::Handbrake
+        } else {
+            MediaEngine::Ffmpeg
+        };
         let job = Job {
             id: job_id.clone(),
             file_id: file.id.clone(),
             library_id: lib.id.clone(),
             file_name: file.file_name.clone(),
             job_type: JobType::HealthCheck,
-            engine: MediaEngine::Ffmpeg,
+            engine,
             node_id: node.id.clone(),
             worker_slot: if use_gpu { "health_gpu" } else { "health" }.to_string(),
             status: JobStatus::Running,
@@ -3909,7 +4326,7 @@ impl WorkerManager {
             current_step: format!(
                 "Dispatched to {} ({:?}{})",
                 node.name,
-                lib.health_check_mode,
+                policy.effective_mode(),
                 if use_gpu { " · GPU" } else { "" }
             ),
             input_size_bytes: source_size,
@@ -3935,6 +4352,7 @@ impl WorkerManager {
             sub_flows: HashMap::new(),
             global_variables: BTreeMap::new(),
             node_tags: node.tags.clone(),
+            node_health_check_config: node.health_check_config.clone(),
             resume_handoff: None,
             uses_gpu: use_gpu,
             storage_mode: node.storage_mode,
@@ -3948,6 +4366,9 @@ impl WorkerManager {
         self.active_jobs.write().await.insert(
             job_id.clone(),
             ActiveJob {
+                step: controls::Step::default(),
+                acknowledged: false,
+                retiring: false,
                 node_id: node.id.clone(),
                 file_id: file.id.clone(),
                 library_id: lib.id.clone(),
@@ -4111,7 +4532,7 @@ impl WorkerManager {
             quality_metrics: None,
         };
 
-        self.db.insert_job(&job).await?;
+        self.db.insert_dispatched_job(&job, automation_item_id.as_deref()).await?;
         let lease_db = (Utc::now() + ChronoDuration::seconds(REMOTE_JOB_LEASE_SECS as i64)).to_rfc3339();
         let _ = self.db.renew_job_leases(std::slice::from_ref(&job_id), &lease_db).await;
 
@@ -4193,6 +4614,7 @@ impl WorkerManager {
             sub_flows: sub_flows.clone(),
             global_variables,
             node_tags: node.tags.clone(),
+            node_health_check_config: node.health_check_config.clone(),
             resume_handoff: remote_handoff,
             uses_gpu,
             storage_mode: node.storage_mode,
@@ -4206,6 +4628,9 @@ impl WorkerManager {
         self.active_jobs.write().await.insert(
             job_id.clone(),
             ActiveJob {
+                step: controls::Step::default(),
+                acknowledged: false,
+                retiring: false,
                 node_id: node.id.clone(),
                 file_id: file.id.clone(),
                 library_id: lib.id.clone(),
@@ -4254,6 +4679,15 @@ impl WorkerManager {
 
     #[allow(clippy::too_many_arguments)]
     pub async fn authenticate_and_register_remote_node(
+        &self, requested_node_id: Option<String>, name: String, token: String, os: String,
+        arch: String, version: String, requested_storage_mode: StorageMode, capabilities: NodeCapabilities,
+    ) -> Result<(NodeRecord, Option<String>, mpsc::UnboundedReceiver<ServerToNodeMsg>, watch::Receiver<bool>, u64)> {
+        self.register_provisioned_node(requested_node_id, name, token, os, arch, version,
+            requested_storage_mode, capabilities, None).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn register_provisioned_node(
         &self,
         requested_node_id: Option<String>,
         name: String,
@@ -4263,6 +4697,7 @@ impl WorkerManager {
         version: String,
         requested_storage_mode: StorageMode,
         capabilities: NodeCapabilities,
+        provision: Option<NodeProvision>,
     ) -> Result<(
         NodeRecord,
         Option<String>,
@@ -4270,6 +4705,8 @@ impl WorkerManager {
         watch::Receiver<bool>,
         u64,
     )> {
+        let supports_control = provision.is_some();
+        let initial = provision.unwrap_or_default();
         let trimmed_tok = token.trim();
         if trimmed_tok.is_empty() {
             return Err(anyhow!("Missing node authentication or enrollment token"));
@@ -4301,6 +4738,7 @@ impl WorkerManager {
             existing
         } else {
             // 2. Otherwise validate & atomically consume a one-time / reusable enrollment token.
+            controls::validate_provision(&initial)?;
             let Some(_consumed) = self.db.consume_enrollment_token(trimmed_tok).await? else {
                 return Err(anyhow!(
                     "Invalid, expired, revoked, or exhausted enrollment token"
@@ -4324,15 +4762,20 @@ impl WorkerManager {
                 storage_mode: requested_storage_mode,
                 capabilities,
                 worker_limits: WorkerLimits {
-                    transcode_gpu: if has_gpu { 1 } else { 0 },
+                    transcode_gpu: initial.transcode_gpu.unwrap_or(u32::from(has_gpu)),
+                    transcode_cpu: initial.transcode_cpu.unwrap_or(1),
+                    health_check: initial.health_check.unwrap_or(2),
+                    health_check_gpu: initial.health_check_gpu.unwrap_or(0),
+                    excluded_library_ids: initial.excluded_library_ids,
                     ..WorkerLimits::default()
                 },
-                path_mappings: Vec::new(),
+                health_check_config: NodeHealthCheckConfig::default(),
+                path_mappings: initial.path_mappings,
                 allowed_library_ids: Vec::new(),
                 tags: Vec::new(),
-                paused: false,
+                paused: initial.paused,
                 schedule: default_schedule(),
-                priority: 15,
+                priority: initial.priority.unwrap_or(15),
                 last_seen_at: Utc::now().to_rfc3339(),
                 metrics: NodeMetrics::default(),
             };
@@ -4356,6 +4799,10 @@ impl WorkerManager {
             sessions.insert(
                 node.id.clone(),
                 RemoteNodeSession {
+                    supports_control,
+                    stopping: false,
+                    connected_at: Instant::now(),
+                    peer: None,
                     download: bandwidth::RelayRate::new(node.worker_limits.relay_download_mbps),
                     session_id,
                     tx,
@@ -4524,9 +4971,11 @@ impl WorkerManager {
                 if let Some(job) = guard.get_mut(jid) {
                     if job.node_id == node_id {
                         if let JobControl::Remote {
-                            lease_expires_at, ..
+                            lease_expires_at, session_id: active_session, ..
                         } = &mut job.control
                         {
+                            if *active_session != session_id { continue; }
+                            job.acknowledged = true;
                             *lease_expires_at = new_expiry;
                             renewed_ids.push(jid.clone());
                         }
@@ -4556,6 +5005,8 @@ impl WorkerManager {
     pub async fn handle_remote_job_progress(
         &self,
         node_id: &str,
+        session_id: u64,
+        written_bytes: Option<u64>,
         job_id: &str,
         file_id: &str,
         progress_pct: f64,
@@ -4573,6 +5024,11 @@ impl WorkerManager {
             if job.node_id != node_id {
                 return;
             }
+            if !matches!(&job.control,JobControl::Remote{session_id: id,..} if *id==session_id) || job.file_id != file_id {
+                return;
+            }
+            job.acknowledged = true;
+            job.step.update(&current_step,written_bytes);
             if let JobControl::Remote {
                 lease_expires_at,
                 last_progress_db,
@@ -5491,7 +5947,11 @@ impl WorkerManager {
             } else {
                 // Quick profile: ALWAYS derive container and staging policy from the server-saved
                 // library assignment — never trust worker-supplied overrides.
-                let canonical = sanitize_strict_container(&lib.transcode_profile.target_container)?;
+                let is_audio_only = file.video_codec.is_none() && !file.audio_codecs.is_empty();
+                let resolved_target = lib
+                    .transcode_profile
+                    .resolve_effective_container(is_audio_only, &file.extension);
+                let canonical = sanitize_strict_container(&resolved_target)?;
                 let mut vp = lib.transcode_profile.clone();
                 vp.target_container = canonical.clone();
                 (canonical, vp, lib.staging_mode)
@@ -5568,7 +6028,7 @@ impl WorkerManager {
         {
             Ok(v) => v,
             Err(err) => {
-                let _ = fs::remove_file(&cache_output).await;
+                self.cleanup_failed_output(&cache_output).await;
                 return Err(anyhow!("Server-side output verification failed: {err}"));
             }
         };
@@ -5576,7 +6036,7 @@ impl WorkerManager {
         if self.db.get_file(&file.id).await?.is_none()
             || self.db.get_library(&lib.id).await?.is_none()
         {
-            let _ = fs::remove_file(&cache_output).await;
+            self.cleanup_failed_output(&cache_output).await;
             return Err(anyhow!(
                 "File or library record was removed while remote job was running; discarding output"
             ));
@@ -5629,7 +6089,7 @@ impl WorkerManager {
             )
             .await
         {
-            let _ = fs::remove_file(&cache_output).await;
+            self.cleanup_failed_output(&cache_output).await;
             return Err(err);
         }
 
@@ -5729,6 +6189,9 @@ fn validate_direct_job_filename<'a>(job_id: &str, raw: &'a str) -> Result<&'a st
 
 fn profile_node_has_required_tools(profile: &TranscodeProfile, caps: &NodeCapabilities) -> bool {
     if caps.ffprobe_version.is_none() {
+        return false;
+    }
+    if profile.audio_policy.enabled && caps.ffmpeg_version.is_none() {
         return false;
     }
     match profile.engine {
@@ -5861,14 +6324,6 @@ async fn snapshot_source_identity(path: &Path) -> Result<(i64, i64)> {
     Ok((size, mtime_ms))
 }
 
-fn normalize_codec(c: &str) -> &str {
-    match c {
-        "h265" | "hevc" | "x265" => "hevc",
-        "h264" | "avc" | "x264" => "h264",
-        other => other,
-    }
-}
-
 fn compute_relative_path(path: &Path, roots: &[String]) -> String {
     for root in roots {
         if let Ok(rel) = path.strip_prefix(root) {
@@ -5951,6 +6406,125 @@ pub fn is_within_schedule(schedule: &[bool]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rejected_flow_batch_yields_to_other_libraries_between_ticks() -> Result<()> {
+        use serde_json::{from_value, json};
+
+        let dir = tempfile::tempdir()?;
+        let db = Database::connect(&dir.path().join("db")).await?;
+        let workers = WorkerManager::new(
+            db.clone(),
+            broadcast::channel(32).0,
+            dir.path().to_owned(),
+            "test".into(),
+        )
+        .await?;
+        let flow = db
+            .create_flow(from_value(json!({
+                "name": "Skip",
+                "graph": {
+                    "nodes": [
+                        {"id":"in","blockType":"input_file","label":"Input","position":{"x":0,"y":0}},
+                        {"id":"skip","blockType":"stop_skip","label":"Skip","position":{"x":1,"y":0}}
+                    ],
+                    "edges": [{"id":"out","source":"in","target":"skip","sourceHandle":"out"}]
+                }
+            }))?)
+            .await?;
+        let blocked = db
+            .create_library(from_value(json!({
+                "name":"Manual", "sourcePaths":[dir.path().join("manual")],
+                "cacheDir":dir.path().join("cache"), "paused":true, "stagingMode":true,
+                "transcodeProfile":TranscodeProfile::bilingual_episode()
+            }))?)
+            .await?;
+        let normal = db
+            .create_library(from_value(json!({
+                "name":"Normal", "sourcePaths":[dir.path().join("normal")],
+                "cacheDir":dir.path().join("cache"), "flowId":flow.id, "healthCheckMode":"off"
+            }))?)
+            .await?;
+        let automation = db
+            .create_automation(from_value(json!({
+                "name":"Scheduled", "triggerType":"manual", "actionType":"run_flow",
+                "targetLibraryIds":[blocked.id], "flowId":flow.id
+            }))?)
+            .await?;
+
+        let mut files = Vec::new();
+        for i in 0..34 {
+            let lib = if i == 33 { &normal } else { &blocked };
+            let name = format!("{i}.mkv");
+            let path = Path::new(&lib.source_paths[0]).join(&name);
+            fs::create_dir_all(path.parent().unwrap()).await?;
+            fs::write(&path, b"sample").await?;
+            let (size_bytes, mtime_ms) = snapshot_source_identity(&path).await?;
+            let (file, _) = db
+                .upsert_scanned_file(helm_db::UpsertScannedFile {
+                    library_id: lib.id.clone(),
+                    abs_path: path.to_string_lossy().into_owned(),
+                    relative_path: name.clone(),
+                    file_name: name,
+                    extension: "mkv".into(),
+                    size_bytes,
+                    mtime_ms,
+                    initial_status: FileStatus::Queued,
+                    initial_health_status: HealthStatus::Healthy,
+                    container: Some("matroska".into()),
+                    video_codec: Some("h264".into()),
+                    video_width: None,
+                    video_height: None,
+                    video_bit_depth: None,
+                    hdr_format: None,
+                    audio_codecs: vec![],
+                    subtitle_codecs: vec![],
+                    duration_secs: None,
+                    bitrate_bps: None,
+                    probe_json: None,
+                })
+                .await?;
+            files.push(file);
+        }
+        let normal_file = files.pop().unwrap();
+        db.create_automation_run_with_items(
+            &automation.id,
+            "manual",
+            "test",
+            &flow.id,
+            &[blocked.id],
+            &[],
+            "queued",
+            &files,
+        )
+        .await?;
+
+        // Drive the scheduler directly so the number of rejected items is observable
+        // without relying on wall-clock delays or racing the background loop.
+        workers.dispatch_tick().await?;
+        let mut pending = db.list_queued_automation_run_items(100).await?.len();
+        assert!(
+            (17..33).contains(&pending),
+            "pending after one tick: {pending}"
+        );
+        assert_eq!(
+            db.list_jobs(10, None, Some(&normal_file.id)).await?.len(),
+            1
+        );
+        drop(tokio::time::timeout(Duration::from_secs(1), workers.lock_state()).await?);
+        while pending > 0 {
+            tokio::time::timeout(Duration::from_secs(1), workers.wake.notified()).await?;
+            workers.dispatch_tick().await?;
+            let remaining = db.list_queued_automation_run_items(100).await?.len();
+            assert!(remaining < pending && pending - remaining <= 16);
+            pending = remaining;
+        }
+        let runs = db.list_automation_runs(Some(&automation.id), 1).await?;
+        assert_eq!(runs[0].status, "error");
+        assert_eq!(runs[0].failed_files, 33);
+        assert_eq!(db.list_jobs(100, None, None).await?.len(), 1);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn successful_direct_edit_records_edit_and_completes_file() -> Result<()> {

@@ -576,7 +576,8 @@ async fn extract_y4m_clip(
     window: &SampleWindow,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<()> {
-    let mut cmd = Command::new("ffmpeg");
+    let ffmpeg_bin = crate::tools::resolve_tool(crate::tools::ToolKind::Ffmpeg);
+    let mut cmd = Command::new(&ffmpeg_bin);
     cmd.args(["-v", "error", "-nostdin", "-y"]);
     if let Some(ss) = window.start_secs {
         cmd.args(["-ss", &format!("{ss:.6}")]);
@@ -787,7 +788,8 @@ async fn run_ffmpeg_ssim_on_y4m(
 ) -> Result<Vec<f64>> {
     // Run inside work_dir with simple relative filenames so FFmpeg's filtergraph & filter-option
     // parsers never encounter special characters (colons, commas, brackets, quotes, backslashes).
-    let mut cmd = Command::new("ffmpeg");
+    let ffmpeg_bin = crate::tools::resolve_tool(crate::tools::ToolKind::Ffmpeg);
+    let mut cmd = Command::new(&ffmpeg_bin);
     cmd.current_dir(work_dir)
         .args(["-v", "error", "-nostdin"])
         .arg("-i")
@@ -1105,6 +1107,7 @@ pub async fn measure_video_quality(
         let span_pct = 100.0 / (total_windows as f64);
 
         let _ = progress_tx.send(RunProgress {
+            written_bytes: None,
             progress_pct: base_pct,
             fps: 0.0,
             speed: 0.0,
@@ -1175,6 +1178,7 @@ pub async fn measure_video_quality(
 
         if use_vmaf_cli {
             let _ = progress_tx.send(RunProgress {
+                written_bytes: None,
                 progress_pct: base_pct + span_pct * 0.35,
                 fps: 0.0,
                 speed: 0.0,
@@ -1206,6 +1210,7 @@ pub async fn measure_video_quality(
             let _ = tokio::fs::remove_file(&out_json).await;
         } else if use_ffmpeg_ssim_fallback {
             let _ = progress_tx.send(RunProgress {
+                written_bytes: None,
                 progress_pct: base_pct + span_pct * 0.35,
                 fps: 0.0,
                 speed: 0.0,
@@ -1232,6 +1237,7 @@ pub async fn measure_video_quality(
 
         if opts.ssimulacra2 {
             let _ = progress_tx.send(RunProgress {
+                written_bytes: None,
                 progress_pct: base_pct + span_pct * 0.70,
                 fps: 0.0,
                 speed: 0.0,
@@ -1369,6 +1375,7 @@ pub async fn measure_video_quality(
         report_parts.join(" | ")
     ));
     let _ = progress_tx.send(RunProgress {
+        written_bytes: None,
         progress_pct: 100.0,
         fps: 0.0,
         speed: 0.0,
