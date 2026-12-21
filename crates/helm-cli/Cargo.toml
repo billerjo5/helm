@@ -29,3 +29,4 @@ uuid.workspace = true
 axum.workspace = true
 helm-db.workspace = true
 helm-flow.workspace = true
+sha2.workspace = true

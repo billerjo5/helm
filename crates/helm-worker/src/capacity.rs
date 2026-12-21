@@ -184,6 +184,7 @@ impl CacheSampler {
 pub(super) struct Capacity {
     by_library: HashMap<String, usize>,
     caches: Vec<CacheCapacity>,
+    global: Option<CacheCapacity>,
 }
 
 impl Capacity {
@@ -193,15 +194,31 @@ impl Capacity {
         samples: &CacheSamples,
     ) -> Result<Self> {
         let mut plan = Self::default();
-        if !libraries.iter().any(enabled) {
+        let limit = db
+            .get_setting("max_pending_outputs")
+            .await?
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or_default();
+        let local = libraries.iter().any(enabled);
+        if !local && limit == 0 {
             return Ok(plan);
         }
+        if limit > 0 {
+            plan.global = Some(CacheCapacity {
+                cache_dir: "All library caches".into(),
+                library_ids: libraries.iter().map(|lib| lib.id.clone()).collect(),
+                max_staged_files: limit,
+                ..Default::default()
+            });
+        }
         let mut indices = HashMap::new();
-        for lib in libraries {
+        for lib in libraries.iter().filter(|_| local) {
             let Some(path) = samples.identities.get(&lib.cache_dir) else {
                 // An unresolved or newly configured path could alias any other cache.
                 // Wait for a complete snapshot before granting any transcode slots.
                 return Ok(Self {
+                    global: None,
                     by_library: libraries.iter().map(|l| (l.id.clone(), 0)).collect(),
                     caches: vec![CacheCapacity {
                         cache_dir: lib.cache_dir.clone(),
@@ -230,26 +247,38 @@ impl Capacity {
             cache.min_cache_free_mib = cache.min_cache_free_mib.max(lib.min_cache_free_mib);
         }
         for (id, staged, processing) in db.staging_load().await? {
+            if let Some(global) = &mut plan.global {
+                global.processing += processing;
+                global.staged += staged;
+            }
             if let Some(&i) = plan.by_library.get(&id) {
                 plan.caches[i].staged += staged;
                 plan.caches[i].processing += processing;
             }
         }
-        for cache in &mut plan.caches {
+        for cache in plan.caches.iter_mut().chain(&mut plan.global) {
             cache.update_reason();
         }
         Ok(plan)
     }
 
     pub fn allows(&self, id: &str) -> bool {
-        self.by_library
-            .get(id)
-            .is_none_or(|&i| self.caches[i].blocked_reason.is_none())
+        self.global
+            .as_ref()
+            .is_none_or(|c| c.blocked_reason.is_none())
+            && self
+                .by_library
+                .get(id)
+                .is_none_or(|&i| self.caches[i].blocked_reason.is_none())
     }
 
     // One shared budget across every node and both slot types in this dispatch tick.
     // The next tick recounts SQLite rows, including completions, failures and verdicts.
     pub fn reserve(&mut self, id: &str) {
+        if let Some(global) = &mut self.global {
+            global.processing += 1;
+            global.update_reason();
+        }
         if let Some(&i) = self.by_library.get(id) {
             self.caches[i].processing += 1;
             self.caches[i].update_reason();
@@ -265,6 +294,7 @@ impl WorkerManager {
         plan.caches.retain(|c| {
             c.blocked_reason.is_some() || c.max_staged_files > 0 || c.min_cache_free_mib > 0
         });
+        plan.caches.extend(plan.global);
         Ok(plan.caches)
     }
 }
@@ -322,6 +352,33 @@ mod tests {
             );
         }
         (db, libs)
+    }
+
+    #[tokio::test]
+    async fn global_capacity_counts_independent_caches_even_without_local_limits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, mut libs) = fixture(&tmp).await;
+        for lib in &mut libs {
+            lib.min_cache_free_mib = 0;
+            lib.max_staged_files = 0;
+        }
+        db.set_setting("max_pending_outputs", &serde_json::json!(2))
+            .await
+            .unwrap();
+        let mut plan = Capacity::build(&db, &libs, &CacheSamples::default())
+            .await
+            .unwrap();
+        plan.reserve(&libs[0].id);
+        assert!(plan.allows(&libs[2].id));
+        plan.reserve(&libs[2].id);
+        assert!(libs.iter().all(|lib| !plan.allows(&lib.id)));
+        db.set_setting("max_pending_outputs", &serde_json::json!(0))
+            .await
+            .unwrap();
+        let open = Capacity::build(&db, &libs, &CacheSamples::default())
+            .await
+            .unwrap();
+        assert!(libs.iter().all(|lib| open.allows(&lib.id)));
     }
 
     #[tokio::test]

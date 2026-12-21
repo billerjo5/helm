@@ -822,6 +822,65 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
             outputs: vec![port("match", "Match", "emerald"), port("other", "Other", "amber")],
         },
         BlockDefinition {
+            block_type: "file_hash".into(),
+            name: "Calculate File Hash".into(),
+            category: "control".into(),
+            description: "Stream the original or working file through a digest and store lowercase hex in a Flow variable.".into(),
+            has_input: true,
+            inputs: vec![
+                text_field("key", "Variable", "digest", "digest", None),
+                select_field("algorithm","Algorithm","sha256",vec![opt("sha256","SHA-256"),opt("sha512","SHA-512")],None),
+                switch_field("original", "Read original source", false, None),
+            ],
+            outputs: vec![port("out","Next","cyan")],
+        },
+        BlockDefinition {
+            block_type: "check_file_changed".into(),
+            name: "Check Working File Change".into(),
+            category: "condition".into(),
+            description: "Compare the current working path and byte size with the original input.".into(),
+            has_input: true,
+            inputs: vec![select_field("mode","Compare","either",vec![opt("either","Path or size"),opt("path","Path only"),opt("size","Size only")],None)],
+            outputs: vec![port("true","Changed","emerald"),port("false","Unchanged","amber")],
+        },
+        BlockDefinition {
+            block_type: "check_medium".into(),
+            name: "Check Media Type".into(),
+            category: "condition".into(),
+            description: "Route by playable streams. Attached cover images do not count as video.".into(),
+            has_input: true, inputs: vec![],
+            outputs: vec![port("video","Video","emerald"),port("audio","Audio only","cyan"),port("other","Other","amber")],
+        },
+        BlockDefinition {
+            block_type: "check_sibling".into(),
+            name: "Check Companion File".into(),
+            category: "condition".into(),
+            description: "Look beside the original input for a regular file with the same stem and a chosen suffix. Optionally require an exact video height.".into(),
+            has_input: true,
+            inputs: vec![
+                text_field("suffix","Suffix",".en.srt",".720p.mkv",None),
+                number_field("height","Required video height",0.0,Some("Zero checks existence only.")),
+            ],
+            outputs: vec![port("true","Found","emerald"),port("false","Missing or unmatched","amber")],
+        },
+        BlockDefinition {
+            block_type: "workspace_copy".into(),
+            name: "Copy to Workspace".into(),
+            category: "control".into(),
+            description: "Create an isolated, byte-for-byte copy in this job's cache and use it as the next working file.".into(),
+            has_input: true, inputs: vec![],
+            outputs: vec![port("out","Next","cyan")],
+        },
+        BlockDefinition {
+            block_type: "workspace_reset".into(),
+            name: "Return to Original".into(),
+            category: "control".into(),
+            description: "Switch back to the source. Optionally clear intermediate files created by this Flow invocation.".into(),
+            has_input: true,
+            inputs: vec![switch_field("clear","Clear this step sequence's cache files",false,None)],
+            outputs: vec![port("out","Next","cyan")],
+        },
+        BlockDefinition {
             block_type: "check_file_size".into(),
             name: "Check File Size".into(),
             category: "condition".into(),
@@ -866,6 +925,7 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
             inputs: vec![
                 text_field("pattern", "Regex Pattern", "(?i)remux|bluray", "(?i)2160p|4k", None),
                 switch_field("filenameOnly", "Match filename only", false, None),
+                switch_field("working", "Use current working path", false, None),
             ],
             outputs: vec![port("match", "Match", "emerald"), port("other", "No Match", "amber")],
         },
@@ -2700,6 +2760,12 @@ pub fn validate_flow_graph(graph: &FlowGraph) -> Result<(), String> {
         }
 
         // Validate block-specific inputs
+        if node.block_type == "file_hash" {
+            let key=node.config.get("key").and_then(|v|v.as_str()).unwrap_or("digest");
+            if key.trim().is_empty() {
+                return Err(format!("Node '{}' needs a hash variable name",node.label));
+            }
+        }
         if node.block_type == "check_path_regex" {
             let pat = node
                 .config
@@ -2967,7 +3033,7 @@ pub fn validate_flow_graph(graph: &FlowGraph) -> Result<(), String> {
                         if is_working_copy_propedit
                             || matches!(
                                 dn.block_type.as_str(),
-                                "stage_for_approval"
+                                "stage_for_approval" | "workspace_copy" | "workspace_reset"
                                     | "ffmpeg_execute"
                                     | "ffmpeg_quality_stepdown"
                                     | "handbrake_encode"
@@ -3924,7 +3990,7 @@ pub fn validate_flow_references(
         is_working_copy_propedit
             || matches!(
                 node.block_type.as_str(),
-                "stage_for_approval"
+                "stage_for_approval" | "workspace_copy" | "workspace_reset"
                     | "ffmpeg_execute"
                     | "ffmpeg_quality_stepdown"
                     | "handbrake_encode"
@@ -4977,8 +5043,8 @@ fn flow_requires_embedded_node_inner(
                         || (node.block_type == "ffmpeg_subtitle_tracks" && crate::flow_ffmpeg::parse_subtitle_track_extras(node).is_active()) =>
                 {
                     return (true, hit_cycle);
-                }
                 "external_plugin" | "notify_integration" => return (true, hit_cycle),
+                "check_sibling" | "external_plugin" | "notify_integration" => return (true, hit_cycle),
                 "require_node_tag"
                     if depth == 0
                         && start_node_id != Some(nid)

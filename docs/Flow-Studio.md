@@ -197,3 +197,12 @@ Use Ctrl or Command with S to save, Z to undo and Shift Z to redo. Text fields r
 ### Saving a shared Flow
 
 The editor includes the saved record’s `updatedAt` value as `expectedUpdatedAt` when saving. The API returns HTTP 409 if another edit has landed, including a rename or description change. Your draft stays on the canvas. Choose **Duplicate draft** to keep it as a separate Flow, or **Reload** to discard it and open the latest saved revision.
+### Inspecting and isolating working files
+
+- **Calculate File Hash** reads the original or current working file in chunks and stores a lowercase SHA-256 or SHA-512 digest in a Flow variable. A subsequent Check Variable can compare it with an expected digest.
+- **Check Media Type** routes video, audio and other inputs separately. Attached cover art does not turn an audio file into a video.
+- **Check Working File Change** compares paths, byte sizes or either. A workspace copy changes the path even if its size is identical. The filename regex block can also target the working file.
+- **Check Companion File** looks beside the original for its exact stem plus a suffix. For example, for `Episode.mkv`, use `.en.srt` or `.720p.mkv`. An optional height requires a matching video probe. This block runs on the embedded node.
+- **Copy to Workspace** creates a private working copy. **Return to Original** selects the original and can clear intermediate files owned by this invocation. These blocks cannot follow direct in-place edits. To send a compliant input to a separate destination, connect Copy to Workspace to Commit Output in a library with an output directory.
+
+Simulation does not read file contents or inspect sibling files. Digest comparisons are provisional and the companion check takes the missing branch. Test these branches with a disposable input before using them in production.

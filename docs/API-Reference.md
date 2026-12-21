@@ -231,3 +231,43 @@ Send the following body to `POST /api/v1/files/selection` to preview across page
 The response includes the matching count, eligible count, example paths and a preview token. Repeat the request with the returned `previewToken` at the top level to apply it. A changed selection returns HTTP 409 and leaves all records untouched. An empty filters object matches the entire index.
 
 Available actions are `skip`, `requeue`, `health_check`, `skip_health` and `reset_priority`. Held, busy, reserved, staged, quarantined and intake records are protected. Skipping a pending health check returns it to unscanned and leaves transcode status unchanged. Use `POST /api/v1/files/bulk` with explicit file IDs for selected rows.
+
+### Staged review and publication recovery
+
+`GET /api/v1/staging/selection` accepts the file browser filters and returns a snapshot of staged IDs, timestamps, paths and sizes across pages. Pass the exact `expectedStagedAt` map and `fileIds` to `POST /api/v1/files/bulk` in batches of up to 200. Each result is independent. Refresh before retrying anything unconfirmed.
+
+- `reviewed` records the review time without publishing or changing expiry.
+- `approve` verifies and publishes the cache. Retry after repairing a missing destination using the same staged version.
+- `reject` discards the cache and skips the file. `fail` discards it and records an error.
+- `requeue_staged` discards the cache before queueing a fresh encode. If cleanup fails the candidate stays staged.
+
+Use `helm ctl staged list [--library ID] [--search TEXT]`, `staged get ID`, `staged approve ID`, `staged reject ID` or `staged verdict ACTION ID...`. The CLI snapshots the current IDs and timestamps before submitting the first verdict.
+
+### Cache inspection
+
+Administrators can open **Files → Staged → Browse caches** or use `helm ctl cache list` (`GET /api/v1/system/cache`). Aliases share a listing. Cleanup is restricted to unlinked regular Helm job files at least 24 hours old on Unix, outside protected roots. Active jobs, staged outputs, handoffs, unfamiliar names, symbolic links and hard links are protected.
+
+`helm ctl cache clean` previews eligible files. Use `cache clean --apply` for a fresh sweep or `cache delete TOKEN` for one listed file. The API accepts an array of 1–1000 inventory tokens under `tokens` via POST to the same endpoint. Refresh after a conflict. Each file is claimed and checked again before deletion. Inspect the individual results for failures.
+
+The global `keep_failed_outputs` setting preserves failed local Quick Profile and server-side remote encoder outputs for diagnosis. These consume cache space until cleaned. Explicit verdicts, transient relay parts and internal Flow scratch files retain their normal cleanup rules.
+
+### Source files and recovery
+
+On a server with authentication enabled, administrators can download indexed sources and move idle media from the Files inspector. `GET /api/v1/files/{id}/download` streams the original. `POST /api/v1/files/{id}/move` takes `relativePath` and `expectedUpdatedAt` from the selected file. Use the same extension under the same canonical source root. A move retains the file ID and job history. It changes only the selected file. Links, stale rows, excluded locations, occupied names and pending work are protected. Moves use the existing publication journal and require Unix file identity support.
+
+Use `helm ctl file` with the following subcommands. The plural `files` also works.
+
+| Command | Effect |
+|---|---|
+| `upload LIBRARY LOCAL_PATH [--root INDEX] [--subdir DIR]` | Stream a new file to a configured source, then index it. Root indexes start at zero. |
+| `download ID LOCAL_PATH` | Stream to a temporary file and publish without replacing an existing local file. |
+| `move ID RELATIVE_PATH` | Rename or move under the source root. |
+| `set ID priority N` or `set ID status queued` | Update the queue priority or choose queued, hold or skipped. |
+| `forget ID` | Remove an idle index entry while keeping the original on disk. A later scan can add it again. |
+| `quarantine ID [--reason TEXT]` | Move media into the library's quarantine directory. |
+| `restore ID` | Restore the quarantined file if its original path is available. |
+| `delete ID --confirm` | Permanently remove an already quarantined file and its record. |
+
+Set `max_pending_outputs` in system settings or the cache browser to cap staged plus running transcodes across all caches. Zero disables this global limit. Per-cache limits and free space reserves still apply. No running task is cancelled when the limit is lowered.
+
+In the inspector, metadata suggestions replace existing standalone video codec, audio codec and height tags in the filename. Audio suggestions require a single codec. Check the editable preview before confirming. Directory names, the extension and companion files are left alone.

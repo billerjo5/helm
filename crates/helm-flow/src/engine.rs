@@ -1495,6 +1495,64 @@ fn normalize_codec(c: &str) -> &str {
     }
 }
 
+async fn flow_hash<D: sha2::Digest + Default>(
+    path: &Path,
+    cancel: &watch::Receiver<bool>,
+) -> Result<String> {
+    use tokio::io::AsyncReadExt;
+    let mut input = fs::File::open(path).await?;
+    let before = input.metadata().await?;
+    anyhow::ensure!(before.is_file(), "Expected a regular file");
+    let mut hash = D::default();
+    let mut buf = vec![0; 256 * 1024];
+    loop {
+        anyhow::ensure!(!*cancel.borrow(), "Job cancelled by user");
+        let read = input.read(&mut buf).await?;
+        if read == 0 {
+            break;
+        }
+        hash.update(&buf[..read]);
+    }
+    let after = input.metadata().await?;
+    anyhow::ensure!(
+        metadata_identity(&before) == metadata_identity(&after),
+        "File changed while hashing"
+    );
+    Ok(hex::encode(hash.finalize()))
+}
+
+async fn sibling_matches(source: &Path, suffix: &str, height: f64) -> Result<bool> {
+    anyhow::ensure!(
+        suffix.starts_with('.')
+            && suffix.len() > 1
+            && !suffix.contains(['/', '\\'])
+            && !suffix.chars().any(char::is_control),
+        "Expected a filename suffix such as .en.srt"
+    );
+    anyhow::ensure!(
+        height.fract() == 0. && (0.0..=65535.).contains(&height),
+        "Invalid video height"
+    );
+    let stem = source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| anyhow!("Missing input stem"))?;
+    let path = source.with_file_name(format!("{stem}{suffix}"));
+    if path == source {
+        return Ok(false);
+    }
+    match fs::symlink_metadata(&path).await {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    }
+    if height == 0.0 {
+        return Ok(true);
+    }
+    Ok(probe_file(&path).await?.video_height == Some(height as i64))
+}
+
 fn evaluate_condition(node: &FlowNode, file: &MediaFile, st: &WorkingState) -> Result<(&'static str, String)> {
     let raw_json = st
         .latest_probe
@@ -1648,6 +1706,43 @@ fn evaluate_condition(node: &FlowNode, file: &MediaFile, st: &WorkingState) -> R
                 st.size_bytes,
             ))
         }
+        "check_file_changed" => {
+            let path = st.path != Path::new(&file.abs_path);
+            let size = st.size_bytes != st.original_size_bytes;
+            let yes = match cfg_str(node, "mode", "either") {
+                "path" => path,
+                "size" => size,
+                _ => path || size,
+            };
+            Ok((
+                if yes { "true" } else { "false" },
+                format!("Path changed: {path}, size changed: {size}"),
+            ))
+        }
+        "check_medium" => {
+            let streams = st
+                .current_probe_json
+                .as_ref()
+                .and_then(|j| j["streams"].as_array());
+            let video = streams.map_or(st.video_codec.is_some(), |s| {
+                s.iter().any(|v| {
+                    v["codec_type"] == "video"
+                        && v["disposition"]["attached_pic"] != 1
+                        && v["disposition"]["attached_pic"] != true
+                })
+            });
+            let audio = streams.map_or(!st.audio_codecs.is_empty(), |s| {
+                s.iter().any(|v| v["codec_type"] == "audio")
+            });
+            let port = if video {
+                "video"
+            } else if audio {
+                "audio"
+            } else {
+                "other"
+            };
+            Ok((port, format!("Media type: {port}")))
+        }
         "check_file_size" => {
             let op = cfg_str(node, "operator", "gt");
             let threshold_mb = cfg_f64(node, "sizeMb", 500.0);
@@ -1677,10 +1772,12 @@ fn evaluate_condition(node: &FlowNode, file: &MediaFile, st: &WorkingState) -> R
         "check_path_regex" => {
             let pat = cfg_str(node, "pattern", "");
             let filename_only = cfg_bool(node, "filenameOnly", false);
-            let target = if filename_only {
-                &file.file_name
-            } else {
-                &file.relative_path
+            let working = cfg_bool(node, "working", false);
+            let target = match (working, filename_only) {
+                (true, true) => st.path.file_name().and_then(|s| s.to_str()).unwrap_or_default(),
+                (true, false) => st.path.to_str().unwrap_or_default(),
+                (false, true) => &file.file_name,
+                (false, false) => &file.relative_path,
             };
             let re = RegexBuilder::new(pat)
                 .size_limit(1 << 20)
@@ -2325,6 +2422,38 @@ fn simulate_graph_inner(
                 branch_taken = Some("out".into());
                 current_id = next_node_id(&edges_by_src, nid, "out");
             }
+            "file_hash" => {
+                let key = cfg_str(node, "key", "digest").trim();
+                ctx.flow_vars
+                    .insert(key.to_string(), json!("<runtime digest>"));
+                summary = format!("Hash into var.{key} at runtime");
+                ctx.warnings.push(format!("Node '{}': simulation does not read file bytes. Digest comparisons are provisional.",node.label));
+                branch_taken = Some("out".into());
+                current_id = next_node_id(&edges_by_src, nid, "out");
+            }
+            "check_sibling" => {
+                summary = "Simulating missing companion".into();
+                ctx.warnings.push(format!(
+                    "Node '{}': simulation does not access the source directory. Assuming missing.",
+                    node.label
+                ));
+                branch_taken = Some("false".into());
+                current_id = next_node_id(&edges_by_src, nid, "false");
+            }
+            "workspace_copy" | "workspace_reset" => {
+                if node.block_type == "workspace_copy" {
+                    st.path =
+                        PathBuf::from(ctx.cache_dir).join(format!("helm-sim-work.{}", st.extension));
+                    st.is_modified = true;
+                    summary = "Copy current file to private workspace".into();
+                } else {
+                    *st = WorkingState::from_media_file(ctx.file, ctx.file.size_bytes);
+                    *uncertainty = Default::default();
+                    summary = "Reset to original source".into();
+                }
+                branch_taken = Some("out".into());
+                current_id = next_node_id(&edges_by_src, nid, "out");
+            }
             "set_variable" => {
                 let key = cfg_str(node, "key", "").trim().to_string();
                 let val = render(cfg_str(node, "value", ""), ctx);
@@ -2848,6 +2977,7 @@ fn simulate_graph_inner(
             | "check_streams_count"
             | "check_file_age"
             | "check_media_type"
+            | "check_file_changed" | "check_medium"
             | "check_file_size"
             | "check_bitrate"
             | "check_path_regex"
@@ -4468,6 +4598,84 @@ fn execute_graph_inner<'a>(
                 "input_file" | "on_flow_error" => {
                     current_id = next_node_id(&edges_by_src, nid, "out");
                 }
+                "file_hash" => {
+                    let key = cfg_str(node, "key", "digest").trim();
+                    let path = if cfg_bool(node, "original", false) {
+                        Path::new(&file.abs_path)
+                    } else {
+                        &state.st.path
+                    };
+                    let value = match cfg_str(node, "algorithm", "sha256") {
+                        "sha256" => flow_hash::<sha2::Sha256>(path, cancel_rx).await?,
+                        "sha512" => flow_hash::<sha2::Sha512>(path, cancel_rx).await?,
+                        _ => return Err(anyhow!("Unknown hash algorithm")),
+                    };
+                    state.flow_variables.insert(key.to_string(), json!(value));
+                    current_id = next_node_id(&edges_by_src, nid, "out");
+                }
+                "check_sibling" => {
+                    let matched = sibling_matches(
+                        Path::new(&file.abs_path),
+                        cfg_str(node, "suffix", ".en.srt"),
+                        cfg_f64(node, "height", 0.),
+                    )
+                    .await?;
+                    current_id = next_node_id(&edges_by_src, nid, if matched { "true" } else { "false" });
+                }
+                "workspace_copy" => {
+                    anyhow::ensure!(
+                        state.in_place_mutation.is_none(),
+                        "Cannot copy after direct edits"
+                    );
+                    let ext = &state.st.extension;
+                    anyhow::ensure!(
+                        !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric()),
+                        "Invalid working extension"
+                    );
+                    let target = cache_dir.join(format!(
+                        "helm-{job_id}-s{steps}-{}.{ext}",
+                        Uuid::new_v4().simple()
+                    ));
+                    let mut input = fs::File::open(&state.st.path).await?;
+                    let before = input.metadata().await?;
+                    let mut output = fs::OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .open(&target)
+                        .await?;
+                    state.created_cache_files.push(target.clone());
+                    let mut cancel = cancel_rx.clone();
+                    let size = tokio::select! {
+                        result=tokio::io::copy(&mut input,&mut output)=>result?,
+                        Ok(())=cancel.changed()=>return Err(anyhow!("Job cancelled by user")),
+                    };
+                    output.sync_all().await?;
+                    anyhow::ensure!(
+                        size == before.len()
+                            && metadata_identity(&before) == metadata_identity(&input.metadata().await?),
+                        "File changed during copy"
+                    );
+                    state.st.path = target;
+                    state.st.size_bytes = size as i64;
+                    state.st.is_modified = true;
+                    current_id = next_node_id(&edges_by_src, nid, "out");
+                }
+                "workspace_reset" => {
+                    anyhow::ensure!(
+                        state.in_place_mutation.is_none(),
+                        "Cannot reset after direct edits"
+                    );
+                    state.st = WorkingState::from_media_file(file, env.source_size_bytes);
+                    if cfg_bool(node, "clear", false) {
+                        cleanup_unkept_cache_files(
+                            std::mem::take(&mut state.created_cache_files),
+                            None,
+                            None,
+                        )
+                        .await;
+                    }
+                    current_id = next_node_id(&edges_by_src, nid, "out");
+                }
                 "set_variable" => {
                     let key = cfg_str(node, "key", "").trim().to_string();
                     let val = render(cfg_str(node, "value", ""), state);
@@ -5199,6 +5407,8 @@ fn execute_graph_inner<'a>(
                 | "check_streams_count"
                 | "check_file_age"
                 | "check_media_type"
+                | "check_file_changed"
+                | "check_medium"
                 | "check_file_size"
                 | "check_bitrate"
                 | "check_path_regex"
@@ -7296,6 +7506,7 @@ mod tests {
             staged_source_size_bytes: None,
             staged_source_mtime_ms: None,
             staged_at: None,
+            staged_reviewed_at: None,
             staged_quality_metrics: None,
             output_path: None,
             quarantined_path: None,
@@ -8533,6 +8744,157 @@ mod tests {
         assert_eq!(evaluate_condition(&node, &file, &state).unwrap().0, "unknown");
         let reversed = mk_node("bad", "compare_output_duration", json!({"minDurationPct":110.0}));
         assert!(evaluate_condition(&reversed, &file, &state).is_err());
+    }
+
+    #[test]
+    fn media_type_ignores_cover_art_and_path_checks_follow_the_selected_input() {
+        let file = sample_file("h264", "/video/input.mp4");
+        let mut st = WorkingState::from_media_file(&file, 3);
+        let medium = mk_node("medium", "check_medium", json!({}));
+        for (streams, expected) in [
+            (
+                json!([{"codec_type":"audio"},{"codec_type":"video","disposition":{"attached_pic":1}}]),
+                "audio",
+            ),
+            (json!([{"codec_type":"video"}]), "video"),
+            (json!([]), "other"),
+        ] {
+            st.current_probe_json = Some(json!({"streams":streams}));
+            assert_eq!(evaluate_condition(&medium, &file, &st).unwrap().0, expected);
+        }
+        st.path = PathBuf::from("/cache/output.mp4");
+        for (working, expected) in [(false, "other"), (true, "match")] {
+            let test = mk_node(
+                "name",
+                "check_path_regex",
+                json!({"pattern":"^output","filenameOnly":true,"working":working}),
+            );
+            assert_eq!(evaluate_condition(&test, &file, &st).unwrap().0, expected);
+        }
+        let test = mk_node("size", "check_file_changed", json!({"mode":"size"}));
+        assert_eq!(evaluate_condition(&test, &file, &st).unwrap().0, "false");
+        st.size_bytes = 4;
+        assert_eq!(evaluate_condition(&test, &file, &st).unwrap().0, "true");
+    }
+
+    #[tokio::test]
+    async fn workspace_flow_hashes_copies_checks_companions_and_clears_only_its_own_cache() {
+        let tmp = TempDir::new().unwrap();
+        let cache = tmp.path().join("cache");
+        fs::create_dir(&cache).await.unwrap();
+        let other = cache.join("other.mp4");
+        fs::write(&other, b"preserve").await.unwrap();
+        let source = tmp.path().join("Sample.mp4");
+        fs::write(&source, b"abc").await.unwrap();
+        let sibling = tmp.path().join("Sample.en.srt");
+        assert!(!sibling_matches(&source, ".en.srt", 0.0).await.unwrap());
+        assert!(sibling_matches(&source, ".en/../../file", 0.0)
+            .await
+            .is_err());
+        fs::write(&sibling, b"subtitle").await.unwrap();
+        let alt = tmp.path().join("Sample.720p.mkv");
+        assert!(Command::new("ffmpeg")
+            .args([
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=size=64x720:duration=0.1",
+                "-c:v",
+                "mpeg4"
+            ])
+            .arg(&alt)
+            .status()
+            .await
+            .unwrap()
+            .success());
+        assert!(sibling_matches(&source, ".720p.mkv", 720.).await.unwrap());
+        assert!(!sibling_matches(&source, ".720p.mkv", 480.).await.unwrap());
+        let mut file = sample_file("h264", source.to_str().unwrap());
+        file.size_bytes = 3;
+        let lib = Library {
+            id: "l1".into(),
+            name: "Test".into(),
+            source_paths: vec![tmp.path().to_string_lossy().to_string()],
+            cache_dir: cache.to_string_lossy().to_string(),
+            output_dir: None,
+            container_filter: default_container_filter(),
+            exclude_patterns: vec![],
+            folder_watch: false,
+            scan_interval_secs: 3600,
+            intake_delay_secs: 0,
+            skip_hardlinks: false,
+            scan_on_start: false,
+            scanner_threads: 4,
+            paused: false,
+            staging_mode: true,
+            max_staged_files: 0,
+            min_cache_free_mib: 0,
+            staging_auto_expire_hours: 0,
+            staging_expire_action: StagingExpireAction::Reject,
+            quarantine_dir: None,
+            auto_quarantine_corrupted: false,
+            schedule: default_schedule(),
+            health_check_mode: HealthCheckMode::Off,
+            health_check_gpu: false,
+            transcode_profile: TranscodeProfile::default(),
+            flow_id: Some("flow1".into()),
+            priority: 0,
+            queue_order: None,
+            required_node_tags: vec![],
+            variables: BTreeMap::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let graph = FlowGraph {
+            nodes: vec![
+                mk_node("i", "input_file", json!({})),
+                mk_node("w", "workspace_copy", json!({})),
+                mk_node("changed", "check_file_changed", json!({})),
+                mk_node("hash", "file_hash", json!({"key":"test"})),
+                mk_node(
+                    "eq",
+                    "check_variable",
+                    json!({"key":"test","operator":"equals","value":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}),
+                ),
+                mk_node("side", "check_sibling", json!({"suffix":".en.srt"})),
+                mk_node("reset", "workspace_reset", json!({"clear":true})),
+                mk_node("again", "check_file_changed", json!({})),
+                mk_node("end", "stop_skip", json!({"reason":"verified"})),
+            ],
+            edges: vec![
+                mk_edge("1", "i", "out", "w"),
+                mk_edge("2", "w", "out", "changed"),
+                mk_edge("3", "changed", "true", "hash"),
+                mk_edge("4", "hash", "out", "eq"),
+                mk_edge("5", "eq", "true", "side"),
+                mk_edge("6", "side", "true", "reset"),
+                mk_edge("7", "reset", "out", "again"),
+                mk_edge("8", "again", "false", "end"),
+            ],
+        };
+        let (_, cancel) = watch::channel(false);
+        let result = execute_flow(
+            "test",
+            &graph,
+            &file,
+            &lib,
+            3,
+            &NodeCapabilities::default(),
+            mpsc::unbounded_channel().0,
+            mpsc::unbounded_channel().0,
+            cancel,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(result, FlowExecutionOutcome::Skip{ref reason,..} if reason=="verified"),
+            "{result:?}"
+        );
+        assert_eq!(fs::read(&source).await.unwrap(), b"abc");
+        assert_eq!(fs::read(&other).await.unwrap(), b"preserve");
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 1);
     }
 
     fn mk_node(id: &str, block_type: &str, cfg: serde_json::Value) -> FlowNode {
@@ -10373,6 +10735,7 @@ mod tests {
             staged_source_size_bytes: None,
             staged_source_mtime_ms: None,
             staged_at: None,
+            staged_reviewed_at: None,
             staged_quality_metrics: None,
             output_path: None,
             quarantined_path: None,
@@ -10585,6 +10948,7 @@ mod tests {
             staged_source_size_bytes: None,
             staged_source_mtime_ms: None,
             staged_at: None,
+            staged_reviewed_at: None,
             staged_quality_metrics: None,
             output_path: None,
             quarantined_path: None,

@@ -228,6 +228,7 @@ export interface MediaFile {
   probeJson: Record<string, unknown> | null;
   stagedCachePath: string | null;
   stagedSizeBytes: number | null;
+  stagedReviewedAt?: string | null;
   stagedAt?: string | null;
   stagedQualityMetrics?: QualityMetricsSummary | null;
   quarantinedPath?: string | null;
@@ -1040,7 +1041,7 @@ export interface CacheCapacity {
   blockedReason: string | null;
 }
 
-export type StagingDecision = 'approve' | 'reject' | 'fail';
+export type StagingDecision = 'reviewed' | 'requeue_staged' | 'approve' | 'reject' | 'fail';
 
 export interface StagingResult {
   fileId: string;

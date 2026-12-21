@@ -38,6 +38,33 @@ fn bind_filter<'a>(
 }
 
 impl Database {
+    /// Capture a single, lightweight snapshot across all pages. Every later
+    /// decision is checked against this candidate's timestamp under a lease.
+    pub async fn staged_selection(&self, mut filter: FileQuery) -> Result<Vec<serde_json::Value>> {
+        filter.status = Some("staged".into());
+        let (predicate, binds) = Self::file_predicate(&filter);
+        let sql = format!("SELECT f.id, f.abs_path, f.staged_at, f.staged_cache_path, f.staged_reviewed_at,
+            f.size_bytes, f.staged_size_bytes FROM media_files f JOIN libraries l ON l.id=f.library_id
+            WHERE {predicate} ORDER BY f.id");
+        bind_filter(&sql, &binds)
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(|row| {
+                Ok(serde_json::json!({
+                    "id": row.try_get::<String,_>("id")?,
+                    "status": "staged",
+                    "absPath": row.try_get::<String,_>("abs_path")?,
+                    "stagedAt": row.try_get::<Option<String>,_>("staged_at")?,
+                    "stagedReviewedAt": row.try_get::<Option<String>,_>("staged_reviewed_at")?,
+                    "stagedCachePath": row.try_get::<Option<String>,_>("staged_cache_path")?,
+                    "sizeBytes": row.try_get::<i64,_>("size_bytes")?,
+                    "stagedSizeBytes": row.try_get::<Option<i64>,_>("staged_size_bytes")?,
+                }))
+            })
+            .collect()
+    }
+
     pub async fn skip_pending_health(&self, id: &str) -> Result<bool> {
         let sql = format!("UPDATE media_files AS f SET health_status='unscanned', updated_at=?
             WHERE f.id=? AND f.health_status='queued' AND f.status NOT IN ('hold','processing','staged')

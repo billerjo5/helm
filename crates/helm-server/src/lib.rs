@@ -1,6 +1,8 @@
 pub mod auth;
 pub mod automations;
 pub mod backup_status;
+mod cache;
+mod file_recovery;
 pub mod cron;
 pub mod nodes_ws;
 pub mod oidc;
@@ -262,8 +264,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/files/bulk", post(bulk_file_action))
         .route("/files/selection", post(file_selection))
         .route("/files/export.csv", get(export_files))
+        .route("/system/cache", get(cache::list).post(cache::clean))
+        .route("/staging/selection", get(staged_selection))
         .route("/staging/capacity", get(staging_capacity))
         .route("/files/{id}", get(get_file).delete(delete_file))
+        .route("/files/{id}/move", post(file_recovery::move_file))
+        .route("/files/{id}/download", get(file_recovery::download))
         .route("/files/{id}/requeue", post(requeue_file))
         .route("/files/{id}/health-check", post(queue_health_check))
         .route("/files/{id}/rescan", post(rescan_file))
@@ -1877,6 +1883,13 @@ async fn delete_quarantined_file_handler(
     Ok(Json(json!({ "deleted": true })))
 }
 
+async fn staged_selection(
+    State(state): State<AppState>,
+    Query(q): Query<FilesQueryParams>,
+) -> ApiResult<Vec<serde_json::Value>> {
+    Ok(Json(state.db.staged_selection(file_query(q)?).await?))
+}
+
 async fn staging_capacity(
     State(state): State<AppState>,
 ) -> ApiResult<Vec<helm_worker::capacity::CacheCapacity>> {
@@ -1931,7 +1944,7 @@ async fn review_staged_batch(
                 affected += 1;
                 results.push(json!({
                     "fileId": id, "ok": true, "status": file.status,
-                    "cleanupPending": file.staged_cache_path.is_some(),
+                    "cleanupPending": file.status != FileStatus::Staged && file.staged_cache_path.is_some(),
                 }));
             }
             Err(err) => results.push(json!({"fileId": id, "ok": false, "error": err.to_string()})),
@@ -1945,6 +1958,8 @@ async fn bulk_file_action(
     Json(req): Json<BulkFileActionRequest>,
 ) -> ApiResult<serde_json::Value> {
     let decision = match req.action.as_str() {
+        "reviewed" => Some(StagingDecision::Reviewed),
+        "requeue_staged" => Some(StagingDecision::Requeue),
         "approve" => Some(StagingDecision::Approve),
         "reject" => Some(StagingDecision::Reject),
         "fail" => Some(StagingDecision::Fail),
@@ -3171,6 +3186,15 @@ async fn put_settings(
     Json(mut body): Json<serde_json::Map<String, serde_json::Value>>,
 ) -> ApiResult<serde_json::Map<String, serde_json::Value>> {
     let mut notify_workers = false;
+    if let Some(limit) = body.get("max_pending_outputs") {
+        if !limit.as_u64().is_some_and(|n| n <= 1_000_000) {
+            return Err(ApiError::bad_request("max_pending_outputs must be an integer from 0 to 1000000"));
+        }
+        notify_workers = true;
+    }
+    if body.get("keep_failed_outputs").is_some_and(|value| !value.is_boolean()) {
+        return Err(ApiError::bad_request("keep_failed_outputs must be a boolean"));
+    }
     if body.contains_key("oidc_config") {
         return Err(ApiError::bad_request(
             "OIDC configuration must be managed via /api/v1/auth/oidc/config",

@@ -1,6 +1,9 @@
 import { SourceProbe } from '../components/SourceProbe';
-import { StagingCapacity, useStagingReview, type ReviewFile } from '../components/StagingReview';
-import { useEffect, useState } from 'react';
+import { FileLocation } from '../components/FileLocation';
+import { CacheBrowser } from '../components/CacheBrowser';
+import { sizeComparison } from '../lib/staging';
+import { StagingActivity, StagingCapacity, useStagingReview, type ReviewFile } from '../components/StagingReview';
+import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowDown,
@@ -373,6 +376,24 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
   };
 
   const visibleIds = new Set(items.map(f => f.id));
+  const filterKey = JSON.stringify(filters);
+  const currentFilter = useRef(filterKey);
+  useEffect(() => {
+    currentFilter.current = filterKey;
+    setSelected([]);
+  }, [filterKey]);
+  const [loadingSelection, setLoadingSelection] = useState(false);
+  const selectMatching = async () => {
+    setLoadingSelection(true);
+    try {
+      const rows = await helmApi.stagedSelection(filters);
+      if (currentFilter.current === filterKey) setSelected(rows);
+    } catch (error) {
+      notify('error', 'Could not load staged outputs', error instanceof Error ? error.message : undefined);
+    } finally {
+      setLoadingSelection(false);
+    }
+  };
   const allVisibleSelected = items.length > 0 && items.every(f => selectedIds.includes(f.id));
 
   const toggleAll = () => {
@@ -857,12 +878,20 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
         </div>
       )}
 
+      {authStatus && isAdmin && status === 'staged' && <CacheBrowser />}
+      {status === 'staged' && <StagingActivity libraryId={libraryId} />}
       <StagingCapacity libraries={libraries} libraryId={libraryId} showAll={status === 'staged'} />
 
       {total > 0 && !invalidFilters && (
         <FilteredActions key={JSON.stringify(filters)} filters={filters} total={total}
           writable={Boolean(authStatus && (!authStatus.authEnabled || (authStatus.authenticated && authStatus.user?.role !== 'viewer')))}
           onApplied={() => { setSelected([]); setPage(0); }} />
+      )}
+
+      {status === 'staged' && total > 0 && !invalidFilters && (
+        <Button size="sm" variant="secondary" disabled={loadingSelection} onClick={selectMatching}>
+          {loadingSelection ? 'Selecting…' : 'Select all matching staged outputs'}
+        </Button>
       )}
 
       {/* Bulk action bar */}
@@ -873,9 +902,7 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
           </span>
           <div className="flex flex-wrap items-center gap-1.5">
             <Button variant="ghost" size="xs" onClick={() => setSelected([])}>Clear selection</Button>
-            {stagedSelection.length > 200 ? (
-              <span className="text-xs text-amber-300">Review up to 200 outputs at a time.</span>
-            ) : stagedSelection.length > 0 ? (
+            {stagedSelection.length > 0 ? (
               <>
                 {stagedSelection.length !== selected.length && (
                   <span className="text-xs text-amber-300">Only the {stagedSelection.length} staged outputs will be reviewed.</span>
@@ -1046,7 +1073,9 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                       <td className="px-3 py-2 font-mono text-[11px] text-slate-200 whitespace-nowrap tabular-nums">
                         {formatBytes(f.sizeBytes)}
                         {f.stagedSizeBytes != null && (
-                          <div className="text-amber-300">→ {formatBytes(f.stagedSizeBytes)}</div>
+                          <div className="text-amber-300" title={sizeComparison(f.sizeBytes, f.stagedSizeBytes)}>
+                            → {formatBytes(f.stagedSizeBytes)} {f.stagedReviewedAt && '· Reviewed'}
+                          </div>
                         )}
                       </td>
                     )}
@@ -1233,6 +1262,7 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
             </div>
 
             <div className="flex-1 overflow-y-auto p-4 space-y-4">
+              {authStatus && isAdmin && <FileLocation key={inspectFile.id + inspectFile.absPath} file={inspectFile} onMoved={setInspectFile} />}
               {inspectFile.intake && !inspectFile.quarantinedPath && (
                 <div className="space-y-2 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
                   <div>{intakeReason(inspectFile)}</div>
@@ -1331,6 +1361,11 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                   <div className="text-xs text-amber-200">
                     Staged output ready: <strong>{formatBytes(inspectFile.stagedSizeBytes)}</strong>{' '}
                     (original {formatBytes(inspectFile.sizeBytes)})
+                    {inspectFile.stagedSizeBytes != null && <div>{sizeComparison(inspectFile.sizeBytes, inspectFile.stagedSizeBytes)}</div>}
+                    <div className="break-all">Source · {inspectFile.absPath}</div>
+                    <div className="break-all">Cache · {inspectFile.stagedCachePath}</div>
+                    {inspectFile.stagedReviewedAt && <div>Reviewed {new Date(inspectFile.stagedReviewedAt).toLocaleString()}</div>}
+                    <p>Approve retries publication from this cache without encoding again.</p>
                     {(() => {
                       const expiryText = formatStagedExpiry(
                         inspectFile,
@@ -1343,7 +1378,7 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                       ) : null;
                     })()}
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     {review.buttons([inspectFile])}
                   </div>
                 </div>
