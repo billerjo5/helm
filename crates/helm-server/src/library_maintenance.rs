@@ -1242,6 +1242,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn filtered_queue_preview_export_and_apply_share_the_same_scope() {
+        let tmp = TempDir::new().unwrap();
+        let (app, state) = make_app(tmp.path()).await;
+        let src = tmp.path().join("films");
+        std::fs::create_dir(&src).unwrap();
+        let lib = create_lib(&state, "Movies", &src, &tmp.path().join("cache")).await;
+        let path = src.join("film.mp4");
+        write_clip(&path);
+        state.watchers.scan_library(&lib.id, false).await.unwrap();
+        let file = state
+            .db
+            .get_file_by_path(path.to_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let request = |token: Option<&str>| {
+            Request::post("/api/v1/files/selection")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "filters":{"libraryId":lib.id,"search":"film","maxDurationSecs":100},
+                        "action":"skip","previewToken":token
+                    })
+                    .to_string(),
+                ))
+                .unwrap()
+        };
+        let preview = json_body(app.clone().oneshot(request(None)).await.unwrap()).await;
+        assert_eq!(preview["eligible"], 1, "{preview}");
+        let token = preview["previewToken"].as_str().unwrap();
+        let export = app
+            .clone()
+            .oneshot(
+                Request::get("/api/v1/files/export.csv?search=film&maxDurationSecs=100")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(export.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(export.into_body(), 4096)
+            .await
+            .unwrap();
+        assert!(std::str::from_utf8(&bytes).unwrap().contains(&file.id));
+        let invalid = app
+            .clone()
+            .oneshot(
+                Request::get("/api/v1/files?minDurationSecs=5&maxDurationSecs=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        let result = json_body(app.clone().oneshot(request(Some(token))).await.unwrap()).await;
+        assert_eq!(result["affected"], 1, "{result}");
+        assert_eq!(
+            app.clone()
+                .oneshot(request(Some(token)))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        state
+            .db
+            .update_file_health(&file.id, HealthStatus::Queued, None)
+            .await
+            .unwrap();
+        let selected = Request::post("/api/v1/files/bulk")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({"fileIds":[file.id],"action":"skip_health"}).to_string(),
+            ))
+            .unwrap();
+        let response = json_body(app.oneshot(selected).await.unwrap()).await;
+        assert_eq!(response["affected"], 1, "{response}");
+        let after = state.db.get_file(&file.id).await.unwrap().unwrap();
+        assert_eq!(after.health_status, HealthStatus::Unscanned);
+        assert_eq!(after.status, FileStatus::Skipped);
+        assert!(path.exists());
+    }
+
+    #[tokio::test]
     async fn maintenance_endpoints_and_protections() {
         let tmp = TempDir::new().unwrap();
         let (app, state) = make_app(tmp.path()).await;

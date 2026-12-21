@@ -217,3 +217,17 @@ All three fields are nonnegative integers and default to zero (disabled). Relay 
 | `DELETE` | `/api/v1/auth/users/{id}` | Delete a user (admin only). |
 | `GET` / `POST` | `/api/v1/auth/api-keys` | List or create scoped API keys (admin only). |
 | `DELETE` | `/api/v1/auth/api-keys/{id}` | Revoke and delete an API key (admin only). |
+
+## Filtered queue actions and export
+
+Use `GET /api/v1/files` with `audioCodec`, `minBitrateBps`, `maxBitrateBps`, `minDurationSecs` and `maxDurationSecs` alongside the existing library, status and media filters. Bounds are inclusive whole numbers. `GET /api/v1/files/export.csv` exports the matching IDs in ID order across all pages from one database snapshot. Exports over 64 MiB require narrower filters.
+
+Send the following body to `POST /api/v1/files/selection` to preview across pages.
+
+```json
+{"filters":{"status":"queued","audioCodec":"opus"},"action":"skip"}
+```
+
+The response includes the matching count, eligible count, example paths and a preview token. Repeat the request with the returned `previewToken` at the top level to apply it. A changed selection returns HTTP 409 and leaves all records untouched. An empty filters object matches the entire index.
+
+Available actions are `skip`, `requeue`, `health_check`, `skip_health` and `reset_priority`. Held, busy, reserved, staged, quarantined and intake records are protected. Skipping a pending health check returns it to unscanned and leaves transcode status unchanged. Use `POST /api/v1/files/bulk` with explicit file IDs for selected rows.
