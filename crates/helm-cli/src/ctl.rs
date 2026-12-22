@@ -65,6 +65,15 @@ pub enum QueueCmd {
     Show,
     /// Change the global dispatch order (administrator)
     Sort { order: String },
+    /// Update queue preferences (administrator). Omitted settings stay unchanged.
+    Priority {
+        #[arg(long, value_parser = ["balanced", "transcode", "health_check"])]
+        jobs: Option<String>,
+        #[arg(long)]
+        libraries: Option<bool>,
+        #[arg(long)]
+        files: Option<bool>,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -903,10 +912,30 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
             let order = entry["currentValue"].as_str().context("Missing queue order")?;
             let options = entry["allowedValues"].as_array().context("Missing dispatch policies")?
                 .iter().filter_map(Value::as_str).collect::<Vec<_>>();
+            let current = |key: &str| schema.json["settings"].as_array()
+                .and_then(|rows| rows.iter().find(|r| r["key"] == key))
+                .map(|row| &row["currentValue"]);
+            let jobs = current("queue_priority").and_then(Value::as_str).unwrap_or("balanced");
+            let libraries = current("alternate_libraries").and_then(Value::as_bool).unwrap_or(false);
+            let files = current("use_file_priority").and_then(Value::as_bool).unwrap_or(true);
             Ok(CtlOutput {
-                json: json!({"order": order, "available": options}),
-                human: format!("Default order: {order}\nAvailable: {}", options.join(", ")),
+                json: json!({"order": order, "available": options, "queuePriority": jobs,
+                    "alternateLibraries": libraries, "useFilePriority": files}),
+                human: format!("Default order: {order}\nQueue preference: {jobs}\nAlternate libraries: {libraries}\nUse file priority: {files}\nAvailable: {}", options.join(", ")),
             })
+        }
+        CtlAction::Queue { cmd: QueueCmd::Priority { jobs, libraries, files } } => {
+            let mut patch = serde_json::Map::new();
+            if let Some(value) = jobs { patch.insert("queue_priority".into(), json!(value)); }
+            if let Some(value) = libraries { patch.insert("alternate_libraries".into(), json!(value)); }
+            if let Some(value) = files { patch.insert("use_file_priority".into(), json!(value)); }
+            if patch.is_empty() { anyhow::bail!("Specify --jobs, --libraries or --files"); }
+            let updated = client.request_json(reqwest::Method::PUT, &["api", "v1", "system", "settings"],
+                &[], Some(Value::Object(patch.clone()))).await?;
+            for (key, value) in &patch {
+                if updated.get(key) != Some(value) { anyhow::bail!("Server did not confirm {key}"); }
+            }
+            Ok(CtlOutput { human: format!("Updated queue preferences: {}", json!(patch)), json: Value::Object(patch) })
         }
         CtlAction::Queue { cmd: QueueCmd::Sort { order } } => {
             let parsed = helm_core::QueueOrder::from_str_strict(&order).map_err(|e| anyhow!(e))?;
@@ -2390,8 +2419,14 @@ mod tests {
         assert_eq!(desc_res.json["settings"][0]["key"], "queue_order");
         let queue = |cmd| token_only(CtlAction::Queue { cmd });
         execute_ctl(queue(QueueCmd::Sort { order: "duration_desc".into() })).await.unwrap();
+        execute_ctl(queue(QueueCmd::Priority {
+            jobs: Some("health_check".into()), libraries: Some(true), files: Some(false),
+        })).await.unwrap();
         let policy = execute_ctl(queue(QueueCmd::Show)).await.unwrap();
         assert_eq!(policy.json["order"], "duration_desc");
+        assert_eq!(policy.json["queuePriority"], "health_check");
+        assert_eq!(policy.json["alternateLibraries"], true);
+        assert_eq!(policy.json["useFilePriority"], false);
         assert_eq!(policy.json["available"], json!(helm_core::QueueOrder::ALL));
         assert!(execute_ctl(queue(QueueCmd::Sort { order: "random".into() })).await.is_err());
 

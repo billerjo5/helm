@@ -554,6 +554,25 @@ pub async fn get_settings_schema(
             "currentValue": current.get("queue_order").cloned().unwrap_or_else(|| json!("oldest_first")),
         }),
         json!({
+            "key": "queue_priority", "group": "queue", "type": "string",
+            "default": "balanced", "allowedValues": ["balanced", "transcode", "health_check"],
+            "writable": true,
+            "description": "Prefer one queue across eligible workers, or let both pools run independently.",
+            "currentValue": current.get("queue_priority").cloned().unwrap_or_else(|| json!("balanced")),
+        }),
+        json!({
+            "key": "alternate_libraries", "group": "queue", "type": "boolean",
+            "default": false, "allowedValues": [true, false], "writable": true,
+            "description": "Rotate among libraries of equal priority within each queue.",
+            "currentValue": current.get("alternate_libraries").cloned().unwrap_or_else(|| json!(false)),
+        }),
+        json!({
+            "key": "use_file_priority", "group": "queue", "type": "boolean",
+            "default": true, "allowedValues": [true, false], "writable": true,
+            "description": "Honor saved per-file priorities before applying library rotation and sort order.",
+            "currentValue": current.get("use_file_priority").cloned().unwrap_or_else(|| json!(true)),
+        }),
+        json!({
             "key": "backup_schedule",
             "group": "backups",
             "type": "object",

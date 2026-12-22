@@ -742,6 +742,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queue_rotation_matches_paged_preview_and_respects_priorities() -> Result<()> {
+        use crate::FileQuery;
+        use serde_json::json;
+        let (_tmp, db) = setup_db().await;
+        let mut libs = [create_lib(&db, "Movies", "/movies").await, create_lib(&db, "Shows", "/shows").await];
+        libs.sort_by(|a, b| a.id.cmp(&b.id));
+        let [a, b] = libs;
+        for (lib, ids) in [(&a, ["a1", "a2", "a3"]), (&b, ["b1", "b2", "b3"])] {
+            for id in ids {
+                insert_file(&db, id, &lib.id, &format!("/media/{id}"), "queued", "queued", None).await;
+            }
+        }
+        let eligible = [(a.id.clone(), 0, QueueOrder::FilenameAsc), (b.id.clone(), 0, QueueOrder::FilenameDesc)];
+        db.set_setting("queue_order", &json!("filename_asc")).await?;
+        sqlx::query("UPDATE libraries SET queue_order='filename_desc' WHERE id=?")
+            .bind(&b.id).execute(&db.pool).await?;
+        db.set_setting("alternate_libraries", &json!(true)).await?;
+        sqlx::query("UPDATE media_files SET queue_priority=3 WHERE id='b1'").execute(&db.pool).await?;
+        let preview = |offset| db.list_files(FileQuery {
+            sort_by: Some("queue_order".into()), status: Some("queued".into()),
+            offset, limit: 3, ..Default::default()
+        });
+        assert_eq!(preview(0).await?.items[0].id, "b1");
+        db.set_setting("use_file_priority", &json!(false)).await?;
+        assert_eq!(preview(1).await?.items.into_iter().map(|f| f.id).collect::<Vec<_>>(), ["b3", "a2", "b2"]);
+        assert_eq!(db.claim_next_health_file_ordered(&eligible, &[]).await?.unwrap().id, "a1");
+        assert_eq!(db.claim_next_transcode_file_ordered(&eligible, &[]).await?.unwrap().id, "a1");
+        assert_eq!(preview(0).await?.items[0].id, "b3");
+        for id in ["b3", "a2", "b2"] {
+            assert_eq!(db.clone().claim_next_transcode_file_ordered(&eligible, &[]).await?.unwrap().id, id);
+        }
+        db.set_setting("use_file_priority", &json!(true)).await?;
+        assert_eq!(preview(0).await?.items[0].id, "b1");
+        let higher = [(a.id.clone(), 1, QueueOrder::FilenameAsc), eligible[1].clone()];
+        assert_eq!(db.claim_next_transcode_file_ordered(&higher, &[]).await?.unwrap().id, "a3");
+        assert!(!db.has_pending_queue(false, &[b.id.clone()], &["b1".into()]).await?);
+        assert_eq!(db.claim_next_transcode_file_ordered(&eligible, &[]).await?.unwrap().id, "b1");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn dispatch_and_preview_share_metadata_sort_and_null_policy() {
         use crate::FileQuery;
         let (_tmp, db) = setup_db().await;

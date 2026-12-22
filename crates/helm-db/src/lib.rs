@@ -65,6 +65,8 @@ fn normalize_staged_sha256(raw: &str) -> Result<String> {
 #[derive(Clone)]
 pub struct Database {
     pool: SqlitePool,
+    // Dispatch is serialized by WorkerManager. Previews take a read-only snapshot.
+    queue_cursors: std::sync::Arc<std::sync::Mutex<HashMap<(bool, i32), String>>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -154,7 +156,7 @@ fn escape_like_literal(s: &str) -> String {
     out
 }
 
-fn queue_order_sql(order: QueueOrder, prefix: &str) -> String {
+fn queue_order_sql(order: QueueOrder, prefix: &str, use_file_priority: bool) -> String {
     use QueueOrder::*;
     let p = prefix;
     // Only static expressions reach ORDER BY. A final unique key keeps pagination
@@ -186,42 +188,59 @@ fn queue_order_sql(order: QueueOrder, prefix: &str) -> String {
         ResolutionAsc => format!("({p}video_width * {p}video_height) ASC NULLS LAST"),
         ResolutionDesc => format!("({p}video_width * {p}video_height) DESC NULLS LAST"),
     };
-    format!("{p}queue_priority DESC, {sort}, {p}id")
+    if use_file_priority {
+        format!("{p}queue_priority DESC, {sort}, {p}id")
+    } else {
+        format!("{sort}, {p}id")
+    }
 }
+
+type QueueGroups = BTreeMap<(QueueOrder, Option<String>), Vec<String>>;
 
 /// Partition `(library_id, priority, effective_queue_order)` into deterministic priority tiers
 /// (highest priority first), grouped by effective `QueueOrder` within each tier.
 /// Shared by both worker claim scheduling and `list_files(sortBy=queue_order)`.
 fn partition_libraries_by_priority_and_order(
     libraries: &[(String, i32, QueueOrder)],
-) -> BTreeMap<Reverse<i32>, BTreeMap<QueueOrder, Vec<String>>> {
-    let mut tiers: BTreeMap<Reverse<i32>, BTreeMap<QueueOrder, Vec<String>>> = BTreeMap::new();
+    alternate: bool,
+) -> BTreeMap<Reverse<i32>, QueueGroups> {
+    let mut tiers: BTreeMap<Reverse<i32>, QueueGroups> = BTreeMap::new();
     for (lib_id, prio, order) in libraries {
         tiers
             .entry(Reverse(*prio))
             .or_default()
-            .entry(*order)
+            .entry((*order, alternate.then(|| lib_id.clone())))
             .or_default()
             .push(lib_id.clone());
     }
     tiers
 }
 
-/// Canonical tie-breaker when multiple libraries in the same priority tier use different
-/// `QueueOrder` policies: compare per-file `queue_priority` (highest first), then earliest
-/// `created_at`, then `id`. Shared by both worker claim scheduling and `list_files(sortBy=queue_order)`.
-fn compare_tier_candidates(
-    a_queue_priority: i32,
-    a_created_at: &str,
-    a_id: &str,
-    b_queue_priority: i32,
-    b_created_at: &str,
-    b_id: &str,
-) -> std::cmp::Ordering {
-    b_queue_priority
-        .cmp(&a_queue_priority)
-        .then_with(|| a_created_at.cmp(b_created_at))
-        .then_with(|| a_id.cmp(b_id))
+/// A single stream head per order, or per library when rotating. File priority
+/// precedes rotation. An empty cursor starts with the lowest library ID.
+struct QueueHead {
+    id: String,
+    library_id: String,
+    priority: i32,
+    created: String,
+}
+
+impl QueueHead {
+    fn rank<'a>(&'a self, cursor: Option<&str>, use_priority: bool) -> (Reverse<i32>, bool, &'a str, &'a str) {
+        let priority = Reverse(if use_priority { self.priority } else { 0 });
+        match cursor {
+            Some(last) => (priority, self.library_id.as_str() <= last, &self.library_id, &self.id),
+            None => (priority, false, &self.created, &self.id),
+        }
+    }
+}
+
+fn claim_filter(health: bool) -> &'static str {
+    if health {
+        "health_status = 'queued' AND status NOT IN ('processing', 'hold') AND quarantined_path IS NULL AND intake_since_ms IS NULL"
+    } else {
+        "status = 'queued' AND quarantined_path IS NULL AND intake_since_ms IS NULL AND id NOT IN (SELECT file_id FROM flow_handoffs WHERE status IN ('waiting', 'running')) AND id NOT IN (SELECT file_id FROM automation_run_items WHERE status IN ('queued', 'running', 'handed_off'))"
+    }
 }
 
 pub fn normalize_language_filter_code(raw: &str) -> String {
@@ -388,7 +407,7 @@ impl Database {
 
         sqlx::migrate!("./migrations").run(&pool).await?;
 
-        let db = Self { pool };
+        let db = Self { pool, queue_cursors: Default::default() };
         if let Err(err) = db.backfill_track_filter_metadata().await {
             tracing::warn!(%err, "Track filter metadata backfill failed");
         }
@@ -1518,6 +1537,32 @@ impl Database {
         Ok(res.rows_affected())
     }
 
+    async fn queue_options(&self) -> Result<(bool, bool)> {
+        let (alternate, use_priority): (bool, bool) = sqlx::query_as(
+            "SELECT EXISTS(SELECT 1 FROM settings WHERE key='alternate_libraries' AND value_json='true'),
+                    NOT EXISTS(SELECT 1 FROM settings WHERE key='use_file_priority' AND value_json='false')"
+        ).fetch_one(&self.pool).await?;
+        Ok((alternate, use_priority))
+    }
+
+    fn queue_cursor(&self, health: bool, priority: i32) -> String {
+        self.queue_cursors.lock().unwrap().get(&(health, priority)).cloned().unwrap_or_default()
+    }
+
+    pub async fn has_pending_queue(&self, health: bool, libraries: &[String], locked: &[String]) -> Result<bool> {
+        if libraries.is_empty() {
+            return Ok(false);
+        }
+        let sql = format!(
+            "SELECT EXISTS(SELECT 1 FROM media_files WHERE {} AND library_id IN (SELECT value FROM json_each(?))
+             AND id NOT IN (SELECT value FROM json_each(?)))", claim_filter(health)
+        );
+        Ok(sqlx::query_scalar(&sql)
+            .bind(serde_json::to_string(libraries)?)
+            .bind(serde_json::to_string(locked)?)
+            .fetch_one(&self.pool).await?)
+    }
+
     pub async fn get_global_queue_order(&self) -> Result<QueueOrder> {
         let val = self.get_setting("queue_order").await?;
         Ok(val
@@ -1773,6 +1818,7 @@ impl Database {
                     &where_sql,
                     &binds,
                     query.library_id.as_deref().filter(|s| !s.is_empty()),
+                    query.health_status.as_deref() == Some("queued") && query.status.as_deref() != Some("queued"),
                     total,
                     limit,
                     offset,
@@ -1833,6 +1879,7 @@ impl Database {
         where_sql: &str,
         binds: &[SqlBind],
         library_id_filter: Option<&str>,
+        is_health: bool,
         total: i64,
         limit: i64,
         offset: i64,
@@ -1852,14 +1899,15 @@ impl Database {
             return Ok(Vec::new());
         }
 
-        let tiers = partition_libraries_by_priority_and_order(&target_libs);
+        let (alternate, use_priority) = self.queue_options().await?;
+        let tiers = partition_libraries_by_priority_and_order(&target_libs, alternate);
 
         // Fast path: all matching libraries share a single priority tier and a single QueueOrder.
         if tiers.len() == 1 {
             let order_groups = tiers.values().next().unwrap();
             if order_groups.len() == 1 {
-                let &order = order_groups.keys().next().unwrap();
-                let order_sql = queue_order_sql(order, "f.");
+                let &(order, _) = order_groups.keys().next().unwrap();
+                let order_sql = queue_order_sql(order, "f.", use_priority);
                 let list_sql = format!(
                     "SELECT f.* FROM media_files f JOIN libraries l ON l.id = f.library_id WHERE {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?"
                 );
@@ -1879,7 +1927,8 @@ impl Database {
         let mut remaining_take = limit;
         let mut items: Vec<MediaFile> = Vec::with_capacity(limit as usize);
 
-        for (_prio, order_groups) in tiers {
+        for (Reverse(tier), order_groups) in tiers {
+            let mut cursor = alternate.then(|| self.queue_cursor(is_health, tier));
             if remaining_take <= 0 {
                 break;
             }
@@ -1917,9 +1966,9 @@ impl Database {
 
             let take_from_tier = remaining_take.min(tier_count - remaining_skip);
             if order_groups.len() == 1 {
-                let (&order, lib_ids) = order_groups.iter().next().unwrap();
+                let (&(order, _), lib_ids) = order_groups.iter().next().unwrap();
                 let lib_ph = lib_ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
-                let order_sql = queue_order_sql(order, "f.");
+                let order_sql = queue_order_sql(order, "f.", use_priority);
                 let sql = format!(
                     "SELECT f.* FROM media_files f JOIN libraries l ON l.id = f.library_id WHERE {where_sql} AND f.library_id IN ({lib_ph}) ORDER BY {order_sql} LIMIT ? OFFSET ?"
                 );
@@ -1945,13 +1994,13 @@ impl Database {
                 // Multiple QueueOrder policies share this priority tier: perform the exact same
                 // k-way head merge used by `claim_next_file_ordered`.
                 let need = remaining_skip + take_from_tier;
-                let mut streams: Vec<VecDeque<(String, i32, String)>> =
+                let mut streams: Vec<VecDeque<QueueHead>> =
                     Vec::with_capacity(order_groups.len());
-                for (&order, lib_ids) in &order_groups {
+                for (&(order, _), lib_ids) in &order_groups {
                     let lib_ph = lib_ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
-                    let order_sql = queue_order_sql(order, "f.");
+                    let order_sql = queue_order_sql(order, "f.", use_priority);
                     let sql = format!(
-                        "SELECT f.id, f.queue_priority, f.created_at FROM media_files f JOIN libraries l ON l.id = f.library_id WHERE {where_sql} AND f.library_id IN ({lib_ph}) ORDER BY {order_sql} LIMIT ?"
+                        "SELECT f.id, f.library_id, f.queue_priority, f.created_at FROM media_files f JOIN libraries l ON l.id = f.library_id WHERE {where_sql} AND f.library_id IN ({lib_ph}) ORDER BY {order_sql} LIMIT ?"
                     );
                     let mut q = sqlx::query(&sql);
                     for b in binds {
@@ -1964,14 +2013,15 @@ impl Database {
                         q = q.bind(id);
                     }
                     let rows = q.bind(need).fetch_all(&self.pool).await?;
-                    let stream: VecDeque<(String, i32, String)> = rows
+                    let stream: VecDeque<QueueHead> = rows
                         .iter()
                         .map(|r| {
-                            Ok((
-                                r.try_get::<String, _>("id")?,
-                                r.try_get::<i32, _>("queue_priority").unwrap_or(0),
-                                r.try_get::<String, _>("created_at")?,
-                            ))
+                            Ok(QueueHead {
+                                id: r.try_get("id")?,
+                                library_id: r.try_get("library_id")?,
+                                priority: r.try_get("queue_priority")?,
+                                created: r.try_get("created_at")?,
+                            })
                         })
                         .collect::<Result<_>>()?;
                     if !stream.is_empty() {
@@ -1985,12 +2035,13 @@ impl Database {
                         .iter()
                         .enumerate()
                         .filter_map(|(i, s)| s.front().map(|head| (i, head)))
-                        .min_by(|(_, (a_id, a_prio, a_created)), (_, (b_id, b_prio, b_created))| {
-                            compare_tier_candidates(*a_prio, a_created, a_id, *b_prio, b_created, b_id)
-                        })
+                        .min_by_key(|(_, head)| head.rank(cursor.as_deref(), use_priority))
                         .map(|(i, _)| i);
                     let Some(idx) = best_idx else { break };
-                    let (id, _prio, _created_at) = streams[idx].pop_front().unwrap();
+                    let QueueHead { id, library_id, .. } = streams[idx].pop_front().unwrap();
+                    if alternate {
+                        cursor = Some(library_id);
+                    }
                     if step >= remaining_skip {
                         page_ids.push(id);
                     }
@@ -2710,7 +2761,8 @@ impl Database {
             return Ok(None);
         }
 
-        let tiers = partition_libraries_by_priority_and_order(allowed_libraries);
+        let (alternate, use_priority) = self.queue_options().await?;
+        let tiers = partition_libraries_by_priority_and_order(allowed_libraries, alternate);
 
         let excl_clause = if exclude_file_ids.is_empty() {
             String::new()
@@ -2722,19 +2774,16 @@ impl Database {
                 .join(", ");
             format!(" AND id NOT IN ({ex_ph})")
         };
-        let status_filter = if is_health {
-            "health_status = 'queued' AND status NOT IN ('processing', 'hold') AND quarantined_path IS NULL AND intake_since_ms IS NULL"
-        } else {
-            "status = 'queued' AND quarantined_path IS NULL AND intake_since_ms IS NULL AND id NOT IN (SELECT file_id FROM flow_handoffs WHERE status IN ('waiting', 'running')) AND id NOT IN (SELECT file_id FROM automation_run_items WHERE status IN ('queued', 'running', 'handed_off'))"
-        };
+        let status_filter = claim_filter(is_health);
 
-        for (_prio, order_groups) in tiers {
-            let mut tier_candidates: Vec<MediaFile> = Vec::new();
-            for (order, lib_ids) in order_groups {
+        for (Reverse(tier), order_groups) in tiers {
+            let cursor = alternate.then(|| self.queue_cursor(is_health, tier));
+            let mut tier_candidates: Vec<QueueHead> = Vec::new();
+            for ((order, _), lib_ids) in order_groups {
                 let lib_ph = lib_ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
-                let order_sql = queue_order_sql(order, "");
+                let order_sql = queue_order_sql(order, "", use_priority);
                 let sql = format!(
-                    "SELECT * FROM media_files WHERE {status_filter} AND library_id IN ({lib_ph}){excl_clause} ORDER BY {order_sql} LIMIT 1"
+                    "SELECT id, library_id, queue_priority, created_at FROM media_files WHERE {status_filter} AND library_id IN ({lib_ph}){excl_clause} ORDER BY {order_sql} LIMIT 1"
                 );
                 let mut q = sqlx::query(&sql);
                 for id in &lib_ids {
@@ -2744,25 +2793,17 @@ impl Database {
                     q = q.bind(id);
                 }
                 if let Some(row) = q.fetch_optional(&self.pool).await? {
-                    tier_candidates.push(row_to_file(&row)?);
+                    tier_candidates.push(QueueHead {
+                        id: row.try_get("id")?,
+                        library_id: row.try_get("library_id")?,
+                        priority: row.try_get("queue_priority")?,
+                        created: row.try_get("created_at")?,
+                    });
                 }
             }
-            if tier_candidates.is_empty() {
-                continue;
-            }
-            // If libraries in the same priority tier used different QueueOrders, break ties fairly
-            // and deterministically using the exact same comparator as `list_files(sortBy=queue_order)`.
-            tier_candidates.sort_by(|a, b| {
-                compare_tier_candidates(
-                    a.queue_priority,
-                    &a.created_at,
-                    &a.id,
-                    b.queue_priority,
-                    &b.created_at,
-                    &b.id,
-                )
-            });
-            let winner = &tier_candidates[0];
+            let Some(winner) = tier_candidates.iter()
+                .min_by_key(|head| head.rank(cursor.as_deref(), use_priority))
+            else { continue };
             let now = Utc::now().to_rfc3339();
             let res = if is_health {
                 sqlx::query(
@@ -2787,7 +2828,10 @@ impl Database {
                 .await?
             };
             if res.rows_affected() == 1 {
-                return Ok(self.get_file(&winner.id).await?);
+                if alternate {
+                    self.queue_cursors.lock().unwrap().insert((is_health, tier), winner.library_id.clone());
+                }
+                return self.get_file(&winner.id).await;
             }
             return Ok(None);
         }

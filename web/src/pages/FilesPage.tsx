@@ -854,6 +854,8 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
             <span>
               Workers drain higher-priority libraries first, then order within each library by its
               override or the global default.
+              {settings?.alternate_libraries === true && ' Equal-priority libraries take turns.'}
+              {settings?.use_file_priority === false && ' Saved file priorities are ignored.'}
             </span>
           </div>
           <div className="flex items-center gap-2">
@@ -1010,7 +1012,7 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                             );
                           })()}
                           {(f.queuePriority ?? 0) !== 0 && (
-                            <span title="Per-file queue priority override">
+                            <span title={settings?.use_file_priority === false ? 'Saved priority is currently ignored' : 'Per-file queue priority override'}>
                               <Badge
                                 variant={(f.queuePriority ?? 0) > 0 ? 'cyan' : 'amber'}
                                 className="font-mono !text-[10px]"

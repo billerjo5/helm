@@ -1054,7 +1054,24 @@ impl WorkerManager {
         let embedded_caps = self.capabilities.read().await.clone();
 
         let (slot, _) = current_schedule_slot_and_tz();
-        for mut node in nodes {
+        // In preference mode, visit the entire fleet before allowing fallback
+        // claims. A health-only node must respect a transcode backlog on another
+        // node and vice versa. Dedicated handoffs and automations run only once.
+        let preference = self.db.get_setting("queue_priority").await?;
+        let preferred_health = match preference.as_ref().and_then(serde_json::Value::as_str) {
+            Some("health_check") => Some(true),
+            Some("transcode") => Some(false),
+            _ => None,
+        };
+        let mut preferred_pending = false;
+        let fallback_nodes = if preferred_health.is_some() { nodes.clone() } else { Vec::new() };
+        for (mut node, fallback) in nodes.into_iter().map(|n| (n, false))
+            .chain(fallback_nodes.into_iter().map(|n| (n, true)))
+        {
+            if fallback && preferred_pending {
+                break;
+            }
+            let allow_health = preferred_health.is_none_or(|health| health != fallback);
             if node.paused || node.status != "online" || !node.worker_limits.apply_hour(&node.schedule, slot) {
                 continue;
             }
@@ -1136,7 +1153,7 @@ impl WorkerManager {
             }
             // 0a. Waiting mid-flow worker handoffs routed by required tags / embedded-server policy.
             // Keyset-paginated so an arbitrarily large blocked batch never starves runnable handoffs behind it.
-            if has_waiting_handoffs {
+            if !fallback && has_waiting_handoffs {
                 const PAGE_SIZE: i64 = 500;
                 let mut cursor: Option<(String, String)> = None;
                 let mut saw_unclaimed_handoff = false;
@@ -1432,7 +1449,7 @@ impl WorkerManager {
 
             // 0. Scheduled / API Flow automation run items routed to this node.
             // Keyset-paginated so a large batch targeting another node never starves later items.
-            if has_queued_auto_items {
+            if !fallback && has_queued_auto_items {
                 const PAGE_SIZE: i64 = 500;
                 let mut cursor: Option<(i64, String, i64, String)> = None;
                 let mut saw_unclaimed_item = false;
@@ -1734,7 +1751,31 @@ impl WorkerManager {
                 Vec::new()
             };
 
-            while running_health_gpu < node.worker_limits.health_check_gpu
+            let cpu_health_libs: Vec<(String, i32, QueueOrder)> = node_libs
+                .values()
+                .filter(|l| {
+                    let policy = l.effective_health_policy();
+                    policy.enabled
+                        && policy.allow_cpu_workers
+                        && node_has_required_health_tools(&policy, &node_caps)
+                })
+                .map(|l| {
+                    (
+                        l.id.clone(),
+                        l.priority,
+                        l.queue_order.unwrap_or(global_queue_order),
+                    )
+                })
+                .collect();
+
+            if !fallback && preferred_health == Some(true) && !preferred_pending {
+                let eligible: Vec<_> = gpu_health_libs.iter()
+                    .chain(cpu_health_libs.iter().filter(|_| node.worker_limits.health_check > 0))
+                    .map(|(id, ..)| id.clone()).collect();
+                preferred_pending = self.db.has_pending_queue(true, &eligible, &self.locked_file_ids().await).await?;
+            }
+
+            while allow_health && running_health_gpu < node.worker_limits.health_check_gpu
                 && node.worker_limits.gpu_slot_open(running_gpu, running_health_gpu)
                 && !gpu_health_libs.is_empty()
             {
@@ -1765,24 +1806,7 @@ impl WorkerManager {
                 }
             }
 
-            let cpu_health_libs: Vec<(String, i32, QueueOrder)> = node_libs
-                .values()
-                .filter(|l| {
-                    let policy = l.effective_health_policy();
-                    policy.enabled
-                        && policy.allow_cpu_workers
-                        && node_has_required_health_tools(&policy, &node_caps)
-                })
-                .map(|l| {
-                    (
-                        l.id.clone(),
-                        l.priority,
-                        l.queue_order.unwrap_or(global_queue_order),
-                    )
-                })
-                .collect();
-
-            while running_health_cpu < node.worker_limits.health_check
+            while allow_health && running_health_cpu < node.worker_limits.health_check
                 && !cpu_health_libs.is_empty()
             {
                 let exclude = self.locked_file_ids().await;
@@ -1810,6 +1834,10 @@ impl WorkerManager {
                         break;
                     }
                 }
+            }
+
+            if preferred_health.is_some() && allow_health {
+                continue;
             }
 
             // 2. Partition this node's eligible libraries by GPU vs CPU using THIS node's
@@ -1868,6 +1896,19 @@ impl WorkerManager {
                 } else {
                     cpu_libs.push(entry);
                 }
+            }
+
+            if !fallback && preferred_health == Some(false) && !preferred_pending {
+                // Count configured slots even when occupied, but skip libraries
+                // blocked by routing, tools, cache policy or a disabled pool.
+                let gpu_enabled = node.worker_limits.transcode_gpu > 0
+                    && node.worker_limits.gpu_dispatch_allowed(&node.metrics);
+                let cpu_enabled = controls::cpu_capacity(&node.worker_limits, 0, 0) > 0;
+                let eligible: Vec<_> = gpu_libs.iter().filter(|_| gpu_enabled)
+                    .chain(cpu_libs.iter().filter(|_| cpu_enabled))
+                    .filter(|(id, ..)| capacity.allows(id))
+                    .map(|(id, ..)| id.clone()).collect();
+                preferred_pending = self.db.has_pending_queue(false, &eligible, &self.locked_file_ids().await).await?;
             }
 
             while node.worker_limits.gpu_transcode_open(running_gpu, running_health_gpu)
@@ -6439,6 +6480,142 @@ pub fn is_within_schedule(schedule: &[bool]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn preferred_queue_is_fleet_wide_and_skips_disabled_pools() -> Result<()> {
+        use serde_json::{from_value, json};
+        for prefer_health in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let db = Database::connect(&dir.path().join("db")).await?;
+            let workers = WorkerManager::new(
+                db.clone(),
+                broadcast::channel(32).0,
+                dir.path().to_owned(),
+                "test".into(),
+            )
+            .await?;
+            db.update_node(
+                EMBEDDED_NODE_ID,
+                UpdateNodeRequest {
+                    paused: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await?;
+            let lib = db.create_library(from_value(json!({
+                    "name": "Queue", "sourcePaths": [dir.path().join("media")],
+                    "cacheDir": dir.path().join("cache"), "healthCheckMode": "quick",
+                    "transcodeProfile": TranscodeProfile { enabled: true, hw_accel: HwAccelPreference::Cpu, ..Default::default() }
+                }))?).await?;
+            fs::create_dir_all(&lib.source_paths[0]).await?;
+            for i in 0..3 {
+                let name = format!("{i}.mkv");
+                let path = Path::new(&lib.source_paths[0]).join(&name);
+                fs::write(&path, b"sample").await?;
+                let (size_bytes, mtime_ms) = snapshot_source_identity(&path).await?;
+                db.upsert_scanned_file(helm_db::UpsertScannedFile {
+                    library_id: lib.id.clone(),
+                    abs_path: path.to_string_lossy().into_owned(),
+                    relative_path: name.clone(),
+                    file_name: name,
+                    extension: "mkv".into(),
+                    size_bytes,
+                    mtime_ms,
+                    initial_status: FileStatus::Queued,
+                    initial_health_status: HealthStatus::Queued,
+                    container: Some("matroska".into()),
+                    video_codec: Some("h264".into()),
+                    video_width: None,
+                    video_height: None,
+                    video_bit_depth: None,
+                    hdr_format: None,
+                    audio_codecs: vec![],
+                    subtitle_codecs: vec![],
+                    duration_secs: None,
+                    bitrate_bps: None,
+                    probe_json: None,
+                })
+                .await?;
+            }
+            let token = db
+                .create_enrollment_token(CreateEnrollmentTokenRequest {
+                    label: "Preference test".into(),
+                    max_uses: Some(2),
+                    expires_in_hours: Some(1),
+                })
+                .await?;
+            let mut nodes = Vec::new();
+            // The fallback-only worker is deliberately considered first.
+            for (i, health) in [!prefer_health, prefer_health].into_iter().enumerate() {
+                let (node, _, rx, _, _) = workers
+                    .authenticate_and_register_remote_node(
+                        None,
+                        format!("Node {i}"),
+                        token.token.clone(),
+                        "linux".into(),
+                        "x86_64".into(),
+                        "test".into(),
+                        StorageMode::Relay,
+                        NodeCapabilities {
+                            ffmpeg_version: Some("test".into()),
+                            ffprobe_version: Some("test".into()),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                db.update_node(
+                    &node.id,
+                    UpdateNodeRequest {
+                        priority: Some(10 - i as i32),
+                        worker_limits: Some(WorkerLimitsPatch {
+                            transcode_cpu: Some(u32::from(!health)),
+                            transcode_gpu: Some(0),
+                            health_check: Some(u32::from(health)),
+                            health_check_gpu: Some(0),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+                nodes.push((node.id, rx));
+            }
+            let preference = if prefer_health {
+                "health_check"
+            } else {
+                "transcode"
+            };
+            db.set_setting("queue_priority", &json!(preference)).await?;
+            workers.dispatch_tick().await?;
+            assert!(
+                matches!(nodes[1].1.try_recv(), Ok(ServerToNodeMsg::AssignJob { .. })),
+                "{preference}"
+            );
+            workers.dispatch_tick().await?;
+            assert!(
+                nodes[0].1.try_recv().is_err(),
+                "occupied preferred pool still has a backlog"
+            );
+            db.update_node(
+                &nodes[1].0,
+                UpdateNodeRequest {
+                    worker_limits: Some(WorkerLimitsPatch {
+                        transcode_cpu: Some(0),
+                        health_check: Some(0),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await?;
+            workers.dispatch_tick().await?;
+            assert!(
+                matches!(nodes[0].1.try_recv(), Ok(ServerToNodeMsg::AssignJob { .. })),
+                "{preference}"
+            );
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn rejected_flow_batch_yields_to_other_libraries_between_ticks() -> Result<()> {
