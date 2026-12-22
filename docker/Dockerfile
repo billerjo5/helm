@@ -13,6 +13,7 @@ FROM rust:1.89-bookworm AS rust-builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ ./crates/
+COPY scripts/hevc_recipes.py ./scripts/hevc_recipes.py
 RUN cargo build --locked --release --bin helm
 
 # Stage 3: Runtime with FFmpeg, HandBrakeCLI, MKVToolNix, Python3, tzdata, gosu, and optional VAAPI

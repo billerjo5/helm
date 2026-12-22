@@ -67,6 +67,11 @@ pub struct InstalledReleaseRecord {
     pub web_dir: Option<String>,
     pub sha256: Option<String>,
     pub installed_at: String,
+    // Only stamped for an executable which has actually opened this schema.
+    #[serde(default)]
+    pub schema_fingerprint: Option<String>,
+    #[serde(default)]
+    pub executable_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -454,11 +459,54 @@ fn matches_platform(pkg: &ReleasePackage, os: &str, arch: &str) -> bool {
         && normalize_arch(&pkg.arch).eq_ignore_ascii_case(normalize_arch(arch))
 }
 
-fn rollback_target<'a>(st: &'a UpdaterState, requested: Option<&str>) -> Option<(String, PathBuf)> {
+async fn executable_digest(path: PathBuf) -> Result<String> {
+    tokio::task::spawn_blocking(move || -> Result<String> {
+        let mut file = std::fs::File::open(path)?;
+        let mut digest = Sha256::new();
+        std::io::copy(&mut file, &mut digest)?;
+        Ok(hex::encode(digest.finalize()))
+    }).await?
+}
+
+async fn record_running_release(state: &AppState, st: &mut UpdaterState) -> Option<String> {
+    let path = std::env::current_exe().ok()?;
+    if !path.is_file() {
+        return None;
+    }
+    let binary_path = path.to_str()?.to_owned();
+    let digest = executable_digest(path).await.ok()?;
+    let package_hash = st.history.iter()
+        .find(|h| h.version == state.version && h.binary_path == binary_path)
+        .and_then(|h| h.sha256.clone());
+    st.history.retain(|h| h.version != state.version);
+    st.history.push(InstalledReleaseRecord {
+        version: state.version.clone(),
+        binary_path: binary_path.clone(),
+        web_dir: state.web_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        sha256: package_hash,
+        installed_at: Utc::now().to_rfc3339(),
+        schema_fingerprint: Some(helm_db::Database::schema_fingerprint()),
+        executable_sha256: Some(digest),
+    });
+    Some(binary_path)
+}
+
+fn compatible_executable<'a>(st: &'a UpdaterState, version: &str, path: &Path) -> Option<&'a str> {
+    let schema = helm_db::Database::schema_fingerprint();
+    st.history.iter().rev().find(|h| {
+        h.version == version && Path::new(&h.binary_path) == path
+            && h.schema_fingerprint.as_ref() == Some(&schema) && path.is_file()
+    })?.executable_sha256.as_deref()
+}
+
+fn rollback_available(st: &UpdaterState) -> bool {
+    rollback_target(st, None).is_some_and(|(v, p)| compatible_executable(st, &v, &p).is_some())
+}
+
+fn rollback_target(st: &UpdaterState, requested: Option<&str>) -> Option<(String, PathBuf)> {
     if let Some(ver) = requested {
-        if let Some(rec) = st.history.iter().rev().find(|h| h.version == ver) {
-            return Some((rec.version.clone(), PathBuf::from(&rec.binary_path)));
-        }
+        return st.history.iter().rev().find(|h| h.version == ver)
+            .map(|h| (h.version.clone(), PathBuf::from(&h.binary_path)));
     }
     if let (Some(ver), Some(path)) = (&st.previous_version, &st.previous_binary_path) {
         return Some((ver.clone(), PathBuf::from(path)));
@@ -494,8 +542,7 @@ pub async fn get_updater_status(State(state): State<AppState>) -> ApiResult<Valu
             })
         })
         .collect();
-    let rollback_available = rollback_target(&st, None)
-        .is_some_and(|(_, p)| p.is_file());
+    let rollback_available = rollback_available(&st);
     let update_available = st
         .latest_available
         .as_deref()
@@ -954,26 +1001,9 @@ async fn install_release(
         }
     };
 
-    // Record current running binary as previous rollback target if we don't already have it saved
-    if st.previous_version.is_none() || st.previous_version.as_deref() != Some(state.version.as_str()) {
-        if let Ok(curr_exe) = std::env::current_exe() {
-            if curr_exe.is_file() && state.version != target_version {
-                st.previous_version = Some(state.version.clone());
-                st.previous_binary_path = Some(curr_exe.to_string_lossy().to_string());
-                if !st.history.iter().any(|h| h.version == state.version) {
-                    st.history.push(InstalledReleaseRecord {
-                        version: state.version.clone(),
-                        binary_path: curr_exe.to_string_lossy().to_string(),
-                        web_dir: state
-                            .web_dir
-                            .as_ref()
-                            .map(|p| p.to_string_lossy().to_string()),
-                        sha256: None,
-                        installed_at: Utc::now().to_rfc3339(),
-                    });
-                }
-            }
-        }
+    if state.version != target_version {
+        st.previous_binary_path = record_running_release(&state, &mut st).await;
+        st.previous_version = st.previous_binary_path.as_ref().map(|_| state.version.clone());
     }
 
     let now_iso = Utc::now().to_rfc3339();
@@ -984,6 +1014,8 @@ async fn install_release(
         web_dir: staged_web.as_ref().map(|p| p.to_string_lossy().to_string()),
         sha256: Some(verified_sha256.clone()),
         installed_at: now_iso.clone(),
+        schema_fingerprint: None,
+        executable_sha256: None,
     });
     let policy = load_updater_policy(&state).await;
     let max_history = (policy.rollback_plan.keep_previous_versions as usize)
@@ -1037,7 +1069,7 @@ async fn install_release(
         "binaryPath": staged_bin.to_string_lossy(),
         "webDir": staged_web.as_ref().map(|p| p.to_string_lossy().to_string()),
         "previousVersion": st.previous_version,
-        "rollbackAvailable": st.previous_binary_path.as_deref().is_some_and(|p| Path::new(p).is_file()),
+        "rollbackAvailable": rollback_available(&st),
     })))
 }
 
@@ -1125,6 +1157,20 @@ async fn relaunch_release(state: AppState, req: RelaunchRequest) -> ApiResult<Va
         )));
     }
 
+    // Relaunch by explicit version and staged downgrades must obey the same
+    // guard as the rollback button, before draining workers or changing pointers.
+    let staged = st.staged_version.as_ref() == Some(&target_version)
+        && st.staged_binary_path.as_deref().map(Path::new) == Some(target_binary.as_path());
+    if is_rollback || !staged || is_older_version(&target_version, &state.version) {
+        let expected = compatible_executable(&st, &target_version, &target_binary)
+            .ok_or_else(|| ApiError::conflict(
+                "Rollback database compatibility is unknown or migrations differ. Restore a matching backup offline."
+            ))?;
+        if executable_digest(target_binary.clone()).await.ok().as_deref() != Some(expected) {
+            return Err(ApiError::conflict("Rollback executable changed or cannot be read"));
+        }
+    }
+
     if dry_run {
         return Ok(Json(json!({
             "ok": true,
@@ -1190,18 +1236,11 @@ async fn relaunch_release(state: AppState, req: RelaunchRequest) -> ApiResult<Va
 
     // Update active-release pointer & Unix `current` symlink atomically
     let prior_version = state.version.clone();
-    let prior_binary = st
-        .history
-        .iter()
-        .rev()
-        .find(|h| h.version == prior_version && Path::new(&h.binary_path).is_file())
-        .map(|h| h.binary_path.clone())
-        .or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .map(|p| p.to_string_lossy().to_string())
-        })
-        .or_else(|| st.previous_binary_path.clone());
+    let prior_binary = if prior_version != target_version {
+        record_running_release(&state, &mut st).await
+    } else {
+        st.previous_binary_path.clone()
+    };
     let target_web_dir = st
         .history
         .iter()
@@ -1778,6 +1817,25 @@ mod tests {
         assert_eq!(fs::read(&active_pointer).await.unwrap(), active_before_preview);
         assert_eq!(load_updater_state(&state).await.status, "relaunching");
         assert!(!restart_rx.has_changed().unwrap());
+
+        // Missing and incompatible migration histories must fail before restart.
+        for fingerprint in [None, Some("older-schema".into())] {
+            let mut incompatible = load_updater_state(&state).await;
+            let old = incompatible.history.iter_mut().find(|h| h.version == "0.1.0").unwrap();
+            old.schema_fingerprint = fingerprint;
+            save_updater_state(&state, &incompatible).await.unwrap();
+            assert!(!rollback_available(&incompatible));
+            for body in [json!({"rollback":true,"dryRun":true}), json!({"version":"0.1.0","force":true})] {
+                let denied = app.clone().oneshot(Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/updater/relaunch")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string())).unwrap()).await.unwrap();
+                assert_eq!(denied.status(), StatusCode::CONFLICT);
+            }
+            assert_eq!(fs::read(&active_pointer).await.unwrap(), active_before_preview);
+            assert!(!restart_rx.has_changed().unwrap());
+        }
 
         // 9. Reset stalled update state
         let mut stalled = load_updater_state(&state).await;

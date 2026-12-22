@@ -349,6 +349,17 @@ pub struct UpsertScannedFile {
 }
 
 impl Database {
+    /// A binary can reopen the running database only if it understands every
+    /// applied migration, including the checksums SQLx verifies at startup.
+    pub fn schema_fingerprint() -> String {
+        let mut digest = Sha256::new();
+        for migration in sqlx::migrate!("./migrations").iter() {
+            digest.update(migration.version.to_be_bytes());
+            digest.update(migration.checksum.as_ref());
+        }
+        hex::encode(digest.finalize())
+    }
+
     pub async fn connect(db_path: &Path) -> Result<Self> {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)
