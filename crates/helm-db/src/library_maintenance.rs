@@ -392,8 +392,17 @@ impl Database {
         self.set_setting(STATS_BASELINES_KEY, &val).await
     }
 
-    async fn capture_baseline(&self, library_id: Option<&str>) -> Result<StatsResetBaseline> {
-        let reset_at = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+    async fn capture_baseline(
+        &self,
+        library_id: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<StatsResetBaseline> {
+        let reset_at = now.to_rfc3339_opts(SecondsFormat::Nanos, true);
+        // SQLite time functions round to milliseconds. Snapshot existing IDs
+        // within that margin so earlier events that round to the reset instant
+        // stay excluded without moving the actual cutoff for new events.
+        let snapshot_since = (now - chrono::Duration::milliseconds(1))
+            .to_rfc3339_opts(SecondsFormat::Nanos, true);
 
         let job_rows = if let Some(lid) = library_id {
             sqlx::query(
@@ -416,7 +425,7 @@ impl Database {
         let mut excluded_job_ids = Vec::new();
         for row in job_rows {
             let ts: String = row.get("ts");
-            if timestamp_is_at_or_after(&ts, &reset_at) {
+            if timestamp_is_at_or_after(&ts, &snapshot_since) {
                 excluded_job_ids.push(row.get("id"));
             }
         }
@@ -434,7 +443,7 @@ impl Database {
         let mut excluded_event_ids = Vec::new();
         for row in storage_rows {
             let ts: String = row.get("published_at");
-            if timestamp_is_at_or_after(&ts, &reset_at) {
+            if timestamp_is_at_or_after(&ts, &snapshot_since) {
                 excluded_event_ids.push(row.get("event_id"));
             }
         }
@@ -450,7 +459,7 @@ impl Database {
     /// Preserves all indexed files, active/staged/quarantined jobs, neighbor libraries,
     /// and every row in the `storage_changes` ledger.
     pub async fn reset_library_stats(&self, library_id: &str) -> Result<StatsResetResult> {
-        let baseline = self.capture_baseline(Some(library_id)).await?;
+        let baseline = self.capture_baseline(Some(library_id), Utc::now()).await?;
         let mut baselines = self.load_stats_baselines().await?;
         let reset_at = baseline.reset_at.clone();
         baselines
@@ -482,7 +491,7 @@ impl Database {
     /// Preserves all indexed files, active/staged/quarantined jobs, and every row in
     /// the `storage_changes` ledger.
     pub async fn reset_all_library_stats(&self) -> Result<StatsResetResult> {
-        let baseline = self.capture_baseline(None).await?;
+        let baseline = self.capture_baseline(None, Utc::now()).await?;
         let reset_at = baseline.reset_at.clone();
         let baselines = StatsBaselines {
             global: Some(baseline),
@@ -808,6 +817,47 @@ mod tests {
         assert_eq!(report.current.transcode_jobs, 4);
         assert_eq!(report.current.health_check_jobs, 1);
         assert_eq!(report.current.standard_jobs, 5);
+    }
+
+    #[tokio::test]
+    async fn performance_reset_distinguishes_script_jobs_in_the_same_millisecond() -> Result<()> {
+        let (_tmp, db) = setup_db().await;
+        let lib = create_lib(&db, "Movies", "/movies").await;
+        insert_file(&db, "clip", &lib.id, "/movies/a.mkv", "completed", "healthy", None).await;
+        let reset = "2025-07-01T12:00:00.123400000Z".parse::<DateTime<Utc>>()?;
+        let query = crate::PerformanceQuery {
+            source: Some("automation".into()),
+            script: Some("recorded".into()),
+            ..Default::default()
+        };
+        let end = reset + chrono::Duration::seconds(1);
+        for (id, finish) in [
+            ("before", "2025-07-01T12:00:00.123100000+00:00"),
+            ("after", "2025-07-01T12:00:00.123450000+00:00"),
+        ] {
+            sqlx::query(
+                "INSERT INTO jobs(id,file_id,library_id,file_name,job_type,engine,node_id,worker_slot,
+                 status,started_at,finished_at,automation_item_id,script_launched)
+                 VALUES (?,'clip',?,'a.mkv','transcode','ffmpeg','A','cpu','completed',?,?,'item',1)",
+            )
+            .bind(id)
+            .bind(&lib.id)
+            .bind(finish)
+            .bind(finish)
+            .execute(&db.pool)
+            .await?;
+            let report = db.performance(&query, end).await?;
+            assert_eq!(report.current.script_jobs, 1);
+            assert_eq!(report.current.last_finished.as_deref(), Some(finish));
+            if id == "before" {
+                let mut baselines = StatsBaselines::default();
+                let baseline = db.capture_baseline(Some(&lib.id), reset).await?;
+                baselines.by_library.insert(lib.id.clone(), baseline);
+                db.save_stats_baselines(&baselines).await?;
+                assert_eq!(db.performance(&query, end).await?.current.jobs, 0);
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]

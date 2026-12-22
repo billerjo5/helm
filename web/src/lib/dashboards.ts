@@ -77,6 +77,10 @@ export const WIDGET_CATALOG: WidgetCatalogEntry[] = [
 export const RESOURCE_WINDOWS = ['1h', '24h', '3d', '7d', '30d', '180d'] as const;
 export type ResourceWindow = (typeof RESOURCE_WINDOWS)[number];
 
+export function resourcePin(range?: string) {
+  return RESOURCE_WINDOWS.find(value => value === range);
+}
+
 export const DEFAULT_OVERVIEW_LAYOUT: DashboardLayout = {
   id: 'overview',
   name: 'Overview',
@@ -265,8 +269,27 @@ export function slugifyLayoutId(name: string, existingIds: Iterable<string>): st
   return `${base}-${n}`;
 }
 
+// Imported and API-authored widgets can lack IDs or repeat them. Reserve all
+// supplied IDs first so a generated ID never displaces a later valid widget.
+function normalizeWidgetIds(layout: DashboardLayout): DashboardLayout {
+  const ids = layout.widgets.map(w => typeof w.id === 'string' ? w.id.trim() : '');
+  const reserved = new Set(ids);
+  const seen = new Set<string>();
+  const widgets = layout.widgets.map((w, index) => {
+    let id = ids[index];
+    if (!id || seen.has(id)) {
+      let n = index + 1;
+      do { id = `${w.kind}-${n++}`; } while (reserved.has(id));
+      reserved.add(id);
+    }
+    seen.add(id);
+    return w.id === id ? w : {...w, id};
+  });
+  return widgets.every((w, i) => w === layout.widgets[i]) ? layout : {...layout, widgets};
+}
+
 export function effectiveLayouts(workspace: DashboardWorkspace): DashboardLayout[] {
-  return workspace.layouts.length > 0 ? workspace.layouts : [DEFAULT_OVERVIEW_LAYOUT];
+  return workspace.layouts.length > 0 ? workspace.layouts.map(normalizeWidgetIds) : [DEFAULT_OVERVIEW_LAYOUT];
 }
 
 export function resetLayoutToDefault(layout: DashboardLayout): DashboardLayout {
@@ -363,7 +386,7 @@ export function parseImportedLayout(raw: string, existingIds: Iterable<string>):
     }
     return {
       ...w,
-      id: typeof w.id === 'string' && w.id.trim() ? w.id.trim() : `${w.kind}-${idx + 1}`,
+      id: typeof w.id === 'string' ? w.id : '',
       kind: w.kind.trim(),
       span: w.span === 1 ? 1 : 2,
       title: typeof w.title === 'string' && w.title.trim() ? w.title.trim() : undefined,
@@ -374,7 +397,7 @@ export function parseImportedLayout(raw: string, existingIds: Iterable<string>):
   const taken = new Set(existingIds);
   const id = validRawId && !taken.has(rawId) ? rawId : slugifyLayoutId(name, taken);
   const historyRange = RESOURCE_WINDOWS.find(r => r === obj.historyRange);
-  return { id, name, widgets, ...(historyRange ? {historyRange} : {}) };
+  return normalizeWidgetIds({ id, name, widgets, ...(historyRange ? {historyRange} : {}) });
 }
 
 export function filterCatalog(query: string, category: WidgetCategory | 'all'): WidgetCatalogEntry[] {

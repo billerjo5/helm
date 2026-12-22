@@ -45,6 +45,7 @@ import {
   DEFAULT_OVERVIEW_LAYOUT,
   WIDGET_CATALOG,
   RESOURCE_WINDOWS,
+  resourcePin,
   addWidgetToLayout,
   effectiveLayouts,
   filterCatalog,
@@ -333,9 +334,10 @@ export function DashboardPage({
     : nodes.filter((n) => n.status === 'online' || !hiddenNodeSet.has(n.id));
   const hiddenOfflineCount = nodes.filter((n) => n.status !== 'online' && hiddenNodeSet.has(n.id)).length;
 
-  const historyRange = RESOURCE_WINDOWS.find(r => r === currentLayout.historyRange) ?? '24h';
+  const historyRange = resourcePin(currentLayout.historyRange) ?? '24h';
   const renderWidget = (w: DashboardWidget): ReactNode => {
     const customTitle = w.title;
+    const resourceRange = resourcePin(w.range) ?? historyRange;
     switch (w.kind) {
       case 'kpi_cards':
         return (
@@ -748,8 +750,8 @@ export function DashboardPage({
         return (
           <ResourceHistoryWidget
             title={customTitle}
-            key={currentLayout.id + (w.range || historyRange)}
-            initialRange={w.range || historyRange}
+            key={currentLayout.id + '/' + resourceRange}
+            initialRange={resourceRange}
             refetchInterval={refreshMs ? Math.max(refreshMs, 30_000) : false}
           />
         );
@@ -757,8 +759,8 @@ export function DashboardPage({
         return (
           <WorkerHistoryWidget
             title={customTitle}
-            key={currentLayout.id + (w.range || historyRange)}
-            initialRange={w.range || historyRange}
+            key={currentLayout.id + '/' + resourceRange}
+            initialRange={resourceRange}
             refetchInterval={refreshMs ? Math.max(refreshMs, 30_000) : false}
           />
         );
@@ -1115,7 +1117,7 @@ export function DashboardPage({
                       change={patch => updateCurrentDraftLayout(l => updateWidgetInLayout(l,w.id,patch))} />}
                     {(w.kind === 'resource_history' || w.kind === 'worker_history') && (
                       <label className="w-full text-xs text-slate-400">Saved period
-                        <Select value={w.range || ''}
+                        <Select value={resourcePin(w.range) ?? ''}
                           onChange={e => updateCurrentDraftLayout(l => updateWidgetInLayout(l,w.id,{range:e.target.value || undefined}))}>
                           <option value="">Dashboard ({historyRange})</option>
                           {RESOURCE_WINDOWS.map(r => <option key={r}>{r}</option>)}

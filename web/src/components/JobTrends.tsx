@@ -1,10 +1,11 @@
+import { Fragment } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Area, Bar, CartesianGrid, ComposedChart, Legend, Line, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { helmApi } from '../api/helm';
 import type { DashboardWidget } from '../lib/dashboards';
 import { periods, sources, scriptFilters } from '../lib/performance';
 import { ActivityFilters, scriptNote } from './ActivityFilters';
-import { buckets, canAccumulate, canStack, compatible, labels, measures, styles, trendConfig, trendRows } from '../lib/jobTrends';
+import { buckets, canAccumulate, canStack, compatible, labels, measures, styles, showTrendPoint, trendConfig, trendView } from '../lib/jobTrends';
 import { Button, Panel, PanelHeader, Select } from './ui';
 
 type Option = {id: string; name: string};
@@ -32,7 +33,7 @@ export function TrendEditor({widget, sharedRange, nodes, libraries, change}: Pro
   const c = trendConfig(widget, sharedRange);
   const set = (patch: Record<string, unknown>) => change({settings: {...widget.settings, ...patch}});
   return <div className="grid w-full grid-cols-2 gap-2 text-xs text-slate-400 lg:grid-cols-3">
-    <label>Period<Select value={widget.range || ''} onChange={e => change({range:e.target.value || undefined})}>
+    <label>Period<Select value={c.pin ?? ''} onChange={e => change({range:e.target.value || undefined})}>
       <option value="">Dashboard ({sharedRange || '24h'})</option>
       {periods.map(r => <option key={r}>{r}</option>)}
     </Select></label>
@@ -91,12 +92,12 @@ export function JobTrends({widget, sharedRange, libraries, nodes, refresh}: Prop
     queryKey: ['performance', c.query], queryFn: () => helmApi.performance(c.query),
     refetchInterval: refresh, retry: false,
   });
-  const rows = data && data.current.jobs > 0 ? trendRows(data,c) : [];
+  const {rows, summaries} = trendView(data, c);
   const cumulative = c.cumulative && !data?.truncated;
   const description = [c.libraryId && nameOf(libraries,c.libraryId), c.nodeId && nameOf(nodes,c.nodeId),
     c.jobType === 'transcode' ? 'Transcodes' : c.jobType ? 'Health checks' : 'Both queues',
     sources[c.source], c.script && scriptFilters[c.script],
-    c.range + (widget.range ? ' pinned' : ''), c.groupBy + ' (UTC)', cumulative && 'Running totals'].filter(Boolean).join(' · ');
+    c.range + (c.pin ? ' pinned' : ''), c.groupBy + ' (UTC)', cumulative && 'Running totals'].filter(Boolean).join(' · ');
   const download = () => {
     const csv = [['UTC', ...c.metrics], ...rows.map(row => [row.id,...c.metrics.map(m => row[m])])]
       .map(line => line.join(',')).join('\r\n');
@@ -115,17 +116,17 @@ export function JobTrends({widget, sharedRange, libraries, nodes, refresh}: Prop
     <div className="space-y-3 p-4 text-xs text-slate-400">
       {error && <p role="alert" className="text-rose-300">Refresh failed. {error.message}</p>}
       {!data && !error && <p>Loading job history…</p>}
-      {data && !rows.length && <p>No finished attempts match this period and these filters.</p>}
-      {data && rows.length > 0 && <>
-        <div className="flex flex-wrap gap-4">
-          {c.metrics.map((key,i) => <div key={key}>
+      {data && <div className="flex flex-wrap gap-4">
+          {summaries.map(({key, current, previous},i) => <div key={key}>
             <div>{labels[key]}</div>
             <div style={{color: colors[i]}} className="mt-1 text-lg font-semibold tabular-nums">
-              {data.current[key]?.toLocaleString(undefined,{maximumFractionDigits:2}) ?? '—'}
+              {current?.toLocaleString(undefined,{maximumFractionDigits:2}) ?? '—'}
             </div>
-            <div>Previous {data.previous[key]?.toLocaleString(undefined,{maximumFractionDigits:2}) ?? '—'}</div>
+            <div>Previous {previous?.toLocaleString(undefined,{maximumFractionDigits:2}) ?? '—'}</div>
           </div>)}
-        </div>
+      </div>}
+      {data && !rows.length && <p>No finished attempts match this period and these filters.</p>}
+      {data && rows.length > 0 && <>
         {data.truncated && <p role="status" className="text-amber-300">Totals cover the whole period. Chart and CSV start at the earliest of the latest 200 active buckets. Select a wider bucket for complete history and running totals.</p>}
         <ResponsiveContainer width="100%" height={236}>
           <ComposedChart data={rows}>
@@ -136,8 +137,12 @@ export function JobTrends({widget, sharedRange, libraries, nodes, refresh}: Prop
             <Legend />
             {c.metrics.map((key,i) => {
               const common = {dataKey:key, name:labels[key], stroke:colors[i], isAnimationActive:false};
-              if (c.style === 'line') return <Line key={key} {...common} dot={rows.length < 12} strokeWidth={2} />;
-              if (c.style === 'area') return <Area key={key} {...common} fill={colors[i]} fillOpacity={0.18} />;
+              const dot = ({index, cx, cy}: {index: number; cx: number; cy: number}) =>
+                showTrendPoint(rows, key, index)
+                  ? <circle key={index} cx={cx} cy={cy} r={3} fill={colors[i]} />
+                  : <Fragment key={index} />;
+              if (c.style === 'line') return <Line key={key} {...common} dot={dot} connectNulls={false} strokeWidth={2} />;
+              if (c.style === 'area') return <Area key={key} {...common} dot={dot} connectNulls={false} fill={colors[i]} fillOpacity={0.18} />;
               return <Bar key={key} {...common} stackId={c.style === 'stacked' ? 'jobs' : undefined} fill={colors[i]} />;
             })}
           </ComposedChart>

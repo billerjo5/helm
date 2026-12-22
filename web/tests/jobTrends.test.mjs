@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {trendConfig, trendRows} from '../src/lib/jobTrends.ts';
-import {parseImportedLayout, updateWidgetInLayout} from '../src/lib/dashboards.ts';
+import {showTrendPoint, trendConfig, trendRows, trendView} from '../src/lib/jobTrends.ts';
+import {effectiveLayouts, moveWidgetInLayout, parseImportedLayout, resourcePin, updateWidgetInLayout} from '../src/lib/dashboards.ts';
 
 test('layout export and import preserve filters and pins without affecting a neighboring panel', () => {
   const layout = {id:'audit',name:'Audit',historyRange:'30d',widgets:[
@@ -71,4 +71,76 @@ test('script jobs overlap sources, while standard and automation attempts can st
   const legacy = trendConfig({settings:{source:'constructor',script:'unknown'}});
   assert.equal(legacy.source,'standard');
   assert.equal(legacy.script,'');
+});
+
+test('isolated values stay visible on long lines and areas without bridging null buckets', () => {
+  for (const key of ['failurePct', 'p95Secs']) {
+    const report = {from:'2024-03-01T00:00:00Z', until:'2024-03-02T00:00:00Z', groups:[
+      {id:'2024-03-01 00:00',metrics:{[key]:1}},
+      {id:'2024-03-01 07:00',metrics:{[key]:0}},
+      {id:'2024-03-01 18:00',metrics:{[key]:2}},
+      {id:'2024-03-01 19:00',metrics:{[key]:3}},
+      {id:'2024-03-01 23:00',metrics:{[key]:4}},
+    ]};
+    const rows = trendRows(report,trendConfig({settings:{bucket:'hour',metrics:[key]}}));
+    assert.equal(rows.length,24);
+    assert.deepEqual(rows.flatMap((_,i) => showTrendPoint(rows,key,i) ? [i] : []),[0,7,23]);
+    assert.deepEqual(rows.slice(6,9).map(row => row[key]),[null,0,null]);
+    assert.equal(showTrendPoint(rows.slice(18,20),key,0),true);
+  }
+});
+
+test('a quiet current period retains previous totals without generating chart or CSV rows', () => {
+  const config = trendConfig({settings:{metrics:['jobs','scriptJobs']}});
+  const report = {current:{jobs:0,scriptJobs:0},previous:{jobs:7,scriptJobs:2},groups:[]};
+  assert.deepEqual(trendView(report,config), {rows:[],summaries:[
+    {key:'jobs', current:0, previous:7},
+    {key:'scriptJobs', current:0, previous:2},
+  ]});
+  assert.deepEqual(trendView(undefined,config),{rows:[],summaries:[]});
+});
+
+test('missing and duplicate widget IDs are repaired on workspace load and import before edits', () => {
+  const raw = {id:'ops',name:'Ops',widgets:[
+    {kind:'job_trends'}, {id:'job_trends-1',kind:'job_trends'},
+    {id:'x',kind:'worker_history'}, {id:' x ',kind:'job_trends'},
+    {kind:'job_trends'}, {id:'x',kind:'job_trends'},
+  ]};
+  const loaded = effectiveLayouts({layouts:[raw]})[0];
+  const imported = parseImportedLayout(JSON.stringify(raw),[]);
+  for (const layout of [loaded, imported]) {
+    const ids = layout.widgets.map(w => w.id);
+    assert.equal(new Set(ids).size,6);
+    assert.ok(ids.every(Boolean));
+    assert.equal(ids[1],'job_trends-1');
+    assert.equal(ids[2],'x');
+    const edited = updateWidgetInLayout(layout,ids[3],{range:'90d'});
+    assert.deepEqual(edited.widgets.filter(w => w.range).map(w => w.id),[ids[3]]);
+    const moved = moveWidgetInLayout(edited,3,-1);
+    const saved = parseImportedLayout(JSON.stringify(moved),[]);
+    assert.deepEqual(saved.widgets.map(w => w.id),moved.widgets.map(w => w.id));
+    assert.equal(saved.widgets[2].range,'90d');
+  }
+  assert.equal(raw.widgets[0].id,undefined);
+});
+
+test('invalid pins follow dashboard changes and trend-only periods remain valid for job panels', () => {
+  const layout = parseImportedLayout(JSON.stringify({name:'Ops',historyRange:'30d',widgets:[
+    {kind:'resource_history',range:'90d'}, {kind:'worker_history',range:'365d'},
+    {kind:'job_trends',range:'invalid'}, {kind:'job_trends',range:'90d'},
+  ]}),[]);
+  for (const shared of [layout.historyRange,'7d']) {
+    for (const w of layout.widgets.slice(0,2)) {
+      assert.equal(resourcePin(w.range),undefined);
+      assert.equal(resourcePin(w.range) ?? shared,shared);
+    }
+    const inherited = trendConfig(layout.widgets[2],shared);
+    assert.equal(inherited.pin,undefined);
+    assert.equal(inherited.range,shared);
+    assert.equal(new URLSearchParams(inherited.query).get('range'),shared);
+    const pinned = trendConfig(layout.widgets[3],shared);
+    assert.equal(pinned.pin,'90d');
+    assert.equal(pinned.range,'90d');
+  }
+  assert.equal(resourcePin('180d'),'180d');
 });

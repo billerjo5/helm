@@ -1,5 +1,5 @@
 import { sources, scriptFilters, periods, queryString, type Metrics, type PerformanceReport } from './performance.ts';
-import type { DashboardWidget } from './dashboards';
+import { resourcePin, type DashboardWidget } from './dashboards.ts';
 
 export const labels = {
   transcodeJobs: 'Transcodes', healthCheckJobs: 'Health checks',
@@ -36,7 +36,8 @@ function choice<T extends string>(value: unknown, options: readonly T[], fallbac
 
 export function trendConfig(w: DashboardWidget, sharedRange?: string) {
   const s = w.settings ?? {};
-  const range = choice(w.range, periods, choice(sharedRange, periods, '24h'));
+  const pin = periods.find(value => value === w.range);
+  const range = pin ?? resourcePin(sharedRange) ?? '24h';
   const bucket = choice(s.bucket, buckets, 'auto');
   const automatic = ['1h','24h','3d','7d'].includes(range) ? 'hour' : range === '365d' ? 'week' : 'day';
   const groupBy = bucket === 'auto' ? automatic : bucket;
@@ -57,7 +58,7 @@ export function trendConfig(w: DashboardWidget, sharedRange?: string) {
   const libraryId = typeof w.libraryId === 'string' ? w.libraryId : '';
   const query = queryString({range, groupBy, source, script, jobType, nodeId, libraryId, limit: '200'});
   return {
-    range, bucket, groupBy, metrics, source, script, jobType, nodeId, libraryId, query,
+    range, pin, bucket, groupBy, metrics, source, script, jobType, nodeId, libraryId, query,
     style: style === 'stacked' && !canStack(metrics) ? 'bar' : style,
     cumulative: canAccumulate(metrics) && s.cumulative === true,
   };
@@ -95,4 +96,20 @@ export function trendRows(report: PerformanceReport, config: ReturnType<typeof t
     rows.push(row);
   }
   return rows;
+}
+
+
+export function trendView(report: PerformanceReport | undefined, config: ReturnType<typeof trendConfig>) {
+  return {
+    summaries: report ? config.metrics.map(key => ({
+      key, current: report.current[key], previous: report.previous[key],
+    })) : [],
+    rows: report && report.current.jobs > 0 ? trendRows(report, config) : [],
+  };
+}
+
+// Recharts cannot draw a line segment when both neighbors are missing.
+export function showTrendPoint(rows: ReturnType<typeof trendRows>, key: Measure, index: number) {
+  return rows[index]?.[key] != null && (rows.length < 12 ||
+    (rows[index - 1]?.[key] == null && rows[index + 1]?.[key] == null));
 }
