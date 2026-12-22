@@ -147,7 +147,6 @@ function HelmShell({
     try { return localStorage.getItem('helm.nav.compact') === 'true'; } catch { return false; }
   });
   const [fullScreen, setFullScreen] = useState(false);
-  const isAdmin = !authStatus?.authEnabled || authStatus?.user?.role === 'admin';
   useEffect(() => {
     const openFromHash = (hash: string) => {
       const jobId = parseJobHash(hash);
@@ -327,7 +326,7 @@ function HelmShell({
                 <DashboardPage
                   onNavigate={(t) => setActiveTab(t as NavKey)}
                   onOpenJobLog={setSelectedJob}
-                  isAdmin={isAdmin}
+                  role={authStatus?.authEnabled === false ? 'admin' : authStatus?.user?.role}
                   fullScreen={fullScreen}
                   onToggleFullScreen={() => setFullScreen((v) => !v)}
                 />

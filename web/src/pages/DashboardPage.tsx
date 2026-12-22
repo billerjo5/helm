@@ -1,3 +1,4 @@
+import type { UserRole } from '../types/helm';
 import { useMemo, useState, type ReactNode } from 'react';
 import { StagingCapacity, useStagingReview } from '../components/StagingReview';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -53,6 +54,7 @@ import {
   updateWidgetInLayout,
   type DashboardLayout,
   type DashboardWidget,
+  canEditWorkspace,
   type DashboardWorkspace,
   type WidgetCategory,
   type WidgetKind,
@@ -72,13 +74,13 @@ import {
 export function DashboardPage({
   onNavigate,
   onOpenJobLog,
-  isAdmin = true,
+  role,
   fullScreen = false,
   onToggleFullScreen,
 }: {
   onNavigate: (tab: string) => void;
   onOpenJobLog: (job: Job) => void;
-  isAdmin?: boolean;
+  role: UserRole | undefined;
   fullScreen?: boolean;
   onToggleFullScreen?: () => void;
 }) {
@@ -121,7 +123,8 @@ export function DashboardPage({
   const layouts = effectiveLayouts(activeWorkspace);
   const currentLayout: DashboardLayout =
     layouts.find((l) => l.id === activeLayoutId) ?? layouts[0] ?? DEFAULT_OVERVIEW_LAYOUT;
-  const canEdit = isAdmin || !serverWorkspace.adminOnly;
+  const isAdmin = role === 'admin';
+  const canEdit = canEditWorkspace(role, workspaceData);
 
   const { data: summary, refetch: refetchDashboard, isFetching: fetchingDash } = useQuery({
     queryKey: ['dashboard'],
@@ -193,6 +196,7 @@ export function DashboardPage({
   };
 
   const persistWorkspace = async (payload: DashboardWorkspace) => {
+    if (!canEdit) return;
     setSaving(true);
     try {
       const res = await helmApi.saveDashboardWorkspace(payload);
@@ -861,7 +865,8 @@ export function DashboardPage({
               variant="secondary"
               size="xs"
               disabled={!canEdit}
-              title={!canEdit ? 'Shared dashboard editing is restricted to administrators' : undefined}
+              title={role === 'viewer' ? 'Viewer accounts have read-only access' :
+                !isAdmin && serverWorkspace.adminOnly ? 'Shared dashboard editing is restricted to administrators' : undefined}
               onClick={startEditing}
             >
               <SlidersHorizontal className="h-3.5 w-3.5" />
@@ -910,7 +915,7 @@ export function DashboardPage({
             <Button
               variant="danger"
               size="xs"
-              disabled={saving || (!isAdmin && conflictLatest.adminOnly)}
+              disabled={saving || !canEdit || !canEditWorkspace(role, conflictLatest)}
               onClick={() => void persistWorkspace({ ...draft, revision: conflictLatest.revision })}
             >
               Overwrite with Mine

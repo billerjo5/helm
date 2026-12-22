@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_OVERVIEW_LAYOUT,
+  canEditWorkspace,
   addWidgetToLayout,
   filterCatalog,
   formatDurationCompact,
@@ -156,4 +157,12 @@ test('resetWorkspaceLayoutToDefault handles implicit overview fallback and ignor
 
   const untouched = resetWorkspaceLayoutToDefault(resetEmpty, 'non-existent-id');
   assert.equal(untouched, resetEmpty);
+});
+
+test('dashboard editing waits for permissions and honors write access and admin locks', () => {
+  for (const role of [undefined, 'viewer', 'operator', 'admin']) {
+    assert.equal(canEditWorkspace(role, undefined), false);
+    assert.equal(canEditWorkspace(role, {adminOnly: false}), role === 'admin' || role === 'operator');
+    assert.equal(canEditWorkspace(role, {adminOnly: true}), role === 'admin');
+  }
 });

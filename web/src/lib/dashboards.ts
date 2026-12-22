@@ -1,3 +1,9 @@
+import type { UserRole } from '../types/helm';
+
+export function canEditWorkspace(role: UserRole | undefined, workspace?: Pick<DashboardWorkspace, 'adminOnly'>) {
+  return !!workspace && (role === 'admin' || (role === 'operator' && !workspace.adminOnly));
+}
+
 export type WidgetCategory = 'live' | 'history' | 'inventory' | 'annual';
 
 export type WidgetKind =
