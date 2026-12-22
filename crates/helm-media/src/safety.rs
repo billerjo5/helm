@@ -303,6 +303,68 @@ pub async fn replace_file_safely(
     ).await
 }
 
+/// OS-level regular-file identity used to detect symlink swaps, atomic replacements, and
+/// in-place mutations across staging, hashing, and pre-commit probing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileIdentity {
+    pub size_bytes: i64,
+    pub mtime_ns: i128,
+    #[cfg(unix)]
+    pub ctime_ns: i128,
+    #[cfg(unix)]
+    pub dev: u64,
+    #[cfg(unix)]
+    pub ino: u64,
+}
+
+impl FileIdentity {
+    pub fn from_metadata(meta: &std::fs::Metadata) -> Result<Self> {
+        let size_bytes = i64::try_from(meta.len())
+            .map_err(|_| anyhow!("Cached output size exceeds supported range"))?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
+            let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+            Ok(Self {
+                size_bytes,
+                mtime_ns,
+                ctime_ns,
+                dev: meta.dev(),
+                ino: meta.ino(),
+            })
+        }
+
+        #[cfg(not(unix))]
+        {
+            use std::time::UNIX_EPOCH;
+            let modified = meta
+                .modified()
+                .context("Failed to read cached output modification time")?;
+            let mtime_ns = match modified.duration_since(UNIX_EPOCH) {
+                Ok(d) => d.as_nanos() as i128,
+                Err(e) => -(e.duration().as_nanos() as i128),
+            };
+            Ok(Self {
+                size_bytes,
+                mtime_ns,
+            })
+        }
+    }
+}
+
+pub fn read_file_identity_blocking(path: &Path) -> Result<FileIdentity> {
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("Cached output missing or unreadable: {}", path.display()))?;
+    ensure!(
+        meta.file_type().is_file(),
+        "Cached output is not a regular file: {}",
+        path.display()
+    );
+    FileIdentity::from_metadata(&meta)
+}
+
 /// Runs on the blocking pool against the destination-side temporary file, after
 /// transfer and before publication. On failure the original and stage remain intact.
 pub type PublicationCheck = Box<dyn FnOnce(&Path) -> Result<()> + Send>;
@@ -431,11 +493,8 @@ pub async fn publish_file_with_subtitles(
         } else {
             0
         };
-        // Keep the staged content and original identity check last.
-        if let Some(check) = check {
-            check(&sync_path)?;
-        }
-        Ok((written, replaced, subtitles.publish(&source)?))
+        let guard = subtitles.publish_checked(&source, &sync_path, check)?;
+        Ok((written, replaced, guard))
     }).await?;
     let (written_bytes, mut removed_bytes, subtitle_guard) = match prepared {
         Ok(sizes) => sizes,

@@ -77,6 +77,33 @@ impl PendingSubtitles {
         self.files.is_empty()
     }
 
+    /// Check the staged digest before touching subtitles. Keep the undo guard
+    /// active until both video paths are rechecked after potentially slow SRT I/O.
+    pub fn publish_checked(
+        &self,
+        source: &Path,
+        preview: &Path,
+        check: Option<crate::PublicationCheck>,
+    ) -> Result<SubtitlePublication> {
+        use crate::read_file_identity_blocking as identity;
+        if self.is_empty() {
+            if let Some(check) = check {
+                check(preview)?;
+            }
+            return Ok(SubtitlePublication::default());
+        }
+        let before = (identity(source)?, identity(preview)?);
+        if let Some(check) = check {
+            check(preview)?;
+        }
+        let guard = self.publish(source)?;
+        ensure!(
+            before == (identity(source)?, identity(preview)?),
+            "Source or prepared video changed during subtitle publication"
+        );
+        Ok(guard)
+    }
+
     /// Called after media verification. Retain displaced files until the video commit succeeds.
     pub fn publish(&self, source: &Path) -> Result<SubtitlePublication> {
         if self.is_empty() {
@@ -217,6 +244,33 @@ fn restore(from: &Path, to: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changed_video_or_preview_rolls_back_subtitles() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("movie.mkv");
+        let preview = dir.path().join("preview.mkv");
+        let old = source.with_extension("eng.srt");
+        fs::write(&old, "original")?;
+        let mut sub = PendingSubtitle::capture(&old, true)?.unwrap();
+        sub.text = "approved".into();
+        let batch = PendingSubtitles { files: vec![sub], subtitles_only: false };
+        for target in [&source, &preview] {
+            fs::write(&source, "video")?;
+            fs::write(&preview, "cached")?;
+            let path = target.clone();
+            // Inject a change directly after verification, before the final recheck.
+            let check: crate::PublicationCheck = Box::new(move |_| {
+                fs::write(path, "external edit")?;
+                Ok(())
+            });
+            let result = batch.publish_checked(&source, &preview, Some(check));
+            assert!(result.is_err());
+            assert_eq!(fs::read_to_string(&old)?, "original");
+            assert_eq!(fs::read_to_string(target)?, "external edit");
+        }
+        Ok(())
+    }
 
     #[test]
     fn rollback_restores_overwrites_and_removes_only_our_new_files() -> Result<()> {

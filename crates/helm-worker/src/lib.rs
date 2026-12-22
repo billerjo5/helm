@@ -2833,6 +2833,7 @@ impl WorkerManager {
                     Ok((JobStatus::Staged, Some(size_bytes), None))
                 }
                 FlowExecutionOutcome::Replace {
+                    subtitles,
                     cache_file,
                     target_container,
                     size_bytes,
@@ -2871,6 +2872,7 @@ impl WorkerManager {
                             source_size,
                             source_mtime_ms,
                             None,
+                            subtitles,
                         )
                         .await
                     {
@@ -3086,6 +3088,7 @@ impl WorkerManager {
                 source_size,
                 source_mtime_ms,
                 None,
+                Default::default(),
             )
             .await
         {
@@ -3409,7 +3412,8 @@ impl WorkerManager {
             &probe,
             expected_size,
             expected_mtime,
-            Some((check, subtitles)),
+            Some(check),
+            subtitles,
         )
         .await?;
 
@@ -4001,21 +4005,18 @@ impl WorkerManager {
         probe: &helm_media::MediaProbeSummary,
         expected_source_size: i64,
         expected_source_mtime_ms: i64,
-        approval: Option<(helm_media::PublicationCheck, helm_media::subtitles::PendingSubtitles)>,
+        publication_check: Option<helm_media::PublicationCheck>,
+        subtitles: helm_media::subtitles::PendingSubtitles,
     ) -> Result<()> {
         let orig_path = Path::new(&file.abs_path);
 
         // A large staged file can take minutes to hash. Recheck the source after
         // hashing as well, including changes in inode and link status on Unix.
-        let (publication_check, subtitles) = match approval {
-            Some((check, subtitles)) => (Some(check), subtitles),
-            None => (None, Default::default()),
-        };
-        let publication_check: Option<helm_media::PublicationCheck> = if let Some(check) = publication_check {
+        let publication_check: Option<helm_media::PublicationCheck> = if publication_check.is_some() || !subtitles.is_empty() {
             let original = orig_path.to_owned();
             let before = staged_identity::read_file_identity(&original).await?;
             Some(Box::new(move |tmp| {
-                check(tmp)?;
+                if let Some(check) = publication_check { check(tmp)?; }
                 if staged_identity::read_file_identity_blocking(&original)? != before {
                     return Err(anyhow!("Original source changed during staged approval"));
                 }
@@ -4036,6 +4037,25 @@ impl WorkerManager {
             return Err(anyhow!(
                 "Original source file changed on disk since encoding started (expected size={expected_source_size}/mtime={expected_source_mtime_ms}, found size={curr_size}/mtime={curr_mtime_ms}); refusing to overwrite newer file"
             ));
+        }
+
+        if subtitles.subtitles_only {
+            let check = publication_check.ok_or_else(|| anyhow!("Missing subtitle approval check"))?;
+            if subtitles.is_empty() {
+                return Err(anyhow!("Missing staged subtitles"));
+            }
+            let preview = cache_output.to_owned();
+            let source = orig_path.to_owned();
+            let guard = tokio::task::spawn_blocking(move || {
+                subtitles.publish_checked(&source, &preview, Some(check))
+            }).await??;
+            // Keep the preview referenced for cleanup until the DB update succeeds.
+            self.db.clear_file_staged(&file.id, FileStatus::Completed, None, false).await?;
+            guard.commit();
+            if remove_file_if_exists(cache_output).await {
+                self.db.clear_orphan_staged_cache_path(&file.id).await?;
+            }
+            return Ok(());
         }
 
         let output_dir_opt = lib
@@ -4086,26 +4106,6 @@ impl WorkerManager {
             return Err(anyhow!(
                 "Source has multiple hardlinks. Refusing to commit output."
             ));
-        }
-
-        if subtitles.subtitles_only {
-            let check = publication_check.ok_or_else(|| anyhow!("Missing subtitle approval check"))?;
-            if subtitles.is_empty() {
-                return Err(anyhow!("Missing staged subtitles"));
-            }
-            let preview = cache_output.to_owned();
-            let source = orig_path.to_owned();
-            let guard = tokio::task::spawn_blocking(move || {
-                check(&preview)?;
-                subtitles.publish(&source)
-            }).await??;
-            // Keep the preview referenced for cleanup until the DB update succeeds.
-            self.db.clear_file_staged(&file.id, FileStatus::Completed, None, false).await?;
-            guard.commit();
-            if remove_file_if_exists(cache_output).await {
-                self.db.clear_orphan_staged_cache_path(&file.id).await?;
-            }
-            return Ok(());
         }
 
         let published = publish_file_with_subtitles(
@@ -6118,6 +6118,7 @@ impl WorkerManager {
                 source_size,
                 source_mtime_ms,
                 None,
+                Default::default(),
             )
             .await
         {
