@@ -100,7 +100,7 @@ export function PerformancePanel({libraryId}: {libraryId: string}) {
             </table>
           </div>}
           <p className="text-xs text-slate-400">
-            {data.truncated && (['day','hour'].includes(filters.groupBy) ? 'Showing the most recent groups. ' : 'Showing groups with the most jobs. ')}
+            {data.truncated && (['day','hour','week','month'].includes(filters.groupBy) ? 'Showing the most recent groups. ' : 'Showing groups with the most jobs. ')}
             Totals include all matching jobs. Staged outputs count as successful attempts. Failure rates exclude cancellations.
           </p>
         </>}

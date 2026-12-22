@@ -20,7 +20,8 @@ impl PerformanceQuery {
     pub fn window(&self) -> Option<Duration> {
         if !matches!(
             self.group_by.as_deref(),
-            None | Some("node" | "library" | "jobType" | "day" | "hour")
+            None | Some("node" | "library" | "jobType" | "outcome" | "workerSlot"
+                | "day" | "hour" | "week" | "month")
         ) || !matches!(
             self.job_type.as_deref(),
             None | Some("health_check" | "transcode")
@@ -31,6 +32,7 @@ impl PerformanceQuery {
         Some(match self.range.as_deref().unwrap_or("24h") {
             "1h" => Duration::hours(1),
             "24h" => Duration::days(1),
+            "3d" => Duration::days(3),
             "7d" => Duration::days(7),
             "30d" => Duration::days(30),
             "90d" => Duration::days(90),
@@ -92,7 +94,7 @@ impl Database {
         let previous_from = from - window;
         let limit = q.limit.unwrap_or(20) as usize;
         let group = q.group_by.as_deref().unwrap_or("node");
-        let chronological = matches!(group, "day" | "hour");
+        let chronological = matches!(group, "day" | "hour" | "week" | "month");
         let mut report = Performance {
             from,
             until,
@@ -123,8 +125,8 @@ impl Database {
             let input_bytes: i64 = r.try_get("input_bytes")?;
             let hours = if kind == 2 && chronological {
                 let start: i64 = r.try_get("bucket_start")?;
-                let width = if group == "day" { 86400 } else { 3600 };
-                (until.timestamp().min(start + width) - from.timestamp().max(start)).max(1) as f64
+                let end: i64 = r.try_get("bucket_end")?;
+                (until.timestamp().min(end) - from.timestamp().max(start)).max(1) as f64
                     / 3600.
             } else {
                 window.num_hours() as f64

@@ -345,12 +345,12 @@ helm ctl stats query --range 7d --group-by library --job-type transcode --limit 
 
 | Parameter | Accepted values |
 |---|---|
-| `range` | `1h`, `24h` (default), `7d`, `30d`, `90d`, `180d`, `365d` |
-| `groupBy` | `node` (default), `library`, `jobType`, `day`, `hour` |
+| `range` | `1h`, `24h` (default), `3d`, `7d`, `30d`, `90d`, `180d`, `365d` |
+| `groupBy` | `node` (default), `library`, `jobType`, `outcome`, `workerSlot`, `hour`, `day`, `week`, `month` |
 | `libraryId`, `nodeId` | Optional IDs. The CLI uses `--library` and `--node`. |
 | `jobType` | `transcode` or `health_check`. Omit for both. |
 | `limit` | 1–200 groups, default 20. Totals always include the full selection. |
 
-The response compares two adjacent windows of equal duration. The start is inclusive and the end exclusive. Time groups use UTC and show the most recent nonempty buckets. Other groups are ordered by descending attempts. Check `truncated` before relying on a complete group list.
+The response compares two adjacent windows of equal duration. The start is inclusive and the end exclusive. Time groups use UTC and show the most recent nonempty buckets. Weeks start on Monday and months start on the first day. Hourly rates use only the part of each bucket inside the selected period. Other groups are ordered by descending attempts. Check `truncated` before relying on a complete group list.
 
 Completed and staged jobs count as successful attempts. Their input sizes contribute to throughput. A larger output counts as growth for a successful transcode even if the user later rejects it. For committed savings use the storage ledger. Failures divided by successes plus failures give the failure rate. Cancellations count toward attempts and elapsed times. Durations use valid start and finish timestamps with a midpoint median and nearest-rank 95th percentile. Statistics resets apply and automation work is excluded.

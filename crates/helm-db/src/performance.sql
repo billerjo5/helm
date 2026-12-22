@@ -10,6 +10,9 @@ WITH config AS (
            CASE WHEN julianday(j.finished_at)>=julianday(j.started_at)
                 THEN round((julianday(j.finished_at)-julianday(j.started_at))*86400,3) END AS elapsed,
            CASE ?7 WHEN 'node' THEN j.node_id WHEN 'library' THEN j.library_id
+                WHEN 'outcome' THEN j.status WHEN 'workerSlot' THEN j.worker_slot
+                WHEN 'week' THEN date(COALESCE(j.finished_at,j.started_at),'weekday 0','-6 days')
+                WHEN 'month' THEN date(COALESCE(j.finished_at,j.started_at),'start of month')
                 WHEN 'jobType' THEN j.job_type WHEN 'hour' THEN strftime('%Y-%m-%d %H:00',COALESCE(j.finished_at,j.started_at))
                 ELSE date(COALESCE(j.finished_at,j.started_at)) END AS dimension
     FROM jobs j WHERE j.automation_item_id IS NULL AND j.stats_hidden = 0
@@ -31,6 +34,8 @@ WITH config AS (
     FROM expanded
 )
 SELECT kind,bucket,unixepoch(bucket) AS bucket_start,
+       unixepoch(bucket, CASE ?7 WHEN 'hour' THEN '+1 hour' WHEN 'week' THEN '+7 days'
+                 WHEN 'month' THEN '+1 month' ELSE '+1 day' END) AS bucket_end,
        COALESCE(CASE ?7 WHEN 'node' THEN (SELECT name FROM nodes WHERE id=bucket)
                         WHEN 'library' THEN (SELECT name FROM libraries WHERE id=bucket) END,bucket) AS label,
        count(*) AS jobs, sum(status IN ('completed','staged')) AS succeeded,

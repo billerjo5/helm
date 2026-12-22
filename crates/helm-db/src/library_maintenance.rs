@@ -760,6 +760,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn calendar_buckets_reconcile_filtered_totals_and_partial_window_rates() {
+        use crate::PerformanceQuery;
+        let (_tmp, db) = setup_db().await;
+        let lib = create_lib(&db, "Movies", "/media/movies").await;
+        insert_file(&db, "test", &lib.id, "/media/movies/a.mkv", "completed", "healthy", None).await;
+        let end = chrono::DateTime::parse_from_rfc3339("2024-03-04T12:00:00Z")
+            .unwrap().with_timezone(&Utc);
+        for (i, (finish, status, node, kind)) in [
+            ("2024-02-29T23:59:59Z", "completed", "A", "transcode"),
+            ("2024-03-01T00:00:00Z", "failed", "A", "transcode"),
+            ("2024-03-03T23:59:59Z", "cancelled", "A", "transcode"),
+            ("2024-03-04T00:00:00Z", "staged", "A", "transcode"),
+            ("2024-03-04T12:00:00Z", "failed", "A", "transcode"),
+            ("2024-03-04T01:00:00Z", "failed", "B", "transcode"),
+            ("2024-03-04T02:00:00Z", "completed", "A", "health_check"),
+        ].into_iter().enumerate() {
+            sqlx::query("INSERT INTO jobs(id,file_id,library_id,file_name,job_type,engine,
+                node_id,worker_slot,status,input_size_bytes,output_size_bytes,started_at,finished_at)
+                VALUES (?,'test',?,'a.mkv',?,'ffmpeg',?,'cpu',?,100,80,?,?)")
+                .bind(i.to_string()).bind(&lib.id).bind(kind).bind(node).bind(status)
+                .bind(finish).bind(finish).execute(&db.pool).await.unwrap();
+        }
+        let mut q = PerformanceQuery {
+            range: Some("7d".into()), node_id: Some("A".into()),
+            library_id: Some(lib.id.clone()), job_type: Some("transcode".into()),
+            ..Default::default()
+        };
+        for by in ["month","week","day","hour","jobType","outcome","workerSlot"] {
+            q.group_by = Some(by.into());
+            let report = db.performance(&q, end).await.unwrap();
+            assert_eq!(report.current.jobs, 4);
+            assert_eq!(report.current.input_bytes, 200);
+            assert_eq!(report.current.failed, 1);
+            assert_eq!(report.current.cancelled, 1);
+            assert_eq!(report.groups.iter().map(|g| g.metrics.jobs).sum::<i64>(), 4);
+            if by == "month" {
+                assert_eq!(report.groups[0].id, "2024-02-01");
+                assert_eq!(report.groups[1].metrics.jobs_per_hour, 3. / 84.);
+            } else if by == "week" {
+                assert_eq!(report.groups[0].id, "2024-02-26");
+                assert_eq!(report.groups[1].metrics.jobs_per_hour, 1. / 12.);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn performance_windows_percentiles_filters_and_reset() {
         use crate::PerformanceQuery;
         use chrono::Duration;

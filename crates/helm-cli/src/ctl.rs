@@ -236,9 +236,9 @@ pub enum CtlAction {
 pub enum StatsCmd {
     /// Compare finished job attempts with the preceding window.
     Query {
-        #[arg(long,default_value="24h",value_parser=["1h","24h","7d","30d","90d","180d","365d"])]
+        #[arg(long,default_value="24h",value_parser=["1h","24h","3d","7d","30d","90d","180d","365d"])]
         range: String,
-        #[arg(long,default_value="node",value_parser=["node","library","jobType","day","hour"])]
+        #[arg(long,default_value="node",value_parser=["node","library","jobType","outcome","workerSlot","day","hour","week","month"])]
         group_by: String,
         #[arg(long)]
         library: Option<String>,
@@ -1687,6 +1687,13 @@ mod tests {
                 .unwrap();
             let crate::Commands::Ctl(args) = cli.command else { panic!("expected ctl") };
             args
+        }
+
+        for dimension in ["week", "month", "outcome", "workerSlot"] {
+            let args = parse(&format!("helm ctl stats query --range 3d --group-by {dimension}"));
+            assert!(matches!(args.action, CtlAction::Stats {
+                cmd: StatsCmd::Query { range, group_by, .. }
+            } if range == "3d" && group_by == dimension));
         }
 
         let files = parse("helm ctl --output yaml files refresh-tracks in.mkv --output out.mkv");

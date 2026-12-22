@@ -500,7 +500,11 @@ mod tests {
         next.layouts.push(json!({
             "id": "main",
             "name": "Main",
-            "widgets": [{"id": "w1", "kind": "kpi_cards"}]
+            "historyRange": "30d",
+            "widgets": [{"id": "w1", "kind": "kpi_cards"},
+                {"id":"w2", "kind":"job_trends", "range":"7d", "libraryId":"lib",
+                 "settings":{"nodeId":"A","jobType":"health_check","bucket":"week",
+                             "metrics":["succeeded","failed","cancelled"],"style":"stacked"}}]
         }));
         let saved: Workspace = client
             .put(format!("{base}/api/v1/dashboards/workspace"))
@@ -515,6 +519,10 @@ mod tests {
             .await
             .unwrap();
         assert!(!saved.revision.is_empty());
+        let reloaded: Workspace = client.get(format!("{base}/api/v1/dashboards/workspace"))
+            .header("X-API-Key", &read_key).send().await.unwrap().error_for_status()
+            .unwrap().json().await.unwrap();
+        assert_eq!(reloaded.layouts, next.layouts);
 
         // Stale revision yields 409 Conflict with current state.
         let conflict = client

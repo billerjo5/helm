@@ -1,5 +1,5 @@
-export const periods = ['1h', '24h', '7d', '30d', '90d', '180d', '365d'];
-export const dimensions = { node: 'Node', library: 'Library', jobType: 'Job type', day: 'Day (UTC)', hour: 'Hour (UTC)' };
+export const periods = ['1h', '24h', '3d', '7d', '30d', '90d', '180d', '365d'];
+export const dimensions = { node: 'Node', library: 'Library', jobType: 'Job type', day: 'Day (UTC)', hour: 'Hour (UTC)', week: 'Week (UTC)', month: 'Month (UTC)', outcome: 'Outcome', workerSlot: 'Worker slot' };
 export interface ReportFilters {
   range: string; groupBy: string; jobType: string; nodeId: string; libraryId: string; limit: string;
 }

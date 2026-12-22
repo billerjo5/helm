@@ -14,6 +14,7 @@ export type WidgetKind =
   | 'libraries'
   | 'recent_jobs'
   | 'recent_failures'
+  | 'job_trends'
   | 'resource_history'
   | 'worker_history'
   | 'node_library_matrix'
@@ -34,6 +35,7 @@ export interface DashboardWidget {
 }
 
 export interface DashboardLayout {
+  historyRange?: string;
   id: string;
   name: string;
   widgets: DashboardWidget[];
@@ -62,6 +64,7 @@ export const WIDGET_CATALOG: WidgetCatalogEntry[] = [
   { kind: 'libraries', label: 'Libraries Quick Actions', description: 'Trigger immediate scans and inspect library status.', category: 'live', defaultSpan: 1 },
   { kind: 'recent_jobs', label: 'Recent Jobs', description: 'Latest finished and running jobs with instant log access.', category: 'live', defaultSpan: 1 },
   { kind: 'recent_failures', label: 'Recent Failures', description: 'Latest failed and cancelled jobs with direct jump-to-report links.', category: 'history', defaultSpan: 1 },
+  { kind: 'job_trends', label: 'Job trends', description: 'Compare up to three job metrics by time, library, worker and queue.', category: 'history', defaultSpan: 2 },
   { kind: 'resource_history', label: 'Server Resource & API History', description: 'Historical CPU, RAM, server RSS and API endpoint response times.', category: 'history', defaultSpan: 2 },
   { kind: 'worker_history', label: 'Running Workers & Verdict History', description: 'Historical active worker pools (CPU/GPU/Health) and verdict trends.', category: 'history', defaultSpan: 2 },
   { kind: 'node_library_matrix', label: 'Node × Library Matrix', description: 'Compare job counts, failure rates and savings across nodes and libraries.', category: 'history', defaultSpan: 2 },
@@ -370,7 +373,8 @@ export function parseImportedLayout(raw: string, existingIds: Iterable<string>):
   const validRawId = /^[A-Za-z0-9_-]{1,100}$/.test(rawId);
   const taken = new Set(existingIds);
   const id = validRawId && !taken.has(rawId) ? rawId : slugifyLayoutId(name, taken);
-  return { id, name, widgets };
+  const historyRange = RESOURCE_WINDOWS.find(r => r === obj.historyRange);
+  return { id, name, widgets, ...(historyRange ? {historyRange} : {}) };
 }
 
 export function filterCatalog(query: string, category: WidgetCategory | 'all'): WidgetCatalogEntry[] {
