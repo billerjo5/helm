@@ -1,9 +1,15 @@
 export const periods = ['1h', '24h', '3d', '7d', '30d', '90d', '180d', '365d'];
-export const dimensions = { node: 'Node', library: 'Library', jobType: 'Job type', day: 'Day (UTC)', hour: 'Hour (UTC)', week: 'Week (UTC)', month: 'Month (UTC)', outcome: 'Outcome', workerSlot: 'Worker slot' };
+export const dimensions = { node: 'Node', library: 'Library', jobType: 'Job type', source: 'Job source', script: 'Script activity', day: 'Day (UTC)', hour: 'Hour (UTC)', week: 'Week (UTC)', month: 'Month (UTC)', outcome: 'Outcome', workerSlot: 'Worker slot' };
+export const sources = { standard: 'Standard jobs', automation: 'Automation jobs', all: 'All sources' };
+export const scriptFilters = { '': 'Any activity', recorded: 'Script launched', unrecorded: 'No recorded launch' };
+
 export interface ReportFilters {
+  source: string; script: string;
   range: string; groupBy: string; jobType: string; nodeId: string; libraryId: string; limit: string;
 }
 export interface Metrics {
+  transcodeJobs: number; healthCheckJobs: number;
+  standardJobs: number; automationJobs: number; scriptJobs: number;
   jobs: number; succeeded: number; failed: number; cancelled: number; grew: number;
   inputBytes: number; jobsPerHour: number; bytesPerHour: number; failurePct: number | null;
   meanSecs: number | null; maxSecs: number | null; medianSecs: number | null; p95Secs: number | null;
@@ -21,6 +27,8 @@ export function readFilters(hash: string): ReportFilters {
     return allowed.includes(value) ? value : fallback;
   };
   return {
+    source: pick('source', Object.keys(sources), 'standard'),
+    script: pick('script', Object.keys(scriptFilters), ''),
     range: pick('range', periods, '24h'),
     groupBy: pick('groupBy', Object.keys(dimensions), 'node'),
     jobType: pick('jobType', ['transcode', 'health_check'], ''),

@@ -2,7 +2,8 @@ import { useQuery } from '@tanstack/react-query';
 import { Area, Bar, CartesianGrid, ComposedChart, Legend, Line, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { helmApi } from '../api/helm';
 import type { DashboardWidget } from '../lib/dashboards';
-import { periods } from '../lib/performance';
+import { periods, sources, scriptFilters } from '../lib/performance';
+import { ActivityFilters, scriptNote } from './ActivityFilters';
 import { buckets, canAccumulate, canStack, compatible, labels, measures, styles, trendConfig, trendRows } from '../lib/jobTrends';
 import { Button, Panel, PanelHeader, Select } from './ui';
 
@@ -50,6 +51,13 @@ export function TrendEditor({widget, sharedRange, nodes, libraries, change}: Pro
     <label>Job type<Select value={c.jobType} onChange={e => set({jobType:e.target.value})}>
       <option value="">Both queues</option><option value="transcode">Transcodes</option><option value="health_check">Health checks</option>
     </Select></label>
+    <ActivityFilters source={c.source} script={c.script} change={(key, value) => set({[key]:value})} />
+    {(c.source === 'standard' && c.metrics.includes('automationJobs') ||
+      c.source === 'automation' && c.metrics.includes('standardJobs')) &&
+      <p className="col-span-full text-amber-300">Select All sources to include both standard and automation jobs.</p>}
+    {(c.jobType === 'transcode' && c.metrics.includes('healthCheckJobs') ||
+      c.jobType === 'health_check' && c.metrics.includes('transcodeJobs')) &&
+      <p className="col-span-full text-amber-300">Select Both queues to include transcodes and health checks.</p>}
     {[0,1,2].map(index => <label key={index}>Metric {index+1}
       <Select value={c.metrics[index] ?? ''} disabled={index > c.metrics.length} onChange={e => {
         const metrics = c.metrics.slice();
@@ -87,6 +95,7 @@ export function JobTrends({widget, sharedRange, libraries, nodes, refresh}: Prop
   const cumulative = c.cumulative && !data?.truncated;
   const description = [c.libraryId && nameOf(libraries,c.libraryId), c.nodeId && nameOf(nodes,c.nodeId),
     c.jobType === 'transcode' ? 'Transcodes' : c.jobType ? 'Health checks' : 'Both queues',
+    sources[c.source], c.script && scriptFilters[c.script],
     c.range + (widget.range ? ' pinned' : ''), c.groupBy + ' (UTC)', cumulative && 'Running totals'].filter(Boolean).join(' · ');
   const download = () => {
     const csv = [['UTC', ...c.metrics], ...rows.map(row => [row.id,...c.metrics.map(m => row[m])])]
@@ -134,7 +143,7 @@ export function JobTrends({widget, sharedRange, libraries, nodes, refresh}: Prop
           </ComposedChart>
         </ResponsiveContainer>
       </>}
-      {data && <p>Updated {new Date(dataUpdatedAt).toLocaleTimeString()} · Finished attempts include staged work and exclude automations.</p>}
+      {data && <p>Updated {new Date(dataUpdatedAt).toLocaleTimeString()} · Staged work counts as successful. {(c.script || c.metrics.includes('scriptJobs')) && scriptNote}</p>}
     </div>
   </Panel>;
 }

@@ -1,14 +1,18 @@
-import { periods, queryString, type Metrics, type PerformanceReport } from './performance.ts';
+import { sources, scriptFilters, periods, queryString, type Metrics, type PerformanceReport } from './performance.ts';
 import type { DashboardWidget } from './dashboards';
 
 export const labels = {
+  transcodeJobs: 'Transcodes', healthCheckJobs: 'Health checks',
+  standardJobs: 'Standard jobs', automationJobs: 'Automation jobs', scriptJobs: 'Jobs with scripts',
   succeeded: 'Successful', failed: 'Failed', cancelled: 'Cancelled', jobs: 'Attempts',
   grew: 'Grew', inputBytes: 'Successful input bytes', bytesPerHour: 'Bytes per hour',
   jobsPerHour: 'Jobs per hour', failurePct: 'Failure %', meanSecs: 'Mean seconds',
   medianSecs: 'Median seconds', p95Secs: 'P95 seconds', maxSecs: 'Max seconds',
 } satisfies Partial<Record<keyof Metrics, string>>;
 export type Measure = keyof typeof labels;
-const counts: Measure[] = ['succeeded', 'failed', 'cancelled', 'jobs', 'grew'];
+const typeCounts: Measure[] = ['transcodeJobs', 'healthCheckJobs'];
+const sourceCounts: Measure[] = ['standardJobs', 'automationJobs'];
+const counts: Measure[] = [...typeCounts, ...sourceCounts, 'scriptJobs', 'succeeded', 'failed', 'cancelled', 'jobs', 'grew'];
 const durations: Measure[] = ['meanSecs', 'medianSecs', 'p95Secs', 'maxSecs'];
 export const measures = Object.keys(labels) as Measure[];
 export const buckets = ['auto', 'hour', 'day', 'week', 'month'] as const;
@@ -22,8 +26,8 @@ export function canAccumulate(keys: Measure[]) {
   return keys.every(k => counts.includes(k) || k === 'inputBytes');
 }
 export function canStack(keys: Measure[]) {
-  // Only mutually exclusive statuses form a meaningful total.
-  return keys.every(k => defaults.includes(k));
+  // Only stack mutually exclusive counts from the same dimension.
+  return [defaults, sourceCounts, typeCounts].some(group => keys.every(k => group.includes(k)));
 }
 
 function choice<T extends string>(value: unknown, options: readonly T[], fallback: T): T {
@@ -46,12 +50,14 @@ export function trendConfig(w: DashboardWidget, sharedRange?: string) {
   }
   const metrics = selected.length ? selected : defaults;
   const style = choice(s.style, styles, 'bar');
+  const source = choice(s.source, Object.keys(sources), 'standard') as keyof typeof sources;
+  const script = choice(s.script, Object.keys(scriptFilters), '') as keyof typeof scriptFilters;
   const jobType = choice(s.jobType, ['transcode','health_check',''], '');
   const nodeId = typeof s.nodeId === 'string' ? s.nodeId : '';
   const libraryId = typeof w.libraryId === 'string' ? w.libraryId : '';
-  const query = queryString({range, groupBy, jobType, nodeId, libraryId, limit: '200'});
+  const query = queryString({range, groupBy, source, script, jobType, nodeId, libraryId, limit: '200'});
   return {
-    range, bucket, groupBy, metrics, jobType, nodeId, libraryId, query,
+    range, bucket, groupBy, metrics, source, script, jobType, nodeId, libraryId, query,
     style: style === 'stacked' && !canStack(metrics) ? 'bar' : style,
     cumulative: canAccumulate(metrics) && s.cumulative === true,
   };

@@ -803,6 +803,11 @@ mod tests {
                 assert_eq!(report.groups[1].metrics.jobs_per_hour, 1. / 12.);
             }
         }
+        q.job_type = None;
+        let report = db.performance(&q, end).await.unwrap();
+        assert_eq!(report.current.transcode_jobs, 4);
+        assert_eq!(report.current.health_check_jobs, 1);
+        assert_eq!(report.current.standard_jobs, 5);
     }
 
     #[tokio::test]
@@ -857,6 +862,9 @@ mod tests {
         assert_eq!(report.current.input_bytes, 1000);
         assert_eq!(report.current.grew, 2);
         assert_eq!(report.current.cancelled, 1);
+        assert_eq!(report.current.standard_jobs, 4);
+        assert_eq!(report.current.automation_jobs, 0);
+        assert_eq!(report.current.script_jobs, 0);
         assert_eq!(report.current.mean_secs, Some(25.));
         assert_eq!(report.current.median_secs, Some(25.));
         assert_eq!(report.current.p95_secs, Some(40.));
@@ -873,6 +881,44 @@ mod tests {
             db.performance(&q, end).await.unwrap().groups[0].name,
             "Movies"
         );
+
+        // Script activity overlaps both sources. Repeated launches count once per attempt.
+        for id in ["1", "4", "8", "8"] {
+            db.record_script_launch(id).await.unwrap();
+        }
+        q.limit = None;
+        q.group_by = Some("source".into());
+        q.source = Some("all".into());
+        let report = db.performance(&q, end).await.unwrap();
+        assert_eq!(report.previous.script_jobs, 1);
+        assert_eq!(report.current.jobs, 5);
+        assert_eq!(report.current.standard_jobs, 4);
+        assert_eq!(report.current.automation_jobs, 1);
+        assert_eq!(report.current.script_jobs, 2);
+        assert_eq!(report.groups[0].id, "standard");
+        assert_eq!(report.groups[0].metrics.script_jobs, 1);
+        assert_eq!(report.groups[1].id, "automation");
+        assert_eq!(report.groups[1].metrics.script_jobs, 1);
+
+        q.group_by = Some("script".into());
+        let report = db.performance(&q, end).await.unwrap();
+        assert_eq!(report.groups[0].id, "unrecorded");
+        assert_eq!(report.groups[0].metrics.jobs, 3);
+        assert_eq!(report.groups[1].id, "recorded");
+        assert_eq!(report.groups[1].metrics.jobs, 2);
+
+        q.group_by = Some("hour".into());
+        q.script = Some("recorded".into());
+        q.source = Some("automation".into());
+        let report = db.performance(&q, end).await.unwrap();
+        assert_eq!(report.current.jobs, 1);
+        assert_eq!(report.current.input_bytes, 500);
+        assert_eq!(report.previous.jobs, 0);
+        assert_eq!(report.groups[0].metrics.script_jobs, 1);
+        q.script = Some("unrecorded".into());
+        assert_eq!(db.performance(&q, end).await.unwrap().current.jobs, 0);
+        q.script = None;
+        q.source = Some("all".into());
         db.reset_library_stats(&lib.id).await.unwrap();
         assert_eq!(db.performance(&q, end).await.unwrap().current.jobs, 0);
         q.limit = Some(0);

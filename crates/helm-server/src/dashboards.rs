@@ -504,7 +504,8 @@ mod tests {
             "widgets": [{"id": "w1", "kind": "kpi_cards"},
                 {"id":"w2", "kind":"job_trends", "range":"7d", "libraryId":"lib",
                  "settings":{"nodeId":"A","jobType":"health_check","bucket":"week",
-                             "metrics":["succeeded","failed","cancelled"],"style":"stacked"}}]
+                             "source":"all","script":"recorded",
+                             "metrics":["standardJobs","automationJobs"],"style":"stacked"}}]
         }));
         let saved: Workspace = client
             .put(format!("{base}/api/v1/dashboards/workspace"))
@@ -576,6 +577,20 @@ mod tests {
     async fn stats_resources_inventory_annual_and_reset_validation() {
         let (_dir, base, _state) = start_test_server().await;
         let client = reqwest::Client::new();
+
+        let stats = format!("{base}/api/v1/stats/query");
+        let report: Value = client
+            .get(format!("{stats}?source=all&script=recorded&groupBy=source"))
+            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        for window in ["current", "previous"] {
+            for field in ["standardJobs", "automationJobs", "scriptJobs", "transcodeJobs", "healthCheckJobs"] {
+                assert_eq!(report[window][field], 0);
+            }
+        }
+        for invalid in ["source=unknown", "script=maybe"] {
+            let response = client.get(format!("{stats}?{invalid}")).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
 
         // Hit inventory and annual endpoints.
         let inv: Value = client

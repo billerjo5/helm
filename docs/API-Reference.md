@@ -341,16 +341,23 @@ Open **Analytics → Job performance** or query `GET /api/v1/stats/query`. The l
 
 ```sh
 helm ctl stats query --range 7d --group-by library --job-type transcode --limit 20 --json
+helm ctl stats query --range 30d --source all --group-by source --script recorded --json
 ```
 
 | Parameter | Accepted values |
 |---|---|
 | `range` | `1h`, `24h` (default), `3d`, `7d`, `30d`, `90d`, `180d`, `365d` |
-| `groupBy` | `node` (default), `library`, `jobType`, `outcome`, `workerSlot`, `hour`, `day`, `week`, `month` |
+| `groupBy` | `node` (default), `library`, `jobType`, `source`, `script`, `outcome`, `workerSlot`, `hour`, `day`, `week`, `month` |
 | `libraryId`, `nodeId` | Optional IDs. The CLI uses `--library` and `--node`. |
 | `jobType` | `transcode` or `health_check`. Omit for both. |
+| `source` | `standard` (default), `automation` or `all`. Use `all` to compare sources. |
+| `script` | `recorded` or `unrecorded`. Omit to include both. |
 | `limit` | 1–200 groups, default 20. Totals always include the full selection. |
 
 The response compares two adjacent windows of equal duration. The start is inclusive and the end exclusive. Time groups use UTC and show the most recent nonempty buckets. Weeks start on Monday and months start on the first day. Hourly rates use only the part of each bucket inside the selected period. Other groups are ordered by descending attempts. Check `truncated` before relying on a complete group list.
 
-Completed and staged jobs count as successful attempts. Their input sizes contribute to throughput. A larger output counts as growth for a successful transcode even if the user later rejects it. For committed savings use the storage ledger. Failures divided by successes plus failures give the failure rate. Cancellations count toward attempts and elapsed times. Durations use valid start and finish timestamps with a midpoint median and nearest-rank 95th percentile. Statistics resets apply and automation work is excluded.
+Completed and staged jobs count as successful attempts. Their input sizes contribute to throughput. A larger output counts as growth for a successful transcode even if the user later rejects it. For committed savings use the storage ledger. Failures divided by successes plus failures give the failure rate. Cancellations count toward attempts and elapsed times. Durations use valid start and finish timestamps with a midpoint median and nearest-rank 95th percentile. Statistics resets and hidden statistics apply to both sources.
+
+Each window and group includes `standardJobs` and `automationJobs`. Together these equal `jobs`. The same attempts are broken down by queue as `transcodeJobs` and `healthCheckJobs`. Automation jobs carry an automation item ID. A single run can produce multiple job attempts, including handoffs. Notification-only runs and items that never created a job are outside this report.
+
+`scriptJobs` counts attempts with at least one recorded script plugin launch, regardless of outcome. It can overlap either source. The embedded worker tracks Python, Bash, Node, Classic and Flow JS plugin processes when they start and saves the flag when the Flow returns, including errors. Standalone plugin tests and executable plugins are excluded. Jobs from before launch tracking, and jobs interrupted before the flag was saved, can appear as `unrecorded` even if they used a script.

@@ -339,6 +339,26 @@ const OPENAPI_SPEC_JSON: &str = r#"{
         "responses": { "200": { "description": "AnalyticsSummary" } }
       }
     },
+    "/stats/query": {
+      "get": {
+        "tags": ["Dashboard & Analytics"],
+        "summary": "Compare finished job attempts with the previous period",
+        "parameters": [
+          { "name": "range", "in": "query", "schema": { "type": "string", "enum": ["1h","24h","3d","7d","30d","90d","180d","365d"], "default": "24h" } },
+          { "name": "groupBy", "in": "query", "schema": { "type": "string", "enum": ["node","library","jobType","source","script","outcome","workerSlot","hour","day","week","month"], "default": "node" } },
+          { "name": "libraryId", "in": "query", "schema": { "type": "string" } },
+          { "name": "nodeId", "in": "query", "schema": { "type": "string" } },
+          { "name": "jobType", "in": "query", "schema": { "type": "string", "enum": ["transcode","health_check"] } },
+          { "name": "source", "in": "query", "schema": { "type": "string", "enum": ["standard","automation","all"], "default": "standard" } },
+          { "name": "script", "in": "query", "description": "Script plugin launch evidence. Older jobs are unrecorded.", "schema": { "type": "string", "enum": ["recorded","unrecorded"] } },
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 200, "default": 20 } }
+        ],
+        "responses": {
+          "200": { "description": "Current and previous totals, current groups and truncation flag. Script jobs can overlap standard and automation counts." },
+          "400": { "description": "Invalid filter or grouping" }
+        }
+      }
+    },
     "/stats/space-saved": {
       "get": {
         "tags": ["Dashboard & Analytics"],

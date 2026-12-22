@@ -479,6 +479,7 @@ pub struct PluginHost {
     pub log: Option<mpsc::UnboundedSender<String>>,
     pub progress: Option<mpsc::UnboundedSender<helm_media::RunProgress>>,
     pub describe: bool,
+    pub script_launched: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 pub async fn run_hosted_plugin(
@@ -551,6 +552,12 @@ pub async fn run_hosted_plugin(
         .spawn()
         .with_context(|| format!("spawning plugin '{}' via '{}'", plugin.slug, program))?;
     let mut group = PluginGroup(child.id());
+    // A process start counts even if the script later fails or is cancelled.
+    if plugin.runtime != PluginRuntime::Executable && !host.describe {
+        if let Some(flag) = host.script_launched {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 
     let stdin_pipe = child.stdin.take();
     let stdout_pipe = child
@@ -1009,9 +1016,19 @@ fi
         };
 
         let (_tx, rx) = watch::channel(false);
-        let res = run_external_plugin(&plugin, &plugins_root, &input, None, &rx)
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let host = || PluginHost {
+            script_launched: Some(flag.clone()),
+            ..Default::default()
+        };
+        let mut invalid = plugin.clone();
+        invalid.script_content.clear();
+        assert!(run_hosted_plugin(&invalid, &plugins_root, &input, None, &rx, host()).await.is_err());
+        assert!(!flag.load(std::sync::atomic::Ordering::Relaxed));
+        let res = run_hosted_plugin(&plugin, &plugins_root, &input, None, &rx, host())
             .await
             .unwrap();
+        assert!(flag.load(std::sync::atomic::Ordering::Relaxed));
         assert!(!res.ok);
         assert_eq!(res.branch, "fail");
         assert!(res.new_working_path.is_none());

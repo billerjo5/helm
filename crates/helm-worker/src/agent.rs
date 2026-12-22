@@ -1267,6 +1267,7 @@ async fn execute_local_media_work(
 
         let runtime_ctx = FlowRuntimeContext {
             plugins_dir: None,
+            script_launched: None,
             plugins: HashMap::new(),
             sub_flows: assignment.sub_flows.clone(),
             global_variables: assignment.global_variables.clone(),

@@ -8,7 +8,9 @@ Helm starts in dark mode. Use the sun or moon button in the console header or on
 
 To compare job outcomes, open **Dashboard → Edit Workspace** and add **Job trends** from the gallery. Choose up to three metrics with compatible units, then select a library, node and job type for that panel. Save the workspace to share the layout. A pinned period overrides the dashboard history period for that widget. Other widgets retain their own filters.
 
-Use stacked bars to compare successful, failed and cancelled attempts. Counts and input bytes support running totals. Rates and durations stay per bucket. The numbers above the chart compare the selected period with the preceding period of equal length. CSV exports the chart series. Staged jobs count as successful attempts even when rejected later. Check the storage ledger for committed savings.
+Job trends and **Analytics → Job performance** start with standard jobs. To compare automation with standard work, select **All sources** and chart **Standard jobs** and **Automation jobs** as stacked bars. Select **Script launched** to focus on attempts that ran script plugins. Each attempt counts once even when several scripts ran. Older jobs have no recorded launches. **Jobs with scripts** overlaps both sources, so use separate bars or lines to compare it with either source.
+
+With **Both queues** selected, stack **Transcodes** and **Health checks** to compare job types. You can also stack successful, failed and cancelled attempts. Counts and input bytes support running totals. Rates and durations stay per bucket. The numbers above the chart compare the selected period with the preceding period of equal length. CSV exports the chart series. Staged jobs count as successful attempts even when rejected later. Check the storage ledger for committed savings.
 
 To restore the default widgets on one dashboard, select it and choose **Edit Workspace → Reset Default**. Confirm, preview the layout, then choose **Save Workspace** to share it or **Cancel** to discard the draft. Reset keeps the dashboard name, other layouts, hidden nodes and workspace permissions.
 
