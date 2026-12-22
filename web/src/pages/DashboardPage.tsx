@@ -22,6 +22,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Save,
   ShieldCheck,
   SlidersHorizontal,
@@ -35,7 +36,7 @@ import {
 import { helmApi } from '../api/helm';
 import { useLiveEvents } from '../hooks/useLiveEvents';
 import type { Job } from '../types/helm';
-import { Badge, Button, EmptyState, Input, Panel, PanelHeader, Select, StatCard, Switch } from '../components/ui';
+import { Badge, Button, EmptyState, Input, Modal, Panel, PanelHeader, Select, StatCard, Switch } from '../components/ui';
 import { useToast } from '../components/Toast';
 import { formatBytes, formatUptime } from '../lib/format';
 import {
@@ -47,6 +48,7 @@ import {
   moveWidgetInLayout,
   parseImportedLayout,
   removeWidgetFromLayout,
+  resetWorkspaceLayoutToDefault,
   slugifyLayoutId,
   updateWidgetInLayout,
   type DashboardLayout,
@@ -89,6 +91,7 @@ export function DashboardPage({
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState<DashboardWorkspace | null>(null);
   const [conflictLatest, setConflictLatest] = useState<DashboardWorkspace | null>(null);
+  const [resetTarget, setResetTarget] = useState<Pick<DashboardLayout, 'id' | 'name'> | null>(null);
   const [saving, setSaving] = useState(false);
   const [gallerySearch, setGallerySearch] = useState('');
   const [galleryCategory, setGalleryCategory] = useState<WidgetCategory | 'all'>('all');
@@ -173,6 +176,7 @@ export function DashboardPage({
 
   const cancelEditing = () => {
     setDraft(null);
+    setResetTarget(null);
     setConflictLatest(null);
     setEditing(false);
     setShowImport(false);
@@ -871,7 +875,7 @@ export function DashboardPage({
               <Button
                 variant="primary"
                 size="xs"
-                disabled={saving || !draft}
+                disabled={saving || !draft || !canEdit}
                 onClick={() => draft && void persistWorkspace(draft)}
               >
                 <Save className="h-3.5 w-3.5" />
@@ -906,6 +910,7 @@ export function DashboardPage({
             <Button
               variant="danger"
               size="xs"
+              disabled={saving || (!isAdmin && conflictLatest.adminOnly)}
               onClick={() => void persistWorkspace({ ...draft, revision: conflictLatest.revision })}
             >
               Overwrite with Mine
@@ -923,6 +928,14 @@ export function DashboardPage({
             icon={<SlidersHorizontal className="h-4 w-4 text-cyan-400" />}
             action={
               <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  disabled={!canEdit || saving}
+                  onClick={() => setResetTarget({ id: currentLayout.id, name: currentLayout.name })}
+                >
+                  <RotateCcw className="h-3.5 w-3.5" /> Reset Default
+                </Button>
                 <Button variant="ghost" size="xs" onClick={handleExportLayout}>
                   <Download className="h-3.5 w-3.5" /> Export JSON
                 </Button>
@@ -1198,6 +1211,28 @@ export function DashboardPage({
       </div>
 
       {review.dialog}
+      {resetTarget && (
+        <Modal open onClose={() => setResetTarget(null)} title="Restore default widgets?" maxWidth="max-w-md">
+          <p className="text-sm text-slate-300">
+            Replace the widgets on <strong>{resetTarget.name}</strong> with the default Overview widgets?
+            Other dashboards will stay unchanged. Choose Save Workspace to share the new layout.
+          </p>
+          <div className="mt-4 flex justify-end gap-2">
+            <Button variant="secondary" size="sm" onClick={() => setResetTarget(null)}>Cancel</Button>
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={!canEdit || saving || !draft}
+              onClick={() => {
+                setDraft((prev) => prev && resetWorkspaceLayoutToDefault(prev, resetTarget.id));
+                setResetTarget(null);
+              }}
+            >
+              Restore Default
+            </Button>
+          </div>
+        </Modal>
+      )}
     </div>
   );
 }

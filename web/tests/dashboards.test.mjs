@@ -8,6 +8,8 @@ import {
   moveWidgetInLayout,
   parseImportedLayout,
   removeWidgetFromLayout,
+  resetLayoutToDefault,
+  resetWorkspaceLayoutToDefault,
   slugifyLayoutId,
   updateWidgetInLayout,
 } from '../src/lib/dashboards.ts';
@@ -68,4 +70,90 @@ test('formatDurationCompact renders seconds, minutes, hours and days', () => {
   assert.equal(formatDurationCompact(125), '2m 5s');
   assert.equal(formatDurationCompact(7320), '2h 2m');
   assert.equal(formatDurationCompact(90000), '1d 1h');
+});
+
+test('resetLayoutToDefault preserves dashboard identity and name while restoring cloned default widgets', () => {
+  const customized = {
+    id: 'overview',
+    name: 'Operations Home',
+    widgets: [
+      { id: 'resource_history-1', kind: 'resource_history', span: 1, title: 'Custom CPU', range: '7d' },
+      { id: 'future-1', kind: 'future_widget', span: 2, settings: { mode: 'compact' } },
+    ],
+  };
+
+  const reset = resetLayoutToDefault(customized);
+  assert.equal(reset.id, 'overview');
+  assert.equal(reset.name, 'Operations Home');
+  assert.deepEqual(reset.widgets, DEFAULT_OVERVIEW_LAYOUT.widgets);
+
+  // Mutating the reset widgets must not corrupt DEFAULT_OVERVIEW_LAYOUT or the original layout.
+  reset.widgets[0].title = 'Mutated';
+  assert.equal(DEFAULT_OVERVIEW_LAYOUT.widgets[0].title, undefined);
+  assert.equal(customized.widgets.length, 2);
+});
+
+test('resetWorkspaceLayoutToDefault resets only the selected dashboard and preserves other layouts, permissions, hidden nodes and revision', () => {
+  const workspace = {
+    revision: 'rev-7',
+    adminOnly: true,
+    hiddenNodes: ['offline-node-1', 'offline-node-2'],
+    layouts: [
+      {
+        id: 'overview',
+        name: 'Main Home',
+        widgets: [{ id: 'recent_jobs-1', kind: 'recent_jobs', span: 2, title: 'Pinned Jobs' }],
+      },
+      {
+        id: 'gpu-wall',
+        name: 'GPU Wallboard',
+        widgets: [
+          { id: 'worker_history-1', kind: 'worker_history', span: 1, range: '30d' },
+          { id: 'plugin-x', kind: 'future_plugin', span: 1, settings: { threshold: 90 } },
+        ],
+      },
+      {
+        id: 'annual-ops',
+        name: 'Annual Ops',
+        widgets: [{ id: 'annual_summary-1', kind: 'annual_summary', span: 2, settings: { compact: true } }],
+      },
+    ],
+  };
+
+  const next = resetWorkspaceLayoutToDefault(workspace, 'gpu-wall');
+
+  assert.equal(next.revision, 'rev-7');
+  assert.equal(next.adminOnly, true);
+  assert.deepEqual(next.hiddenNodes, ['offline-node-1', 'offline-node-2']);
+  assert.equal(next.layouts.length, 3);
+
+  // Selected layout keeps its id/name and gets the 6 default widgets.
+  assert.equal(next.layouts[1].id, 'gpu-wall');
+  assert.equal(next.layouts[1].name, 'GPU Wallboard');
+  assert.deepEqual(next.layouts[1].widgets, DEFAULT_OVERVIEW_LAYOUT.widgets);
+
+  // Unselected layouts remain intact.
+  assert.deepEqual(next.layouts[0], workspace.layouts[0]);
+  assert.equal(next.layouts[2], workspace.layouts[2]);
+
+  // Original workspace is untouched.
+  assert.equal(workspace.layouts[1].widgets.length, 2);
+});
+
+test('resetWorkspaceLayoutToDefault handles implicit overview fallback and ignores unknown layout IDs', () => {
+  const emptyWorkspace = {
+    revision: '',
+    adminOnly: false,
+    hiddenNodes: [],
+    layouts: [],
+  };
+
+  const resetEmpty = resetWorkspaceLayoutToDefault(emptyWorkspace, 'overview');
+  assert.equal(resetEmpty.layouts.length, 1);
+  assert.equal(resetEmpty.layouts[0].id, 'overview');
+  assert.equal(resetEmpty.layouts[0].name, 'Overview');
+  assert.deepEqual(resetEmpty.layouts[0].widgets, DEFAULT_OVERVIEW_LAYOUT.widgets);
+
+  const untouched = resetWorkspaceLayoutToDefault(resetEmpty, 'non-existent-id');
+  assert.equal(untouched, resetEmpty);
 });

@@ -260,6 +260,29 @@ export function effectiveLayouts(workspace: DashboardWorkspace): DashboardLayout
   return workspace.layouts.length > 0 ? workspace.layouts : [DEFAULT_OVERVIEW_LAYOUT];
 }
 
+export function resetLayoutToDefault(layout: DashboardLayout): DashboardLayout {
+  return {
+    ...layout,
+    widgets: structuredClone(DEFAULT_OVERVIEW_LAYOUT.widgets),
+  };
+}
+
+export function resetWorkspaceLayoutToDefault(
+  workspace: DashboardWorkspace,
+  layoutId: string,
+): DashboardWorkspace {
+  const baseLayouts = effectiveLayouts(workspace);
+  if (!baseLayouts.some((layout) => layout.id === layoutId)) {
+    return workspace;
+  }
+  return {
+    ...workspace,
+    layouts: baseLayouts.map((layout) =>
+      layout.id === layoutId ? resetLayoutToDefault(layout) : layout,
+    ),
+  };
+}
+
 export function addWidgetToLayout(layout: DashboardLayout, kind: WidgetKind): DashboardLayout {
   if (layout.widgets.length >= 24) return layout;
   const entry = WIDGET_CATALOG.find((w) => w.kind === kind);

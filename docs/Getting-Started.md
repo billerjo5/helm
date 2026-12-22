@@ -6,6 +6,8 @@ This guide covers installing prerequisites, building Helm from source, running i
 
 Helm starts in dark mode. Use the sun or moon button in the console header or on the sign-in screen to switch between light and dark themes. The browser saves the choice for this Helm address. When browser storage is blocked, the change lasts until reload.
 
+To restore the default widgets on one dashboard, select it and choose **Edit Workspace → Reset Default**. Confirm, preview the layout, then choose **Save Workspace** to share it or **Cancel** to discard the draft. Reset keeps the dashboard name, other layouts, hidden nodes and workspace permissions.
+
 ## Prerequisites
 
 ### Required
