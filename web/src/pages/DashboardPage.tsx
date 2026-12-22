@@ -917,7 +917,7 @@ export function DashboardPage({
               size="xs"
               onClick={() => {
                 qc.setQueryData(['dashboard-workspace'], conflictLatest);
-                setDraft(conflictLatest);
+                setDraft({ ...conflictLatest, layouts: effectiveLayouts(conflictLatest) });
                 setConflictLatest(null);
               }}
             >
