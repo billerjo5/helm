@@ -269,7 +269,11 @@ impl WorkerManager {
         expected_size_bytes: i64,
         source_size_bytes: i64,
         source_mtime_ms: i64,
+        subtitles: helm_media::subtitles::PendingSubtitles,
     ) -> Result<()> {
+        let payload = (!subtitles.is_empty())
+            .then(|| serde_json::to_string(&subtitles))
+            .transpose()?;
         let fp = match fingerprint_staged_output(cache_path, expected_size_bytes).await {
             Ok(fp) => fp,
             Err(err) => {
@@ -279,7 +283,7 @@ impl WorkerManager {
         };
         if let Err(err) = self
             .db
-            .set_file_staged(
+            .set_file_staged_with_subtitles(
                 file_id,
                 &cache_path.to_string_lossy(),
                 fp.identity.size_bytes,
@@ -287,6 +291,7 @@ impl WorkerManager {
                 source_mtime_ms,
                 &fp.sha256,
                 job_id,
+                payload.as_deref(),
             )
             .await
         {
@@ -434,6 +439,7 @@ mod tests {
                 cache_size,
                 src_size,
                 src_mtime_ms,
+                Default::default(),
             )
             .await
             .unwrap();
@@ -709,5 +715,134 @@ mod tests {
             db.get_file(&file.id).await.unwrap().unwrap().status,
             FileStatus::Staged
         );
+    }
+    #[tokio::test]
+    async fn pending_subtitles_follow_manual_and_expiry_verdicts() {
+        use helm_media::subtitles::{PendingSubtitle, PendingSubtitles};
+        for (approve, automatic, only) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let action = if approve {
+                StagingExpireAction::Approve
+            } else {
+                StagingExpireAction::Reject
+            };
+            let (_tmp, db, workers, src, cache, file) = setup_fixture(1, action).await;
+            let original = std::fs::read(&src).unwrap();
+            let replacement = std::fs::read(&cache).unwrap();
+            let old = src.with_extension("eng.srt");
+            let new = src.with_extension("jpn.srt");
+            std::fs::write(&old, "before").unwrap();
+            let mut batch = PendingSubtitles {
+                subtitles_only: only,
+                ..Default::default()
+            };
+            for dest in [&old, &new] {
+                let mut sub = PendingSubtitle::capture(dest, true).unwrap().unwrap();
+                sub.text = "approved".into();
+                batch.files.push(sub);
+            }
+            workers
+                .stage_cache_output(
+                    &file.id,
+                    None,
+                    &cache,
+                    replacement.len() as i64,
+                    file.size_bytes,
+                    file.mtime_ms,
+                    batch,
+                )
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read_to_string(&old).unwrap(), "before");
+            assert!(!new.exists());
+            if automatic {
+                db.set_file_staged_at(
+                    &file.id,
+                    &(Utc::now() - ChronoDuration::hours(2)).to_rfc3339(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(workers.process_expired_staged_files().await.unwrap(), 1);
+            } else {
+                workers
+                    .apply_staging_verdict(&file.id, approve)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                std::fs::read_to_string(&old).unwrap(),
+                if approve { "approved" } else { "before" }
+            );
+            assert_eq!(new.exists(), approve);
+            assert_eq!(
+                std::fs::read(&src).unwrap(),
+                if approve && !only {
+                    replacement
+                } else {
+                    original
+                }
+            );
+            assert!(!cache.exists());
+            assert!(db
+                .get_file_staged_subtitles(&file.id)
+                .await
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn changed_subtitle_blocks_the_entire_staged_commit_and_allows_rejection() {
+        use helm_media::subtitles::{PendingSubtitle, PendingSubtitles};
+        let (_tmp, db, workers, src, cache, file) =
+            setup_fixture(0, StagingExpireAction::Reject).await;
+        let original = std::fs::read(&src).unwrap();
+        let old = src.with_extension("eng.srt");
+        let new = src.with_extension("jpn.srt");
+        std::fs::write(&old, "before").unwrap();
+        let mut batch = PendingSubtitles::default();
+        for dest in [&new, &old] {
+            let mut sub = PendingSubtitle::capture(dest, true).unwrap().unwrap();
+            sub.text = "pending".into();
+            batch.files.push(sub);
+        }
+        workers
+            .stage_cache_output(
+                &file.id,
+                None,
+                &cache,
+                std::fs::metadata(&cache).unwrap().len() as i64,
+                file.size_bytes,
+                file.mtime_ms,
+                batch,
+            )
+            .await
+            .unwrap();
+        std::fs::write(&old, "edited").unwrap();
+        let err = workers
+            .apply_staging_verdict(&file.id, true)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("changed since extraction"),
+            "{err}"
+        );
+        assert!(cache.exists());
+        assert_eq!(
+            db.get_file(&file.id).await.unwrap().unwrap().status,
+            FileStatus::Staged
+        );
+        workers
+            .apply_staging_verdict(&file.id, false)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "edited");
+        assert!(!new.exists());
+        assert_eq!(std::fs::read(&src).unwrap(), original);
     }
 }

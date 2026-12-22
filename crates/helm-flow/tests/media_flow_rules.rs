@@ -1779,6 +1779,25 @@ async fn live_sidecars_chapters_loudnorm_cap_tags_band_guard_and_language_lookup
     assert!(helm_flow::flow_requires_embedded_node(&g_ext));
     let existing = src_dir.join("movie.eng.srt");
     std::fs::write(&existing, "Unrelated translation").unwrap();
+    // Neither a new file nor an explicit overwrite may be visible during review.
+    for strip in [false, true] {
+        let mut staged = g_ext.clone();
+        staged.nodes[1].config.insert("removeEmbedded".into(), json!(strip));
+        staged.nodes[2].block_type = "stage_for_approval".into();
+        let (outcome, _) = run_live_flow(&staged, &sub_mf, &lib, &cache_dir, HashMap::new())
+            .await.unwrap();
+        let FlowExecutionOutcome::Stage { subtitles, cache_file, .. } = outcome else {
+            panic!("expected staged subtitles");
+        };
+        assert_eq!(subtitles.subtitles_only, !strip);
+        assert_eq!(subtitles.files.len(), 2);
+        assert!(subtitles.files[0].text.contains("English line"));
+        assert_ne!(cache_file, sub_mkv);
+        std::fs::remove_file(cache_file).unwrap();
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "Unrelated translation");
+        assert!(!src_dir.join("movie.jpn.srt").exists());
+    }
+
     let mut protected = g_ext.clone();
     protected.nodes[1]
         .config

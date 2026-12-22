@@ -2296,7 +2296,7 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
             block_type: "extract_subtitles".into(),
             name: "Extract Subtitles to Sidecar SRT".into(),
             category: "media".into(),
-            description: "Export matching embedded text subtitle streams to language-tagged .srt sidecars and optionally remove the extracted embedded tracks.".into(),
+            description: "Export matching embedded text subtitle streams to language-tagged .srt sidecars and optionally remove the extracted embedded tracks. Staged subtitles stay private until approval.".into(),
             has_input: true,
             inputs: vec![
                 text_field(
@@ -2316,7 +2316,7 @@ pub fn builtin_blocks() -> Vec<BlockDefinition> {
                     "overwriteExisting",
                     "Overwrite existing sidecar .srt files",
                     false,
-                    None,
+                    Some("Approval refuses to overwrite subtitles changed since extraction. Requeue to review the new version."),
                 ),
                 switch_field(
                     "failOnBitmap",

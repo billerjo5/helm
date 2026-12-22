@@ -858,6 +858,7 @@ impl FfmpegBuilderState {
 
 #[derive(Debug, Clone)]
 struct WorkingState {
+    pending_subtitles: helm_media::subtitles::PendingSubtitles,
     path: PathBuf,
     is_modified: bool,
     extension: String,
@@ -882,6 +883,7 @@ impl WorkingState {
     fn from_media_file(file: &MediaFile, current_size: i64) -> Self {
         Self {
             path: PathBuf::from(&file.abs_path),
+            pending_subtitles: Default::default(),
             is_modified: false,
             extension: file.extension.to_lowercase(),
             size_bytes: current_size,
@@ -1090,6 +1092,7 @@ pub enum FlowExecutionOutcome {
         post_integrations: Vec<PendingIntegration>,
     },
     Stage {
+        subtitles: helm_media::subtitles::PendingSubtitles,
         cache_file: PathBuf,
         target_container: String,
         size_bytes: i64,
@@ -4363,6 +4366,45 @@ pub async fn execute_flow_with_context(
         }
     }
 
+    // A subtitle-only stage needs an independent preview for the existing review
+    // and fingerprint machinery. Approval must never replace the original video.
+    if matches!(status_res, Ok(SubFlowStatus::Completed { pending_commit: Some("stage") }))
+        && !state.st.is_modified && !state.st.pending_subtitles.is_empty()
+        && state.in_place_mutation.is_none()
+    {
+        let mut cancel = env.cancel_rx.clone();
+        let preview = async {
+            let mut input = fs::File::open(&state.st.path).await?;
+            let temp = tempfile::Builder::new()
+                .prefix("helm-sub-preview-")
+                .suffix(&format!(".{}", state.st.extension))
+                .tempfile_in(&cache_dir)?;
+            let (output, path) = temp.into_parts();
+            let mut output = fs::File::from_std(output);
+            let bytes = tokio::select! {
+                result = tokio::io::copy(&mut input, &mut output) => result?,
+                Ok(()) = cancel.changed() => return Err(anyhow!("Job cancelled by user")),
+            };
+            output.sync_all().await?;
+            anyhow::ensure!(bytes == source_size_bytes as u64, "Source changed during subtitle extraction");
+            let probe = probe_file(&path).await?;
+            Ok((path.keep()?, probe))
+        }.await;
+        match preview {
+            Ok((path, probe)) => {
+                state.created_cache_files.push(path.clone());
+                state.st.path = path;
+                state.st.latest_probe = Some(probe);
+                state.st.is_modified = true;
+                state.st.pending_subtitles.subtitles_only = true;
+            }
+            Err(err) => status_res = Err(err),
+        }
+    }
+    let publish_immediately = matches!(status_res, Ok(SubFlowStatus::Completed { pending_commit: Some("replace") }))
+        || (matches!(status_res, Ok(SubFlowStatus::Completed { pending_commit: None }))
+            && !lib.staging_mode && !graph.nodes.iter().any(|n| n.block_type == "stage_for_approval"));
+
     let report_metrics_for_skip_or_fail = || {
         state
             .st
@@ -4493,6 +4535,7 @@ pub async fn execute_flow_with_context(
                         None => probe_file(&state.st.path).await?,
                     };
                     Ok(FlowExecutionOutcome::Stage {
+                        subtitles: std::mem::take(&mut state.st.pending_subtitles),
                         cache_file: state.st.path.clone(),
                         target_container: state.st.extension.clone(),
                         size_bytes: state.st.size_bytes,
@@ -4549,6 +4592,18 @@ pub async fn execute_flow_with_context(
         }
         Ok(outcome)
     });
+
+    let result = if publish_immediately && !state.st.pending_subtitles.is_empty()
+        && matches!(result, Ok(FlowExecutionOutcome::Replace { .. } | FlowExecutionOutcome::Skip { .. }))
+    {
+        let source = PathBuf::from(&file.abs_path);
+        let subtitles = state.st.pending_subtitles;
+        let published = tokio::task::spawn_blocking(move || {
+            subtitles.publish(&source)?.commit();
+            Ok::<_, anyhow::Error>(())
+        }).await?;
+        published.and(result)
+    } else { result };
 
     // Clean up ALL intermediate cache files, keeping only the winning final cache_file (if any)
     let keep_path: Option<&Path> = match &result {
@@ -4791,6 +4846,8 @@ fn execute_graph_inner<'a>(
                         return Err(anyhow!(
                             "Cannot hand off mid-flow inside an unfinished FFmpeg builder sequence; place require_node_tag before ffmpeg_begin or after ffmpeg_execute"
                         ));
+                    } else if !state.st.pending_subtitles.is_empty() {
+                        return Err(anyhow!("Cannot hand off pending subtitles. Require the worker before extraction."));
                     } else if pending_commit.is_some() {
                         return Err(anyhow!(
                             "Cannot hand off mid-flow after replace_original or stage_for_approval"
@@ -4952,6 +5009,9 @@ fn execute_graph_inner<'a>(
                                     None,
                                 )
                                 .await;
+                                if !child_state.st.pending_subtitles.is_empty() {
+                                    state.st.pending_subtitles = child_state.st.pending_subtitles;
+                                }
                                 // Parent retained its own working file: preserve parent's
                                 // quality_metrics and plugin-visible qualityMetrics verbatim!
                                 state.flow_variables = child_state.flow_variables;
@@ -7080,7 +7140,7 @@ fn execute_graph_inner<'a>(
                         remove_emb,
                         overwrite,
                         fail_bitmap,
-                        None,
+                        &state.st.pending_subtitles,
                         cache_dir,
                         &mut state.created_cache_files,
                         &ltx,
@@ -7088,9 +7148,10 @@ fn execute_graph_inner<'a>(
                     .await
                     {
                         Ok(res) => {
-                            if res.sidecar_paths.is_empty() {
+                            if res.extracted_count == 0 {
                                 current_id = next_node_id(&edges_by_src, nid, "none");
                             } else {
+                                state.st.pending_subtitles = res.subtitles;
                                 if let Some((new_path, v)) = res.new_working_output {
                                     let ext = state.st.extension.clone();
                                     state.st.apply_verified(new_path, &ext, v.size_bytes, v.probe);
@@ -7131,7 +7192,7 @@ fn execute_graph_inner<'a>(
                         &langs,
                         skip_dup,
                         container_cfg,
-                        None,
+                        &state.st.pending_subtitles,
                         cache_dir,
                         &mut state.created_cache_files,
                         &ltx,

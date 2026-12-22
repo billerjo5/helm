@@ -2106,8 +2106,34 @@ impl Database {
         staged_output_sha256: &str,
         job_id: Option<&str>,
     ) -> Result<()> {
+        self.set_file_staged_with_subtitles(
+            id,
+            cache_path,
+            staged_size,
+            source_size_bytes,
+            source_mtime_ms,
+            staged_output_sha256,
+            job_id,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_file_staged_with_subtitles(
+        &self,
+        id: &str,
+        cache_path: &str,
+        staged_size: i64,
+        source_size_bytes: i64,
+        source_mtime_ms: i64,
+        staged_output_sha256: &str,
+        job_id: Option<&str>,
+        subtitles_json: Option<&str>,
+    ) -> Result<()> {
         let normalized_sha256 = normalize_staged_sha256(staged_output_sha256)?;
         let now = Utc::now().to_rfc3339();
+        let mut tx = self.pool.begin().await?;
         let result = sqlx::query(
             r#"
             UPDATE media_files SET
@@ -2138,9 +2164,15 @@ impl Database {
         .bind(&now)
         .bind(&now)
         .bind(id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
         anyhow::ensure!(result.rows_affected() == 1, "Staging target disappeared or moved");
+        // Updating staged_event_id cleared the previous batch, even on restage.
+        if let Some(payload) = subtitles_json {
+            sqlx::query("INSERT INTO staged_subtitles(file_id, payload) VALUES (?, ?)")
+                .bind(id).bind(payload).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -2161,6 +2193,13 @@ impl Database {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.and_then(|(sha,)| sha))
+    }
+
+    pub async fn get_file_staged_subtitles(&self, file_id: &str) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar("SELECT payload FROM staged_subtitles WHERE file_id = ?")
+            .bind(file_id)
+            .fetch_optional(&self.pool)
+            .await?)
     }
 
     pub async fn set_file_staged_at(&self, id: &str, staged_at: &str) -> Result<()> {
@@ -7918,7 +7957,7 @@ mod tests {
 
         let upper_sha = "A".repeat(64);
         let lower_sha = "a".repeat(64);
-        db.set_file_staged(
+        db.set_file_staged_with_subtitles(
             &file.id,
             "/cache/staged/out.mkv",
             1024,
@@ -7926,6 +7965,7 @@ mod tests {
             1_700_000_000_000,
             &upper_sha,
             None,
+            Some("[]"),
         )
         .await
         .unwrap();
@@ -7934,6 +7974,7 @@ mod tests {
             Some(lower_sha.as_str())
         );
 
+        assert_eq!(db.get_file_staged_subtitles(&file.id).await.unwrap().as_deref(), Some("[]"));
         // Even an unguarded maintenance delete cannot orphan the reviewed bytes.
         assert!(db.delete_file(&file.id).await.is_err());
         assert!(db.set_file_staged("missing", "/cache/staged/missing.mkv", 1, 2, 3,
@@ -7951,10 +7992,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(db.get_file_staged_output_sha256(&file.id).await.unwrap(), None);
+        assert!(db.get_file_staged_subtitles(&file.id).await.unwrap().is_none());
 
         // Re-stage and verify mark_file_replaced clears staged_output_sha256.
         let sha2 = "b".repeat(64);
-        db.set_file_staged(
+        db.set_file_staged_with_subtitles(
             &file.id,
             "/cache/staged/out2.mkv",
             1024,
@@ -7962,6 +8004,7 @@ mod tests {
             1_700_000_000_000,
             &sha2,
             None,
+            Some("[]"),
         )
         .await
         .unwrap();
@@ -7989,9 +8032,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(db.get_file_staged_output_sha256(&file.id).await.unwrap(), None);
+        assert!(db.get_file_staged_subtitles(&file.id).await.unwrap().is_none());
 
         // Re-stage and verify mark_file_output_written clears staged_output_sha256.
-        db.set_file_staged(
+        db.set_file_staged_with_subtitles(
             &file.id,
             "/cache/staged/out3.mkv",
             1024,
@@ -7999,6 +8043,7 @@ mod tests {
             1_700_000_000_000,
             &sha2,
             None,
+            Some("[]"),
         )
         .await
         .unwrap();
@@ -8006,9 +8051,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(db.get_file_staged_output_sha256(&file.id).await.unwrap(), None);
+        assert!(db.get_file_staged_subtitles(&file.id).await.unwrap().is_none());
 
         // Re-stage and verify finish_quarantine_move clears staged_output_sha256.
-        db.set_file_staged(
+        db.set_file_staged_with_subtitles(
             &file.id,
             "/cache/staged/out4.mkv",
             1024,
@@ -8016,6 +8062,7 @@ mod tests {
             1_700_000_000_000,
             &sha2,
             None,
+            Some("[]"),
         )
         .await
         .unwrap();
@@ -8035,6 +8082,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(db.get_file_staged_output_sha256(&file.id).await.unwrap(), None);
+        assert!(db.get_file_staged_subtitles(&file.id).await.unwrap().is_none());
 
         // A quarantined file cannot receive a new candidate. Restore first.
         assert!(db.set_file_staged(&file.id, "/cache/staged/blocked.mkv",
@@ -8059,5 +8107,73 @@ mod tests {
         sqlx::query("UPDATE media_files SET staged_output_sha256 = NULL WHERE id = ?")
             .bind(&file.id).execute(db.pool()).await.unwrap();
         assert_eq!(db.get_file_staged_output_sha256(&file.id).await.unwrap(), None);
+    }
+    #[tokio::test]
+    async fn upgrade_from_0029_preserves_staged_files_and_allows_subtitle_restage() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let path = tmp.path().join("upgrade_0029.db");
+        let opts = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await?;
+        let mut previous = sqlx::migrate!("./migrations");
+        previous.migrations.to_mut().retain(|m| m.version <= 29);
+        previous.run(&pool).await?;
+
+        sqlx::query(
+            "INSERT INTO libraries (id,name,source_paths_json,cache_dir,container_filter_json,
+             exclude_patterns_json,schedule_json,transcode_profile_json,created_at,updated_at)
+             VALUES ('lib','Upgrade29','[]','/cache','[]','[]','[]',?,datetime('now'),datetime('now'))",
+        )
+        .bind(
+            r#"{"enabled":true,"engine":"ffmpeg","targetCodec":"hevc","targetContainer":"mkv",
+            "hwAccel":"auto","quality":22,"preset":"medium","audioMode":"copy","stripSubtitles":false,
+            "skipIfAlreadyTargetCodec":true,"rejectIfLarger":true,"durationTolerancePct":1.0,
+            "extraArgs":[],"mkvKeepLanguages":[]}"#,
+        )
+        .execute(&pool)
+        .await?;
+        let sha = "c".repeat(64);
+        sqlx::query(
+            "INSERT INTO media_files (id,library_id,abs_path,relative_path,file_name,extension,
+             size_bytes,original_size_bytes,mtime_ms,status,staged_cache_path,staged_size_bytes,
+             staged_output_sha256,created_at,updated_at)
+             VALUES ('file29','lib','/media/legacy.mkv','legacy.mkv','legacy.mkv','mkv',123,123,1,
+             'staged','/cache/legacy.mkv',99,?,datetime('now'),datetime('now'))",
+        )
+        .bind(&sha)
+        .execute(&pool)
+        .await?;
+        pool.close().await;
+
+        let db = Database::connect(&path).await?;
+        assert_eq!(
+            db.get_file_staged_output_sha256("file29").await?.as_deref(),
+            Some(sha.as_str())
+        );
+        assert_eq!(db.get_file_staged_subtitles("file29").await?, None);
+
+        let payload = r#"[{"lang":"eng","format":"srt"}]"#;
+        db.set_file_staged_with_subtitles(
+            "file29",
+            "/cache/legacy_new.mkv",
+            90,
+            123,
+            1,
+            &sha,
+            None,
+            Some(payload),
+        )
+        .await?;
+        assert_eq!(
+            db.get_file_staged_subtitles("file29").await?.as_deref(),
+            Some(payload)
+        );
+        db.set_file_staged("file29", "/cache/retry.mkv", 90, 123, 1, &sha, None).await?;
+        assert!(db.get_file_staged_subtitles("file29").await?.is_none());
+        Ok(())
     }
 }

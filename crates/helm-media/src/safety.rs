@@ -266,7 +266,7 @@ pub fn compute_destination_path(
 }
 
 #[cfg(unix)]
-fn sync_parent_dir(dir: &Path) -> Result<()> {
+pub(crate) fn sync_parent_dir(dir: &Path) -> Result<()> {
     let d = std::fs::File::open(dir)
         .with_context(|| format!("open destination directory {} for fsync", dir.display()))?;
     d.sync_all()
@@ -275,7 +275,7 @@ fn sync_parent_dir(dir: &Path) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn sync_parent_dir(_dir: &Path) -> Result<()> {
+pub(crate) fn sync_parent_dir(_dir: &Path) -> Result<()> {
     Ok(())
 }
 
@@ -360,6 +360,21 @@ pub async fn publish_file_checked(
     remove_previous_output_if_different: bool,
     check: Option<PublicationCheck>,
 ) -> Result<PublishedFile> {
+    publish_file_with_subtitles(original_path, cache_file, destination_path,
+        remove_original_if_different, owned_previous_output, remove_previous_output_if_different,
+        check, Default::default()).await
+}
+
+pub async fn publish_file_with_subtitles(
+    original_path: &Path,
+    cache_file: &Path,
+    destination_path: &Path,
+    remove_original_if_different: bool,
+    owned_previous_output: Option<&Path>,
+    remove_previous_output_if_different: bool,
+    check: Option<PublicationCheck>,
+    subtitles: crate::subtitles::PendingSubtitles,
+) -> Result<PublishedFile> {
     let dest_dir = destination_path
         .parent()
         .ok_or_else(|| anyhow!("destination path has no parent"))?;
@@ -401,7 +416,8 @@ pub async fn publish_file_checked(
 
     let sync_path = tmp_dest.clone();
     let target = destination_path.to_path_buf();
-    let prepared = tokio::task::spawn_blocking(move || -> Result<(i64, i64)> {
+    let source = original_path.to_owned();
+    let prepared = tokio::task::spawn_blocking(move || -> Result<_> {
         let f = std::fs::File::open(&sync_path)?;
         f.sync_all()?;
         let written = i64::try_from(f.metadata()?.len())?;
@@ -419,9 +435,9 @@ pub async fn publish_file_checked(
         if let Some(check) = check {
             check(&sync_path)?;
         }
-        Ok((written, replaced))
+        Ok((written, replaced, subtitles.publish(&source)?))
     }).await?;
-    let (written_bytes, mut removed_bytes) = match prepared {
+    let (written_bytes, mut removed_bytes, subtitle_guard) = match prepared {
         Ok(sizes) => sizes,
         Err(err) => {
             let _ = fs::remove_file(&tmp_dest).await;
@@ -480,6 +496,8 @@ pub async fn publish_file_checked(
         let _ = fs::remove_file(&tmp_dest).await;
         return Err(err);
     }
+
+    subtitle_guard.commit();
 
     // Sync destination parent directory BEFORE unlinking an old file with a different extension
     let dir_to_sync = dest_dir.to_path_buf();

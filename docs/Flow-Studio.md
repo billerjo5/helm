@@ -101,12 +101,21 @@ Click **Simulate** in Flow Studio and pick any scanned file from any library. He
 | Block Type | Name | Ports | Purpose |
 |---|---|---|---|
 | `replace_original` | Replace Original / Commit Output | `done` | Marks the verified working file for atomic replacement (or `output_dir` commit). |
+| `extract_subtitles` | Extract Subtitles to Sidecar SRT | `extracted`, `none`, `error` | Prepares matching text tracks as SRTs for publication beside the source. |
 | `stage_for_approval` | Hold in Staging Queue | `done` | Holds the verified working file in the Staging Queue for manual Approve/Reject. |
 | `http_webhook` | HTTP Webhook Notify | `out` | Queues a JSON POST webhook fired after terminal commit/stage/skip. |
 | `notify_integration` | Notify Integration | `out` | Triggers a configured Integration (Sonarr, Radarr, Plex, Jellyfin, Discord, Slack, signed Webhook). |
 | `external_plugin` | Run External Plugin | `pass`, `alt`, `fail` | Runs an installed external plugin via JSON stdin/stdout with timeout & cache isolation. |
 
 ---
+
+## Reviewing extracted subtitles
+
+Connect **Extract Subtitles** to **Hold in Staging** to review the SRTs and video together. The embedded worker stores pending subtitle text in the database (up to 16 MiB total per file). A subtitle-only review uses a full preview copy in cache. Approval leaves the source video unchanged in that case. Put worker handoffs before extraction.
+
+Until approval, the source folder stays untouched. Rejection, failure and requeue discard pending subtitles. Automatic expiry follows the configured verdict. With overwrite off, an existing SRT and its embedded track are kept. With overwrite on, approval checks the original SRT contents again. If another program created or changed an SRT, review the conflict and requeue.
+
+If a crash interrupts an approved write, check for hidden `.helm-sub-backup-*` directories beside the video. Preserve their contents and compare them with the published files before retrying. The filesystem cannot commit a video and several subtitles in one rename.
 
 ## Built-in Starter Templates & Recovery
 

@@ -48,7 +48,7 @@ const decisions = {
   requeue_staged: { label: 'Requeue', icon: RotateCcw, variant: 'secondary', done: 'Requeued',
     detail: 'Discard the selected cache files and queue a fresh encode from each original.' },
   approve: { label: 'Approve', icon: CheckCircle2, variant: 'emerald', done: 'Approved',
-    detail: 'Commit the selected outputs. Libraries without an output directory will replace their originals.' },
+    detail: 'Publish the selected outputs, including extracted subtitles. Overwrite mode can replace existing SRT files. Video outputs replace originals unless the library has an output directory. Subtitle-only approvals leave the video unchanged.' },
   reject: { label: 'Reject', icon: XCircle, variant: 'secondary', done: 'Rejected',
     detail: 'Discard the selected outputs and mark the files skipped. Originals stay unchanged.' },
   fail: { label: 'Mark failed', icon: AlertTriangle, variant: 'danger', done: 'Marked failed',

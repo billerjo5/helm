@@ -11,6 +11,7 @@ pub mod process_registry;
 pub mod quality;
 pub mod runner;
 pub mod safety;
+pub mod subtitles;
 pub mod tools;
 pub mod tracks;
 
