@@ -100,6 +100,7 @@ Use `status=intake` to list files waiting for a stable source or a single hardli
 
 | Method | Path | Description |
 |---|---|---|
+| `POST` | `/api/v1/staging/preview` | Send a map of 1–200 file IDs to their `stagedAt` timestamps. Each result includes `subtitlesOnly` and a list of subtitle names with `create` or `replace` actions. A stale selection returns HTTP 409. |
 | `GET` | `/api/v1/staging/capacity` | One entry per cache with enabled limits. Returns `cacheDir`, `libraryIds`, effective limits, `availableBytes`, `staged`, `processing` and nullable `blockedReason`. If a cache path cannot be resolved, one entry reports the unresolved path and all paused library IDs. |
 | `GET` | `/api/v1/files` | Paginated file query (`status`, `healthStatus`, `quarantined`, `libraryId`, `search`, `videoCodec`, `container`, `hdr`, `audioLanguage`, `minAudioChannels`, `maxAudioChannels`, `closedCaptions`, `minHeight`, `maxHeight`, `minSizeMb`, `maxSizeMb`, `pathPrefix`, `sortBy`, `sortDir`, `limit`, `offset`). `sortBy=queue_order` previews worker dispatch priority (including per-file `queuePriority` overrides) and per-library queue order across matching libraries. |
 | `POST` | `/api/v1/files/bulk` | Apply `requeue`, `health_check`, `hold`, `skip`, `delete`, `bump_priority`, `defer_priority`, or `reset_priority` to eligible files. Staging decisions use `approve`, `reject` or `fail`. |

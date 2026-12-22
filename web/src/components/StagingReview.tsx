@@ -1,4 +1,4 @@
-import { submitReviews, type ReviewFile } from '../lib/staging';
+import { previewReviews, submitReviews, type ReviewFile } from '../lib/staging';
 import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { AlertTriangle, CheckCircle2, XCircle, Eye, RotateCcw } from 'lucide-react';
@@ -61,6 +61,15 @@ export function useStagingReview(onReviewed?: (ids: string[]) => void) {
   const [pending, setPending] = useState(false);
   const [results, setResults] = useState<StagingResult[]>();
   const [error, setError] = useState('');
+  const approving = batch?.action === 'approve';
+  const preview = useQuery({
+    queryKey: ['staging-preview', approving ? batch.files.map(f => [f.id, f.stagedAt]) : null],
+    enabled: approving && !pending && !results && !error,
+    queryFn: () => previewReviews(batch!.files, helmApi.previewStaged),
+    staleTime: Infinity,
+    retry: false,
+  });
+  const awaitingPreview = approving && !preview.isSuccess;
   const close = () => {
     if (pending) return;
     setBatch(undefined);
@@ -69,7 +78,7 @@ export function useStagingReview(onReviewed?: (ids: string[]) => void) {
   };
 
   const submit = async () => {
-    if (!batch || pending) return;
+    if (!batch || pending || awaitingPreview) return;
     setPending(true);
     try {
       await submitReviews(batch.files, versions => helmApi.reviewStaged(batch.action, versions), rows => {
@@ -105,12 +114,28 @@ export function useStagingReview(onReviewed?: (ids: string[]) => void) {
           ? `${results.filter(r => r.ok).length} of ${batch.files.length} decisions applied`
           : decisions[batch.action].detail}</p>
         {error && <p role="alert" className="text-rose-300">{error} Refresh the file list before retrying.</p>}
+        {awaitingPreview && (preview.isError
+          ? <p role="alert" className="text-rose-300">Could not verify the staged selection. Refresh the file list before approving.</p>
+          : <p role="status">Checking staged outputs…</p>)}
         <ul className="max-h-72 divide-y divide-slate-800 overflow-y-auto rounded-lg bg-inset px-3">
           {batch.files.map(f => {
             const result = byId.get(f.id);
+            const details = approving && preview.data?.[f.id];
             return (
               <li key={f.id} className="flex flex-wrap justify-between gap-2 py-2">
-                <span className="break-all">{f.absPath}</span>
+                <div className="break-all">
+                  {f.absPath}
+                  {details && details.files.length > 0 && (
+                    <div className="mt-1 space-y-1 text-slate-400">
+                      <p>{details.subtitlesOnly ? 'Subtitles only · video unchanged' : 'Video and subtitles'}</p>
+                      {details.files.map(sub => (
+                        <p key={sub.name} className={sub.action === 'replace' ? 'text-amber-300' : ''}>
+                          {sub.action === 'replace' ? 'Replace' : 'Create'} {sub.name}
+                        </p>
+                      ))}
+                    </div>
+                  )}
+                </div>
                 {results && !result && <span>Unconfirmed</span>}
                 {result && (result.ok
                   ? <span className="text-emerald-300">{decisions[batch.action].done}{result.cleanupPending && ' · cache cleanup pending'}</span>
@@ -122,7 +147,7 @@ export function useStagingReview(onReviewed?: (ids: string[]) => void) {
         <div className="flex justify-end gap-2">
           <Button size="sm" variant="secondary" disabled={pending} onClick={close}>{results || error ? 'Done' : 'Cancel'}</Button>
           {!results && !error && (
-            <Button size="sm" variant={['approve', 'reviewed'].includes(batch.action) ? 'emerald' : 'danger'} disabled={pending} onClick={submit}>
+            <Button size="sm" variant={['approve', 'reviewed'].includes(batch.action) ? 'emerald' : 'danger'} disabled={pending || awaitingPreview} onClick={submit}>
               {pending ? 'Applying…' : `${decisions[batch.action].label} (${batch.files.length})`}
             </Button>
           )}

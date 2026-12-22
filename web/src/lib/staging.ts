@@ -2,6 +2,22 @@ import type { MediaFile, StagingResult } from '../types/helm.ts';
 
 export type ReviewFile = Pick<MediaFile, 'id' | 'absPath' | 'status' | 'stagedAt'>;
 
+export type StagePreview = Record<string, {
+  subtitlesOnly: boolean;
+  files: {name: string; action: 'create' | 'replace'}[];
+}>;
+
+export async function previewReviews(files: ReviewFile[], load: (versions: Record<string, string>) => Promise<StagePreview>) {
+  const preview: StagePreview = {};
+  for (let i = 0; i < files.length; i += 200) {
+    const versions = Object.fromEntries(files.slice(i, i + 200).map(f => [f.id, f.stagedAt ?? '']));
+    const page = await load(versions);
+    if (Object.keys(versions).some(id => !page[id])) throw new Error('Incomplete staging preview');
+    Object.assign(preview, page);
+  }
+  return preview;
+}
+
 export function sizeComparison(source: number, output: number) {
   const difference = output - source;
   return (source > 0 ? (100 * output / source).toFixed(2) + '% of original · ' : '') +
