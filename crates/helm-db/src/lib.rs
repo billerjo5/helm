@@ -1410,9 +1410,11 @@ impl Database {
     }
 
     pub async fn delete_file_if_idle(&self, id: &str, path: &str) -> Result<bool> {
-        let res = sqlx::query(
-            "DELETE FROM media_files WHERE id = ? AND abs_path = ? AND status NOT IN ('processing', 'staged') AND quarantined_path IS NULL",
-        )
+        let res = sqlx::query(&format!(
+            "DELETE FROM media_files AS f WHERE id = ? AND abs_path = ?
+             AND status NOT IN ('processing', 'staged') AND quarantined_path IS NULL
+             AND pending_move_json IS NULL AND {}", file_selection::UNRESERVED
+        ))
         .bind(id)
         .bind(path)
         .execute(&self.pool)

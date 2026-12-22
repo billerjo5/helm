@@ -1130,7 +1130,7 @@ impl WorkerManager {
 
             // CPU work borrowing a GPU slot still occupies that slot next tick.
             if node.worker_limits.gpu_accepts_cpu {
-                let borrowed = running_cpu.saturating_sub(node.worker_limits.transcode_cpu);
+                let borrowed = controls::borrowed_slots(&node.worker_limits, running_cpu, running_gpu, running_health_gpu);
                 running_gpu = running_gpu.saturating_add(borrowed);
                 running_cpu -= borrowed;
             }
