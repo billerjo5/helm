@@ -266,7 +266,7 @@ pub fn compute_destination_path(
 }
 
 #[cfg(unix)]
-fn sync_parent_dir(dir: &Path) -> Result<()> {
+pub(crate) fn sync_parent_dir(dir: &Path) -> Result<()> {
     let d = std::fs::File::open(dir)
         .with_context(|| format!("open destination directory {} for fsync", dir.display()))?;
     d.sync_all()
@@ -275,7 +275,7 @@ fn sync_parent_dir(dir: &Path) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn sync_parent_dir(_dir: &Path) -> Result<()> {
+pub(crate) fn sync_parent_dir(_dir: &Path) -> Result<()> {
     Ok(())
 }
 
@@ -301,6 +301,68 @@ pub async fn replace_file_safely(
         original_path, cache_file, destination_path, remove_original_if_different,
         owned_previous_output, remove_previous_output_if_different, None,
     ).await
+}
+
+/// OS-level regular-file identity used to detect symlink swaps, atomic replacements, and
+/// in-place mutations across staging, hashing, and pre-commit probing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileIdentity {
+    pub size_bytes: i64,
+    pub mtime_ns: i128,
+    #[cfg(unix)]
+    pub ctime_ns: i128,
+    #[cfg(unix)]
+    pub dev: u64,
+    #[cfg(unix)]
+    pub ino: u64,
+}
+
+impl FileIdentity {
+    pub fn from_metadata(meta: &std::fs::Metadata) -> Result<Self> {
+        let size_bytes = i64::try_from(meta.len())
+            .map_err(|_| anyhow!("Cached output size exceeds supported range"))?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
+            let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+            Ok(Self {
+                size_bytes,
+                mtime_ns,
+                ctime_ns,
+                dev: meta.dev(),
+                ino: meta.ino(),
+            })
+        }
+
+        #[cfg(not(unix))]
+        {
+            use std::time::UNIX_EPOCH;
+            let modified = meta
+                .modified()
+                .context("Failed to read cached output modification time")?;
+            let mtime_ns = match modified.duration_since(UNIX_EPOCH) {
+                Ok(d) => d.as_nanos() as i128,
+                Err(e) => -(e.duration().as_nanos() as i128),
+            };
+            Ok(Self {
+                size_bytes,
+                mtime_ns,
+            })
+        }
+    }
+}
+
+pub fn read_file_identity_blocking(path: &Path) -> Result<FileIdentity> {
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("Cached output missing or unreadable: {}", path.display()))?;
+    ensure!(
+        meta.file_type().is_file(),
+        "Cached output is not a regular file: {}",
+        path.display()
+    );
+    FileIdentity::from_metadata(&meta)
 }
 
 /// Runs on the blocking pool against the destination-side temporary file, after
@@ -360,6 +422,21 @@ pub async fn publish_file_checked(
     remove_previous_output_if_different: bool,
     check: Option<PublicationCheck>,
 ) -> Result<PublishedFile> {
+    publish_file_with_subtitles(original_path, cache_file, destination_path,
+        remove_original_if_different, owned_previous_output, remove_previous_output_if_different,
+        check, Default::default()).await
+}
+
+pub async fn publish_file_with_subtitles(
+    original_path: &Path,
+    cache_file: &Path,
+    destination_path: &Path,
+    remove_original_if_different: bool,
+    owned_previous_output: Option<&Path>,
+    remove_previous_output_if_different: bool,
+    check: Option<PublicationCheck>,
+    subtitles: crate::subtitles::PendingSubtitles,
+) -> Result<PublishedFile> {
     let dest_dir = destination_path
         .parent()
         .ok_or_else(|| anyhow!("destination path has no parent"))?;
@@ -401,7 +478,8 @@ pub async fn publish_file_checked(
 
     let sync_path = tmp_dest.clone();
     let target = destination_path.to_path_buf();
-    let prepared = tokio::task::spawn_blocking(move || -> Result<(i64, i64)> {
+    let source = original_path.to_owned();
+    let prepared = tokio::task::spawn_blocking(move || -> Result<_> {
         let f = std::fs::File::open(&sync_path)?;
         f.sync_all()?;
         let written = i64::try_from(f.metadata()?.len())?;
@@ -415,13 +493,10 @@ pub async fn publish_file_checked(
         } else {
             0
         };
-        // Keep the staged content and original identity check last.
-        if let Some(check) = check {
-            check(&sync_path)?;
-        }
-        Ok((written, replaced))
+        let guard = subtitles.publish_checked(&source, &sync_path, check)?;
+        Ok((written, replaced, guard))
     }).await?;
-    let (written_bytes, mut removed_bytes) = match prepared {
+    let (written_bytes, mut removed_bytes, subtitle_guard) = match prepared {
         Ok(sizes) => sizes,
         Err(err) => {
             let _ = fs::remove_file(&tmp_dest).await;
@@ -480,6 +555,8 @@ pub async fn publish_file_checked(
         let _ = fs::remove_file(&tmp_dest).await;
         return Err(err);
     }
+
+    subtitle_guard.commit();
 
     // Sync destination parent directory BEFORE unlinking an old file with a different extension
     let dir_to_sync = dest_dir.to_path_buf();

@@ -858,6 +858,7 @@ impl FfmpegBuilderState {
 
 #[derive(Debug, Clone)]
 struct WorkingState {
+    pending_subtitles: helm_media::subtitles::PendingSubtitles,
     path: PathBuf,
     is_modified: bool,
     extension: String,
@@ -882,6 +883,7 @@ impl WorkingState {
     fn from_media_file(file: &MediaFile, current_size: i64) -> Self {
         Self {
             path: PathBuf::from(&file.abs_path),
+            pending_subtitles: Default::default(),
             is_modified: false,
             extension: file.extension.to_lowercase(),
             size_bytes: current_size,
@@ -1069,9 +1071,22 @@ pub struct FlowRuntimeContext {
     pub expected_source_identity: Option<(i64, i64)>,
 }
 
+impl FlowRuntimeContext {
+    // Modified remote handoffs transfer only the checkpoint. The remote file path
+    // resolves to that artifact even when the block asks for the original input.
+    fn original_input(&self, file: &MediaFile, size: i64) -> Result<WorkingState> {
+        anyhow::ensure!(
+            self.is_embedded || !matches!(self.initial_working_file, Some((_, _, true))),
+            "Original input unavailable after a modified remote handoff. Reset before the handoff or use the embedded worker."
+        );
+        Ok(WorkingState::from_media_file(file, size))
+    }
+}
+
 #[derive(Debug)]
 pub enum FlowExecutionOutcome {
     Replace {
+        subtitles: helm_media::subtitles::PendingSubtitles,
         cache_file: PathBuf,
         target_container: String,
         size_bytes: i64,
@@ -1090,6 +1105,7 @@ pub enum FlowExecutionOutcome {
         post_integrations: Vec<PendingIntegration>,
     },
     Stage {
+        subtitles: helm_media::subtitles::PendingSubtitles,
         cache_file: PathBuf,
         target_container: String,
         size_bytes: i64,
@@ -4348,20 +4364,54 @@ pub async fn execute_flow_with_context(
             state
                 .flow_variables
                 .insert("last_error".to_string(), json!(err_msg));
-            if cfg_bool(err_node, "resetWorkingFile", true) && state.in_place_mutation.is_none() {
-                state.st = WorkingState::from_media_file(file, source_size_bytes);
-            }
-            status_res = execute_graph_inner(
-                graph,
-                &env,
-                &mut state,
-                Some(err_node.id.as_str()),
-                None,
-                0,
-            )
-            .await;
+            status_res = async {
+                if cfg_bool(err_node, "resetWorkingFile", true) && state.in_place_mutation.is_none() {
+                    state.st = runtime_ctx.original_input(file, source_size_bytes)?;
+                }
+                execute_graph_inner(graph, &env, &mut state, Some(err_node.id.as_str()), None, 0).await
+            }.await;
         }
     }
+
+    // A subtitle-only stage needs an independent preview for the existing review
+    // and fingerprint machinery. Approval must never replace the original video.
+    if matches!(status_res, Ok(SubFlowStatus::Completed { pending_commit: Some("stage") }))
+        && !state.st.is_modified && !state.st.pending_subtitles.is_empty()
+        && state.in_place_mutation.is_none()
+    {
+        let mut cancel = env.cancel_rx.clone();
+        let preview = async {
+            let mut input = fs::File::open(&state.st.path).await?;
+            let temp = tempfile::Builder::new()
+                .prefix("helm-sub-preview-")
+                .suffix(&format!(".{}", state.st.extension))
+                .tempfile_in(&cache_dir)?;
+            let (output, path) = temp.into_parts();
+            let mut output = fs::File::from_std(output);
+            let bytes = tokio::select! {
+                result = tokio::io::copy(&mut input, &mut output) => result?,
+                Ok(()) = cancel.changed() => return Err(anyhow!("Job cancelled by user")),
+            };
+            output.sync_all().await?;
+            anyhow::ensure!(bytes == source_size_bytes as u64, "Source changed during subtitle extraction");
+            let probe = probe_file(&path).await?;
+            Ok((path.keep()?, probe))
+        }.await;
+        match preview {
+            Ok((path, probe)) => {
+                state.created_cache_files.push(path.clone());
+                state.st.path = path;
+                state.st.latest_probe = Some(probe);
+                state.st.is_modified = true;
+                state.st.pending_subtitles.subtitles_only = true;
+            }
+            Err(err) => status_res = Err(err),
+        }
+    }
+    // Only stand-alone exports have no video commit to carry the sidecars.
+    let standalone_export = matches!(status_res, Ok(SubFlowStatus::Completed { pending_commit: Some("replace") }))
+        || (matches!(status_res, Ok(SubFlowStatus::Completed { pending_commit: None }))
+            && !lib.staging_mode && !graph.nodes.iter().any(|n| n.block_type == "stage_for_approval"));
 
     let report_metrics_for_skip_or_fail = || {
         state
@@ -4459,6 +4509,7 @@ pub async fn execute_flow_with_context(
                         None => probe_file(&state.st.path).await?,
                     };
                     Ok(FlowExecutionOutcome::Replace {
+                        subtitles: std::mem::take(&mut state.st.pending_subtitles),
                         cache_file: state.st.path.clone(),
                         target_container: state.st.extension.clone(),
                         size_bytes: state.st.size_bytes,
@@ -4493,6 +4544,7 @@ pub async fn execute_flow_with_context(
                         None => probe_file(&state.st.path).await?,
                     };
                     Ok(FlowExecutionOutcome::Stage {
+                        subtitles: std::mem::take(&mut state.st.pending_subtitles),
                         cache_file: state.st.path.clone(),
                         target_container: state.st.extension.clone(),
                         size_bytes: state.st.size_bytes,
@@ -4549,6 +4601,18 @@ pub async fn execute_flow_with_context(
         }
         Ok(outcome)
     });
+
+    let result = if standalone_export && !state.st.pending_subtitles.is_empty()
+        && matches!(result, Ok(FlowExecutionOutcome::Skip { .. }))
+    {
+        let source = PathBuf::from(&file.abs_path);
+        let subtitles = state.st.pending_subtitles;
+        let published = tokio::task::spawn_blocking(move || {
+            subtitles.publish(&source)?.commit();
+            Ok::<_, anyhow::Error>(())
+        }).await?;
+        published.and(result)
+    } else { result };
 
     // Clean up ALL intermediate cache files, keeping only the winning final cache_file (if any)
     let keep_path: Option<&Path> = match &result {
@@ -4725,7 +4789,7 @@ fn execute_graph_inner<'a>(
                         state.in_place_mutation.is_none(),
                         "Cannot reset after direct edits"
                     );
-                    state.st = WorkingState::from_media_file(file, env.source_size_bytes);
+                    state.st = runtime_ctx.original_input(file, env.source_size_bytes)?;
                     if cfg_bool(node, "clear", false) {
                         cleanup_unkept_cache_files(
                             std::mem::take(&mut state.created_cache_files),
@@ -4791,6 +4855,8 @@ fn execute_graph_inner<'a>(
                         return Err(anyhow!(
                             "Cannot hand off mid-flow inside an unfinished FFmpeg builder sequence; place require_node_tag before ffmpeg_begin or after ffmpeg_execute"
                         ));
+                    } else if !state.st.pending_subtitles.is_empty() {
+                        return Err(anyhow!("Cannot hand off pending subtitles. Require the worker before extraction."));
                     } else if pending_commit.is_some() {
                         return Err(anyhow!(
                             "Cannot hand off mid-flow after replace_original or stage_for_approval"
@@ -4873,7 +4939,13 @@ fn execute_graph_inner<'a>(
                         // Switching input to the original source invalidates the parent encode's
                         // plugin-visible qualityMetrics inside the child.
                         child_vars.remove("qualityMetrics");
-                        WorkingState::from_media_file(file, env.source_size_bytes)
+                        // Original input resets the video, not the batch of pending
+                        // exports. A child may return only subtitles while the parent
+                        // retains a video whose embedded tracks were already removed.
+                        WorkingState {
+                            pending_subtitles: state.st.pending_subtitles.clone(),
+                            ..runtime_ctx.original_input(file, env.source_size_bytes)?
+                        }
                     } else {
                         state.st.clone()
                     };
@@ -4952,6 +5024,9 @@ fn execute_graph_inner<'a>(
                                     None,
                                 )
                                 .await;
+                                if !child_state.st.pending_subtitles.is_empty() {
+                                    state.st.pending_subtitles = child_state.st.pending_subtitles;
+                                }
                                 // Parent retained its own working file: preserve parent's
                                 // quality_metrics and plugin-visible qualityMetrics verbatim!
                                 state.flow_variables = child_state.flow_variables;
@@ -5288,7 +5363,7 @@ fn execute_graph_inner<'a>(
                         ));
                     }
                     let orig_size = state.st.original_size_bytes;
-                    state.st = WorkingState::from_media_file(file, orig_size);
+                    state.st = runtime_ctx.original_input(file, orig_size)?;
                     ff = FfmpegBuilderState::default();
                     state.flow_variables.remove("qualityMetrics");
                     let _ = ltx.send(format!(
@@ -7080,7 +7155,7 @@ fn execute_graph_inner<'a>(
                         remove_emb,
                         overwrite,
                         fail_bitmap,
-                        None,
+                        &state.st.pending_subtitles,
                         cache_dir,
                         &mut state.created_cache_files,
                         &ltx,
@@ -7088,9 +7163,10 @@ fn execute_graph_inner<'a>(
                     .await
                     {
                         Ok(res) => {
-                            if res.sidecar_paths.is_empty() {
+                            if res.extracted_count == 0 {
                                 current_id = next_node_id(&edges_by_src, nid, "none");
                             } else {
+                                state.st.pending_subtitles = res.subtitles;
                                 if let Some((new_path, v)) = res.new_working_output {
                                     let ext = state.st.extension.clone();
                                     state.st.apply_verified(new_path, &ext, v.size_bytes, v.probe);
@@ -7131,7 +7207,7 @@ fn execute_graph_inner<'a>(
                         &langs,
                         skip_dup,
                         container_cfg,
-                        None,
+                        &state.st.pending_subtitles,
                         cache_dir,
                         &mut state.created_cache_files,
                         &ltx,
@@ -7910,6 +7986,18 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
         }
+    }
+
+    #[test]
+    fn remote_checkpoint_cannot_masquerade_as_original_input() {
+        let file = sample_file("h264", "/cache/checkpoint.mkv");
+        let mut ctx = FlowRuntimeContext::default();
+        assert!(ctx.original_input(&file, file.size_bytes).is_ok());
+        ctx.initial_working_file = Some((file.abs_path.clone().into(), "mkv".into(), true));
+        assert!(ctx.original_input(&file, file.size_bytes).is_err());
+        ctx.is_embedded = true;
+        let source = sample_file("h264", "/media/original.mkv");
+        assert_eq!(ctx.original_input(&source, source.size_bytes).unwrap().path, Path::new(&source.abs_path));
     }
 
     #[test]

@@ -30,7 +30,7 @@ use helm_media::{
     OutputPlan, TrackProcessingPlan, compute_destination_path, delete_quarantined_file,
     detect_capabilities, is_confirmed_health_corruption, is_health_check_cancelled,
     node_has_required_health_tools, plan_quarantine, plan_restore, probe_file, profile_uses_gpu,
-    publish_file_checked, resolve_health_hw_decoder, run_health_check_with_options, run_transcode,
+    publish_file_with_subtitles, resolve_health_hw_decoder, run_health_check_with_options, run_transcode,
     verify_output_file, HealthCheckRunOptions, QuarantineMove,
 };
 use sysinfo::System;
@@ -1130,7 +1130,7 @@ impl WorkerManager {
 
             // CPU work borrowing a GPU slot still occupies that slot next tick.
             if node.worker_limits.gpu_accepts_cpu {
-                let borrowed = running_cpu.saturating_sub(node.worker_limits.transcode_cpu);
+                let borrowed = controls::borrowed_slots(&node.worker_limits, running_cpu, running_gpu, running_health_gpu);
                 running_gpu = running_gpu.saturating_add(borrowed);
                 running_cpu -= borrowed;
             }
@@ -2778,6 +2778,7 @@ impl WorkerManager {
                     Err(anyhow!(message))
                 }
                 FlowExecutionOutcome::Stage {
+                    subtitles,
                     cache_file,
                     size_bytes,
                     last_command,
@@ -2810,6 +2811,7 @@ impl WorkerManager {
                         size_bytes,
                         source_size,
                         source_mtime_ms,
+                        subtitles,
                     )
                     .await?;
                     if quality_metrics.is_some() {
@@ -2831,6 +2833,7 @@ impl WorkerManager {
                     Ok((JobStatus::Staged, Some(size_bytes), None))
                 }
                 FlowExecutionOutcome::Replace {
+                    subtitles,
                     cache_file,
                     target_container,
                     size_bytes,
@@ -2869,6 +2872,7 @@ impl WorkerManager {
                             source_size,
                             source_mtime_ms,
                             None,
+                            subtitles,
                         )
                         .await
                     {
@@ -3066,6 +3070,7 @@ impl WorkerManager {
                 verified.size_bytes,
                 source_size,
                 source_mtime_ms,
+                Default::default(),
             )
             .await?;
             return Ok((JobStatus::Staged, Some(verified.size_bytes), None));
@@ -3083,6 +3088,7 @@ impl WorkerManager {
                 source_size,
                 source_mtime_ms,
                 None,
+                Default::default(),
             )
             .await
         {
@@ -3377,6 +3383,9 @@ impl WorkerManager {
         }
 
         // Only the read-only preflight is cancellable. Never interrupt a commit.
+        let subtitles: helm_media::subtitles::PendingSubtitles = self.db
+            .get_file_staged_subtitles(&file.id).await?
+            .map(|payload| serde_json::from_str(&payload)).transpose()?.unwrap_or_default();
         let expected_sha256 = self.db.get_file_staged_output_sha256(&file.id).await?;
         let (identity, probe, check) = staged_identity::verify_staged_output_for_approval(
             &cache_path,
@@ -3404,6 +3413,7 @@ impl WorkerManager {
             expected_size,
             expected_mtime,
             Some(check),
+            subtitles,
         )
         .await?;
 
@@ -3996,16 +4006,17 @@ impl WorkerManager {
         expected_source_size: i64,
         expected_source_mtime_ms: i64,
         publication_check: Option<helm_media::PublicationCheck>,
+        subtitles: helm_media::subtitles::PendingSubtitles,
     ) -> Result<()> {
         let orig_path = Path::new(&file.abs_path);
 
         // A large staged file can take minutes to hash. Recheck the source after
         // hashing as well, including changes in inode and link status on Unix.
-        let publication_check: Option<helm_media::PublicationCheck> = if let Some(check) = publication_check {
+        let publication_check: Option<helm_media::PublicationCheck> = if publication_check.is_some() || !subtitles.is_empty() {
             let original = orig_path.to_owned();
             let before = staged_identity::read_file_identity(&original).await?;
             Some(Box::new(move |tmp| {
-                check(tmp)?;
+                if let Some(check) = publication_check { check(tmp)?; }
                 if staged_identity::read_file_identity_blocking(&original)? != before {
                     return Err(anyhow!("Original source changed during staged approval"));
                 }
@@ -4026,6 +4037,25 @@ impl WorkerManager {
             return Err(anyhow!(
                 "Original source file changed on disk since encoding started (expected size={expected_source_size}/mtime={expected_source_mtime_ms}, found size={curr_size}/mtime={curr_mtime_ms}); refusing to overwrite newer file"
             ));
+        }
+
+        if subtitles.subtitles_only {
+            let check = publication_check.ok_or_else(|| anyhow!("Missing subtitle approval check"))?;
+            if subtitles.is_empty() {
+                return Err(anyhow!("Missing staged subtitles"));
+            }
+            let preview = cache_output.to_owned();
+            let source = orig_path.to_owned();
+            let guard = tokio::task::spawn_blocking(move || {
+                subtitles.publish_checked(&source, &preview, Some(check))
+            }).await??;
+            // Keep the preview referenced for cleanup until the DB update succeeds.
+            self.db.clear_file_staged(&file.id, FileStatus::Completed, None, false).await?;
+            guard.commit();
+            if remove_file_if_exists(cache_output).await {
+                self.db.clear_orphan_staged_cache_path(&file.id).await?;
+            }
+            return Ok(());
         }
 
         let output_dir_opt = lib
@@ -4078,7 +4108,7 @@ impl WorkerManager {
             ));
         }
 
-        let published = publish_file_checked(
+        let published = publish_file_with_subtitles(
             orig_path,
             cache_output,
             &dest_path,
@@ -4086,6 +4116,7 @@ impl WorkerManager {
             owned_previous_output,
             remove_prev_output,
             publication_check,
+            subtitles,
         )
         .await?;
 
@@ -6062,6 +6093,7 @@ impl WorkerManager {
                 verified.size_bytes,
                 source_size,
                 source_mtime_ms,
+                Default::default(),
             )
             .await?;
             if sanitized_metrics.is_some() {
@@ -6086,6 +6118,7 @@ impl WorkerManager {
                 source_size,
                 source_mtime_ms,
                 None,
+                Default::default(),
             )
             .await
         {

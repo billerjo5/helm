@@ -572,6 +572,7 @@ fn build_api_router(state: AppState, include_worker_endpoints: bool, endpoint_me
         .route("/system/cache", get(cache::list).post(cache::clean))
         .route("/staging/selection", get(staged_selection))
         .route("/staging/capacity", get(staging_capacity))
+        .route("/staging/preview", post(staging_preview))
         .route("/files/{id}", get(get_file).delete(delete_file))
         .route("/files/{id}/move", post(file_recovery::move_file))
         .route("/files/{id}/download", get(file_recovery::download))
@@ -2469,6 +2470,20 @@ async fn staged_selection(
     Query(q): Query<FilesQueryParams>,
 ) -> ApiResult<Vec<serde_json::Value>> {
     Ok(Json(state.db.staged_selection(file_query(q)?).await?))
+}
+
+async fn staging_preview(
+    State(state): State<AppState>,
+    Json(versions): Json<HashMap<String, String>>,
+) -> ApiResult<HashMap<String, serde_json::Value>> {
+    if versions.is_empty() || versions.len() > 200 {
+        return Err(ApiError::bad_request("Select between 1 and 200 staged outputs"));
+    }
+    let details = state.db.staged_subtitle_preview(&versions).await?;
+    if details.len() != versions.len() {
+        return Err(ApiError::conflict("Staged outputs changed. Refresh the selection before approval."));
+    }
+    Ok(Json(details))
 }
 
 async fn staging_capacity(
@@ -6456,7 +6471,7 @@ mod tests {
         let staged_new_fp = helm_worker::staged_identity::compute_staged_fingerprint(&staged_cache_a)
             .await
             .unwrap();
-        db.set_file_staged(
+        db.set_file_staged_with_subtitles(
             &file_a.id,
             &staged_cache_a.to_string_lossy(),
             10,
@@ -6464,9 +6479,24 @@ mod tests {
             1000,
             &staged_new_fp.sha256,
             None,
+            Some(&json!({"subtitles_only":true,"files":[
+                {"name":"movie.eng.srt","text":"private","previous":vec![1u8;32]},
+                {"name":"movie.jpn.srt","text":"private","previous":null}
+            ]}).to_string()),
         )
         .await
         .unwrap();
+        let preview_url = format!("{base}/api/v1/staging/preview");
+        let stamp = db.get_file(&file_a.id).await.unwrap().unwrap().staged_at.unwrap();
+        let preview: serde_json::Value = client.post(&preview_url)
+            .json(&json!({(file_a.id.clone()):stamp})).send().await.unwrap()
+            .error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(preview[&file_a.id], json!({"subtitlesOnly":true, "files":[
+            {"name":"movie.eng.srt","action":"replace"}, {"name":"movie.jpn.srt","action":"create"}
+        ]}));
+        let stale = client.post(&preview_url).json(&json!({(file_a.id.clone()):"stale"}))
+            .send().await.unwrap();
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
         let capacity = workers.staging_capacity().await.unwrap();
         assert_eq!(capacity[0].max_staged_files, 1);
         assert_eq!(capacity[0].min_cache_free_mib, 1);

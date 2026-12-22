@@ -18,56 +18,7 @@ use crate::WorkerManager;
 const HASH_BUFFER_BYTES: usize = 256 * 1024;
 const PREFLIGHT_STEP_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// OS-level regular-file identity used to detect symlink swaps, atomic replacements, and
-/// in-place mutations across staging, hashing, and pre-commit probing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FileIdentity {
-    pub size_bytes: i64,
-    pub mtime_ns: i128,
-    #[cfg(unix)]
-    pub ctime_ns: i128,
-    #[cfg(unix)]
-    pub dev: u64,
-    #[cfg(unix)]
-    pub ino: u64,
-}
-
-impl FileIdentity {
-    fn from_metadata(meta: &std::fs::Metadata) -> Result<Self> {
-        let size_bytes = i64::try_from(meta.len())
-            .map_err(|_| anyhow!("Cached output size exceeds supported range"))?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
-            let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
-            Ok(Self {
-                size_bytes,
-                mtime_ns,
-                ctime_ns,
-                dev: meta.dev(),
-                ino: meta.ino(),
-            })
-        }
-
-        #[cfg(not(unix))]
-        {
-            use std::time::UNIX_EPOCH;
-            let modified = meta
-                .modified()
-                .context("Failed to read cached output modification time")?;
-            let mtime_ns = match modified.duration_since(UNIX_EPOCH) {
-                Ok(d) => d.as_nanos() as i128,
-                Err(e) => -(e.duration().as_nanos() as i128),
-            };
-            Ok(Self {
-                size_bytes,
-                mtime_ns,
-            })
-        }
-    }
-}
+pub use helm_media::{read_file_identity_blocking, FileIdentity};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StagedOutputFingerprint {
@@ -77,17 +28,6 @@ pub struct StagedOutputFingerprint {
 
 pub fn is_valid_sha256_hex(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-pub(super) fn read_file_identity_blocking(path: &Path) -> Result<FileIdentity> {
-    let meta = std::fs::symlink_metadata(path)
-        .with_context(|| format!("Cached output missing or unreadable: {}", path.display()))?;
-    ensure!(
-        meta.file_type().is_file(),
-        "Cached output is not a regular file: {}",
-        path.display()
-    );
-    FileIdentity::from_metadata(&meta)
 }
 
 /// Read the OS-level regular-file identity of `path` off the async runtime without following symlinks.
@@ -269,7 +209,11 @@ impl WorkerManager {
         expected_size_bytes: i64,
         source_size_bytes: i64,
         source_mtime_ms: i64,
+        subtitles: helm_media::subtitles::PendingSubtitles,
     ) -> Result<()> {
+        let payload = (!subtitles.is_empty())
+            .then(|| serde_json::to_string(&subtitles))
+            .transpose()?;
         let fp = match fingerprint_staged_output(cache_path, expected_size_bytes).await {
             Ok(fp) => fp,
             Err(err) => {
@@ -279,7 +223,7 @@ impl WorkerManager {
         };
         if let Err(err) = self
             .db
-            .set_file_staged(
+            .set_file_staged_with_subtitles(
                 file_id,
                 &cache_path.to_string_lossy(),
                 fp.identity.size_bytes,
@@ -287,6 +231,7 @@ impl WorkerManager {
                 source_mtime_ms,
                 &fp.sha256,
                 job_id,
+                payload.as_deref(),
             )
             .await
         {
@@ -434,6 +379,7 @@ mod tests {
                 cache_size,
                 src_size,
                 src_mtime_ms,
+                Default::default(),
             )
             .await
             .unwrap();
@@ -709,5 +655,149 @@ mod tests {
             db.get_file(&file.id).await.unwrap().unwrap().status,
             FileStatus::Staged
         );
+    }
+    #[tokio::test]
+    async fn pending_subtitles_follow_manual_and_expiry_verdicts() {
+        use helm_media::subtitles::{PendingSubtitle, PendingSubtitles};
+        for (approve, automatic, only) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let action = if approve {
+                StagingExpireAction::Approve
+            } else {
+                StagingExpireAction::Reject
+            };
+            let (_tmp, db, workers, src, cache, file) = setup_fixture(1, action).await;
+            if only {
+                // The configured video target belongs to another indexed file. An
+                // SRT-only approval will never publish a video there.
+                let output = _tmp.path().join("output");
+                sqlx::query("UPDATE libraries SET output_dir=? WHERE id=?")
+                    .bind(output.to_str().unwrap())
+                    .bind(&file.library_id)
+                    .execute(db.pool()).await.unwrap();
+                sqlx::query("INSERT INTO media_files(id, library_id, abs_path, relative_path,
+                    file_name, extension, size_bytes, original_size_bytes, mtime_ms, status, created_at, updated_at)
+                    VALUES ('other', ?, ?, 'other/movie.mp4', 'movie.mp4', 'mp4', 1, 1, 1, 'completed', 'now', 'now')")
+                    .bind(&file.library_id)
+                    .bind(output.join("movie.mp4").to_str().unwrap())
+                    .execute(db.pool()).await.unwrap();
+            }
+            let original = std::fs::read(&src).unwrap();
+            let replacement = std::fs::read(&cache).unwrap();
+            let old = src.with_extension("eng.srt");
+            let new = src.with_extension("jpn.srt");
+            std::fs::write(&old, "before").unwrap();
+            let mut batch = PendingSubtitles {
+                subtitles_only: only,
+                ..Default::default()
+            };
+            for dest in [&old, &new] {
+                let mut sub = PendingSubtitle::capture(dest, true).unwrap().unwrap();
+                sub.text = "approved".into();
+                batch.files.push(sub);
+            }
+            workers
+                .stage_cache_output(
+                    &file.id,
+                    None,
+                    &cache,
+                    replacement.len() as i64,
+                    file.size_bytes,
+                    file.mtime_ms,
+                    batch,
+                )
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read_to_string(&old).unwrap(), "before");
+            assert!(!new.exists());
+            if automatic {
+                db.set_file_staged_at(
+                    &file.id,
+                    &(Utc::now() - ChronoDuration::hours(2)).to_rfc3339(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(workers.process_expired_staged_files().await.unwrap(), 1);
+            } else {
+                workers
+                    .apply_staging_verdict(&file.id, approve)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                std::fs::read_to_string(&old).unwrap(),
+                if approve { "approved" } else { "before" }
+            );
+            assert_eq!(new.exists(), approve);
+            assert_eq!(
+                std::fs::read(&src).unwrap(),
+                if approve && !only {
+                    replacement
+                } else {
+                    original
+                }
+            );
+            assert!(!cache.exists());
+            assert!(db
+                .get_file_staged_subtitles(&file.id)
+                .await
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn changed_subtitle_blocks_the_entire_staged_commit_and_allows_rejection() {
+        use helm_media::subtitles::{PendingSubtitle, PendingSubtitles};
+        let (_tmp, db, workers, src, cache, file) =
+            setup_fixture(0, StagingExpireAction::Reject).await;
+        let original = std::fs::read(&src).unwrap();
+        let old = src.with_extension("eng.srt");
+        let new = src.with_extension("jpn.srt");
+        std::fs::write(&old, "before").unwrap();
+        let mut batch = PendingSubtitles::default();
+        for dest in [&new, &old] {
+            let mut sub = PendingSubtitle::capture(dest, true).unwrap().unwrap();
+            sub.text = "pending".into();
+            batch.files.push(sub);
+        }
+        workers
+            .stage_cache_output(
+                &file.id,
+                None,
+                &cache,
+                std::fs::metadata(&cache).unwrap().len() as i64,
+                file.size_bytes,
+                file.mtime_ms,
+                batch,
+            )
+            .await
+            .unwrap();
+        std::fs::write(&old, "edited").unwrap();
+        let err = workers
+            .apply_staging_verdict(&file.id, true)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("changed since extraction"),
+            "{err}"
+        );
+        assert!(cache.exists());
+        assert_eq!(
+            db.get_file(&file.id).await.unwrap().unwrap().status,
+            FileStatus::Staged
+        );
+        workers
+            .apply_staging_verdict(&file.id, false)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "edited");
+        assert!(!new.exists());
+        assert_eq!(std::fs::read(&src).unwrap(), original);
     }
 }

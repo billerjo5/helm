@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, ensure, Context, Result};
 use helm_core::{MediaEngine, NodeCapabilities, TranscodeProfile};
+use helm_media::subtitles::{PendingSubtitle, PendingSubtitles, MAX_SRT_BYTES};
 use helm_media::{
     build_handbrake_command_with_preset_file, build_mkvpropedit_command, parse_language_list,
     run_transcode, verify_output_file, verify_preservation, BuiltCommand, MediaProbeSummary,
@@ -345,7 +346,8 @@ pub(crate) async fn build_mkvpropedit_command_with_chapters(
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub(crate) struct ExtractedSidecarsResult {
-    pub sidecar_paths: Vec<PathBuf>,
+    pub subtitles: PendingSubtitles,
+    pub extracted_count: usize,
     pub skipped_bitmap_count: usize,
     pub new_working_output: Option<(PathBuf, VerifiedOutput)>,
 }
@@ -382,7 +384,7 @@ pub(crate) async fn extract_subtitles_to_srt(
     remove_embedded: bool,
     overwrite_existing: bool,
     fail_on_bitmap: bool,
-    output_dir_override: Option<&Path>,
+    pending: &PendingSubtitles,
     cache_dir: &Path,
     created_cache_files: &mut Vec<PathBuf>,
     log_tx: &mpsc::UnboundedSender<String>,
@@ -418,15 +420,14 @@ pub(crate) async fn extract_subtitles_to_srt(
 
     if targets.is_empty() {
         return Ok(ExtractedSidecarsResult {
-            sidecar_paths: Vec::new(),
+            subtitles: pending.clone(),
+            extracted_count: 0,
             skipped_bitmap_count,
             new_working_output: None,
         });
     }
 
-    let out_dir = output_dir_override
-        .map(Path::to_path_buf)
-        .or_else(|| source_path.parent().map(Path::to_path_buf))
+    let out_dir = source_path.parent()
         .ok_or_else(|| anyhow!("Cannot resolve output directory for subtitle sidecars"))?;
     let stem = source_path
         .file_stem()
@@ -434,7 +435,7 @@ pub(crate) async fn extract_subtitles_to_srt(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow!("Invalid source filename stem for subtitle sidecars"))?;
 
-    let mut sidecar_paths = Vec::new();
+    let mut subtitles = pending.clone();
     let mut used_names: HashSet<String> = HashSet::new();
     let mut extracted_indices: HashSet<usize> = HashSet::new();
 
@@ -453,17 +454,27 @@ pub(crate) async fn extract_subtitles_to_srt(
         used_names.insert(candidate_name.clone());
 
         let dest = out_dir.join(&candidate_name);
-        if !overwrite_existing && dest.try_exists()? {
-            // An unrelated file is not evidence that the embedded track was exported.
-            let _ = log_tx.send(format!(
-                "[helm:subs] Keeping existing sidecar and embedded subtitle at {}",
-                dest.display()
-            ));
-            continue;
-        }
-        let temp = tempfile::Builder::new()
-            .prefix(".helm-sub-")
-            .tempfile_in(&out_dir)?;
+        let previous = subtitles.files.iter().position(|sub| sub.name == candidate_name);
+        let mut sub = match previous {
+            Some(index) if overwrite_existing => subtitles.files.remove(index),
+            Some(_) => continue,
+            None => {
+                let target = dest.clone();
+                let captured = tokio::task::spawn_blocking(move ||
+                    PendingSubtitle::capture(&target, overwrite_existing)).await??;
+                let Some(sub) = captured else {
+                    let _ = log_tx.send(format!(
+                        "[helm:subs] Keeping existing sidecar and embedded subtitle at {}",
+                        dest.display()
+                    ));
+                    continue;
+                };
+                sub
+            }
+        };
+        // FFmpeg writes only to an anonymous scratch file. A failed extraction or
+        // remux drops this entire batch without touching the library.
+        let temp = tempfile::tempfile_in(cache_dir)?;
         let output = Command::new("ffmpeg")
             .args([
                 "-y",
@@ -479,7 +490,7 @@ pub(crate) async fn extract_subtitles_to_srt(
                 "srt",
                 "pipe:1",
             ])
-            .stdout(temp.as_file().try_clone()?)
+            .stdout(temp.try_clone()?)
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()?
@@ -497,22 +508,21 @@ pub(crate) async fn extract_subtitles_to_srt(
             ));
         }
 
-        ensure!(
-            temp.as_file().metadata()?.len() > 0,
-            "Subtitle extraction produced an empty sidecar"
-        );
-        temp.as_file().sync_all()?;
-        if overwrite_existing {
-            temp.persist(&dest)?;
-        } else {
-            temp.persist_noclobber(&dest)?;
-        }
+        let len = temp.metadata()?.len();
+        let prior_bytes: u64 = subtitles.files.iter().map(|s| s.text.len() as u64).sum();
+        ensure!(len > 0, "Subtitle extraction produced an empty sidecar");
+        ensure!(len <= MAX_SRT_BYTES.saturating_sub(prior_bytes), "Extracted subtitles exceed 16 MiB per file");
+        let mut reader = tokio::fs::File::from_std(temp);
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        reader.rewind().await?;
+        sub.text.clear();
+        reader.read_to_string(&mut sub.text).await?;
+        ensure!(sub.text.len() as u64 == len, "Subtitle extraction changed during read");
+        subtitles.files.push(sub);
         let _ = log_tx.send(format!(
-            "[helm:subs] Extracted subtitle stream 0:{} ({lang}) -> {}",
-            s.index,
-            dest.display()
+            "[helm:subs] Prepared subtitle stream 0:{} ({lang}) for {}",
+            s.index, dest.display()
         ));
-        sidecar_paths.push(dest);
         extracted_indices.insert(s.index);
     }
 
@@ -574,7 +584,8 @@ pub(crate) async fn extract_subtitles_to_srt(
     }
 
     Ok(ExtractedSidecarsResult {
-        sidecar_paths,
+        subtitles,
+        extracted_count: extracted_indices.len(),
         skipped_bitmap_count,
         new_working_output,
     })
@@ -680,13 +691,25 @@ pub(crate) async fn import_subtitle_sidecars(
     languages_raw: &str,
     skip_duplicate_language: bool,
     target_container_cfg: &str,
-    dir_override: Option<&Path>,
+    pending: &PendingSubtitles,
     cache_dir: &Path,
     created_cache_files: &mut Vec<PathBuf>,
     log_tx: &mpsc::UnboundedSender<String>,
 ) -> Result<Option<(PathBuf, String, VerifiedOutput, usize)>> {
     let wanted_langs = parse_language_list(languages_raw);
-    let mut sidecars = discover_matching_sidecars(source_path, dir_override, &wanted_langs)?;
+    let mut sidecars = discover_matching_sidecars(source_path, None, &wanted_langs)?;
+    // Later import blocks see pending exports, including replacements, without
+    // making them visible in the source directory.
+    let _overlay = if !pending.is_empty() {
+        let dir = tempfile::tempdir_in(cache_dir)?;
+        for sub in &pending.files {
+            sidecars.retain(|sc| sc.path.file_name() != Some(sub.name.as_ref()));
+            fs::write(dir.path().join(&sub.name), &sub.text).await?;
+        }
+        sidecars.extend(discover_matching_sidecars(source_path, Some(dir.path()), &wanted_langs)?);
+        sidecars.sort_by(|a,b| a.path.file_name().cmp(&b.path.file_name()));
+        Some(dir)
+    } else { None };
     if sidecars.is_empty() {
         return Ok(None);
     }

@@ -11,6 +11,7 @@ use helm_core::*;
 use serde::{Deserialize, Serialize};
 use sqlx::{QueryBuilder, Row, Sqlite};
 
+use crate::file_selection::UNRESERVED;
 use crate::{extract_track_metadata_from_probe, row_to_file, Database, UpsertScannedFile};
 
 const STATS_BASELINES_KEY: &str = "library_stats_baselines";
@@ -147,18 +148,19 @@ impl Database {
     ) -> Result<(u64, u64, u64)> {
         // Keep counting on SQLite's side. The scheduler lock is held here, and
         // loading every row would unnecessarily delay unrelated worker claims.
-        let row = sqlx::query(
+        let row = sqlx::query(&format!(
             "WITH protected AS (
                 SELECT CASE
                     WHEN status = 'processing' OR id IN (SELECT value FROM json_each(?)) THEN 1
                     WHEN status = 'staged' THEN 2
                     WHEN quarantined_path IS NOT NULL THEN 3
-                END AS reason FROM media_files WHERE library_id = ?
+                    WHEN pending_move_json IS NOT NULL OR NOT ({UNRESERVED}) THEN 1
+                END AS reason FROM media_files AS f WHERE library_id = ?
             )
             SELECT COUNT(*) FILTER (WHERE reason = 1) AS active,
                    COUNT(*) FILTER (WHERE reason = 2) AS staged,
-                   COUNT(*) FILTER (WHERE reason = 3) AS quarantined FROM protected",
-        )
+                   COUNT(*) FILTER (WHERE reason = 3) AS quarantined FROM protected"
+        ))
         .bind(serde_json::to_string(locked_file_ids)?)
         .bind(library_id)
         .fetch_one(&self.pool)
@@ -199,13 +201,14 @@ impl Database {
                 extract_track_metadata_from_probe(input.probe_json.as_ref());
             let audio_languages_json = serde_json::to_string(&audio_languages)?;
 
-            let res = sqlx::query(
+            let res = sqlx::query(&format!(
                 r#"
-                UPDATE media_files SET
+                UPDATE media_files AS f SET
                     relative_path = ?, file_name = ?, extension = ?,
                     size_bytes = ?, original_size_bytes = ?, mtime_ms = ?,
                     status = ?, health_status = ?, last_error = NULL,
                     queue_priority = 0, output_path = NULL,
+                    inode_key = NULL, content_hash = NULL, content_hash_mode = NULL,
                     intake_since_ms = ?, intake_check_ms = ?, intake_links = ?,
                     intake_changed = 0, intake_retry = 0,
                     container = ?, video_codec = ?, video_width = ?, video_height = ?,
@@ -217,9 +220,9 @@ impl Database {
                     updated_at = ?
                 WHERE id = ?
                   AND status NOT IN ('processing', 'staged')
-                  AND quarantined_path IS NULL
-                "#,
-            )
+                  AND quarantined_path IS NULL AND pending_move_json IS NULL AND {UNRESERVED}
+                "#
+            ))
             .bind(&input.relative_path)
             .bind(&input.file_name)
             .bind(&input.extension)
@@ -273,12 +276,13 @@ impl Database {
             .await?;
         let now = Utc::now().to_rfc3339();
         let mut qb = QueryBuilder::<Sqlite>::new(
-            "UPDATE media_files SET status = 'queued', last_error = NULL, updated_at = ",
+            "UPDATE media_files AS f SET status = 'queued', last_error = NULL, updated_at = ",
         );
         qb.push_bind(&now);
         qb.push(" WHERE library_id = ");
         qb.push_bind(library_id);
         qb.push(" AND status NOT IN ('processing', 'staged') AND quarantined_path IS NULL");
+        qb.push(" AND pending_move_json IS NULL AND ").push(UNRESERVED);
         push_not_in_ids(&mut qb, "id", locked_file_ids);
 
         let res = qb.build().execute(&self.pool).await?;
@@ -310,12 +314,13 @@ impl Database {
             .await?;
         let now = Utc::now().to_rfc3339();
         let mut qb = QueryBuilder::<Sqlite>::new(
-            "UPDATE media_files SET health_status = 'queued', updated_at = ",
+            "UPDATE media_files AS f SET health_status = 'queued', updated_at = ",
         );
         qb.push_bind(&now);
         qb.push(" WHERE library_id = ");
         qb.push_bind(library_id);
         qb.push(" AND status NOT IN ('processing', 'staged') AND quarantined_path IS NULL");
+        qb.push(" AND pending_move_json IS NULL AND ").push(UNRESERVED);
         push_not_in_ids(&mut qb, "id", locked_file_ids);
 
         let res = qb.build().execute(&self.pool).await?;
@@ -347,9 +352,10 @@ impl Database {
             .count_protected_in_library(library_id, locked_file_ids)
             .await?;
 
-        let mut qb = QueryBuilder::<Sqlite>::new("DELETE FROM media_files WHERE library_id = ");
+        let mut qb = QueryBuilder::<Sqlite>::new("DELETE FROM media_files AS f WHERE library_id = ");
         qb.push_bind(library_id);
         qb.push(" AND status NOT IN ('processing', 'staged') AND quarantined_path IS NULL");
+        qb.push(" AND pending_move_json IS NULL AND ").push(UNRESERVED);
         push_not_in_ids(&mut qb, "id", locked_file_ids);
 
         let res = qb.build().execute(&self.pool).await?;
@@ -731,6 +737,26 @@ mod tests {
         .execute(&db.pool)
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn maintenance_and_pruning_preserve_waiting_handoffs() {
+        let (_tmp, db) = setup_db().await;
+        let lib = create_lib(&db, "Reserved", "/media").await;
+        insert_file(&db, "held", &lib.id, "/media/m.mkv", "queued", "healthy", None).await;
+        sqlx::query("INSERT INTO flow_handoffs
+            (id,file_id,library_id,flow_id,resume_node_id,working_cache_path,created_at,updated_at)
+            VALUES ('h','held',?,'flow','resume','/cache/working.mkv','now','now')")
+            .bind(&lib.id).execute(&db.pool).await.unwrap();
+        for counts in [
+            db.requeue_library_transcode(&lib.id, &[]).await.unwrap(),
+            db.requeue_library_health(&lib.id, &[]).await.unwrap(),
+            db.forget_library_files(&lib.id, &[]).await.unwrap(),
+        ] {
+            assert_eq!((counts.affected, counts.skipped_active), (0, 1));
+        }
+        assert!(!db.delete_file_if_idle("held", "/media/m.mkv").await.unwrap());
+        assert!(db.cache_reservations().await.unwrap().0.contains("working.mkv"));
     }
 
     #[tokio::test]

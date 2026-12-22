@@ -1,3 +1,9 @@
+import type { UserRole } from '../types/helm';
+
+export function canEditWorkspace(role: UserRole | undefined, workspace?: Pick<DashboardWorkspace, 'adminOnly'>) {
+  return !!workspace && (role === 'admin' || (role === 'operator' && !workspace.adminOnly));
+}
+
 export type WidgetCategory = 'live' | 'history' | 'inventory' | 'annual';
 
 export type WidgetKind =
@@ -258,6 +264,29 @@ export function slugifyLayoutId(name: string, existingIds: Iterable<string>): st
 
 export function effectiveLayouts(workspace: DashboardWorkspace): DashboardLayout[] {
   return workspace.layouts.length > 0 ? workspace.layouts : [DEFAULT_OVERVIEW_LAYOUT];
+}
+
+export function resetLayoutToDefault(layout: DashboardLayout): DashboardLayout {
+  return {
+    ...layout,
+    widgets: structuredClone(DEFAULT_OVERVIEW_LAYOUT.widgets),
+  };
+}
+
+export function resetWorkspaceLayoutToDefault(
+  workspace: DashboardWorkspace,
+  layoutId: string,
+): DashboardWorkspace {
+  const baseLayouts = effectiveLayouts(workspace);
+  if (!baseLayouts.some((layout) => layout.id === layoutId)) {
+    return workspace;
+  }
+  return {
+    ...workspace,
+    layouts: baseLayouts.map((layout) =>
+      layout.id === layoutId ? resetLayoutToDefault(layout) : layout,
+    ),
+  };
 }
 
 export function addWidgetToLayout(layout: DashboardLayout, kind: WidgetKind): DashboardLayout {

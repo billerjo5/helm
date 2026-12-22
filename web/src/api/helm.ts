@@ -377,6 +377,10 @@ export const helmApi = {
   stagingCapacity: () => apiFetch<CacheCapacity[]>('/api/v1/staging/capacity'),
   stagedSelection: (params: FileFilters) =>
     apiFetch<import('../lib/staging').ReviewFile[]>(`/api/v1/staging/selection?${fileSearch(params)}`),
+  previewStaged: (versions: Record<string, string>) =>
+    apiFetch<import('../lib/staging').StagePreview>('/api/v1/staging/preview', {
+      method: 'POST', body: JSON.stringify(versions),
+    }),
   reviewStaged: (action: StagingDecision, expectedStagedAt: Record<string, string>) =>
     apiFetch<{ affected: number; results: StagingResult[] }>('/api/v1/files/bulk', {
       method: 'POST',

@@ -349,4 +349,10 @@ staged package through their own deployment process.
 A server relaunch can request a restart from idle remote agents on a different version.
 Deploy the matching binary on each remote host through its service manager. The native
 updater accepts raw executables and tar.gz archives. A binary rollback reuses the current
-database.
+database. Before upgrading, save the current executable and a database backup together.
+Helm allows an in-app rollback only when it recorded the target executable running with
+the same database migrations and its bytes still match that record. This check also
+applies to relaunching a historical version and to staged downgrades. Older update
+histories may lack this information. If compatibility is unknown or migrations changed,
+stop Helm and recover the old binary and matching pre-upgrade database offline. Restoring
+a backup loses database changes made since that snapshot.

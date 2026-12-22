@@ -29,6 +29,13 @@ pub fn accepts_library(node: &NodeRecord, id: &str) -> bool {
         && (node.allowed_library_ids.is_empty() || node.allowed_library_ids.iter().any(|v| v == id))
 }
 
+/// Charge overflow to real lending capacity only. Immediate automation overrides
+/// remain occupied on the next dispatch tick even when no GPU slots are free.
+pub(super) fn borrowed_slots(limits: &WorkerLimits, cpu: u32, gpu: u32, health: u32) -> u32 {
+    let available = cpu_capacity(limits, gpu, health).saturating_sub(limits.transcode_cpu);
+    cpu.saturating_sub(limits.transcode_cpu).min(available)
+}
+
 pub fn cpu_capacity(limits: &WorkerLimits, gpu: u32, gpu_health: u32) -> u32 {
     if !limits.gpu_accepts_cpu {
         return limits.transcode_cpu;
@@ -369,6 +376,24 @@ mod tests {
         );
         assert!(!*cancel_rx.borrow());
         Ok(())
+    }
+
+    #[test]
+    fn cpu_override_remains_charged_across_ticks() {
+        let mut limits = WorkerLimits { transcode_cpu: 1, transcode_gpu: 0,
+            gpu_accepts_cpu: true, ..Default::default() };
+        for (slots, gpu, health, combined, expected) in
+            [(0,0,0,0,2), (2,2,0,0,2), (2,0,1,1,2), (2,0,0,1,3), (2,0,0,0,4)]
+        {
+            limits.transcode_gpu = slots;
+            limits.max_gpu_jobs = combined;
+            let mut cpu = 1;
+            for _ in 0..10 {
+                let charged = cpu - borrowed_slots(&limits, cpu, gpu, health);
+                if charged == limits.transcode_cpu { cpu += 1; }
+            }
+            assert_eq!(cpu, expected);
+        }
     }
 
     #[test]

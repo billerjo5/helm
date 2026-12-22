@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {sizeComparison, submitReviews} from '../src/lib/staging.ts';
+import {previewReviews, sizeComparison, submitReviews} from '../src/lib/staging.ts';
 
 test('review more than 200 exact versions and retain failures', async () => {
   const files = Array.from({length: 413}, (_, i) => ({id:String(i), stagedAt:'candidate-' + i}));
@@ -20,4 +20,19 @@ test('review more than 200 exact versions and retain failures', async () => {
 test('show exact signed delta and handle empty original', () => {
   assert.equal(sizeComparison(400,300),'75.00% of original · -100 bytes');
   assert.equal(sizeComparison(0,100),'+100 bytes');
+});
+
+test('preview loads the exact selected versions across pages and refuses missing details', async () => {
+  const files = Array.from({length: 201}, (_, i) => ({id: String(i), stagedAt: 'stamp-' + i}));
+  const calls = [];
+  const result = await previewReviews(files, async versions => {
+    calls.push(Object.keys(versions).length);
+    return Object.fromEntries(Object.entries(versions).map(([id, stamp]) => {
+      assert.equal(stamp, 'stamp-' + id);
+      return [id, {subtitlesOnly: true, files: [{name: id + '.eng.srt', action: 'replace'}]}];
+    }));
+  });
+  assert.deepEqual(calls, [200, 1]);
+  assert.equal(result['200'].files[0].name, '200.eng.srt');
+  await assert.rejects(previewReviews(files, async () => ({})), /Incomplete/);
 });

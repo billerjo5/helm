@@ -65,6 +65,38 @@ impl Database {
             .collect()
     }
 
+    /// Describe only the selected stage versions. Keep SRT text and overwrite
+    /// fingerprints out of the API, including for large cross-page selections.
+    pub async fn staged_subtitle_preview(
+        &self,
+        versions: &HashMap<String, String>,
+    ) -> Result<HashMap<String, serde_json::Value>> {
+        let rows = sqlx::query(
+            "SELECT f.id, json_extract(s.payload, '$.subtitles_only') AS subtitles_only,
+             (SELECT json_group_array(json_object(
+                 'name', json_extract(entry.value, '$.name'),
+                 'action', CASE WHEN json_type(entry.value, '$.previous') = 'array'
+                                THEN 'replace' ELSE 'create' END))
+              FROM json_each(s.payload, '$.files') entry) AS files
+             FROM json_each(?) selected
+             JOIN media_files f ON f.id = selected.key AND f.staged_at = selected.value
+             LEFT JOIN staged_subtitles s ON s.file_id = f.id
+             WHERE f.status = 'staged'",
+        )
+        .bind(serde_json::to_string(versions)?)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut details = HashMap::new();
+        for row in rows {
+            let files: serde_json::Value = serde_json::from_str(row.try_get("files")?)?;
+            let only = row.try_get::<Option<bool>, _>("subtitles_only")?.unwrap_or(false);
+            details.insert(row.try_get("id")?, serde_json::json!({
+                "subtitlesOnly": only, "files": files
+            }));
+        }
+        Ok(details)
+    }
+
     pub async fn skip_pending_health(&self, id: &str) -> Result<bool> {
         let sql = format!("UPDATE media_files AS f SET health_status='unscanned', updated_at=?
             WHERE f.id=? AND f.health_status='queued' AND f.status NOT IN ('hold','processing','staged')

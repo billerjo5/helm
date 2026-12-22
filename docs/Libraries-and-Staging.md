@@ -95,6 +95,7 @@ When **Staging Mode** is enabled (or a Flow terminates at **Hold in Staging Queu
    - Color-coded `VMAF`, `SSIM2`, `CAMBI`, and `SSIM` badges (when measured)
    - Full File Inspector breakdown (Quality Metrics card, Audio & Subtitle Track inventory, Job History, raw `ffprobe` JSON)
 3. **Approve**
+   - The confirmation dialog lists each SRT that Helm will create or replace. For a subtitle-only approval, the original video stays in place and Helm discards the cached preview. The video replacement steps below apply only to jobs with a video output.
    - Re-checks that the source file has not been modified since encoding started.
    - Probes the stage and checks its SHA-256 again on the destination filesystem before publication. A modified or swapped file fails even when its byte count is unchanged. Staging and approval each read the entire output once for hashing.
    - Atomically replaces the original file (handling container changes like `.mp4` → `.mkv` cleanly and deleting the old file only after the new file is safely synced in place), or writes into `output_dir`.
@@ -174,7 +175,7 @@ Repeat the request with the returned `previewToken` added to the body to apply t
 
 **Scan New** handles changed files. **Fresh Scan** re-probes existing files and keeps prior decisions for unchanged media. **Clear Index & Rescan** rebuilds idle decisions and priorities. **Fresh Scan All** applies that rebuild across libraries. Cancelling stops remaining probes and skips the final cleanup if it has yet to start. Updates that have already committed remain in the index.
 
-Requeue controls cover all pages. Active files, staged outputs and quarantine records are protected. **Clear Library Records** removes idle index entries while preserving source files and configuration. Statistics resets change the analytics baseline and preserve the job and storage histories.
+Requeue controls cover all pages. Active files, staged outputs, pending moves, queued automation items, Flow handoffs and quarantine records are protected. **Clear Library Records** removes idle index entries while preserving source files and configuration. Statistics resets change the analytics baseline and preserve the job and storage histories.
 
 **Upload Media** streams to an existing folder in a configured source. Uploads require a supported extension, readable audio or video, and a destination filesystem that supports hard links for publication without overwriting existing files. The default file size limit is 16 GiB. Set `HELM_MAX_UPLOAD_BYTES` to change the limit in bytes. Cancel pending files in the queue or inspect a failed file to see its error.
 

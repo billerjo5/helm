@@ -1779,6 +1779,51 @@ async fn live_sidecars_chapters_loudnorm_cap_tags_band_guard_and_language_lookup
     assert!(helm_flow::flow_requires_embedded_node(&g_ext));
     let existing = src_dir.join("movie.eng.srt");
     std::fs::write(&existing, "Unrelated translation").unwrap();
+    // Neither a new file nor an explicit overwrite may be visible during review.
+    for strip in [false, true] {
+        let mut staged = g_ext.clone();
+        staged.nodes[1].config.insert("removeEmbedded".into(), json!(strip));
+        staged.nodes[2].block_type = "stage_for_approval".into();
+        let (outcome, _) = run_live_flow(&staged, &sub_mf, &lib, &cache_dir, HashMap::new())
+            .await.unwrap();
+        let FlowExecutionOutcome::Stage { subtitles, cache_file, .. } = outcome else {
+            panic!("expected staged subtitles");
+        };
+        assert_eq!(subtitles.subtitles_only, !strip);
+        assert_eq!(subtitles.files.len(), 2);
+        assert!(subtitles.files[0].text.contains("English line"));
+        assert_ne!(cache_file, sub_mkv);
+        std::fs::remove_file(cache_file).unwrap();
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "Unrelated translation");
+        assert!(!src_dir.join("movie.jpn.srt").exists());
+    }
+
+    // Child reads the original and only exports Japanese. The parent keeps
+    // the stripped video, so its pending English export must survive too.
+    let child = FlowGraph {
+        nodes: vec![
+            node("in", "input_file", json!({})),
+            node("ex", "extract_subtitles", json!({"languages": "jpn"})),
+        ],
+        edges: vec![edge("in", "out", "ex")],
+    };
+    let mut parent = g_ext.clone();
+    parent.nodes[1].config.insert("languages".into(), json!("eng"));
+    parent.nodes[2].block_type = "stage_for_approval".into();
+    parent.nodes.push(node("call", "sub_flow", json!({"flowId": "child", "inputSource": "original"})));
+    parent.edges[1] = edge("ex", "extracted", "call");
+    parent.edges.push(edge("call", "done", "com"));
+    let children = HashMap::from([("child".into(), flow_rec("child", "Japanese", child))]);
+    let (outcome, _) = run_live_flow(&parent, &sub_mf, &lib, &cache_dir, children).await.unwrap();
+    let FlowExecutionOutcome::Stage { subtitles, probe, cache_file, .. } = outcome else {
+        panic!("expected staged parent video");
+    };
+    assert_eq!(probe.subtitle_codecs.len(), 1);
+    assert_eq!(subtitles.files.len(), 2);
+    assert!(subtitles.files[0].text.contains("English line"));
+    assert!(subtitles.files[1].text.contains("Japanese line"));
+    std::fs::remove_file(cache_file).unwrap();
+
     let mut protected = g_ext.clone();
     protected.nodes[1]
         .config
@@ -1797,25 +1842,34 @@ async fn live_sidecars_chapters_loudnorm_cap_tags_band_guard_and_language_lookup
     let (out_ext, _) = run_live_flow(&g_ext, &sub_mf, &lib, &cache_dir, HashMap::new())
         .await
         .unwrap();
-    let stripped_path = match out_ext {
+    match out_ext {
         FlowExecutionOutcome::Replace {
-            cache_file, probe, ..
+            cache_file, probe, subtitles, ..
         } => {
             assert!(
                 probe.subtitle_codecs.is_empty(),
                 "embedded subs must be removed"
             );
+            let collision = src_dir.join("unowned.mkv");
+            std::fs::write(&collision, "unrelated video").unwrap();
+            let err = helm_media::publish_file_with_subtitles(
+                &sub_mkv, &cache_file, &collision, false, None, false, None, subtitles.clone(),
+            ).await.err().unwrap();
+            assert!(err.to_string().contains("Destination already exists"));
+            assert_eq!(std::fs::read_to_string(&existing).unwrap(), "Unrelated translation");
+            assert!(!src_dir.join("movie.jpn.srt").exists());
+            helm_media::publish_file_with_subtitles(
+                &sub_mkv, &cache_file, &sub_mkv, true, None, false, None, subtitles,
+            ).await.unwrap();
             let eng_srt = std::fs::read_to_string(src_dir.join("movie.eng.srt")).unwrap();
             let jpn_srt = std::fs::read_to_string(src_dir.join("movie.jpn.srt")).unwrap();
             assert!(eng_srt.contains("English line") && eng_srt.contains("-->"));
             assert!(jpn_srt.contains("Japanese line") && jpn_srt.contains("-->"));
-            cache_file
         }
         other => panic!("expected Replace from extract_subtitles, got {other:?}"),
     };
 
     // Import those sidecars back into the stripped MKV
-    std::fs::copy(&stripped_path, &sub_mkv).unwrap();
     let clean_mf = media_file_from_disk(&sub_mkv).await;
     let g_imp = FlowGraph {
         nodes: vec![

@@ -1877,6 +1877,8 @@ mod tests {
             .await
             .unwrap();
         db.update_file_queue_priority(&idle.id, 200).await.unwrap();
+        assert!(db.update_file_fingerprint_if_unchanged(&idle.id, idle.size_bytes,
+            idle.mtime_ms, Some("old-inode"), Some("old-hash"), Some("full")).await.unwrap());
         db.set_file_staged(
             &staged.id,
             dir.path().join("cache/staged.mp4").to_str().unwrap(),
@@ -1922,6 +1924,9 @@ mod tests {
         assert_eq!(rebuilt.queue_priority, 0);
 
         // Staged file survived untouched.
+        let rebuilt = db.list_files_for_duplicate_scan(Some(&lib.id)).await.unwrap()
+            .into_iter().find(|row| row.0 == idle.id).unwrap();
+        assert_eq!((rebuilt.4, rebuilt.5), (None, None));
         let staged_after = db.get_file(&staged.id).await.unwrap().unwrap();
         assert_eq!(staged_after.status, FileStatus::Staged);
         assert!(staged_after.staged_cache_path.is_some());
