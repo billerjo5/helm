@@ -259,7 +259,7 @@ All three fields are nonnegative integers and default to zero (disabled). Relay 
 | `POST` | `/api/v1/updater/install` | Download, verify SHA-256 checksum, and stage a specific release binary/archive (admin only; disabled in containers). |
 | `POST` | `/api/v1/updater/relaunch` | Drain active workers, align idle mismatched remote nodes, and relaunch into a staged release or roll back (`rollback: true`) (admin only). |
 | `POST` | `/api/v1/updater/reset` | Reset stalled updater state, restore drain-paused nodes, and remove partial `.part` downloads (admin only). |
-| `GET` / `PUT` | `/api/v1/system/settings` | Get or update global settings (including `queue_order`: `oldest_first`, `newest_first`, `largest_first`, `smallest_first`, `path_asc`, `path_desc`, `bitrate_desc`, `modified_newest`; `PUT` requires admin). |
+| `GET` / `PUT` | `/api/v1/system/settings` | Get or update global settings (including `queue_order`, described by `GET /api/v1/system/settings/schema?group=queue`). `PUT` requires admin access. |
 | `POST` | `/api/v1/system/backup` | Create a manual hot SQLite backup (`helm-*.db`, admin only). |
 | `GET` | `/api/v1/system/backups` | List available backups with `kind` (`manual`, `scheduled`, `pre_restore`, admin only). |
 | `GET` / `PUT` | `/api/v1/system/backups/schedule` | Get or update automatic rotating backup schedule (`enabled`, `intervalHours` 1–720, `preferredHour` 0–23, `retentionCount` 1–365; admin only). |
@@ -282,6 +282,8 @@ All three fields are nonnegative integers and default to zero (disabled). Relay 
 | `DELETE` | `/api/v1/auth/api-keys/{id}` | Revoke and delete an API key (admin only). |
 
 ## Filtered queue actions and export
+
+Use `status=transcode_issues`, `status=health_issues` or `status=finished` to group failed and cancelled transcodes, failed and cancelled health checks, or completed and skipped transcodes respectively. These filters also apply to export and bulk preview.
 
 Use `GET /api/v1/files` with `audioCodec`, `minBitrateBps`, `maxBitrateBps`, `minDurationSecs` and `maxDurationSecs` alongside the existing library, status and media filters. Bounds are inclusive whole numbers. `GET /api/v1/files/export.csv` exports the matching IDs in ID order across all pages from one database snapshot. Exports over 64 MiB require narrower filters.
 

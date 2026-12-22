@@ -524,7 +524,7 @@ fn library_schema_entries() -> Vec<Value> {
         json!({"key":"autoQuarantineCorrupted","group":"staging","type":"boolean","mutable":true,"default":false,"description":"Automatically move corrupted files into quarantineDir"}),
         json!({"key":"schedule","group":"schedule","type":"boolean[168]","mutable":true,"default":default_schedule(),"description":"168-slot weekly processing schedule (7 days x 24 hours)"}),
         json!({"key":"priority","group":"queue","type":"integer","mutable":true,"default":0,"cliFlag":"--priority","description":"Relative library priority (-1000..=1000; higher runs first)"}),
-        json!({"key":"queueOrder","group":"queue","type":"enum|null","mutable":true,"default":null,"allowedValues":["oldest_first","newest_first","largest_first","smallest_first","path_asc","path_desc","bitrate_desc","modified_newest"],"cliFlag":"--queue-order","description":"Per-library file dispatch ordering override"}),
+        json!({"key":"queueOrder","group":"queue","type":"enum|null","mutable":true,"default":null,"allowedValues":helm_core::QueueOrder::ALL,"cliFlag":"--queue-order","description":"Per-library file dispatch ordering override"}),
         json!({"key":"requiredNodeTags","group":"queue","type":"string[]","mutable":true,"default":[],"cliFlag":"--node-tag","description":"Worker node tags required to process files from this library"}),
         json!({"key":"variables","group":"variables","type":"object","mutable":true,"default":{},"cliFlag":"--var","description":"Library-scoped key/value variables available to flows (supports variables.<KEY>)"}),
     ]

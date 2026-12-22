@@ -19,7 +19,7 @@ export function FilteredActions({filters, total, writable, onApplied}: {
   writable: boolean;
   onApplied: () => void;
 }) {
-  const [action, setAction] = useState<SelectionAction>('requeue');
+  const [action, setAction] = useState<SelectionAction>(filters.status === 'health_issues' ? 'health_check' : 'requeue');
   const [preview, setPreview] = useState<FileSelection | null>(null);
   const [busy, setBusy] = useState(false);
   const { notify } = useToast();

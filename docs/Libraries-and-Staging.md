@@ -19,7 +19,7 @@ Each library in **Libraries** defines an independent processing policy:
 | **Skip hardlinked files** | Defer files with more than one hardlink, including links outside the library. Off by default. |
 | **7×24 Weekly Schedule** | 168-slot hourly schedule grid controlling exactly when workers may dispatch jobs for this library. |
 | **Queue Priority** | Integer weight from `-1000` to `1000` (default `0`). Workers always drain queued transcode and health-check jobs from higher-priority libraries before lower-priority libraries. |
-| **Queue Dispatch Order** | Optional per-library ordering strategy (`oldest_first`, `newest_first`, `largest_first`, `smallest_first`, `path_asc`, `path_desc`, `bitrate_desc`, `modified_newest`). When unset (`null`), the library inherits the global default from **Settings → Queue & Scheduling Defaults**. |
+| **Queue Dispatch Order** | Optional per-library ordering strategy. See [Queue ordering](#dispatch-priority--queue-order). When unset (`null`), the library inherits the global default from **Settings → Queue & Scheduling Defaults**. |
 | **Staging Mode** | Holds completed outputs in cache (`status = staged`) for manual inspection before you approve, reject or mark an output failed. |
 | **Pending output limit** | Pause new transcodes when staged files plus running transcodes reach this count. Zero disables the limit. |
 | **Free space reserve (MiB)** | Pause new transcodes at or below this much free space on the server cache volume. Zero disables the reserve. |
@@ -136,8 +136,20 @@ Workers dispatch both transcode and health-check jobs using a two-level determin
    - `largest_first` — Largest file size first (reclaim disk space fastest).
    - `smallest_first` — Smallest file size first (clear quick wins fastest).
    - `path_asc` / `path_desc` — Alphabetical A → Z or Z → A by file path (ideal for processing TV episodes in order).
-   - `bitrate_desc` — Highest bitrate files first (unknown bitrates sort last).
-   - `modified_newest` — Most recently modified files on disk first.
+   - `no_sort` uses SQLite row order within the priority tier.
+   - `created_newest` / `created_oldest` use filesystem birth time. Run an incremental scan after upgrading to populate existing entries. Filesystems without birth time leave this field unknown.
+   - `modified_newest` / `modified_oldest` use the on-disk modification time.
+   - Use `_asc` or `_desc` with `filename`, `container` (extension), `audio_codec` (first stream), `video_codec`, `duration`, `resolution` (pixel count) or `bitrate`. Missing measurements sort last.
+
+Use `helm ctl queue show` to inspect the default and available policies. Administrators can change the global policy with `helm ctl queue sort duration_desc`. A library override still takes precedence.
+
+### Diagnose and retry
+
+On **Files**, choose **Failed & cancelled transcodes** or **Health issues & cancellations**. Helm checks the latest recorded job of that type for cancellations. Recognized errors show a suggested cause and a recovery step. Expand **Original error** to read the source message.
+
+After correcting the cause, choose **Preview all pages** to confirm eligible retries for the current filters. If a file changes, refresh the preview. Cancelled transcodes remain held until you explicitly release them. Health retries queue a new check. A quarantined file must be restored first.
+
+To stop work, filter **Reports** by **Running** and choose **Review cancellations on this page**. Remove any jobs you want to keep. The confirmation targets only the listed job IDs even if the table refreshes. A stop request may take time to finish.
 
 ### Sorting & Filtering in **Files**
 

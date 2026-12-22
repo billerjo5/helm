@@ -368,9 +368,9 @@ async fn scan_one(
         probe_json: probed.then_some(probe.raw_json),
     };
     let (file, inserted, skipped_protected) = if matches!(mode, ScanMode::Rebuild) {
-        db.save_fresh_scan(upsert, hold).await?
+        db.save_fresh_scan(upsert, hold, stamp.created_ms).await?
     } else {
-        let (f, ins) = db.save_scan(upsert, hold).await?;
+        let (f, ins) = db.save_scan(upsert, hold, stamp.created_ms).await?;
         (f, ins, false)
     };
     Ok((file, inserted, failed, skipped_protected))
@@ -450,7 +450,7 @@ pub async fn scan_library_with_cancel(
     let walk_cancel = cancel.clone();
 
     let (discovered, healthy_roots, walk_cancelled): (
-        Vec<(PathBuf, String, i64, i64, bool)>,
+        Vec<(PathBuf, String, i64, i64, bool, Option<i64>)>,
         Vec<PathBuf>,
         bool,
     ) = tokio::task::spawn_blocking(move || {
@@ -529,7 +529,8 @@ pub async fn scan_library_with_cancel(
                 let check_links = skip_links && std::os::unix::fs::MetadataExt::nlink(&meta) > 1;
                 #[cfg(not(unix))]
                 let check_links = skip_links;
-                out.push((path.to_path_buf(), rel, size, mtime_ms, check_links));
+                let created = meta.created().ok().map(|t| chrono::DateTime::<Utc>::from(t).timestamp_millis());
+                out.push((path.to_path_buf(), rel, size, mtime_ms, check_links, created));
             }
 
             if !had_walk_error {
@@ -569,36 +570,51 @@ pub async fn scan_library_with_cancel(
     }
 
     let existing_rows = db.list_library_file_paths(&lib.id).await?;
-    let existing_map: HashMap<String, (String, i64, i64, bool, bool)> = existing_rows
+    let existing_map: HashMap<String, _> = existing_rows
         .into_iter()
-        .map(|(id, p, sz, mt, is_q, pending)| (p, (id, sz, mt, is_q, pending)))
+        .map(|(id, p, sz, mt, is_q, pending, created)| (p, (id, sz, mt, is_q, pending, created)))
         .collect();
 
     let mut seen_paths = HashSet::new();
     let mut to_probe = Vec::new();
     let mut skipped_protected = 0usize;
 
-    for (path, rel, size, mtime_ms, check_links) in &discovered {
+    let mut timestamps = Vec::new();
+    for (path, rel, size, mtime_ms, check_links, created) in &discovered {
         let abs = path.to_string_lossy().to_string();
         if !seen_paths.insert(abs.clone()) {
             continue;
         }
         let needs_probe = match existing_map.get(&abs) {
             None => true,
-            Some((_, _, _, true, _)) => {
+            Some((_, _, _, true, _, _)) => {
                 // Record is currently quarantined; do not overwrite its quarantine metadata.
                 if fresh {
                     skipped_protected += 1;
                 }
                 false
             }
-            Some((_, old_sz, old_mt, false, pending)) => {
+            Some((id, old_sz, old_mt, false, pending, previous_created)) => {
+                if let Some(ms) = created {
+                    if !fresh && created != previous_created && old_sz == size && old_mt == mtime_ms {
+                        if let Some(path) = path.to_str() {
+                            timestamps.push((id.as_str(), path, *size, *mtime_ms, *ms));
+                        }
+                    }
+                }
                 fresh || *pending || *check_links || *old_sz != *size || *old_mt != *mtime_ms
             }
         };
         if needs_probe {
             to_probe.push((path.clone(), rel.clone()));
         }
+    }
+
+    for chunk in timestamps.chunks(500) {
+        if cancel.is_cancelled() {
+            break;
+        }
+        db.update_scan_creation_times(chunk).await?;
     }
 
     let total_to_probe = to_probe.len();
@@ -684,7 +700,7 @@ pub async fn scan_library_with_cancel(
     // leased/active in a worker, or rows that transitioned to processing/staged/quarantined
     // concurrently (`delete_file_if_idle`).
     let mut removed = 0usize;
-    for (abs_path, (id, _, _, is_quarantined, _)) in &existing_map {
+    for (abs_path, (id, _, _, is_quarantined, _, _)) in &existing_map {
         if *is_quarantined {
             continue;
         }

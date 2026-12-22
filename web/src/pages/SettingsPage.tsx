@@ -1,3 +1,4 @@
+import { QUEUE_ORDER_LABELS } from '../types/helm';
 import { apiUrl } from '../lib/runtime';
 import { useEffect, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -677,14 +678,9 @@ export function SettingsPage({
             title={!isAdmin ? 'Admin role required to change system settings' : undefined}
             onChange={(e) => handleSaveGlobalQueueOrder(e.target.value as QueueOrder)}
           >
-            <option value="oldest_first">Oldest Added First (FIFO)</option>
-            <option value="newest_first">Newest Added First</option>
-            <option value="largest_first">Largest File First</option>
-            <option value="smallest_first">Smallest File First</option>
-            <option value="bitrate_desc">Highest Bitrate First</option>
-            <option value="path_asc">Path A → Z</option>
-            <option value="path_desc">Path Z → A</option>
-            <option value="modified_newest">Recently Modified First</option>
+            {Object.entries(QUEUE_ORDER_LABELS).map(([value, label]) => (
+              <option key={value} value={value}>{label}</option>
+            ))}
           </Select>
         </div>
       </Panel>

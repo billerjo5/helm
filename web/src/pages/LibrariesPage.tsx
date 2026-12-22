@@ -1,3 +1,4 @@
+import { QUEUE_ORDER_LABELS } from '../types/helm';
 import { ConfigurationTools } from '../components/ConfigurationTools';
 import { ScheduleGrid } from '../components/ScheduleGrid';
 import { useRef, useState } from 'react';
@@ -110,17 +111,6 @@ function mergeProfile(incoming?: Partial<TranscodeProfile>): TranscodeProfile {
     },
   };
 }
-
-const QUEUE_ORDER_LABELS: Record<QueueOrder, string> = {
-  oldest_first: 'Oldest Added (FIFO)',
-  newest_first: 'Newest Added',
-  largest_first: 'Largest First',
-  smallest_first: 'Smallest First',
-  bitrate_desc: 'Highest Bitrate',
-  path_asc: 'Path A → Z',
-  path_desc: 'Path Z → A',
-  modified_newest: 'Recently Modified',
-};
 
 const scannerInputs = [
   { field: 'intakeDelaySecs', label: 'Stable time (seconds)', min: 0, max: 2592000 },

@@ -281,8 +281,8 @@ export function DashboardPage({
 
   const handleCancel = async (job: Job) => {
     try {
-      await helmApi.cancelJob(job.id);
-      notify('warn', 'Cancellation requested', job.fileName);
+      const {cancelled} = await helmApi.cancelJob(job.id);
+      notify('warn', cancelled ? 'Cancellation requested' : 'Job no longer running', job.fileName);
     } catch (e) {
       notify('error', 'Failed to cancel', e instanceof Error ? e.message : undefined);
     }

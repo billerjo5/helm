@@ -1,3 +1,5 @@
+import { FailureAdvice } from '../components/FailureAdvice';
+import { QUEUE_ORDER_LABELS } from '../types/helm';
 import { SourceProbe } from '../components/SourceProbe';
 import { FileLocation } from '../components/FileLocation';
 import { CacheBrowser } from '../components/CacheBrowser';
@@ -96,6 +98,9 @@ const STATUS_TABS = [
   { id: 'completed', label: 'Completed' },
   { id: 'skipped', label: 'Skipped' },
   { id: 'error', label: 'Errors' },
+  { id: 'transcode_issues', label: 'Failed & cancelled transcodes' },
+  { id: 'health_issues', label: 'Health issues & cancellations' },
+  { id: 'finished', label: 'Completed & skipped' },
   { id: 'hold', label: 'Hold' },
 ];
 
@@ -114,17 +119,6 @@ function formatStagedExpiry(file: MediaFile, lib?: Library): string | null {
     days > 0 ? `${days}d ${hours}h` : hours > 0 ? `${hours}h ${mins}m` : `${mins}m`;
   return `${actionLabel} in ${span}`;
 }
-
-const QUEUE_ORDER_OPTIONS: { value: QueueOrder; label: string }[] = [
-  { value: 'oldest_first', label: 'Oldest Added (FIFO)' },
-  { value: 'newest_first', label: 'Newest Added' },
-  { value: 'largest_first', label: 'Largest File First' },
-  { value: 'smallest_first', label: 'Smallest File First' },
-  { value: 'bitrate_desc', label: 'Highest Bitrate First' },
-  { value: 'path_asc', label: 'Path A → Z' },
-  { value: 'path_desc', label: 'Path Z → A' },
-  { value: 'modified_newest', label: 'Recently Modified First' },
-];
 
 const SORT_PRESETS = [
   { id: 'queue_order:asc', label: 'Dispatch Order (Queue)', sortBy: 'queue_order', sortDir: 'asc' as const },
@@ -511,6 +505,8 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
               key={t.id}
               onClick={() => {
                 setStatus(t.id);
+                setSelected([]);
+                if (t.id === 'health_issues') setHealthStatus('all');
                 if (t.id === 'queued') {
                   setSortPresetId('queue_order:asc');
                 }
@@ -869,10 +865,8 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
               title={!isAdmin ? 'Admin role required to change global settings' : undefined}
               onChange={(e) => handleGlobalQueueOrderChange(e.target.value as QueueOrder)}
             >
-              {QUEUE_ORDER_OPTIONS.map((o) => (
-                <option key={o.value} value={o.value}>
-                  {o.label}
-                </option>
+              {Object.entries(QUEUE_ORDER_LABELS).map(([value, label]) => (
+                <option key={value} value={value}>{label}</option>
               ))}
             </Select>
           </div>
@@ -1033,6 +1027,10 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                           <span className="truncate">{f.relativePath}</span>
                         </div>
                       </button>
+                      {f.lastError && (f.status === 'error' || f.status === 'hold' || status === 'health_issues'
+                        || f.healthStatus === 'error' || f.healthStatus === 'corrupted') && (
+                        <FailureAdvice message={f.lastError} />
+                      )}
                       {f.intake && !f.quarantinedPath && (
                         <div className="mt-1 text-[11px] text-amber-300">{intakeReason(f)}</div>
                       )}
@@ -1194,11 +1192,17 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                             <Button
                               variant="ghost"
                               size="xs"
-                              title={f.status === 'hold' ? 'Release hold and requeue' : 'Requeue transcode'}
+                              title={status === 'health_issues' ? 'Retry health check' : f.status === 'hold' ? 'Release hold and requeue' : 'Requeue transcode'}
                               onClick={async () => {
-                                await helmApi.requeueFile(f.id);
-                                notify('info', 'Requeued for transcode', f.fileName);
-                                qc.invalidateQueries({ queryKey: ['files'] });
+                                try {
+                                  if (status === 'health_issues') await helmApi.queueHealthCheck(f.id);
+                                  else await helmApi.requeueFile(f.id);
+                                  notify('info', status === 'health_issues' ? 'Health check queued' : 'Requeued for transcode', f.fileName);
+                                  qc.invalidateQueries({ queryKey: ['files'] });
+                                  qc.invalidateQueries({ queryKey: ['dashboard'] });
+                                } catch (e) {
+                                  notify('error', 'Could not retry', e instanceof Error ? e.message : undefined);
+                                }
                               }}
                             >
                               <RotateCcw className="h-3.5 w-3.5" />
@@ -1394,7 +1398,7 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
 
               {inspectFile.lastError && (
                 <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-xs font-mono text-rose-200 break-words">
-                  {inspectFile.lastError}
+                  <FailureAdvice message={inspectFile.lastError} expanded />
                 </div>
               )}
 

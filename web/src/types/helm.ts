@@ -34,15 +34,34 @@ export type HealthStatus = 'unscanned' | 'queued' | 'healthy' | 'corrupted' | 'e
 export type JobType = 'transcode' | 'health_check';
 export type JobStatus = 'queued' | 'running' | 'completed' | 'staged' | 'failed' | 'cancelled';
 export type StorageMode = 'direct' | 'relay';
-export type QueueOrder =
-  | 'oldest_first'
-  | 'newest_first'
-  | 'largest_first'
-  | 'smallest_first'
-  | 'path_asc'
-  | 'path_desc'
-  | 'bitrate_desc'
-  | 'modified_newest';
+export const QUEUE_ORDER_LABELS = {
+  oldest_first: 'Oldest added (FIFO)',
+  newest_first: 'Newest added',
+  no_sort: 'No sort (database order)',
+  created_newest: 'Newest created on disk',
+  created_oldest: 'Oldest created on disk',
+  modified_newest: 'Recently modified',
+  modified_oldest: 'Least recently modified',
+  largest_first: 'Largest file',
+  smallest_first: 'Smallest file',
+  bitrate_desc: 'Highest bitrate',
+  bitrate_asc: 'Lowest bitrate',
+  path_asc: 'Path A–Z',
+  path_desc: 'Path Z–A',
+  filename_asc: 'Filename A–Z',
+  filename_desc: 'Filename Z–A',
+  container_asc: 'Container A–Z',
+  container_desc: 'Container Z–A',
+  audio_codec_asc: 'Audio codec A–Z',
+  audio_codec_desc: 'Audio codec Z–A',
+  video_codec_asc: 'Video codec A–Z',
+  video_codec_desc: 'Video codec Z–A',
+  duration_asc: 'Duration · smallest first',
+  duration_desc: 'Duration · largest first',
+  resolution_asc: 'Resolution · smallest first',
+  resolution_desc: 'Resolution · largest first',
+} as const;
+export type QueueOrder = keyof typeof QUEUE_ORDER_LABELS;
 
 export type BasicCommandMode = 'structured' | 'preset_only' | 'custom_args';
 export type CodecFilterMode = 'exclude' | 'include';

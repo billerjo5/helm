@@ -1,3 +1,4 @@
+import { FailureAdvice } from '../components/FailureAdvice';
 import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -13,10 +14,10 @@ import {
 } from 'lucide-react';
 import { helmApi } from '../api/helm';
 import type { Job } from '../types/helm';
-import { Badge, Button, EmptyState, Input, Panel, Select } from '../components/ui';
+import { Badge, Button, EmptyState, Input, Modal, Panel, Select } from '../components/ui';
 import { useToast } from '../components/Toast';
 import { formatBytes } from '../lib/format';
-import { formatJobDuration } from '../lib/reports';
+import { cancellationTargets, formatJobDuration, requestCancellations } from '../lib/reports';
 
 export function ReportsPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }) {
   const qc = useQueryClient();
@@ -27,6 +28,10 @@ export function ReportsPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void
   const [nodeId, setNodeId] = useState('all');
   const [pageSize, setPageSize] = useState(50);
   const [pageIndex, setPageIndex] = useState(0);
+  const [targets, setTargets] = useState<Job[]>([]);
+  const [cancelling, setCancelling] = useState(false);
+  const {data: auth} = useQuery({queryKey:['auth-status'], queryFn:helmApi.authStatus});
+  const canCancel = auth?.authEnabled === false || auth?.user?.role === 'operator' || auth?.user?.role === 'admin';
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [removeStats, setRemoveStats] = useState(false);
 
@@ -107,10 +112,26 @@ export function ReportsPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void
 
   const handleCancel = async (job: Job) => {
     try {
-      await helmApi.cancelJob(job.id);
-      notify('warn', 'Cancellation requested', job.fileName);
+      const {cancelled} = await helmApi.cancelJob(job.id);
+      notify('warn', cancelled ? 'Cancellation requested' : 'Job no longer running', job.fileName);
+      refreshReports();
     } catch (e) {
       notify('error', 'Failed to cancel', e instanceof Error ? e.message : undefined);
+    }
+  };
+
+  const cancelConfirmed = async () => {
+    if (!canCancel || cancelling) return;
+    setCancelling(true);
+    try {
+      const result = await requestCancellations(targets.map(j => j.id), helmApi.cancelJob);
+      notify(result.failed.length ? 'error' : 'info', 'Cancellation requests',
+        [result.requested + ' signalled', result.inactive + ' no longer active',
+          result.failed.length + ' requests failed'].join(' · '));
+      setTargets(targets.filter(j => result.failed.includes(j.id)));
+      refreshReports();
+    } finally {
+      setCancelling(false);
     }
   };
 
@@ -342,6 +363,29 @@ export function ReportsPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void
             <span>Also remove statistical contribution when deleting reports</span>
           </label>
           <div className="flex flex-wrap items-center gap-2">
+            {canCancel && !submittedLogQuery && status === 'running' && jobs.length > 0 && (
+              <Button size="xs" variant="danger" onClick={() => setTargets(cancellationTargets(jobs))}>
+                Review cancellations on this page
+              </Button>
+            )}
+            <Modal title="Cancel running jobs" open={targets.length > 0} onClose={() => { if (!cancelling) setTargets([]); }}>
+              <p className="text-sm text-slate-300">Only the jobs listed here will receive a stop request. Uncheck any jobs to keep running.</p>
+              <ul className="my-3 max-h-72 space-y-2 overflow-auto text-xs">
+                {targets.map(j => <li key={j.id}>
+                  <label className="flex gap-2 break-all">
+                    <input type="checkbox" checked disabled={cancelling}
+                      onChange={() => setTargets(items => items.filter(item => item.id !== j.id))} />
+                    {j.fileName} · {j.jobType} · {nodeNames.get(j.nodeId) || j.nodeId} · {j.id}
+                  </label>
+                </li>)}
+              </ul>
+              <div className="flex justify-end gap-2">
+                <Button variant="ghost" disabled={cancelling} onClick={() => setTargets([])}>Keep running</Button>
+                <Button variant="danger" disabled={cancelling || !canCancel} onClick={cancelConfirmed}>
+                  {cancelling ? 'Requesting…' : 'Cancel ' + targets.length + ' jobs'}
+                </Button>
+              </div>
+            </Modal>
             {selectedIds.length > 0 && (
               <Button variant="danger" size="xs" onClick={handleDeleteSelected}>
                 <Trash2 className="h-3.5 w-3.5" /> Delete Selected ({selectedIds.length})
@@ -530,9 +574,7 @@ export function ReportsPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void
                           <td className="px-3 py-2 max-w-xs">
                             <div className="font-medium text-slate-100 truncate">{j.fileName}</div>
                             {j.errorSummary && (
-                              <div className="text-[11px] text-rose-300 truncate">
-                                {j.errorSummary}
-                              </div>
+                              <FailureAdvice message={j.errorSummary} />
                             )}
                           </td>
                           <td className="px-3 py-2 whitespace-nowrap">
@@ -607,7 +649,7 @@ export function ReportsPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void
                                 <Download className="h-3.5 w-3.5" />
                               </a>
                               {isRunning ? (
-                                <Button variant="danger" size="xs" onClick={() => handleCancel(j)}>
+                                <Button variant="danger" size="xs" disabled={!canCancel || cancelling} onClick={() => handleCancel(j)}>
                                   <StopCircle className="h-3.5 w-3.5" />
                                 </Button>
                               ) : (

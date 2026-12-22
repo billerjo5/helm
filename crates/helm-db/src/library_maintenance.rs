@@ -183,6 +183,7 @@ impl Database {
         &self,
         input: UpsertScannedFile,
         hold: Option<IntakeHold>,
+        source_created_ms: Option<i64>,
     ) -> Result<(MediaFile, bool, bool)> {
         if let Some(existing) = self.get_file_by_path(&input.abs_path).await? {
             anyhow::ensure!(
@@ -205,7 +206,7 @@ impl Database {
                 r#"
                 UPDATE media_files AS f SET
                     relative_path = ?, file_name = ?, extension = ?,
-                    size_bytes = ?, original_size_bytes = ?, mtime_ms = ?,
+                    size_bytes = ?, original_size_bytes = ?, mtime_ms = ?, source_created_ms = ?,
                     status = ?, health_status = ?, last_error = NULL,
                     queue_priority = 0, output_path = NULL,
                     inode_key = NULL, content_hash = NULL, content_hash_mode = NULL,
@@ -229,6 +230,7 @@ impl Database {
             .bind(input.size_bytes)
             .bind(input.size_bytes)
             .bind(input.mtime_ms)
+            .bind(source_created_ms)
             .bind(input.initial_status.as_str())
             .bind(input.initial_health_status.as_str())
             .bind(hold.map(|h| h.since_ms))
@@ -261,7 +263,7 @@ impl Database {
             return Ok((current, false, skipped_protected));
         }
 
-        let (file, inserted) = self.save_scan(input, hold).await?;
+        let (file, inserted) = self.save_scan(input, hold, source_created_ms).await?;
         Ok((file, inserted, false))
     }
 
@@ -737,6 +739,90 @@ mod tests {
         .execute(&db.pool)
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dispatch_and_preview_share_metadata_sort_and_null_policy() {
+        use crate::FileQuery;
+        let (_tmp, db) = setup_db().await;
+        let lib = create_lib(&db, "Order", "/media").await;
+        for (id, rank) in [("c", 3), ("a", 1), ("b", 2)] {
+            insert_file(&db, id, &lib.id, &format!("/media/{id}"), "queued", "queued", None).await;
+            sqlx::query("UPDATE media_files SET source_created_ms=?1, mtime_ms=?1,
+                duration_secs=?1, bitrate_bps=?1, video_width=?1, video_height=100,
+                audio_codecs_json=json_array(?2), video_codec=?2, extension=?2 WHERE id=?2")
+                .bind(rank).bind(id).execute(&db.pool).await.unwrap();
+        }
+        db.update_scan_creation_times(&[("a","/media/a",1000,1,4),("b","/media/b",1000,999,9)])
+            .await.unwrap();
+        let times: Vec<i64> = sqlx::query_scalar("SELECT source_created_ms FROM media_files ORDER BY id")
+            .fetch_all(&db.pool).await.unwrap();
+        assert_eq!(times, [4,2,3]);
+        db.update_scan_creation_times(&[("a","/media/a",1000,1,1)]).await.unwrap();
+        for &order in QueueOrder::ALL {
+            let name = order.as_str();
+            assert_eq!(serde_json::json!(order), name);
+            assert_eq!(QueueOrder::from_str_strict(name).unwrap(), order);
+            db.set_setting("queue_order", &serde_json::json!(name)).await.unwrap();
+            sqlx::query("UPDATE media_files SET status='queued'").execute(&db.pool).await.unwrap();
+            let preview = db.list_files(FileQuery {
+                sort_by: Some("queue_order".into()), limit: 3, ..Default::default()
+            }).await.unwrap();
+            let ids: Vec<_> = preview.items.into_iter().map(|f| f.id).collect();
+            let expected = match order {
+                QueueOrder::NoSort => ["c","a","b"],
+                QueueOrder::OldestFirst | QueueOrder::NewestFirst |
+                QueueOrder::LargestFirst | QueueOrder::SmallestFirst => continue,
+                _ if name.ends_with("_desc") || name.ends_with("_newest") => ["c","b","a"],
+                _ => ["a","b","c"],
+            };
+            assert_eq!(ids, expected, "{name}");
+            let eligible = [(lib.id.clone(), 0, order)];
+            for id in ids {
+                assert_eq!(db.claim_next_transcode_file_ordered(&eligible, &[]).await.unwrap().unwrap().id, id);
+            }
+        }
+        sqlx::query("UPDATE media_files SET status='queued',duration_secs=NULL WHERE id='a'")
+            .execute(&db.pool).await.unwrap();
+        sqlx::query("UPDATE media_files SET status='queued' WHERE id='b'").execute(&db.pool).await.unwrap();
+        let eligible = [(lib.id.clone(), 0, QueueOrder::DurationAsc)];
+        assert_eq!(db.claim_next_transcode_file_ordered(&eligible, &[]).await.unwrap().unwrap().id, "b");
+    }
+
+    #[tokio::test]
+    async fn recovery_filters_keep_cancellations_separate_and_protect_holds() {
+        use crate::{FileQuery, SelectionAction};
+        let (_tmp, db) = setup_db().await;
+        let lib = create_lib(&db, "Issues", "/media").await;
+        for (id, status, health) in [
+            ("failed","error","healthy"), ("cancelled","hold","healthy"),
+            ("held","hold","unscanned"), ("damaged","completed","corrupted"),
+            ("stopped","skipped","unscanned"), ("retry","queued","healthy"),
+        ] {
+            insert_file(&db, id, &lib.id, &format!("/media/{id}.mkv"), status, health, None).await;
+        }
+        for (id, kind) in [("cancelled","transcode"), ("stopped","health_check"), ("retry","transcode")] {
+            sqlx::query("INSERT INTO jobs(id,file_id,library_id,file_name,job_type,engine,
+                node_id,worker_slot,status,started_at) VALUES (?1,?1,?2,'f',?3,'ffmpeg','N','cpu','cancelled','now')")
+                .bind(id).bind(&lib.id).bind(kind).execute(&db.pool).await.unwrap();
+        }
+        let filter = |status: &str| FileQuery { status: Some(status.into()), limit: 10, ..Default::default() };
+        for (key, expected) in [
+            ("transcode_issues", ["cancelled","failed"]),
+            ("health_issues", ["damaged","stopped"]),
+            ("finished", ["damaged","stopped"]),
+        ] {
+            let mut ids: Vec<_> = db.list_files(filter(key)).await.unwrap().items.into_iter().map(|f| f.id).collect();
+            ids.sort();
+            assert_eq!(ids, expected);
+        }
+        let preview = db.file_selection(filter("transcode_issues"), SelectionAction::Requeue, &[], None)
+            .await.unwrap().unwrap();
+        assert_eq!((preview.matched, preview.eligible), (2,1));
+        db.update_file_status("failed", FileStatus::Queued, None).await.unwrap();
+        assert!(db.file_selection(filter("transcode_issues"), SelectionAction::Requeue,
+            &[], Some(&preview.preview_token)).await.unwrap().is_none());
+        assert_eq!(db.get_file("cancelled").await.unwrap().unwrap().status, FileStatus::Hold);
     }
 
     #[tokio::test]

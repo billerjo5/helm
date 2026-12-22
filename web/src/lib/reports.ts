@@ -79,3 +79,25 @@ export function parseJobHash(hash: string): string | null {
   const m = hash.match(/^#job\/([0-9a-fA-F-]{36})$/);
   return m ? m[1] : null;
 }
+
+// Freeze the visible IDs before confirmation. Refetches must never redirect a
+// cancellation to a replacement job or to another page.
+export function cancellationTargets<T extends {id: string; status: string}>(jobs: T[]) {
+  return jobs.filter(j => j.status === 'running').map(j => ({...j}));
+}
+
+export async function requestCancellations(
+  ids: string[],
+  cancel: (id: string) => Promise<{cancelled: boolean}>,
+) {
+  const result = {requested: 0, inactive: 0, failed: [] as string[]};
+  for (const id of new Set(ids)) {
+    try {
+      if ((await cancel(id)).cancelled) result.requested++;
+      else result.inactive++;
+    } catch {
+      result.failed.push(id);
+    }
+  }
+  return result;
+}

@@ -60,7 +60,17 @@ pub struct CtlArgs {
 }
 
 #[derive(Subcommand, Debug, Clone)]
+pub enum QueueCmd {
+    /// Show the default dispatch order and all available policies
+    Show,
+    /// Change the global dispatch order (administrator)
+    Sort { order: String },
+}
+
+#[derive(Subcommand, Debug, Clone)]
 pub enum CtlAction {
+    /// Inspect or change the default dispatch policy
+    Queue { #[command(subcommand)] cmd: QueueCmd },
     /// Inspect and configure local and remote nodes
     #[command(alias="nodes")]
     Node { #[command(subcommand)] cmd: crate::ctl_workers::NodeCmd },
@@ -883,6 +893,27 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
         CtlAction::Config { .. } | CtlAction::Completions { .. } => unreachable!(),
         CtlAction::Notify { cmd } => crate::ctl_platform::run_notify(&client, cmd).await,
         CtlAction::Server { cmd } => crate::ctl_platform::run_server(&client, cmd).await,
+        CtlAction::Queue { cmd: QueueCmd::Show } => {
+            let schema = crate::ctl_platform::run_settings(&client, SettingsCmd::Describe {
+                group: Some("queue".into()),
+            }).await?;
+            let entry = schema.json["settings"].as_array()
+                .and_then(|rows| rows.iter().find(|r| r["key"] == "queue_order"))
+                .context("Server did not describe its queue policy")?;
+            let order = entry["currentValue"].as_str().context("Missing queue order")?;
+            let options = entry["allowedValues"].as_array().context("Missing dispatch policies")?
+                .iter().filter_map(Value::as_str).collect::<Vec<_>>();
+            Ok(CtlOutput {
+                json: json!({"order": order, "available": options}),
+                human: format!("Default order: {order}\nAvailable: {}", options.join(", ")),
+            })
+        }
+        CtlAction::Queue { cmd: QueueCmd::Sort { order } } => {
+            let parsed = helm_core::QueueOrder::from_str_strict(&order).map_err(|e| anyhow!(e))?;
+            crate::ctl_platform::run_settings(&client, SettingsCmd::Set {
+                key: "queue_order".into(), value: parsed.as_str().into(), force: false,
+            }).await
+        }
         CtlAction::Settings { cmd } => crate::ctl_platform::run_settings(&client, cmd).await,
         CtlAction::Db {
             collection,
@@ -2357,6 +2388,12 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(desc_res.json["settings"][0]["key"], "queue_order");
+        let queue = |cmd| token_only(CtlAction::Queue { cmd });
+        execute_ctl(queue(QueueCmd::Sort { order: "duration_desc".into() })).await.unwrap();
+        let policy = execute_ctl(queue(QueueCmd::Show)).await.unwrap();
+        assert_eq!(policy.json["order"], "duration_desc");
+        assert_eq!(policy.json["available"], json!(helm_core::QueueOrder::ALL));
+        assert!(execute_ctl(queue(QueueCmd::Sort { order: "random".into() })).await.is_err());
 
         let api_list = execute_ctl(token_only(CtlAction::Api {
             cmd: ApiCmd::List {

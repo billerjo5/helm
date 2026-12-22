@@ -548,7 +548,7 @@ pub async fn get_settings_schema(
             "group": "queue",
             "type": "string",
             "default": "oldest_first",
-            "allowedValues": ["oldest_first", "newest_first", "largest_first", "smallest_first", "alphabetical", "random"],
+            "allowedValues": helm_core::QueueOrder::ALL,
             "writable": true,
             "description": "Default global queue ordering for libraries that do not set an override.",
             "currentValue": current.get("queue_order").cloned().unwrap_or_else(|| json!("oldest_first")),

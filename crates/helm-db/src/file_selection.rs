@@ -131,7 +131,7 @@ impl Database {
             r#"SELECT f.id, f.updated_at, f.abs_path, f.status, f.health_status,
             f.queue_priority, l.updated_at AS policy_version,
             (f.intake_since_ms IS NULL AND f.quarantined_path IS NULL
-             AND f.status NOT IN ('processing','staged','hold')
+             AND f.pending_move_json IS NULL AND f.status NOT IN ('processing','staged','hold')
              AND (l.skip_hardlinks=0 OR COALESCE(f.intake_links,1)<=1)
              AND EXISTS (SELECT 1 FROM json_each(l.source_paths_json)
                  WHERE instr(replace(f.abs_path,char(92),'/'), rtrim(replace(value,char(92),'/'),'/') || '/') = 1)

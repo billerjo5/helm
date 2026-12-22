@@ -155,32 +155,38 @@ fn escape_like_literal(s: &str) -> String {
 }
 
 fn queue_order_sql(order: QueueOrder, prefix: &str) -> String {
-    match order {
-        QueueOrder::OldestFirst => {
-            format!("{prefix}queue_priority DESC, {prefix}created_at ASC, {prefix}id ASC")
-        }
-        QueueOrder::NewestFirst => {
-            format!("{prefix}queue_priority DESC, {prefix}created_at DESC, {prefix}id ASC")
-        }
-        QueueOrder::LargestFirst => {
-            format!("{prefix}queue_priority DESC, {prefix}size_bytes DESC, {prefix}created_at ASC, {prefix}id ASC")
-        }
-        QueueOrder::SmallestFirst => {
-            format!("{prefix}queue_priority DESC, {prefix}size_bytes ASC, {prefix}created_at ASC, {prefix}id ASC")
-        }
-        QueueOrder::PathAsc => {
-            format!("{prefix}queue_priority DESC, LOWER({prefix}relative_path) ASC, {prefix}id ASC")
-        }
-        QueueOrder::PathDesc => {
-            format!("{prefix}queue_priority DESC, LOWER({prefix}relative_path) DESC, {prefix}id ASC")
-        }
-        QueueOrder::BitrateDesc => {
-            format!("{prefix}queue_priority DESC, COALESCE({prefix}bitrate_bps, 0) DESC, {prefix}size_bytes DESC, {prefix}id ASC")
-        }
-        QueueOrder::ModifiedNewest => {
-            format!("{prefix}queue_priority DESC, {prefix}mtime_ms DESC, {prefix}id ASC")
-        }
-    }
+    use QueueOrder::*;
+    let p = prefix;
+    // Only static expressions reach ORDER BY. A final unique key keeps pagination
+    // stable even when several files share a timestamp or lack probe metadata.
+    let sort = match order {
+        NoSort => format!("{p}rowid"),
+        OldestFirst => format!("{p}created_at"),
+        NewestFirst => format!("{p}created_at DESC"),
+        LargestFirst => format!("{p}size_bytes DESC, {p}created_at"),
+        SmallestFirst => format!("{p}size_bytes, {p}created_at"),
+        PathAsc => format!("{p}relative_path COLLATE NOCASE"),
+        PathDesc => format!("{p}relative_path COLLATE NOCASE DESC"),
+        BitrateDesc => format!("{p}bitrate_bps DESC NULLS LAST, {p}size_bytes DESC"),
+        BitrateAsc => format!("{p}bitrate_bps ASC NULLS LAST, {p}size_bytes"),
+        ModifiedNewest => format!("{p}mtime_ms DESC"),
+        ModifiedOldest => format!("{p}mtime_ms"),
+        CreatedNewest => format!("{p}source_created_ms DESC NULLS LAST"),
+        CreatedOldest => format!("{p}source_created_ms ASC NULLS LAST"),
+        FilenameAsc => format!("{p}file_name COLLATE NOCASE"),
+        FilenameDesc => format!("{p}file_name COLLATE NOCASE DESC"),
+        ContainerAsc => format!("{p}extension COLLATE NOCASE"),
+        ContainerDesc => format!("{p}extension COLLATE NOCASE DESC"),
+        VideoCodecAsc => format!("NULLIF({p}video_codec,'') COLLATE NOCASE ASC NULLS LAST"),
+        VideoCodecDesc => format!("NULLIF({p}video_codec,'') COLLATE NOCASE DESC NULLS LAST"),
+        AudioCodecAsc => format!("NULLIF(json_extract({p}audio_codecs_json,'$[0]'),'') COLLATE NOCASE ASC NULLS LAST"),
+        AudioCodecDesc => format!("NULLIF(json_extract({p}audio_codecs_json,'$[0]'),'') COLLATE NOCASE DESC NULLS LAST"),
+        DurationAsc => format!("{p}duration_secs ASC NULLS LAST"),
+        DurationDesc => format!("{p}duration_secs DESC NULLS LAST"),
+        ResolutionAsc => format!("({p}video_width * {p}video_height) ASC NULLS LAST"),
+        ResolutionDesc => format!("({p}video_width * {p}video_height) DESC NULLS LAST"),
+    };
+    format!("{p}queue_priority DESC, {sort}, {p}id")
 }
 
 /// Partition `(library_id, priority, effective_queue_order)` into deterministic priority tiers
@@ -1149,13 +1155,14 @@ impl Database {
     }
 
     pub async fn upsert_scanned_file(&self, input: UpsertScannedFile) -> Result<(MediaFile, bool)> {
-        self.save_scan(input, None).await
+        self.save_scan(input, None, None).await
     }
 
     pub async fn save_scan(
         &self,
         input: UpsertScannedFile,
         hold: Option<IntakeHold>,
+        source_created_ms: Option<i64>,
     ) -> Result<(MediaFile, bool)> {
         let now = Utc::now().to_rfc3339();
         let (audio_languages, max_audio_channels, has_closed_captions) =
@@ -1189,7 +1196,7 @@ impl Database {
                     relative_path = ?, file_name = ?, extension = ?,
                     original_size_bytes = CASE WHEN intake_since_ms IS NOT NULL AND probe_json IS NULL
                         THEN ? ELSE original_size_bytes END,
-                    size_bytes = ?, mtime_ms = ?,
+                    size_bytes = ?, mtime_ms = ?, source_created_ms = ?,
                     intake_since_ms = NULL, intake_links = NULL, intake_check_ms = NULL, intake_changed = 0, intake_retry = 0,
                     status = CASE
                         WHEN intake_since_ms IS NOT NULL AND ? = 0 AND status = 'queued' THEN 'error'
@@ -1226,6 +1233,7 @@ impl Database {
             .bind(input.size_bytes)
             .bind(input.size_bytes)
             .bind(input.mtime_ms)
+            .bind(source_created_ms)
             .bind(probe_ok)
             .bind(probe_ok)
             .bind(input.size_bytes)
@@ -1276,13 +1284,13 @@ impl Database {
             r#"
             INSERT INTO media_files (
                 id, library_id, abs_path, relative_path, file_name, extension,
-                size_bytes, original_size_bytes, mtime_ms,
+                size_bytes, original_size_bytes, mtime_ms, source_created_ms,
                 status, health_status,
                 container, video_codec, video_width, video_height, video_bit_depth, hdr_format,
                 audio_codecs_json, audio_languages_json, max_audio_channels, has_closed_captions,
                 subtitle_codecs_json, duration_secs, bitrate_bps, probe_json,
                 intake_since_ms, intake_check_ms, intake_links, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&id)
@@ -1294,6 +1302,7 @@ impl Database {
         .bind(input.size_bytes)
         .bind(input.size_bytes)
         .bind(input.mtime_ms)
+        .bind(source_created_ms)
         .bind(input.initial_status.as_str())
         .bind(input.initial_health_status.as_str())
         .bind(&input.container)
@@ -1387,9 +1396,9 @@ impl Database {
     pub async fn list_library_file_paths(
         &self,
         library_id: &str,
-    ) -> Result<Vec<(String, String, i64, i64, bool, bool)>> {
+    ) -> Result<Vec<(String, String, i64, i64, bool, bool, Option<i64>)>> {
         let rows = sqlx::query(
-            "SELECT id, abs_path, size_bytes, mtime_ms, (quarantined_path IS NOT NULL), (intake_since_ms IS NOT NULL) FROM media_files WHERE library_id = ?",
+            "SELECT id, abs_path, size_bytes, mtime_ms, (quarantined_path IS NOT NULL), (intake_since_ms IS NOT NULL), source_created_ms FROM media_files WHERE library_id = ?",
         )
         .bind(library_id)
         .fetch_all(&self.pool)
@@ -1404,9 +1413,27 @@ impl Database {
                     r.get(3),
                     r.get::<i64, _>(4) != 0,
                     r.get::<i64, _>(5) != 0,
+                    r.get(6),
                 )
             })
             .collect())
+    }
+
+    /// Reuse the directory walk on upgraded libraries. Do not re-probe files,
+    /// reset decisions, or apply timestamps to media changed since discovery.
+    pub async fn update_scan_creation_times(
+        &self,
+        entries: &[(&str, &str, i64, i64, i64)],
+    ) -> Result<()> {
+        sqlx::query("UPDATE media_files AS f SET source_created_ms=json_extract(e.value,'$[4]')
+            FROM json_each(?) AS e WHERE f.id=json_extract(e.value,'$[0]')
+              AND f.abs_path=json_extract(e.value,'$[1]')
+              AND f.size_bytes=json_extract(e.value,'$[2]') AND f.mtime_ms=json_extract(e.value,'$[3]')
+              AND f.quarantined_path IS NULL AND f.pending_move_json IS NULL")
+            .bind(serde_json::to_string(entries)?)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     pub async fn delete_file(&self, id: &str) -> Result<bool> {
@@ -1509,7 +1536,20 @@ impl Database {
             }
         }
         if let Some(st) = &query.status {
-            if st == "intake" {
+            // An ordinary hold or unscanned file is not a cancellation. Only use
+            // the latest attempt in the matching queue, never a prior failed job.
+            if st == "transcode_issues" {
+                where_clauses.push("(f.status = 'error' OR (f.status = 'hold' AND
+                    (SELECT j.status FROM jobs j WHERE j.file_id=f.id AND j.job_type='transcode'
+                     ORDER BY j.started_at DESC, j.rowid DESC LIMIT 1)='cancelled'))".into());
+            } else if st == "health_issues" {
+                where_clauses.push("(f.health_status IN ('error','corrupted') OR
+                    (f.health_status = 'unscanned' AND
+                    (SELECT j.status FROM jobs j WHERE j.file_id=f.id AND j.job_type='health_check'
+                     ORDER BY j.started_at DESC, j.rowid DESC LIMIT 1)='cancelled'))".into());
+            } else if st == "finished" {
+                where_clauses.push("f.status IN ('completed','skipped')".into());
+            } else if st == "intake" {
                 where_clauses
                     .push("f.intake_since_ms IS NOT NULL AND f.quarantined_path IS NULL".into());
             } else if !st.is_empty() && st != "all" {
