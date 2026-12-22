@@ -283,7 +283,7 @@ All three fields are nonnegative integers and default to zero (disabled). Relay 
 
 ## Filtered queue actions and export
 
-Use `status=transcode_issues`, `status=health_issues` or `status=finished` to group failed and cancelled transcodes, failed and cancelled health checks, or completed and skipped transcodes respectively. These filters also apply to export and bulk preview.
+Use `status=transcode_issues`, `status=health_issues` or `status=finished` to group failed and cancelled transcodes, failed and cancelled health checks, or completed and skipped transcodes respectively. These filters also apply to export and bulk preview. The two issue filters return the selected queue’s message in `lastError`. A cancellation remains an issue until the next queue decision. Historical cancellations predating this tracking are available in Reports.
 
 Use `GET /api/v1/files` with `audioCodec`, `minBitrateBps`, `maxBitrateBps`, `minDurationSecs` and `maxDurationSecs` alongside the existing library, status and media filters. Bounds are inclusive whole numbers. `GET /api/v1/files/export.csv` exports the matching IDs in ID order across all pages from one database snapshot. Exports over 64 MiB require narrower filters.
 

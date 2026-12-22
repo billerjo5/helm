@@ -151,16 +151,18 @@ helm ctl queue show
 ```
 
 - **Queue preference** defaults to `balanced`, which lets both pools run independently. With `transcode` or `health_check`, workers defer new claims from the other queue for a dispatch cycle when eligible preferred work is waiting anywhere in the fleet. A busy pool with a backlog counts. A disabled pool or a library with no compatible online worker does not. Running jobs, handoffs and scheduled Flow automations continue. A continuous preferred backlog can keep the other queue waiting.
-- **Alternate libraries** defaults to off. With `--libraries true`, each queue rotates through eligible libraries of equal priority in library ID order. Each library keeps its own sort order. Rotation starts over on server restart. Previewing pages leaves the rotation unchanged.
+- **Alternate libraries** defaults to off. With `--libraries true`, each queue favors the least recently served eligible library of equal priority, using library ID to break ties. Each library keeps its own sort order. Rotation starts over on server restart. Previewing pages leaves the rotation unchanged.
 - **Apply saved file priorities** defaults to on. Higher file priorities go first within a library priority tier, before rotation and sorting. Set `--files false` to ignore them while retaining the saved values. Omit any flags to leave those settings unchanged.
 
 ### Diagnose and retry
 
-On **Files**, choose **Failed & cancelled transcodes** or **Health issues & cancellations**. Helm checks the latest recorded job of that type for cancellations. Recognized errors show a suggested cause and a recovery step. Expand **Original error** to read the source message.
+Each queue records its own failure or cancellation message. Requeuing clears that queue’s cancellation, so a later manual skip or hold stays out of cancellation retries. Cancellations from before this upgrade remain in Reports. Helm cannot tell whether an operator subsequently skipped or held those files.
+
+On **Files**, choose **Failed & cancelled transcodes** or **Health issues & cancellations**. Recognized errors show a suggested cause and a recovery step. Expand **Original error** to read the source message.
 
 After correcting the cause, choose **Preview all pages** to confirm eligible retries for the current filters. If a file changes, refresh the preview. Cancelled transcodes remain held until you explicitly release them. Health retries queue a new check. A quarantined file must be restored first.
 
-To stop work, filter **Reports** by **Running** and choose **Review cancellations on this page**. Remove any jobs you want to keep. The confirmation targets only the listed job IDs even if the table refreshes. A stop request may take time to finish.
+To stop work, filter **Reports** by **Running** and choose **Review cancellations on this page**. Remove any jobs you want to keep. The confirmation targets only the listed job IDs even if the table refreshes. A stop request may take time to finish. If the worker could not be signalled, check the refreshed job status before retrying.
 
 ### Sorting & Filtering in **Files**
 

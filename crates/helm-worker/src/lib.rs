@@ -42,6 +42,10 @@ use uuid::Uuid;
 
 use crate::telemetry::query_gpu_metrics;
 
+fn source_birth_ms(metadata: &std::fs::Metadata) -> Option<i64> {
+    metadata.created().ok()?.duration_since(UNIX_EPOCH).ok().map(|d| d.as_millis() as i64)
+}
+
 pub const EMBEDDED_NODE_ID: &str = "embedded-local";
 pub const REMOTE_JOB_LEASE_SECS: u64 = 60;
 pub const REMOTE_NODE_STALE_SECS: u64 = 35;
@@ -2987,6 +2991,7 @@ impl WorkerManager {
                             &file.extension,
                             final_size,
                             final_mtime,
+                            fs::metadata(orig_path).await.ok().and_then(|m| source_birth_ms(&m)),
                             final_probe.container.as_deref(),
                             final_probe.video_codec.as_deref(),
                             final_probe.video_width,
@@ -4206,9 +4211,8 @@ impl WorkerManager {
             .unwrap_or(&file.extension)
             .to_lowercase();
         let new_rel = compute_relative_path(&final_path, &lib.source_paths);
-        let new_mtime = fs::metadata(&final_path)
-            .await
-            .ok()
+        let metadata = fs::metadata(&final_path).await.ok();
+        let new_mtime = metadata.as_ref()
             .and_then(|m| m.modified().ok())
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_millis() as i64)
@@ -4223,6 +4227,7 @@ impl WorkerManager {
                 &new_ext,
                 new_size,
                 new_mtime,
+                metadata.as_ref().and_then(source_birth_ms),
                 probe.container.as_deref(),
                 probe.video_codec.as_deref(),
                 probe.video_width,

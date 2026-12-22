@@ -783,6 +783,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disjoint_workers_cannot_starve_alternating_libraries() -> Result<()> {
+        let (_tmp, db) = setup_db().await;
+        let mut libs = Vec::new();
+        for name in ["one", "two", "three"] {
+            let lib = create_lib(&db, name, &format!("/{name}")).await;
+            for i in 0..2 {
+                let id = format!("{name}-{i}");
+                insert_file(&db, &id, &lib.id, &format!("/media/{id}"), "queued", "queued", None).await;
+            }
+            libs.push((lib.id, 0, QueueOrder::OldestFirst));
+        }
+        libs.sort();
+        db.set_setting("alternate_libraries", &serde_json::json!(true)).await?;
+        for i in [0, 2, 1, 2] {
+            let pool = if i == 2 { &libs[2..] } else { &libs[..2] };
+            let claim = db.claim_next_transcode_file_ordered(pool, &[]).await?.unwrap();
+            assert_eq!(claim.library_id, libs[i].0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn dispatch_and_preview_share_metadata_sort_and_null_policy() {
         use crate::FileQuery;
         let (_tmp, db) = setup_db().await;
@@ -844,8 +866,9 @@ mod tests {
         }
         for (id, kind) in [("cancelled","transcode"), ("stopped","health_check"), ("retry","transcode")] {
             sqlx::query("INSERT INTO jobs(id,file_id,library_id,file_name,job_type,engine,
-                node_id,worker_slot,status,started_at) VALUES (?1,?1,?2,'f',?3,'ffmpeg','N','cpu','cancelled','now')")
+                node_id,worker_slot,status,started_at) VALUES (?1,?1,?2,'f',?3,'ffmpeg','N','cpu','running','now')")
                 .bind(id).bind(&lib.id).bind(kind).execute(&db.pool).await.unwrap();
+            db.finish_job(id, JobStatus::Cancelled, None, Some("cancelled")).await.unwrap();
         }
         let filter = |status: &str| FileQuery { status: Some(status.into()), limit: 10, ..Default::default() };
         for (key, expected) in [
@@ -864,6 +887,31 @@ mod tests {
         assert!(db.file_selection(filter("transcode_issues"), SelectionAction::Requeue,
             &[], Some(&preview.preview_token)).await.unwrap().is_none());
         assert_eq!(db.get_file("cancelled").await.unwrap().unwrap().status, FileStatus::Hold);
+
+        db.update_file_health("stopped", HealthStatus::Queued, None).await.unwrap();
+        assert!(db.skip_pending_health("stopped").await.unwrap());
+        db.update_file_status("cancelled", FileStatus::Queued, None).await.unwrap();
+        db.update_file_status("cancelled", FileStatus::Hold, None).await.unwrap();
+        assert_eq!(db.list_files(filter("health_issues")).await.unwrap().total, 1);
+        assert_eq!(db.list_files(filter("transcode_issues")).await.unwrap().total, 0);
+
+        for (kind, msg) in [("transcode", "encoder failed"), ("health_check", "decoder failed")] {
+            sqlx::query("INSERT INTO jobs(id,file_id,library_id,file_name,job_type,engine,
+                node_id,worker_slot,status,started_at) VALUES (?1,'failed',?2,'f',?1,'ffmpeg','N','cpu','running','now')")
+                .bind(kind).bind(&lib.id).execute(&db.pool).await.unwrap();
+            if kind == "transcode" {
+                db.update_file_status("failed", FileStatus::Error, Some(msg)).await.unwrap();
+            } else {
+                db.update_file_health("failed", HealthStatus::Error, Some(msg)).await.unwrap();
+            }
+            db.finish_job(kind, JobStatus::Failed, None, Some(msg)).await.unwrap();
+        }
+        for (key, msg) in [("transcode_issues", "encoder failed"), ("health_issues", "decoder failed")] {
+            let mut q = filter(key);
+            q.sort_by = Some("queue_order".into());
+            let page = db.list_files(q).await.unwrap();
+            assert_eq!(page.items.iter().find(|f| f.id=="failed").unwrap().last_error.as_deref(), Some(msg));
+        }
     }
 
     #[tokio::test]

@@ -113,7 +113,7 @@ export function ReportsPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void
   const handleCancel = async (job: Job) => {
     try {
       const {cancelled} = await helmApi.cancelJob(job.id);
-      notify('warn', cancelled ? 'Cancellation requested' : 'Job no longer running', job.fileName);
+      notify('warn', cancelled ? 'Cancellation requested' : 'Stop signal not delivered. Check job status.', job.fileName);
       refreshReports();
     } catch (e) {
       notify('error', 'Failed to cancel', e instanceof Error ? e.message : undefined);
@@ -125,10 +125,10 @@ export function ReportsPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void
     setCancelling(true);
     try {
       const result = await requestCancellations(targets.map(j => j.id), helmApi.cancelJob);
-      notify(result.failed.length ? 'error' : 'info', 'Cancellation requests',
-        [result.requested + ' signalled', result.inactive + ' no longer active',
+      notify(result.failed.length ? 'error' : result.unsignalled.length ? 'warn' : 'info', 'Cancellation requests',
+        [result.requested + ' signalled', result.unsignalled.length + ' not signalled',
           result.failed.length + ' requests failed'].join(' · '));
-      setTargets(targets.filter(j => result.failed.includes(j.id)));
+      setTargets(targets.filter(j => result.failed.includes(j.id) || result.unsignalled.includes(j.id)));
       refreshReports();
     } finally {
       setCancelling(false);

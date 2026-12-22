@@ -90,11 +90,11 @@ export async function requestCancellations(
   ids: string[],
   cancel: (id: string) => Promise<{cancelled: boolean}>,
 ) {
-  const result = {requested: 0, inactive: 0, failed: [] as string[]};
+  const result = {requested: 0, unsignalled: [] as string[], failed: [] as string[]};
   for (const id of new Set(ids)) {
     try {
       if ((await cancel(id)).cancelled) result.requested++;
-      else result.inactive++;
+      else result.unsignalled.push(id);
     } catch {
       result.failed.push(id);
     }

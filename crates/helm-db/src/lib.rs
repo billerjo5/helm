@@ -66,7 +66,7 @@ fn normalize_staged_sha256(raw: &str) -> Result<String> {
 pub struct Database {
     pool: SqlitePool,
     // Dispatch is serialized by WorkerManager. Previews take a read-only snapshot.
-    queue_cursors: std::sync::Arc<std::sync::Mutex<HashMap<(bool, i32), String>>>,
+    queue_rotations: std::sync::Arc<std::sync::Mutex<HashMap<(bool, i32), QueueRotation>>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -216,8 +216,20 @@ fn partition_libraries_by_priority_and_order(
     tiers
 }
 
-/// A single stream head per order, or per library when rotating. File priority
-/// precedes rotation. An empty cursor starts with the lowest library ID.
+/// Choose the least recently served eligible library. A claim on a disjoint
+/// pool must not undo the progress of a worker serving other libraries.
+#[derive(Clone, Default)]
+struct QueueRotation {
+    sequence: u64,
+    served: HashMap<String, u64>,
+}
+
+impl QueueRotation {
+    fn record(&mut self, library: String) {
+        self.sequence += 1;
+        self.served.insert(library, self.sequence);
+    }
+}
 struct QueueHead {
     id: String,
     library_id: String,
@@ -226,11 +238,11 @@ struct QueueHead {
 }
 
 impl QueueHead {
-    fn rank<'a>(&'a self, cursor: Option<&str>, use_priority: bool) -> (Reverse<i32>, bool, &'a str, &'a str) {
+    fn rank<'a>(&'a self, rotation: Option<&QueueRotation>, use_priority: bool) -> (Reverse<i32>, u64, &'a str, &'a str) {
         let priority = Reverse(if use_priority { self.priority } else { 0 });
-        match cursor {
-            Some(last) => (priority, self.library_id.as_str() <= last, &self.library_id, &self.id),
-            None => (priority, false, &self.created, &self.id),
+        match rotation {
+            Some(r) => (priority, r.served.get(&self.library_id).copied().unwrap_or(0), &self.library_id, &self.id),
+            None => (priority, 0, &self.created, &self.id),
         }
     }
 }
@@ -407,7 +419,7 @@ impl Database {
 
         sqlx::migrate!("./migrations").run(&pool).await?;
 
-        let db = Self { pool, queue_cursors: Default::default() };
+        let db = Self { pool, queue_rotations: Default::default() };
         if let Err(err) = db.backfill_track_filter_metadata().await {
             tracing::warn!(%err, "Track filter metadata backfill failed");
         }
@@ -1545,8 +1557,8 @@ impl Database {
         Ok((alternate, use_priority))
     }
 
-    fn queue_cursor(&self, health: bool, priority: i32) -> String {
-        self.queue_cursors.lock().unwrap().get(&(health, priority)).cloned().unwrap_or_default()
+    fn queue_rotation(&self, health: bool, priority: i32) -> QueueRotation {
+        self.queue_rotations.lock().unwrap().get(&(health, priority)).cloned().unwrap_or_default()
     }
 
     pub async fn has_pending_queue(&self, health: bool, libraries: &[String], locked: &[String]) -> Result<bool> {
@@ -1581,17 +1593,11 @@ impl Database {
             }
         }
         if let Some(st) = &query.status {
-            // An ordinary hold or unscanned file is not a cancellation. Only use
-            // the latest attempt in the matching queue, never a prior failed job.
             if st == "transcode_issues" {
-                where_clauses.push("(f.status = 'error' OR (f.status = 'hold' AND
-                    (SELECT j.status FROM jobs j WHERE j.file_id=f.id AND j.job_type='transcode'
-                     ORDER BY j.started_at DESC, j.rowid DESC LIMIT 1)='cancelled'))".into());
+                where_clauses.push("(f.status='error' OR (f.status='hold' AND f.transcode_issue IS NOT NULL))".into());
             } else if st == "health_issues" {
                 where_clauses.push("(f.health_status IN ('error','corrupted') OR
-                    (f.health_status = 'unscanned' AND
-                    (SELECT j.status FROM jobs j WHERE j.file_id=f.id AND j.job_type='health_check'
-                     ORDER BY j.started_at DESC, j.rowid DESC LIMIT 1)='cancelled'))".into());
+                    (f.health_status='unscanned' AND f.health_issue IS NOT NULL))".into());
             } else if st == "finished" {
                 where_clauses.push("f.status IN ('completed','skipped')".into());
             } else if st == "intake" {
@@ -1778,6 +1784,11 @@ impl Database {
     }
 
     pub async fn list_files(&self, query: FileQuery) -> Result<PagedResult<MediaFile>> {
+        let issue_column = match query.status.as_deref() {
+            Some("transcode_issues") => Some("transcode_issue"),
+            Some("health_issues") => Some("health_issue"),
+            _ => None,
+        };
         let limit = if query.limit <= 0 { 50 } else { query.limit.min(500) };
         let offset = query.offset.max(0);
 
@@ -1818,6 +1829,7 @@ impl Database {
                     &where_sql,
                     &binds,
                     query.library_id.as_deref().filter(|s| !s.is_empty()),
+                    issue_column,
                     query.health_status.as_deref() == Some("queued") && query.status.as_deref() != Some("queued"),
                     total,
                     limit,
@@ -1864,7 +1876,7 @@ impl Database {
         list_q = list_q.bind(limit).bind(offset);
 
         let rows = list_q.fetch_all(&self.pool).await?;
-        let items: Result<Vec<MediaFile>> = rows.iter().map(row_to_file).collect();
+        let items: Result<Vec<MediaFile>> = rows.iter().map(|row| listed_file(row, issue_column)).collect();
 
         Ok(PagedResult {
             items: items?,
@@ -1879,6 +1891,7 @@ impl Database {
         where_sql: &str,
         binds: &[SqlBind],
         library_id_filter: Option<&str>,
+        issue_column: Option<&str>,
         is_health: bool,
         total: i64,
         limit: i64,
@@ -1919,7 +1932,7 @@ impl Database {
                     };
                 }
                 let rows = q.bind(limit).bind(offset).fetch_all(&self.pool).await?;
-                return rows.iter().map(row_to_file).collect();
+                return rows.iter().map(|row| listed_file(row, issue_column)).collect();
             }
         }
 
@@ -1928,7 +1941,7 @@ impl Database {
         let mut items: Vec<MediaFile> = Vec::with_capacity(limit as usize);
 
         for (Reverse(tier), order_groups) in tiers {
-            let mut cursor = alternate.then(|| self.queue_cursor(is_health, tier));
+            let mut rotation = alternate.then(|| self.queue_rotation(is_health, tier));
             if remaining_take <= 0 {
                 break;
             }
@@ -1988,7 +2001,7 @@ impl Database {
                     .fetch_all(&self.pool)
                     .await?;
                 for row in &rows {
-                    items.push(row_to_file(row)?);
+                    items.push(listed_file(row, issue_column)?);
                 }
             } else {
                 // Multiple QueueOrder policies share this priority tier: perform the exact same
@@ -2035,12 +2048,12 @@ impl Database {
                         .iter()
                         .enumerate()
                         .filter_map(|(i, s)| s.front().map(|head| (i, head)))
-                        .min_by_key(|(_, head)| head.rank(cursor.as_deref(), use_priority))
+                        .min_by_key(|(_, head)| head.rank(rotation.as_ref(), use_priority))
                         .map(|(i, _)| i);
                     let Some(idx) = best_idx else { break };
                     let QueueHead { id, library_id, .. } = streams[idx].pop_front().unwrap();
-                    if alternate {
-                        cursor = Some(library_id);
+                    if let Some(r) = &mut rotation {
+                        r.record(library_id);
                     }
                     if step >= remaining_skip {
                         page_ids.push(id);
@@ -2058,7 +2071,7 @@ impl Database {
                     let mut by_id: HashMap<String, MediaFile> =
                         HashMap::with_capacity(rows.len());
                     for row in &rows {
-                        let mf = row_to_file(row)?;
+                        let mf = listed_file(row, issue_column)?;
                         by_id.insert(mf.id.clone(), mf);
                     }
                     for id in page_ids {
@@ -2152,7 +2165,8 @@ impl Database {
         last_error: Option<&str>,
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
-        sqlx::query("UPDATE media_files SET status = ?, last_error = ?, updated_at = ? WHERE id = ?")
+        sqlx::query("UPDATE media_files SET status = ?1, last_error = ?2,
+            transcode_issue = CASE WHEN ?1='error' THEN ?2 END, updated_at = ?3 WHERE id = ?4")
             .bind(status.as_str())
             .bind(last_error)
             .bind(&now)
@@ -2170,7 +2184,8 @@ impl Database {
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         sqlx::query(
-            "UPDATE media_files SET health_status = ?, last_error = COALESCE(?, last_error), updated_at = ? WHERE id = ?",
+            "UPDATE media_files SET health_status = ?1, last_error = COALESCE(?2, last_error),
+             health_issue = CASE WHEN ?1 IN ('error','corrupted') THEN ?2 END, updated_at = ?3 WHERE id = ?4",
         )
         .bind(health_status.as_str())
         .bind(last_error)
@@ -2342,6 +2357,7 @@ impl Database {
         new_ext: &str,
         new_size: i64,
         new_mtime_ms: i64,
+        created_ms: Option<i64>,
         container: Option<&str>,
         video_codec: Option<&str>,
         video_width: Option<i64>,
@@ -2369,7 +2385,7 @@ impl Database {
             r#"
             UPDATE media_files SET
                 abs_path = ?, relative_path = ?, file_name = ?, extension = ?,
-                size_bytes = ?, mtime_ms = ?,
+                size_bytes = ?, mtime_ms = ?, source_created_ms = ?,
                 status = 'completed',
                 staged_cache_path = NULL, staged_size_bytes = NULL,
                 staged_source_size_bytes = NULL, staged_source_mtime_ms = NULL,
@@ -2397,6 +2413,7 @@ impl Database {
         .bind(new_ext)
         .bind(new_size)
         .bind(new_mtime_ms)
+        .bind(created_ms)
         .bind(container)
         .bind(video_codec)
         .bind(video_width)
@@ -2777,7 +2794,7 @@ impl Database {
         let status_filter = claim_filter(is_health);
 
         for (Reverse(tier), order_groups) in tiers {
-            let cursor = alternate.then(|| self.queue_cursor(is_health, tier));
+            let rotation = alternate.then(|| self.queue_rotation(is_health, tier));
             let mut tier_candidates: Vec<QueueHead> = Vec::new();
             for ((order, _), lib_ids) in order_groups {
                 let lib_ph = lib_ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
@@ -2802,7 +2819,7 @@ impl Database {
                 }
             }
             let Some(winner) = tier_candidates.iter()
-                .min_by_key(|head| head.rank(cursor.as_deref(), use_priority))
+                .min_by_key(|head| head.rank(rotation.as_ref(), use_priority))
             else { continue };
             let now = Utc::now().to_rfc3339();
             let res = if is_health {
@@ -2829,7 +2846,8 @@ impl Database {
             };
             if res.rows_affected() == 1 {
                 if alternate {
-                    self.queue_cursors.lock().unwrap().insert((is_health, tier), winner.library_id.clone());
+                    self.queue_rotations.lock().unwrap().entry((is_health, tier))
+                        .or_default().record(winner.library_id.clone());
                 }
                 return self.get_file(&winner.id).await;
             }
@@ -5920,6 +5938,14 @@ fn row_to_library(r: &sqlx::sqlite::SqliteRow) -> Result<Library> {
     })
 }
 
+fn listed_file(row: &sqlx::sqlite::SqliteRow, issue_column: Option<&str>) -> Result<MediaFile> {
+    let mut file = row_to_file(row)?;
+    if let Some(column) = issue_column {
+        file.last_error = row.try_get(column)?;
+    }
+    Ok(file)
+}
+
 fn row_to_file(r: &sqlx::sqlite::SqliteRow) -> Result<MediaFile> {
     let audio_codecs: Vec<String> = serde_json::from_str(r.get("audio_codecs_json")).unwrap_or_default();
     let audio_languages: Vec<String> = r
@@ -8113,6 +8139,7 @@ mod tests {
             "mkv",
             1024,
             1_700_000_001_000,
+            Some(1234),
             Some("matroska"),
             Some("hevc"),
             Some(1920),
@@ -8128,6 +8155,9 @@ mod tests {
         )
         .await
         .unwrap();
+        let birth: i64 = sqlx::query_scalar("SELECT source_created_ms FROM media_files WHERE id=?")
+            .bind(&file.id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(birth, 1234);
         assert_eq!(db.get_file_staged_output_sha256(&file.id).await.unwrap(), None);
         assert!(db.get_file_staged_subtitles(&file.id).await.unwrap().is_none());
 

@@ -916,9 +916,11 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                 </Button>
                 <Button variant="secondary" size="xs" onClick={() => runBulk('reset_priority')}>Reset priority</Button>
                 <Button variant="secondary" size="xs" onClick={() => runBulk('skip_health')}>Skip health</Button>
-                <Button variant="secondary" size="xs" onClick={() => runBulk('requeue')}>
-                  <RotateCcw className="h-3.5 w-3.5" /> Requeue
-                </Button>
+                {status !== 'health_issues' && (
+                  <Button variant="secondary" size="xs" onClick={() => runBulk('requeue')}>
+                    <RotateCcw className="h-3.5 w-3.5" /> Requeue transcodes (release holds)
+                  </Button>
+                )}
                 <Button variant="secondary" size="xs" onClick={() => runBulk('health_check')}>
                   <ShieldCheck className="h-3.5 w-3.5" /> Health Check
                 </Button>
@@ -1291,7 +1293,7 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                 >
                   <RefreshCw className="h-3.5 w-3.5" /> {inspectFile.intake ? 'Check again' : 'Rescan Probe'}
                 </Button>
-                {inspectFile.status !== 'staged' && !inspectFile.quarantinedPath && (
+                {status !== 'health_issues' && inspectFile.status !== 'staged' && !inspectFile.quarantinedPath && (
                   <Button
                     variant="secondary"
                     size="xs"
@@ -1302,7 +1304,7 @@ export function FilesPage({ onOpenJobLog }: { onOpenJobLog: (job: Job) => void }
                       qc.invalidateQueries({ queryKey: ['files'] });
                     }}
                   >
-                    <RotateCcw className="h-3.5 w-3.5" /> {inspectFile.status === 'hold' ? 'Release hold and requeue' : 'Requeue'}
+                    <RotateCcw className="h-3.5 w-3.5" /> {inspectFile.status === 'hold' ? 'Release hold and requeue transcode' : 'Requeue transcode'}
                   </Button>
                 )}
                 <Button

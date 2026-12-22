@@ -44,5 +44,5 @@ test('cancellation uses only confirmed running IDs and reports races and failure
     return {cancelled:id === 'a'};
   });
   assert.deepEqual(sent,['a','b','c']);
-  assert.deepEqual(result,{requested:1,inactive:1,failed:['b']});
+  assert.deepEqual(result,{requested:1,unsignalled:['c'],failed:['b']});
 });
