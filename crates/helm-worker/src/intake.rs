@@ -12,6 +12,7 @@ use crate::WorkerManager;
 pub struct SourceStamp {
     pub size: i64,
     pub mtime_ms: i64,
+    pub created_ms: Option<i64>,
     pub hardlinks: Option<i64>,
 }
 
@@ -20,6 +21,7 @@ impl SourceStamp {
         let (meta, hardlinks) = helm_media::source_metadata(path, check_links).await?;
         Ok(Self {
             size: meta.len() as i64,
+            created_ms: meta.created().ok().map(|t| chrono::DateTime::<Utc>::from(t).timestamp_millis()),
             mtime_ms: meta
                 .modified()?
                 .duration_since(UNIX_EPOCH)

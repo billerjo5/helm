@@ -97,42 +97,95 @@ pub enum QueueOrder {
     #[default]
     OldestFirst,
     NewestFirst,
+    NoSort,
+    CreatedNewest,
+    CreatedOldest,
+    ModifiedNewest,
+    ModifiedOldest,
     LargestFirst,
     SmallestFirst,
+    BitrateDesc,
+    BitrateAsc,
     PathAsc,
     PathDesc,
-    BitrateDesc,
-    ModifiedNewest,
+    FilenameAsc,
+    FilenameDesc,
+    ContainerAsc,
+    ContainerDesc,
+    AudioCodecAsc,
+    AudioCodecDesc,
+    VideoCodecAsc,
+    VideoCodecDesc,
+    DurationAsc,
+    DurationDesc,
+    ResolutionAsc,
+    ResolutionDesc,
 }
 
 impl QueueOrder {
+    pub const ALL: &'static [Self] = &[
+        Self::OldestFirst,
+        Self::NewestFirst,
+        Self::NoSort,
+        Self::CreatedNewest,
+        Self::CreatedOldest,
+        Self::ModifiedNewest,
+        Self::ModifiedOldest,
+        Self::LargestFirst,
+        Self::SmallestFirst,
+        Self::BitrateDesc,
+        Self::BitrateAsc,
+        Self::PathAsc,
+        Self::PathDesc,
+        Self::FilenameAsc,
+        Self::FilenameDesc,
+        Self::ContainerAsc,
+        Self::ContainerDesc,
+        Self::AudioCodecAsc,
+        Self::AudioCodecDesc,
+        Self::VideoCodecAsc,
+        Self::VideoCodecDesc,
+        Self::DurationAsc,
+        Self::DurationDesc,
+        Self::ResolutionAsc,
+        Self::ResolutionDesc,
+    ];
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::OldestFirst => "oldest_first",
             Self::NewestFirst => "newest_first",
+            Self::NoSort => "no_sort",
+            Self::CreatedNewest => "created_newest",
+            Self::CreatedOldest => "created_oldest",
+            Self::ModifiedNewest => "modified_newest",
+            Self::ModifiedOldest => "modified_oldest",
             Self::LargestFirst => "largest_first",
             Self::SmallestFirst => "smallest_first",
+            Self::BitrateDesc => "bitrate_desc",
+            Self::BitrateAsc => "bitrate_asc",
             Self::PathAsc => "path_asc",
             Self::PathDesc => "path_desc",
-            Self::BitrateDesc => "bitrate_desc",
-            Self::ModifiedNewest => "modified_newest",
+            Self::FilenameAsc => "filename_asc",
+            Self::FilenameDesc => "filename_desc",
+            Self::ContainerAsc => "container_asc",
+            Self::ContainerDesc => "container_desc",
+            Self::AudioCodecAsc => "audio_codec_asc",
+            Self::AudioCodecDesc => "audio_codec_desc",
+            Self::VideoCodecAsc => "video_codec_asc",
+            Self::VideoCodecDesc => "video_codec_desc",
+            Self::DurationAsc => "duration_asc",
+            Self::DurationDesc => "duration_desc",
+            Self::ResolutionAsc => "resolution_asc",
+            Self::ResolutionDesc => "resolution_desc",
         }
     }
 
     pub fn from_str_strict(s: &str) -> Result<Self, String> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "oldest_first" => Ok(Self::OldestFirst),
-            "newest_first" => Ok(Self::NewestFirst),
-            "largest_first" => Ok(Self::LargestFirst),
-            "smallest_first" => Ok(Self::SmallestFirst),
-            "path_asc" => Ok(Self::PathAsc),
-            "path_desc" => Ok(Self::PathDesc),
-            "bitrate_desc" => Ok(Self::BitrateDesc),
-            "modified_newest" => Ok(Self::ModifiedNewest),
-            other => Err(format!(
-                "Invalid queue order '{other}' (expected oldest_first, newest_first, largest_first, smallest_first, path_asc, path_desc, bitrate_desc, or modified_newest)"
-            )),
-        }
+        Self::ALL.iter().copied()
+            .find(|q| q.as_str().eq_ignore_ascii_case(s.trim()))
+            .ok_or_else(|| format!("Invalid queue order '{s}' (expected one of {})",
+                Self::ALL.iter().map(Self::as_str).collect::<Vec<_>>().join(", ")))
     }
 
     pub fn from_str_lossy(s: &str) -> Self {

@@ -3869,10 +3869,20 @@ async fn put_settings(
     if body.get("worker_stall_secs").is_some_and(|v| !matches!(v.as_u64(), Some(0 | 60..=86400))) {
         return Err(ApiError::bad_request("worker_stall_secs must be 0 (disabled) or 60 to 86400"));
     }
-    if body.get("use_node_priority").is_some_and(|v| !v.is_boolean()) {
-        return Err(ApiError::bad_request("use_node_priority must be a boolean"));
+    for key in ["use_node_priority", "alternate_libraries", "use_file_priority"] {
+        if let Some(value) = body.get(key) {
+            if !value.is_boolean() {
+                return Err(ApiError::bad_request(format!("{key} must be a boolean")));
+            }
+            notify_workers = true;
+        }
     }
-    if body.contains_key("use_node_priority") { notify_workers = true; }
+    if let Some(value) = body.get("queue_priority") {
+        if !matches!(value.as_str(), Some("balanced" | "transcode" | "health_check")) {
+            return Err(ApiError::bad_request("queue_priority must be balanced, transcode or health_check"));
+        }
+        notify_workers = true;
+    }
     if body.get("dispatch_paused").is_some_and(|value| !value.is_boolean()) {
         return Err(ApiError::bad_request("dispatch_paused must be a boolean"));
     }
@@ -5760,6 +5770,12 @@ mod tests {
             .unwrap();
         assert_eq!(updated.priority, 25);
         assert_eq!(updated.queue_order, None);
+
+        for invalid in [json!({"queue_priority":"fast"}), json!({"alternate_libraries":"false"}), json!({"use_file_priority":0})] {
+            let response = client.put(format!("{base}/api/v1/system/settings"))
+                .json(&invalid).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
 
         // 3. System settings validates queue_order enum strictly
         let bad_set = client

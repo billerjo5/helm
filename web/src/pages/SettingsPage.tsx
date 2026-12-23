@@ -1,3 +1,4 @@
+import { QUEUE_ORDER_LABELS } from '../types/helm';
 import { apiUrl } from '../lib/runtime';
 import { useEffect, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -125,11 +126,11 @@ export function SettingsPage({
       ? (settings.queue_order as QueueOrder)
       : 'oldest_first') || 'oldest_first';
 
-  const handleSaveGlobalQueueOrder = async (next: QueueOrder) => {
+  const saveQueueSettings = async (patch: Record<string, string | boolean>) => {
     setSavingOrder(true);
     try {
-      await helmApi.saveSettings({ queue_order: next });
-      notify('success', 'Default queue order updated');
+      await helmApi.saveSettings(patch);
+      notify('success', 'Queue settings updated');
       qc.invalidateQueries({ queryKey: ['system-settings'] });
       qc.invalidateQueries({ queryKey: ['files'] });
     } catch (e) {
@@ -675,17 +676,40 @@ export function SettingsPage({
             value={globalQueueOrder}
             disabled={!isAdmin || savingOrder}
             title={!isAdmin ? 'Admin role required to change system settings' : undefined}
-            onChange={(e) => handleSaveGlobalQueueOrder(e.target.value as QueueOrder)}
+            onChange={(e) => saveQueueSettings({ queue_order: e.target.value })}
           >
-            <option value="oldest_first">Oldest Added First (FIFO)</option>
-            <option value="newest_first">Newest Added First</option>
-            <option value="largest_first">Largest File First</option>
-            <option value="smallest_first">Smallest File First</option>
-            <option value="bitrate_desc">Highest Bitrate First</option>
-            <option value="path_asc">Path A → Z</option>
-            <option value="path_desc">Path Z → A</option>
-            <option value="modified_newest">Recently Modified First</option>
+            {Object.entries(QUEUE_ORDER_LABELS).map(([value, label]) => (
+              <option key={value} value={value}>{label}</option>
+            ))}
           </Select>
+        </div>
+        <div className="border-t border-slate-800 p-4 space-y-4 text-xs">
+          <label className="flex flex-wrap items-center justify-between gap-3">
+            <span className="max-w-xl text-slate-400">
+              <strong className="block text-slate-200">Queue preference</strong>
+              While eligible work is waiting in the preferred queue, new jobs in the other queue wait.
+              Running jobs, Flow handoffs and automations continue.
+            </span>
+            <Select className="!w-56" disabled={!isAdmin || savingOrder}
+              value={String(settings?.queue_priority ?? 'balanced')}
+              onChange={e => saveQueueSettings({ queue_priority: e.target.value })}>
+              <option value="balanced">Run both queues</option>
+              <option value="transcode">Transcodes first</option>
+              <option value="health_check">Health checks first</option>
+            </Select>
+          </label>
+          <label className="flex items-center gap-2 text-slate-300">
+            <input type="checkbox" checked={settings?.alternate_libraries === true}
+              disabled={!isAdmin || savingOrder}
+              onChange={e => saveQueueSettings({ alternate_libraries: e.target.checked })} />
+            Alternate between libraries of equal priority
+          </label>
+          <label className="flex items-center gap-2 text-slate-300">
+            <input type="checkbox" checked={settings?.use_file_priority !== false}
+              disabled={!isAdmin || savingOrder}
+              onChange={e => saveQueueSettings({ use_file_priority: e.target.checked })} />
+            Apply saved file priorities before alternating or sorting
+          </label>
         </div>
       </Panel>
 

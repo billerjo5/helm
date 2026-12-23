@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { formatJobDuration, parseJobHash, parseJobSteps } from '../src/lib/reports.ts';
+import { cancellationTargets, requestCancellations, formatJobDuration, parseJobHash, parseJobSteps } from '../src/lib/reports.ts';
 
 test('formatJobDuration computes seconds, minutes, hours and handles active jobs', () => {
   assert.equal(formatJobDuration('2026-06-15T10:00:00Z', null), 'In progress');
@@ -31,4 +31,18 @@ test('parseJobHash extracts valid job UUIDs only', () => {
   assert.equal(parseJobHash(`#job/${id}`), id);
   assert.equal(parseJobHash('#job/not-a-uuid'), null);
   assert.equal(parseJobHash('#performance?range=7d'), null);
+});
+
+test('cancellation uses only confirmed running IDs and reports races and failures independently', async () => {
+  const jobs = ['a','b','c','d'].map(id => ({id,status:id === 'd' ? 'completed' : 'running'}));
+  const snapshot = cancellationTargets(jobs);
+  jobs[0].id = 'replacement';
+  const sent = [];
+  const result = await requestCancellations(snapshot.map(j => j.id), async id => {
+    sent.push(id);
+    if (id === 'b') throw new Error('offline');
+    return {cancelled:id === 'a'};
+  });
+  assert.deepEqual(sent,['a','b','c']);
+  assert.deepEqual(result,{requested:1,unsignalled:['c'],failed:['b']});
 });
