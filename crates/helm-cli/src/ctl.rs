@@ -255,9 +255,9 @@ pub enum CtlAction {
 pub enum StatsCmd {
     /// Compare finished job attempts with the preceding window.
     Query {
-        #[arg(long,default_value="24h",value_parser=["1h","24h","7d","30d","90d","180d","365d"])]
+        #[arg(long,default_value="24h",value_parser=["1h","24h","3d","7d","30d","90d","180d","365d"])]
         range: String,
-        #[arg(long,default_value="node",value_parser=["node","library","jobType","day","hour"])]
+        #[arg(long,default_value="node",value_parser=["node","library","jobType","source","script","outcome","workerSlot","day","hour","week","month"])]
         group_by: String,
         #[arg(long)]
         library: Option<String>,
@@ -265,6 +265,12 @@ pub enum StatsCmd {
         node: Option<String>,
         #[arg(long,value_parser=["transcode","health_check"])]
         job_type: Option<String>,
+        /// Choose standard queue jobs (default), automation jobs or both.
+        #[arg(long,value_parser=["standard","automation","all"])]
+        source: Option<String>,
+        /// Filter by script-plugin launches recorded for a job.
+        #[arg(long,value_parser=["recorded","unrecorded"])]
+        script: Option<String>,
         #[arg(long,default_value_t=20,value_parser=clap::value_parser!(u16).range(1..=200))]
         limit: u16,
     },
@@ -829,6 +835,8 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
                     library,
                     node,
                     job_type,
+                    source,
+                    script,
                     limit,
                 },
         } => {
@@ -841,6 +849,8 @@ pub async fn execute_ctl(args: CtlArgs) -> Result<CtlOutput> {
                 ("libraryId", library),
                 ("nodeId", node),
                 ("jobType", job_type),
+                ("source", source),
+                ("script", script),
             ] {
                 if let Some(v) = value {
                     query.push((key, v));
@@ -1747,6 +1757,14 @@ mod tests {
                 .unwrap();
             let crate::Commands::Ctl(args) = cli.command else { panic!("expected ctl") };
             args
+        }
+
+        for dimension in ["week", "month", "outcome", "workerSlot", "source", "script"] {
+            let args = parse(&format!("helm ctl stats query --range 3d --group-by {dimension} --source all --script recorded"));
+            assert!(matches!(args.action, CtlAction::Stats {
+                cmd: StatsCmd::Query { range, group_by, source, script, .. }
+            } if range == "3d" && group_by == dimension && source.as_deref() == Some("all")
+                && script.as_deref() == Some("recorded")));
         }
 
         let files = parse("helm ctl --output yaml files refresh-tracks in.mkv --output out.mkv");

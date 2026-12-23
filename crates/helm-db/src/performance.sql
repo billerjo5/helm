@@ -4,15 +4,26 @@ WITH config AS (
 ), resets AS (
     SELECT NULL AS library, json_extract(doc,'$.global') AS rule FROM config
     UNION ALL SELECT j.key, j.value FROM config, json_each(doc,'$.byLibrary') AS j
+), classified AS (
+    SELECT *,
+           CASE WHEN automation_item_id IS NULL THEN 'standard' ELSE 'automation' END AS source,
+           CASE WHEN script_launched THEN 'recorded' ELSE 'unrecorded' END AS script
+    FROM jobs WHERE stats_hidden = 0
 ), attempts AS (
-    SELECT j.status, j.job_type, j.input_size_bytes, j.output_size_bytes, j.finished_at,
+    SELECT j.source, j.script, j.status, j.job_type, j.input_size_bytes, j.output_size_bytes, j.finished_at,
            COALESCE(j.finished_at,j.started_at) AS ts,
            CASE WHEN julianday(j.finished_at)>=julianday(j.started_at)
                 THEN round((julianday(j.finished_at)-julianday(j.started_at))*86400,3) END AS elapsed,
            CASE ?7 WHEN 'node' THEN j.node_id WHEN 'library' THEN j.library_id
+                WHEN 'source' THEN j.source WHEN 'script' THEN j.script
+                WHEN 'outcome' THEN j.status WHEN 'workerSlot' THEN j.worker_slot
+                WHEN 'week' THEN date(COALESCE(j.finished_at,j.started_at),'weekday 0','-6 days')
+                WHEN 'month' THEN date(COALESCE(j.finished_at,j.started_at),'start of month')
                 WHEN 'jobType' THEN j.job_type WHEN 'hour' THEN strftime('%Y-%m-%d %H:00',COALESCE(j.finished_at,j.started_at))
                 ELSE date(COALESCE(j.finished_at,j.started_at)) END AS dimension
-    FROM jobs j WHERE j.automation_item_id IS NULL AND j.stats_hidden = 0
+    FROM classified j
+    WHERE (?10 = 'all' OR j.source = ?10)
+        AND (?11 IS NULL OR j.script = ?11)
         AND status IN ('completed','staged','failed','cancelled')
         AND julianday(COALESCE(j.finished_at,j.started_at)) >= julianday(?1)
         AND julianday(COALESCE(j.finished_at,j.started_at)) < julianday(?3)
@@ -31,9 +42,14 @@ WITH config AS (
     FROM expanded
 )
 SELECT kind,bucket,unixepoch(bucket) AS bucket_start,
+       unixepoch(bucket, CASE ?7 WHEN 'hour' THEN '+1 hour' WHEN 'week' THEN '+7 days'
+                 WHEN 'month' THEN '+1 month' ELSE '+1 day' END) AS bucket_end,
        COALESCE(CASE ?7 WHEN 'node' THEN (SELECT name FROM nodes WHERE id=bucket)
                         WHEN 'library' THEN (SELECT name FROM libraries WHERE id=bucket) END,bucket) AS label,
-       count(*) AS jobs, sum(status IN ('completed','staged')) AS succeeded,
+       count(*) AS jobs, sum(job_type='transcode') AS transcode_jobs,
+       sum(job_type='health_check') AS health_check_jobs, sum(source='standard') AS standard_jobs,
+       sum(source='automation') AS automation_jobs, sum(script='recorded') AS script_jobs,
+       sum(status IN ('completed','staged')) AS succeeded,
        sum(status='failed') AS failed, sum(status='cancelled') AS cancelled,
        sum(CASE WHEN status IN ('completed','staged') THEN input_size_bytes ELSE 0 END) AS input_bytes,
        sum(CASE WHEN status IN ('completed','staged') AND job_type='transcode'

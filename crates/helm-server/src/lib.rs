@@ -1139,7 +1139,7 @@ async fn query_performance(
     Query(q): Query<helm_db::PerformanceQuery>,
 ) -> ApiResult<helm_db::Performance> {
     if q.window().is_none() {
-        return Err(ApiError::bad_request("Invalid range, grouping, job type or row limit"));
+        return Err(ApiError::bad_request("Invalid range, grouping, job type, source, script filter or row limit"));
     }
     Ok(Json(state.db.performance(&q, chrono::Utc::now()).await?))
 }

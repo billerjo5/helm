@@ -1046,6 +1046,8 @@ fn metadata_identity(meta: &std::fs::Metadata) -> (i64, i64) {
 #[derive(Debug, Clone, Default)]
 pub struct FlowRuntimeContext {
     pub plugins_dir: Option<PathBuf>,
+    /// Shared by all plugin nodes and subflows within this job attempt.
+    pub script_launched: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub plugins: HashMap<String, PluginRecord>,
     pub sub_flows: HashMap<String, FlowRecord>,
     /// Global variables defined in System Settings (overridden by library & flow variables).
@@ -7748,6 +7750,7 @@ fn execute_graph_inner<'a>(
                         let current = &state.st;
                         PluginHost {
                             describe: false,
+                            script_launched: runtime_ctx.script_launched.clone(),
                             log: Some(ltx.clone()),
                             progress: Some(ptx.clone()),
                             context: json!({
@@ -7778,7 +7781,10 @@ fn execute_graph_inner<'a>(
                             }),
                         }
                     } else {
-                        PluginHost::default()
+                        PluginHost {
+                            script_launched: runtime_ctx.script_launched.clone(),
+                            ..Default::default()
+                        }
                     };
                     match run_hosted_plugin(plugin, plugins_root, &input, timeout_override, cancel_rx, host)
                         .await
@@ -8971,6 +8977,7 @@ mod tests {
         );
         let ctx = FlowRuntimeContext {
             plugins_dir: Some(dir.path().join("plugins")),
+            script_launched: Some(Default::default()),
             plugins: HashMap::from([
                 ("encode".to_string(), transcode),
                 ("router".to_string(), router),
@@ -9022,6 +9029,7 @@ mod tests {
         let FlowExecutionOutcome::Stage { cache_file, .. } = result else {
             panic!("Expected verified staging: {logs:?}");
         };
+        assert!(ctx.script_launched.unwrap().load(std::sync::atomic::Ordering::Relaxed));
         assert!(logs.iter().any(|line| line.contains("ready")));
         assert!(std::iter::from_fn(|| progress.try_recv().ok()).any(|p| p.progress_pct == 42.0));
         assert!(cache_file.starts_with(cache_dir));

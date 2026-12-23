@@ -2672,7 +2672,9 @@ impl WorkerManager {
                     )
                 })
             });
+            let script_launched = Arc::new(AtomicBool::new(false));
             let runtime_ctx = FlowRuntimeContext {
+                script_launched: Some(script_launched.clone()),
                 plugins_dir: Some(self.data_dir.join("plugins")),
                 plugins: installed_plugins
                     .into_iter()
@@ -2711,9 +2713,14 @@ impl WorkerManager {
                 ltx.clone(),
                 cancel_rx,
             )
-            .await?;
+            .await;
+            if script_launched.load(Ordering::Relaxed) {
+                if let Err(error) = self.db.record_script_launch(job_id).await {
+                    warn!(job_id, %error, "Could not record script activity");
+                }
+            }
 
-            return match outcome {
+            return match outcome? {
                 FlowExecutionOutcome::Skip {
                     reason,
                     quality_metrics,

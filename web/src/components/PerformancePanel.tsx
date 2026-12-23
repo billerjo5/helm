@@ -4,6 +4,7 @@ import { Download, Link2, RefreshCw } from 'lucide-react';
 import { helmApi } from '../api/helm';
 import { formatBytes } from '../lib/format';
 import { dimensions, periods, performanceCsv, queryString, readFilters } from '../lib/performance';
+import { ActivityFilters, scriptNote } from './ActivityFilters';
 import { useToast } from './Toast';
 import { Button, Panel, PanelHeader, Select, StatCard } from './ui';
 
@@ -43,7 +44,7 @@ export function PerformancePanel({libraryId}: {libraryId: string}) {
   const prev = data?.previous;
   return (
     <Panel>
-      <PanelHeader title="Job performance" subtitle="Finished attempts compared with the preceding period. Automation runs are excluded." />
+      <PanelHeader title="Job performance" subtitle="Finished attempts compared with the preceding period." />
       <div className="p-4 space-y-4">
         <div className="flex flex-wrap items-end gap-2 text-xs text-slate-400">
           <label>Window<Select value={filters.range} onChange={e => change('range',e.target.value)}>
@@ -55,6 +56,7 @@ export function PerformancePanel({libraryId}: {libraryId: string}) {
           <label>Jobs<Select value={filters.jobType} onChange={e => change('jobType',e.target.value)}>
             <option value="">All jobs</option><option value="transcode">Transcode</option><option value="health_check">Health check</option>
           </Select></label>
+          <ActivityFilters source={filters.source} script={filters.script} change={change} />
           <label>Node<Select value={filters.nodeId} onChange={e => change('nodeId',e.target.value)}>
             <option value="">All nodes</option>
             {filters.nodeId && !nodes.some(n => n.id === filters.nodeId) && <option value={filters.nodeId}>{filters.nodeId}</option>}
@@ -79,6 +81,8 @@ export function PerformancePanel({libraryId}: {libraryId: string}) {
           <div className="flex flex-wrap gap-x-5 gap-y-1 text-xs text-slate-400">
             <span>{new Date(data.from).toLocaleString()} – {new Date(data.until).toLocaleString()}</span>
             <span>{m.jobsPerHour.toFixed(2)} jobs/hour</span><span>{formatBytes(m.bytesPerHour)}/hour</span>
+            <span>{m.standardJobs} standard</span><span>{m.automationJobs} automation</span>
+            <span>{m.scriptJobs} with scripts</span>
             <span>{m.grew} larger outputs</span><span>{m.cancelled} cancelled</span>
             {m.lastFinished && <span>Latest finish {new Date(m.lastFinished).toLocaleString()}</span>}
           </div>
@@ -88,20 +92,20 @@ export function PerformancePanel({libraryId}: {libraryId: string}) {
               <caption className="sr-only">Finished job performance by group</caption>
               <thead className="text-slate-400"><tr>
                 <th className="text-left">{dimensions[filters.groupBy as keyof typeof dimensions]}</th>
-                {['Jobs','Succeeded','Failed','Failure rate','Input','Mean','Median','P95','Longest'].map(t => <th className="p-2 whitespace-nowrap" key={t}>{t}</th>)}
+                {['Jobs','Automation','With scripts','Succeeded','Failed','Failure rate','Input','Mean','Median','P95','Longest'].map(t => <th className="p-2 whitespace-nowrap" key={t}>{t}</th>)}
               </tr></thead>
               <tbody>{data.groups.map(({id,name,metrics: g}) =>
                 <tr key={id} className="border-t border-slate-800 hover:bg-slate-800/40">
                   <th scope="row" className="py-3 pr-3 text-left font-medium text-cyan-200 whitespace-nowrap" title={id}>{name}</th>
-                  {[g.jobs, g.succeeded, g.failed, g.failurePct == null ? '—' : g.failurePct.toFixed(1)+'%',
+                  {[g.jobs, g.automationJobs, g.scriptJobs, g.succeeded, g.failed, g.failurePct == null ? '—' : g.failurePct.toFixed(1)+'%',
                     formatBytes(g.inputBytes),seconds(g.meanSecs),seconds(g.medianSecs),seconds(g.p95Secs),seconds(g.maxSecs)]
                     .map((value,i) => <td className="p-2 whitespace-nowrap" key={i}>{value}</td>)}
                 </tr>)}</tbody>
             </table>
           </div>}
           <p className="text-xs text-slate-400">
-            {data.truncated && (['day','hour'].includes(filters.groupBy) ? 'Showing the most recent groups. ' : 'Showing groups with the most jobs. ')}
-            Totals include all matching jobs. Staged outputs count as successful attempts. Failure rates exclude cancellations.
+            {data.truncated && (['day','hour','week','month'].includes(filters.groupBy) ? 'Showing the most recent groups. ' : 'Showing groups with the most jobs. ')}
+            Totals include all matching jobs. Staged outputs count as successful attempts. Failure rates exclude cancellations. {scriptNote}
           </p>
         </>}
       </div>

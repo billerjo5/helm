@@ -13,6 +13,8 @@ pub struct PerformanceQuery {
     pub library_id: Option<String>,
     pub node_id: Option<String>,
     pub job_type: Option<String>,
+    pub source: Option<String>,
+    pub script: Option<String>,
     pub limit: Option<u16>,
 }
 
@@ -20,10 +22,28 @@ impl PerformanceQuery {
     pub fn window(&self) -> Option<Duration> {
         if !matches!(
             self.group_by.as_deref(),
-            None | Some("node" | "library" | "jobType" | "day" | "hour")
+            None | Some(
+                "source"
+                    | "script"
+                    | "node"
+                    | "library"
+                    | "jobType"
+                    | "outcome"
+                    | "workerSlot"
+                    | "day"
+                    | "hour"
+                    | "week"
+                    | "month"
+            )
         ) || !matches!(
             self.job_type.as_deref(),
             None | Some("health_check" | "transcode")
+        ) || !matches!(
+            self.source.as_deref(),
+            None | Some("standard" | "automation" | "all")
+        ) || !matches!(
+            self.script.as_deref(),
+            None | Some("recorded" | "unrecorded")
         ) || !(1..=200).contains(&self.limit.unwrap_or(20))
         {
             return None;
@@ -31,6 +51,7 @@ impl PerformanceQuery {
         Some(match self.range.as_deref().unwrap_or("24h") {
             "1h" => Duration::hours(1),
             "24h" => Duration::days(1),
+            "3d" => Duration::days(3),
             "7d" => Duration::days(7),
             "30d" => Duration::days(30),
             "90d" => Duration::days(90),
@@ -45,6 +66,11 @@ impl PerformanceQuery {
 #[serde(rename_all = "camelCase")]
 pub struct Metrics {
     pub jobs: i64,
+    pub transcode_jobs: i64,
+    pub health_check_jobs: i64,
+    pub standard_jobs: i64,
+    pub automation_jobs: i64,
+    pub script_jobs: i64,
     pub succeeded: i64,
     pub failed: i64,
     pub cancelled: i64,
@@ -80,6 +106,14 @@ pub struct Group {
 }
 
 impl Database {
+    pub async fn record_script_launch(&self, job_id: &str) -> Result<()> {
+        sqlx::query("UPDATE jobs SET script_launched = 1 WHERE id = ?")
+            .bind(job_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn performance(
         &self,
         q: &PerformanceQuery,
@@ -92,7 +126,7 @@ impl Database {
         let previous_from = from - window;
         let limit = q.limit.unwrap_or(20) as usize;
         let group = q.group_by.as_deref().unwrap_or("node");
-        let chronological = matches!(group, "day" | "hour");
+        let chronological = matches!(group, "day" | "hour" | "week" | "month");
         let mut report = Performance {
             from,
             until,
@@ -113,6 +147,8 @@ impl Database {
             .bind(group)
             .bind(chronological)
             .bind(limit as i64 + 3)
+            .bind(q.source.as_deref().unwrap_or("standard"))
+            .bind(&q.script)
             .fetch_all(&self.pool)
             .await?;
         for r in rows {
@@ -123,14 +159,21 @@ impl Database {
             let input_bytes: i64 = r.try_get("input_bytes")?;
             let hours = if kind == 2 && chronological {
                 let start: i64 = r.try_get("bucket_start")?;
-                let width = if group == "day" { 86400 } else { 3600 };
-                (until.timestamp().min(start + width) - from.timestamp().max(start)).max(1) as f64
-                    / 3600.
+                let end: i64 = r.try_get("bucket_end")?;
+                (until.timestamp_millis().min(end * 1000)
+                    - from.timestamp_millis().max(start * 1000))
+                .max(1) as f64
+                    / 3_600_000.
             } else {
                 window.num_hours() as f64
             };
             let metrics = Metrics {
                 jobs,
+                transcode_jobs: r.try_get("transcode_jobs")?,
+                health_check_jobs: r.try_get("health_check_jobs")?,
+                standard_jobs: r.try_get("standard_jobs")?,
+                automation_jobs: r.try_get("automation_jobs")?,
+                script_jobs: r.try_get("script_jobs")?,
                 failed,
                 succeeded,
                 input_bytes,

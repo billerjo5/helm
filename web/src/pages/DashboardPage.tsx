@@ -1,3 +1,4 @@
+import { JobTrends, TrendEditor } from '../components/JobTrends';
 import type { UserRole } from '../types/helm';
 import { useMemo, useState, type ReactNode } from 'react';
 import { StagingCapacity, useStagingReview } from '../components/StagingReview';
@@ -43,6 +44,8 @@ import { formatBytes, formatUptime } from '../lib/format';
 import {
   DEFAULT_OVERVIEW_LAYOUT,
   WIDGET_CATALOG,
+  RESOURCE_WINDOWS,
+  resourcePin,
   addWidgetToLayout,
   effectiveLayouts,
   filterCatalog,
@@ -161,6 +164,7 @@ export function DashboardPage({
     void refetchLibraries();
     void refetchStaged();
     void refetchJobs();
+    void qc.invalidateQueries({ queryKey: ['performance'] });
     void qc.invalidateQueries({ queryKey: ['stats-resources'] });
     void qc.invalidateQueries({ queryKey: ['stats-inventory'] });
     void qc.invalidateQueries({ queryKey: ['stats-annual'] });
@@ -331,8 +335,10 @@ export function DashboardPage({
     : nodes.filter((n) => n.status === 'online' || !hiddenNodeSet.has(n.id));
   const hiddenOfflineCount = nodes.filter((n) => n.status !== 'online' && hiddenNodeSet.has(n.id)).length;
 
+  const historyRange = resourcePin(currentLayout.historyRange) ?? '24h';
   const renderWidget = (w: DashboardWidget): ReactNode => {
     const customTitle = w.title;
+    const resourceRange = resourcePin(w.range) ?? historyRange;
     switch (w.kind) {
       case 'kpi_cards':
         return (
@@ -738,11 +744,15 @@ export function DashboardPage({
             refetchInterval={refreshMs ? Math.max(refreshMs, 15_000) : false}
           />
         );
+      case 'job_trends':
+        return <JobTrends widget={w} libraries={libraries} nodes={nodes} sharedRange={historyRange}
+          refresh={refreshMs ? Math.max(refreshMs, 30_000) : false} />;
       case 'resource_history':
         return (
           <ResourceHistoryWidget
             title={customTitle}
-            initialRange={w.range}
+            key={currentLayout.id + '/' + resourceRange}
+            initialRange={resourceRange}
             refetchInterval={refreshMs ? Math.max(refreshMs, 30_000) : false}
           />
         );
@@ -750,7 +760,8 @@ export function DashboardPage({
         return (
           <WorkerHistoryWidget
             title={customTitle}
-            initialRange={w.range}
+            key={currentLayout.id + '/' + resourceRange}
+            initialRange={resourceRange}
             refetchInterval={refreshMs ? Math.max(refreshMs, 30_000) : false}
           />
         );
@@ -907,7 +918,7 @@ export function DashboardPage({
               size="xs"
               onClick={() => {
                 qc.setQueryData(['dashboard-workspace'], conflictLatest);
-                setDraft(conflictLatest);
+                setDraft({ ...conflictLatest, layouts: effectiveLayouts(conflictLatest) });
                 setConflictLatest(null);
               }}
             >
@@ -961,6 +972,14 @@ export function DashboardPage({
             }
           />
           <div className="p-4 space-y-4">
+            <label className="flex flex-wrap items-center gap-2 text-xs text-slate-300">
+              Default history period
+              <Select className="!w-24" value={historyRange}
+                onChange={e => updateCurrentDraftLayout(l => ({...l, historyRange:e.target.value}))}>
+                {RESOURCE_WINDOWS.map(r => <option key={r}>{r}</option>)}
+              </Select>
+              <span className="text-slate-400">Applies to unpinned job trends, resource history and worker history.</span>
+            </label>
             {/* Dashboard Rename / Create / Delete */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <div className="flex items-center gap-2">
@@ -1031,11 +1050,11 @@ export function DashboardPage({
                 {currentLayout.widgets.map((w, idx) => (
                   <div
                     key={w.id}
-                    className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-inset px-2.5 py-2"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-inset px-2.5 py-2"
                   >
                     <Input
                       aria-label={`Widget title for ${w.kind}`}
-                      className="!py-1 !text-xs"
+                      className="min-w-32 flex-1 !py-1 !text-xs"
                       placeholder={WIDGET_CATALOG.find((c) => c.kind === w.kind)?.label ?? w.kind}
                       value={w.title ?? ''}
                       onChange={(e) =>
@@ -1094,6 +1113,18 @@ export function DashboardPage({
                         <Trash2 className="h-3 w-3 text-rose-400" />
                       </Button>
                     </div>
+                    {w.kind === 'job_trends' && <TrendEditor widget={w} nodes={nodes} libraries={libraries}
+                      sharedRange={historyRange}
+                      change={patch => updateCurrentDraftLayout(l => updateWidgetInLayout(l,w.id,patch))} />}
+                    {(w.kind === 'resource_history' || w.kind === 'worker_history') && (
+                      <label className="w-full text-xs text-slate-400">Saved period
+                        <Select value={resourcePin(w.range) ?? ''}
+                          onChange={e => updateCurrentDraftLayout(l => updateWidgetInLayout(l,w.id,{range:e.target.value || undefined}))}>
+                          <option value="">Dashboard ({historyRange})</option>
+                          {RESOURCE_WINDOWS.map(r => <option key={r}>{r}</option>)}
+                        </Select>
+                      </label>
+                    )}
                   </div>
                 ))}
               </div>

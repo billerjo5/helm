@@ -14,6 +14,7 @@ export type WidgetKind =
   | 'libraries'
   | 'recent_jobs'
   | 'recent_failures'
+  | 'job_trends'
   | 'resource_history'
   | 'worker_history'
   | 'node_library_matrix'
@@ -34,6 +35,7 @@ export interface DashboardWidget {
 }
 
 export interface DashboardLayout {
+  historyRange?: string;
   id: string;
   name: string;
   widgets: DashboardWidget[];
@@ -62,6 +64,7 @@ export const WIDGET_CATALOG: WidgetCatalogEntry[] = [
   { kind: 'libraries', label: 'Libraries Quick Actions', description: 'Trigger immediate scans and inspect library status.', category: 'live', defaultSpan: 1 },
   { kind: 'recent_jobs', label: 'Recent Jobs', description: 'Latest finished and running jobs with instant log access.', category: 'live', defaultSpan: 1 },
   { kind: 'recent_failures', label: 'Recent Failures', description: 'Latest failed and cancelled jobs with direct jump-to-report links.', category: 'history', defaultSpan: 1 },
+  { kind: 'job_trends', label: 'Job trends', description: 'Compare job outcomes, automation and script activity by time, library, worker and queue.', category: 'history', defaultSpan: 2 },
   { kind: 'resource_history', label: 'Server Resource & API History', description: 'Historical CPU, RAM, server RSS and API endpoint response times.', category: 'history', defaultSpan: 2 },
   { kind: 'worker_history', label: 'Running Workers & Verdict History', description: 'Historical active worker pools (CPU/GPU/Health) and verdict trends.', category: 'history', defaultSpan: 2 },
   { kind: 'node_library_matrix', label: 'Node × Library Matrix', description: 'Compare job counts, failure rates and savings across nodes and libraries.', category: 'history', defaultSpan: 2 },
@@ -73,6 +76,10 @@ export const WIDGET_CATALOG: WidgetCatalogEntry[] = [
 
 export const RESOURCE_WINDOWS = ['1h', '24h', '3d', '7d', '30d', '180d'] as const;
 export type ResourceWindow = (typeof RESOURCE_WINDOWS)[number];
+
+export function resourcePin(range?: string) {
+  return RESOURCE_WINDOWS.find(value => value === range);
+}
 
 export const DEFAULT_OVERVIEW_LAYOUT: DashboardLayout = {
   id: 'overview',
@@ -262,8 +269,27 @@ export function slugifyLayoutId(name: string, existingIds: Iterable<string>): st
   return `${base}-${n}`;
 }
 
+// Imported and API-authored widgets can lack IDs or repeat them. Reserve all
+// supplied IDs first so a generated ID never displaces a later valid widget.
+function normalizeWidgetIds(layout: DashboardLayout): DashboardLayout {
+  const ids = layout.widgets.map(w => typeof w.id === 'string' ? w.id.trim() : '');
+  const reserved = new Set(ids);
+  const seen = new Set<string>();
+  const widgets = layout.widgets.map((w, index) => {
+    let id = ids[index];
+    if (!id || seen.has(id)) {
+      let n = index + 1;
+      do { id = `${w.kind}-${n++}`; } while (reserved.has(id));
+      reserved.add(id);
+    }
+    seen.add(id);
+    return w.id === id ? w : {...w, id};
+  });
+  return widgets.every((w, i) => w === layout.widgets[i]) ? layout : {...layout, widgets};
+}
+
 export function effectiveLayouts(workspace: DashboardWorkspace): DashboardLayout[] {
-  return workspace.layouts.length > 0 ? workspace.layouts : [DEFAULT_OVERVIEW_LAYOUT];
+  return workspace.layouts.length > 0 ? workspace.layouts.map(normalizeWidgetIds) : [DEFAULT_OVERVIEW_LAYOUT];
 }
 
 export function resetLayoutToDefault(layout: DashboardLayout): DashboardLayout {
@@ -360,7 +386,7 @@ export function parseImportedLayout(raw: string, existingIds: Iterable<string>):
     }
     return {
       ...w,
-      id: typeof w.id === 'string' && w.id.trim() ? w.id.trim() : `${w.kind}-${idx + 1}`,
+      id: typeof w.id === 'string' ? w.id : '',
       kind: w.kind.trim(),
       span: w.span === 1 ? 1 : 2,
       title: typeof w.title === 'string' && w.title.trim() ? w.title.trim() : undefined,
@@ -370,7 +396,8 @@ export function parseImportedLayout(raw: string, existingIds: Iterable<string>):
   const validRawId = /^[A-Za-z0-9_-]{1,100}$/.test(rawId);
   const taken = new Set(existingIds);
   const id = validRawId && !taken.has(rawId) ? rawId : slugifyLayoutId(name, taken);
-  return { id, name, widgets };
+  const historyRange = RESOURCE_WINDOWS.find(r => r === obj.historyRange);
+  return normalizeWidgetIds({ id, name, widgets, ...(historyRange ? {historyRange} : {}) });
 }
 
 export function filterCatalog(query: string, category: WidgetCategory | 'all'): WidgetCatalogEntry[] {
