@@ -729,6 +729,8 @@ fn is_admin_only_path(path: &str, method: &Method) -> bool {
     // Every database backup endpoint (create, list, download, delete, restore) is strictly admin-only
     // because backups contain password hashes, API key hashes, and integration credentials.
     if p == "/system/cache"
+        || p == "/system/onboarding"
+        || p.starts_with("/system/onboarding/")
         || p == "/system/backup"
         || p == "/system/backups"
         || p.starts_with("/system/backups/")

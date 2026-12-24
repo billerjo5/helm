@@ -29,6 +29,7 @@ pub mod servers;
 pub mod runtime;
 pub mod system_ops;
 pub mod updater;
+pub mod onboarding;
 
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
@@ -845,7 +846,8 @@ fn build_api_router(state: AppState, include_worker_endpoints: bool, endpoint_me
         .merge(library_maintenance::routes())
         .merge(node_controls::routes())
         .merge(dashboards::routes())
-        .merge(help_console::routes());
+        .merge(help_console::routes())
+        .merge(onboarding::routes());
 
     let api_v2 = Router::new()
         .route("/status", get(external::external_widget_status))
@@ -3847,6 +3849,7 @@ fn filter_public_settings(
     map.remove("auth_signing_secret_digest");
     map.remove(mcp::MCP_SETTINGS_KEY);
     map.remove(servers::REMOTE_SERVERS_SETTING_KEY);
+    map.remove(onboarding::ONBOARDING_SETTING_KEY);
     map
 }
 
@@ -3931,6 +3934,11 @@ async fn put_settings(
     if body.contains_key(servers::REMOTE_SERVERS_SETTING_KEY) {
         return Err(ApiError::bad_request(
             "Remote Helm server connections must be managed via /api/v1/servers",
+        ));
+    }
+    if body.contains_key(onboarding::ONBOARDING_SETTING_KEY) {
+        return Err(ApiError::bad_request(
+            "Onboarding state must be managed via /api/v1/system/onboarding",
         ));
     }
     if let Some(raw_order) = body.get("queue_order") {

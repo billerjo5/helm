@@ -36,9 +36,15 @@ import { SystemDeploymentPanel } from '../components/SystemDeploymentPanel';
 export function SettingsPage({
   onAuthChanged,
   onOpenHelp,
+  onOpenOnboarding,
+  focusSection,
+  onConsumedFocusSection,
 }: {
   onAuthChanged?: () => void;
   onOpenHelp?: (tab: 'guide' | 'console' | 'unraid' | 'tuning') => void;
+  onOpenOnboarding?: () => void;
+  focusSection?: 'backups' | null;
+  onConsumedFocusSection?: () => void;
 }) {
   const qc = useQueryClient();
   const { notify } = useToast();
@@ -119,6 +125,13 @@ export function SettingsPage({
     queryKey: ['system-settings'],
     queryFn: helmApi.settings,
   });
+
+  useEffect(() => {
+    if (focusSection === 'backups') {
+      document.getElementById('settings-backups-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      onConsumedFocusSection?.();
+    }
+  }, [focusSection, onConsumedFocusSection]);
 
   const [savingOrder, setSavingOrder] = useState(false);
   const globalQueueOrder: QueueOrder =
@@ -627,20 +640,29 @@ export function SettingsPage({
           title="Console Preferences & Help"
           subtitle="Language (9 locales), notifications, safe encoder help console, Unraid GPU guides and catalog tuning"
           action={
-            onOpenHelp && (
+            (onOpenHelp || (isAdmin && onOpenOnboarding)) && (
               <div className="flex flex-wrap items-center gap-1.5">
-                <Button variant="secondary" size="xs" onClick={() => onOpenHelp('guide')}>
-                  Guided Setup
-                </Button>
-                <Button variant="secondary" size="xs" onClick={() => onOpenHelp('console')}>
-                  Help Console
-                </Button>
-                <Button variant="ghost" size="xs" onClick={() => onOpenHelp('unraid')}>
-                  Unraid GPU Guides
-                </Button>
-                <Button variant="ghost" size="xs" onClick={() => onOpenHelp('tuning')}>
-                  Catalog Tuning
-                </Button>
+                {isAdmin && onOpenOnboarding && (
+                  <Button variant="primary" size="xs" onClick={onOpenOnboarding}>
+                    First-Run Setup Wizard
+                  </Button>
+                )}
+                {onOpenHelp && (
+                  <>
+                    <Button variant="secondary" size="xs" onClick={() => onOpenHelp('guide')}>
+                      Guided Setup
+                    </Button>
+                    <Button variant="secondary" size="xs" onClick={() => onOpenHelp('console')}>
+                      Help Console
+                    </Button>
+                    <Button variant="ghost" size="xs" onClick={() => onOpenHelp('unraid')}>
+                      Unraid GPU Guides
+                    </Button>
+                    <Button variant="ghost" size="xs" onClick={() => onOpenHelp('tuning')}>
+                      Catalog Tuning
+                    </Button>
+                  </>
+                )}
               </div>
             )
           }
@@ -1212,6 +1234,7 @@ export function SettingsPage({
 
       {/* Database Backups & Live Restore */}
       {isAdmin && (
+        <div id="settings-backups-panel">
         <Panel>
           <PanelHeader
             title={`Database Backups & Live Restore (${backups.length})`}
@@ -1571,6 +1594,7 @@ export function SettingsPage({
             )}
           </div>
         </Panel>
+        </div>
       )}
 
       {/* Global Flow Variables */}
