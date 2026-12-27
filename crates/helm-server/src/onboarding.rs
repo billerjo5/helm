@@ -219,12 +219,14 @@ pub fn inspect_directory(
     };
 
     // Source checks must not generate events on a watched media directory.
-    let writable = (role == "cache" && is_dir)
+    let overlaps = compare_path.is_some_and(|other| {
+        !other.as_os_str().is_empty() && paths_overlap(path, other)
+    });
+    let writable = (role == "cache" && is_dir && !overlaps)
         .then(|| tempfile::NamedTempFile::new_in(path).is_ok());
 
     let (free_bytes, total_bytes) = disk_space_for_path(path);
     let mut warnings = Vec::new();
-    let mut overlaps = false;
 
     if !exists {
         warnings.push("Directory does not exist on the server host yet.".to_string());
@@ -250,14 +252,11 @@ pub fn inspect_directory(
         }
     }
 
-    if let Some(other) = compare_path {
-        if !other.as_os_str().is_empty() && paths_overlap(path, other) {
-            overlaps = true;
-            warnings.push(
-                "Cache directory overlaps the media source directory; choose an isolated cache path."
-                    .to_string(),
-            );
-        }
+    if overlaps {
+        warnings.push(
+            "Cache directory overlaps the media source directory. Choose an isolated cache path."
+                .to_string(),
+        );
     }
 
     let ok = exists && is_dir && readable && (role != "cache" || writable == Some(true)) && !overlaps;
@@ -1006,6 +1005,7 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(overlap["ok"], false);
+        assert!(overlap["writable"].is_null());
         assert!(overlap["warnings"]
             .as_array()
             .unwrap()
