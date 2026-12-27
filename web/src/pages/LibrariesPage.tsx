@@ -1,3 +1,5 @@
+import { openTdarrImportModal } from '../components/TdarrImportModal';
+import { canAccessTdarrImport } from '../lib/tdarrImport';
 import { QUEUE_ORDER_LABELS } from '../types/helm';
 import { ConfigurationTools } from '../components/ConfigurationTools';
 import { ScheduleGrid } from '../components/ScheduleGrid';
@@ -439,6 +441,7 @@ export function LibrariesPage({
   const canWrite =
     !authStatus?.authEnabled ||
     (authStatus?.user?.role !== 'viewer' && Boolean(authStatus?.authenticated));
+  const canImportTdarr = canAccessTdarrImport(authStatus);
 
   const [historyOpen, setHistoryOpen] = useState(false);
 
@@ -481,9 +484,16 @@ export function LibrariesPage({
           subtitle={`${libraries.length} configured`}
           icon={<Layers className="h-4 w-4 text-cyan-400" />}
           action={
-            <Button variant="primary" size="xs" onClick={() => selectDraft(toDraft())}>
-              <Plus className="h-3.5 w-3.5" /> New
-            </Button>
+            <div className="flex items-center gap-1.5">
+              {canImportTdarr && (
+                <Button variant="secondary" size="xs" onClick={openTdarrImportModal}>
+                  <Download className="h-3.5 w-3.5" /> Import Tdarr
+                </Button>
+              )}
+              <Button variant="primary" size="xs" onClick={() => selectDraft(toDraft())}>
+                <Plus className="h-3.5 w-3.5" /> New
+              </Button>
+            </div>
           }
         />
         <LibrariesGlobalToolbar libraries={libraries} scanStates={scanStates} canWrite={canWrite} />
@@ -545,9 +555,16 @@ export function LibrariesPage({
               title="Select a library or create a new one"
               description="Configure source folders, cache directory, FFmpeg / HandBrakeCLI / MKVToolNix encoding rules, health checks, and 7×24 schedules."
               action={
-                <Button variant="primary" onClick={() => selectDraft(toDraft())}>
-                  <Plus className="h-4 w-4" /> Create Library
-                </Button>
+                <div className="flex items-center justify-center gap-2 flex-wrap">
+                  <Button variant="primary" onClick={() => selectDraft(toDraft())}>
+                    <Plus className="h-4 w-4" /> Create Library
+                  </Button>
+                  {canImportTdarr && (
+                    <Button variant="secondary" onClick={openTdarrImportModal}>
+                      <Download className="h-4 w-4" /> Import from Tdarr
+                    </Button>
+                  )}
+                </div>
               }
             />
           </Panel>

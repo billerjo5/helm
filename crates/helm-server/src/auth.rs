@@ -710,6 +710,9 @@ fn is_user_self_service_path(norm_path: &str) -> bool {
 
 fn is_admin_only_path(path: &str, method: &Method) -> bool {
     let p = path.strip_prefix("/api/v1").unwrap_or(path);
+    if p.starts_with("/tdarr/") {
+        return true;
+    }
     if p.starts_with("/files/") && (p.ends_with("/download") || p.ends_with("/move")) {
         return true;
     }
@@ -1473,6 +1476,10 @@ mod recovery_access_tests {
         for (path,method) in [
             ("/api/v1/system/cache", Method::GET),
             ("/api/v1/system/cache", Method::POST),
+            ("/tdarr/status", Method::GET),
+            ("/api/v1/tdarr/preview", Method::POST),
+            ("/tdarr/apply", Method::POST),
+            ("/tdarr/undo", Method::POST),
             ("/files/123/download", Method::GET),
             ("/files/123/download", Method::HEAD),
             ("/files/123/move", Method::POST),

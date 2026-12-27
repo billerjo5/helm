@@ -9,6 +9,8 @@ mod file_selection;
 pub use file_selection::*;
 mod library_maintenance;
 mod library_status;
+mod tdarr;
+pub use tdarr::ImportBatch;
 mod access;
 mod dashboards;
 pub use dashboards::*;
@@ -801,6 +803,16 @@ impl Database {
     }
 
     pub async fn create_library(&self, req: CreateLibraryRequest) -> Result<Library> {
+        let mut tx = self.pool.begin().await?;
+        let lib = Self::create_library_tx(&mut tx, req).await?;
+        tx.commit().await?;
+        Ok(lib)
+    }
+
+    async fn create_library_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        req: CreateLibraryRequest,
+    ) -> Result<Library> {
         let now = Utc::now().to_rfc3339();
         let id = Uuid::new_v4().to_string();
         let schedule = if req.schedule.len() == 168 {
@@ -852,7 +864,6 @@ impl Database {
             updated_at: now,
         };
 
-        let mut tx = self.pool.begin().await?;
         sqlx::query(
             r#"
             INSERT INTO libraries (
@@ -900,12 +911,12 @@ impl Database {
         .bind(serde_json::to_string(&lib.variables)?)
         .bind(&lib.created_at)
         .bind(&lib.updated_at)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
 
         let snap = serde_json::to_string(&lib)?;
         record_config_revision_tx(
-            &mut tx,
+            tx,
             ConfigEntityType::Library,
             &lib.id,
             &lib.name,
@@ -914,7 +925,6 @@ impl Database {
             &lib.created_at,
         )
         .await?;
-        tx.commit().await?;
 
         Ok(lib)
     }

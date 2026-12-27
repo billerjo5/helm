@@ -2,6 +2,7 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import App from './App';
+import { TdarrImportHost } from './components/TdarrImportModal';
 import { ToastProvider } from './components/Toast';
 import { I18nProvider } from './lib/i18n';
 import './index.css';
@@ -21,6 +22,7 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
       <I18nProvider>
         <ToastProvider>
           <App />
+          <TdarrImportHost />
         </ToastProvider>
       </I18nProvider>
     </QueryClientProvider>

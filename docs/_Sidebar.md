@@ -6,6 +6,7 @@
 
 #### Core Workflows
 - **[Libraries & Staging](Libraries-and-Staging)**
+- **[Import from Tdarr](Tdarr-Migration)**
 - **[Flow Studio](Flow-Studio)**
 - **[Perceptual Quality Metrics](Perceptual-Quality-Metrics)**
 - **[Audio, Subtitles & Metadata](Audio-Subtitle-and-Metadata)**
