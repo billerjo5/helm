@@ -246,3 +246,19 @@ export function summarizeReadiness(readiness: OnboardingReadiness): {
     runtimePathsOk,
   };
 }
+
+export function needsAdminSetup(choice: 'open' | 'local', authActive: boolean) {
+  return choice === 'local' && !authActive;
+}
+
+export interface CheckedPaths {
+  source: PathCheckResult | null;
+  cache: PathCheckResult | null;
+}
+
+// A result covers a pair. Changing the other directory invalidates the overlap check.
+export function currentPathChecks(source: string, cache: string, checks: CheckedPaths | null) {
+  if (checks && (checks.source?.path ?? '') === source.trim() &&
+      (checks.cache?.path ?? '') === cache.trim()) return checks;
+  return { source: null, cache: null };
+}

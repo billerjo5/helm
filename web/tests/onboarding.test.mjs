@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   TDARR_IMPORT_HASH,
+  needsAdminSetup,
+  currentPathChecks,
   buildWizardLibrarySeed,
   canAccessOnboarding,
   isTdarrImportHash,
@@ -196,4 +198,19 @@ test('summarizeExistingData and summarizeReadiness format summaries accurately',
   assert.equal(readiness.optionalToolsInstalled, 1);
   assert.equal(readiness.optionalToolsTotal, 1);
   assert.equal(readiness.runtimePathsOk, true);
+});
+
+test('local login requires successful setup before continuing', () => {
+  assert.equal(needsAdminSetup('local', false), true);
+  assert.equal(needsAdminSetup('local', true), false);
+  assert.equal(needsAdminSetup('open', false), false);
+});
+
+test('late validation results cannot approve a changed source or cache', () => {
+  const pair = { source: { path: '/media', ok: true }, cache: { path: '/cache', ok: true } };
+  const empty = { source: null, cache: null };
+  assert.deepEqual(currentPathChecks('/media', '/media/cache', pair), empty);
+  assert.deepEqual(currentPathChecks('/cache', '/cache', pair), empty);
+  assert.deepEqual(currentPathChecks(' /media ', '/cache', pair), pair);
+  assert.deepEqual(currentPathChecks('', '/cache', { ...pair, source: null }), { ...pair, source: null });
 });

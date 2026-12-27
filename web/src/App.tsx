@@ -26,6 +26,7 @@ import { getWebAppVersion, isVersionMismatch } from './lib/runtime';
 import { LiveEventsProvider, useLiveEvents } from './hooks/useLiveEvents';
 import { JobReportDrawer } from './components/JobReportDrawer';
 import { HelpCenterDrawer } from './components/HelpCenterDrawer';
+import { useToast } from './components/Toast';
 import { FirstRunWizard } from './components/FirstRunWizard';
 import { ThemeToggle } from './components/ThemeToggle';
 import { LoginScreen } from './components/LoginScreen';
@@ -180,8 +181,9 @@ function HelmShell({
     try { localStorage.setItem('helm.nav.compact', String(!collapsed)); } catch { /* session only */ }
   };
   const { connected } = useLiveEvents();
+  const { notify } = useToast();
   const onboardingEligible = canAccessOnboarding(authStatus);
-  const { data: onboardingState } = useQuery({
+  const { data: onboardingState, refetch: refreshOnboarding } = useQuery({
     queryKey: ['system-onboarding'],
     queryFn: helmApi.getOnboarding,
     enabled: onboardingEligible,
@@ -399,7 +401,12 @@ function HelmShell({
                   }}
                   onOpenOnboarding={
                     onboardingEligible
-                      ? () => {
+                      ? async () => {
+                          const refreshed = await refreshOnboarding();
+                          if (refreshed.isError) {
+                            notify('error', 'Could not load setup', refreshed.error.message);
+                            return;
+                          }
                           setWizardReopenedManually(true);
                           setWizardOpen(true);
                         }
@@ -422,29 +429,31 @@ function HelmShell({
         onClose={() => setHelpOpen(false)}
         onNavigate={(tab) => setActiveTab(tab as NavKey)}
       />
-      <FirstRunWizard
-        open={wizardOpen}
-        reopenedManually={wizardReopenedManually}
-        onboarding={onboardingState}
-        authStatus={authStatus}
-        onClose={() => {
-          setWizardOpen(false);
-          setWizardDismissedInSession(true);
-        }}
-        onAuthChanged={onAuthChanged}
-        onNavigate={(tab, opts) => {
-          if (opts?.focusSection) setSettingsFocusSection(opts.focusSection);
-          setActiveTab(tab as NavKey);
-        }}
-        onOpenCreateLibrary={(seed) => {
-          setPendingLibrarySeed(seed);
-          setActiveTab('libraries');
-        }}
-        onOpenHelp={(tab) => {
-          setHelpInitialTab(tab);
-          setHelpOpen(true);
-        }}
-      />
+      {wizardOpen && onboardingEligible && (
+        <FirstRunWizard
+          open
+          reopenedManually={wizardReopenedManually}
+          onboarding={onboardingState}
+          authStatus={authStatus}
+          onClose={() => {
+            setWizardOpen(false);
+            setWizardDismissedInSession(true);
+          }}
+          onAuthChanged={onAuthChanged}
+          onNavigate={(tab, opts) => {
+            if (opts?.focusSection) setSettingsFocusSection(opts.focusSection);
+            setActiveTab(tab as NavKey);
+          }}
+          onOpenCreateLibrary={(seed) => {
+            setPendingLibrarySeed(seed);
+            setActiveTab('libraries');
+          }}
+          onOpenHelp={(tab) => {
+            setHelpInitialTab(tab);
+            setHelpOpen(true);
+          }}
+        />
+      )}
     </div>
   );
 }

@@ -31,7 +31,9 @@ import {
   summarizeExistingData,
   summarizeReadiness,
   type OnboardingStateResponse,
-  type PathCheckResult,
+  currentPathChecks,
+  needsAdminSetup,
+  type CheckedPaths,
   type WizardLibrarySeed,
 } from '../lib/onboarding';
 import { formatBytes, formatRelativeTime } from '../lib/format';
@@ -81,15 +83,17 @@ export function FirstRunWizard({
 
   // Step 2: Path & Cache checks
   const [sourcePath, setSourcePath] = useState('');
-  const [cachePath, setCachePath] = useState('');
+  const [cachePath, setCachePath] = useState(
+    () => onboarding?.readiness.paths.find((path) => path.key === 'cacheDir')?.path ?? '/tmp/helm-cache',
+  );
   const [checkingPaths, setCheckingPaths] = useState(false);
-  const [sourceCheck, setSourceCheck] = useState<PathCheckResult | null>(null);
-  const [cacheCheck, setCacheCheck] = useState<PathCheckResult | null>(null);
+  const [checks, setChecks] = useState<CheckedPaths | null>(null);
+  const { source: sourceCheck, cache: cacheCheck } = currentPathChecks(sourcePath, cachePath, checks);
   const [pickerTarget, setPickerTarget] = useState<'source' | 'cache' | null>(null);
 
   // Step 3: Workers
-  const [workerDraft, setWorkerDraft] = useState<WorkerLimits | null>(null);
-  const [workerPaused, setWorkerPaused] = useState(false);
+  const [workerDraft, setWorkerDraft] = useState<Partial<WorkerLimits>>({});
+  const [pauseChange, setPauseChange] = useState<boolean>();
   const [savingWorkers, setSavingWorkers] = useState(false);
   const [workersSaved, setWorkersSaved] = useState(false);
 
@@ -110,38 +114,19 @@ export function FirstRunWizard({
     safetyBackup: string;
   } | null>(null);
 
-  // Reset step whenever the modal opens
-  useEffect(() => {
-    if (!open) return;
-    setStep('welcome');
-    setAuthError(null);
-    setRestoreDone(null);
-    setWorkersSaved(false);
-  }, [open]);
-
-  // Seed default cache path and embedded worker limits from onboarding payload
-  useEffect(() => {
-    if (!open || !onboarding) return;
-    const defaultCache =
-      onboarding.readiness.paths.find((p) => p.key === 'cacheDir')?.path ?? '/tmp/helm-cache';
-    setCachePath((prev) => prev || defaultCache);
-    if (onboarding.readiness.workers.embeddedNode && !workerDraft) {
-      setWorkerDraft({ ...onboarding.readiness.workers.embeddedNode.workerLimits });
-      setWorkerPaused(onboarding.readiness.workers.embeddedNode.paused);
-    }
-  }, [open, onboarding, workerDraft]);
+  const saving = busyAction || enablingAuth || savingWorkers || restoringName !== null;
 
   // Close on Escape
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !pickerTarget) {
+      if (e.key === 'Escape' && !pickerTarget && !saving) {
         onClose();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, pickerTarget, onClose]);
+  }, [open, pickerTarget, onClose, saving]);
 
   // Older or standalone builds may not include the importer.
   const { data: tdarrStatus, isLoading: tdarrLoading } = useQuery({
@@ -171,6 +156,8 @@ export function FirstRunWizard({
   const existingItems = summarizeExistingData(onboarding.existingDataSummary);
   const embeddedNode = readiness.workers.embeddedNode;
   const isAuthAlreadyActive = Boolean(authStatus?.authEnabled && authStatus?.hasUsers);
+  const pendingAdmin = needsAdminSetup(authChoice, isAuthAlreadyActive);
+  const workerPaused = pauseChange ?? embeddedNode?.paused ?? false;
   const hasUsersAuthPaused = Boolean(!authStatus?.authEnabled && authStatus?.hasUsers);
 
   const persistOnboarding = async (
@@ -204,18 +191,17 @@ export function FirstRunWizard({
   };
 
   const handleChooseTdarrMigrate = async () => {
-    if (!tdarrAvailable || busyAction) return;
+    if (!tdarrAvailable || saving) return;
     if (!(await persistOnboarding('complete', 'tdarr_migrate'))) return;
     onClose();
     window.location.hash = TDARR_IMPORT_HASH;
   };
 
   const handleRedetectTools = async () => {
+    if (!embeddedNode) return;
     setRedetecting(true);
     try {
-      if (embeddedNode) {
-        await helmApi.redetectNode(embeddedNode.id);
-      }
+      await helmApi.redetectNode(embeddedNode.id);
       await qc.invalidateQueries({ queryKey: ['system-onboarding'] });
       await qc.invalidateQueries({ queryKey: ['capabilities'] });
       notify('success', 'Hardware and media tools re-detected');
@@ -233,6 +219,7 @@ export function FirstRunWizard({
       notify('error', 'Enter a media source folder or cache folder to check');
       return;
     }
+    setChecks(null);
     setCheckingPaths(true);
     try {
       const [srcRes, cacheRes] = await Promise.all([
@@ -251,8 +238,7 @@ export function FirstRunWizard({
             })
           : Promise.resolve(null),
       ]);
-      setSourceCheck(srcRes);
-      setCacheCheck(cacheRes);
+      setChecks({ source: srcRes, cache: cacheRes });
     } catch (e) {
       notify('error', 'Path check failed', e instanceof Error ? e.message : undefined);
     } finally {
@@ -261,16 +247,18 @@ export function FirstRunWizard({
   };
 
   const handleSaveWorkers = async () => {
-    if (!embeddedNode || !workerDraft) return;
+    if (!embeddedNode || savingWorkers) return;
     setSavingWorkers(true);
     try {
       await helmApi.updateNode(embeddedNode.id, {
-        workerLimits: workerDraft,
-        paused: workerPaused,
+        workerLimits: Object.keys(workerDraft).length ? workerDraft : undefined,
+        paused: pauseChange,
       });
-      setWorkersSaved(true);
       qc.invalidateQueries({ queryKey: ['nodes'] });
-      qc.invalidateQueries({ queryKey: ['system-onboarding'] });
+      await qc.invalidateQueries({ queryKey: ['system-onboarding'] });
+      setWorkerDraft({});
+      setPauseChange(undefined);
+      setWorkersSaved(true);
       notify('success', 'Embedded worker limits updated');
     } catch (e) {
       notify('error', 'Failed to save worker settings', e instanceof Error ? e.message : undefined);
@@ -306,17 +294,19 @@ export function FirstRunWizard({
   };
 
   const handleOpenLibraryCreator = async () => {
+    if (pendingAdmin || saving) return;
     const ok = await persistOnboarding('complete', 'fresh');
     if (!ok) return;
     const seed = buildWizardLibrarySeed({
-      sourcePath: sourceCheck?.ok ? sourcePath : sourcePath.trim() || undefined,
-      cacheDir: cacheCheck?.ok ? cachePath : cachePath.trim() || undefined,
+      sourcePath: sourceCheck?.ok ? sourceCheck.path : undefined,
+      cacheDir: cacheCheck?.ok ? cacheCheck.path : undefined,
     });
     onClose();
     onOpenCreateLibrary(seed);
   };
 
   const handleFinishToDashboard = async () => {
+    if (pendingAdmin || saving) return;
     const ok = await persistOnboarding('complete', 'fresh');
     if (!ok) return;
     notify('success', 'Helm setup complete');
@@ -327,7 +317,7 @@ export function FirstRunWizard({
   const handleRestoreSnapshot = async (name: string) => {
     if (
       !window.confirm(
-        `Restore live database from "${name}"?\n\nHelm will automatically capture a pre-restore safety snapshot first. Active jobs must be paused or stopped.`,
+        `Restore live database from "${name}"?\n\nHelm will automatically capture a pre-restore safety snapshot first. Active jobs must be paused or stopped.${includeAuthOnRestore ? '\n\nThis replaces accounts, API keys and login settings, clears sessions and may disable authentication. Make sure you can sign in with the restored credentials.' : ''}`,
       )
     ) {
       return;
@@ -413,6 +403,7 @@ export function FirstRunWizard({
           </div>
           <button
             type="button"
+            disabled={saving}
             onClick={onClose}
             aria-label="Close setup wizard"
             title={reopenedManually ? 'Close' : 'Dismiss for this session'}
@@ -432,6 +423,7 @@ export function FirstRunWizard({
                 <button
                   key={item.key}
                   type="button"
+                  disabled={saving || (item.key === 'library' && pendingAdmin)}
                   onClick={() => setStep(item.key)}
                   className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
                     active
@@ -541,8 +533,8 @@ export function FirstRunWizard({
                       <h3 className="text-sm font-semibold text-slate-100">Migrate from Tdarr</h3>
                       {tdarrAvailable ? (
                         <p className="mt-1 text-slate-400 leading-relaxed">
-                          Import your Tdarr libraries, schedules, and plugin stacks directly into
-                          Helm using the built-in Tdarr migration assistant.
+                          Preview supported library settings and schedules. Imported libraries start paused.
+                          Flows and plugin stacks need to be recreated in Helm.
                         </p>
                       ) : (
                         <p className="mt-1 text-slate-400 leading-relaxed">
@@ -559,7 +551,7 @@ export function FirstRunWizard({
                       variant={tdarrAvailable ? 'secondary' : 'ghost'}
                       size="xs"
                       className="w-full justify-between"
-                      disabled={!tdarrAvailable || tdarrLoading}
+                      disabled={saving || !tdarrAvailable || tdarrLoading}
                       onClick={handleChooseTdarrMigrate}
                     >
                       <span>
@@ -661,7 +653,7 @@ export function FirstRunWizard({
                   <Button
                     variant="secondary"
                     size="xs"
-                    disabled={redetecting}
+                    disabled={redetecting || !embeddedNode}
                     onClick={handleRedetectTools}
                   >
                     <RefreshCw className={`h-3.5 w-3.5 ${redetecting ? 'animate-spin' : ''}`} />
@@ -679,8 +671,8 @@ export function FirstRunWizard({
                     </div>
                     <p className="text-rose-200/85 mt-0.5">
                       Install FFmpeg and FFprobe on <code className="font-mono">PATH</code> (or set{' '}
-                      <code className="font-mono">--ffmpeg-bin</code> /{' '}
-                      <code className="font-mono">--ffprobe-bin</code>) before starting transcode
+                      <code className="font-mono">HELM_FFMPEG_PATH</code> /{' '}
+                      <code className="font-mono">HELM_FFPROBE_PATH</code>) before starting transcode
                       jobs.
                     </p>
                   </div>
@@ -854,7 +846,7 @@ export function FirstRunWizard({
                         value={sourcePath}
                         onChange={(e) => {
                           setSourcePath(e.target.value);
-                          setSourceCheck(null);
+                          setChecks(null);
                         }}
                       />
                       <Button
@@ -899,7 +891,7 @@ export function FirstRunWizard({
                         value={cachePath}
                         onChange={(e) => {
                           setCachePath(e.target.value);
-                          setCacheCheck(null);
+                          setChecks(null);
                         }}
                       />
                       <Button
@@ -952,7 +944,7 @@ export function FirstRunWizard({
                 </p>
               </div>
 
-              {readiness.workers.internalWorkerEnabled && embeddedNode && workerDraft ? (
+              {readiness.workers.internalWorkerEnabled && embeddedNode ? (
                 <Panel className="p-4 bg-inset space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
@@ -961,9 +953,10 @@ export function FirstRunWizard({
                       <Badge variant="emerald">Embedded Local Worker</Badge>
                     </div>
                     <Switch
+                      disabled={savingWorkers}
                       checked={workerPaused}
                       onChange={(v) => {
-                        setWorkerPaused(v);
+                        setPauseChange(v);
                         setWorkersSaved(false);
                       }}
                       label={workerPaused ? 'Paused' : 'Active'}
@@ -986,7 +979,8 @@ export function FirstRunWizard({
                           min={0}
                           max={32}
                           className="font-mono"
-                          value={workerDraft[field]}
+                          value={workerDraft[field] ?? embeddedNode.workerLimits[field]}
+                          disabled={savingWorkers}
                           onChange={(e) => {
                             const n = Math.max(0, Math.min(32, Math.trunc(Number(e.target.value) || 0)));
                             setWorkerDraft({ ...workerDraft, [field]: n });
@@ -1008,7 +1002,7 @@ export function FirstRunWizard({
                       <Button
                         variant="primary"
                         size="xs"
-                        disabled={savingWorkers}
+                        disabled={savingWorkers || (pauseChange === undefined && !Object.keys(workerDraft).length)}
                         onClick={handleSaveWorkers}
                       >
                         {savingWorkers ? 'Saving…' : 'Save Worker Limits'}
@@ -1089,7 +1083,13 @@ export function FirstRunWizard({
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                     <button
                       type="button"
-                      onClick={() => setAuthChoice('open')}
+                      disabled={enablingAuth}
+                      onClick={() => {
+                        setAdminPass('');
+                        setAdminPassConfirm('');
+                        setAuthError(null);
+                        setAuthChoice('open');
+                      }}
                       className={`text-left rounded-xl border p-3.5 transition-colors cursor-pointer ${
                         authChoice === 'open'
                           ? 'border-cyan-500/60 bg-cyan-500/10'
@@ -1120,7 +1120,7 @@ export function FirstRunWizard({
                           Create Admin &amp; Enable Auth Now
                         </span>
                         <Badge variant={authChoice === 'local' ? 'emerald' : 'neutral'}>
-                          Protected
+                          Local login
                         </Badge>
                       </div>
                       <p className="mt-1 text-slate-400">
@@ -1132,6 +1132,7 @@ export function FirstRunWizard({
 
                   {authChoice === 'local' && (
                     <Panel className="p-4 bg-inset">
+                      <p className="mb-2 text-amber-200">Login stays off until you create the admin account. Complete this step or select Open Homelab Mode to continue.</p>
                       <form onSubmit={handleEnableLocalAuth} className="space-y-3">
                         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                           <div>
@@ -1227,10 +1228,10 @@ export function FirstRunWizard({
                   </div>
                 </div>
 
-                {(sourcePath.trim() || cachePath.trim()) && (
+                {(sourceCheck?.ok || cacheCheck?.ok) && (
                   <div className="rounded-lg border border-cyan-500/30 bg-cyan-500/8 px-3 py-2 text-[11px] text-cyan-200 space-y-0.5 font-mono">
-                    {sourcePath.trim() && <div>Pre-filled Source: {sourcePath.trim()}</div>}
-                    {cachePath.trim() && <div>Pre-filled Cache: {cachePath.trim()}</div>}
+                    {sourceCheck?.ok && <div>Pre-filled Source: {sourceCheck.path}</div>}
+                    {cacheCheck?.ok && <div>Pre-filled Cache: {cacheCheck.path}</div>}
                   </div>
                 )}
               </Panel>
@@ -1239,7 +1240,7 @@ export function FirstRunWizard({
                 <Button
                   variant="primary"
                   size="md"
-                  disabled={busyAction}
+                  disabled={saving || pendingAdmin || checkingPaths}
                   onClick={handleOpenLibraryCreator}
                 >
                   <Layers className="h-4 w-4" />
@@ -1248,7 +1249,7 @@ export function FirstRunWizard({
                 <Button
                   variant="secondary"
                   size="md"
-                  disabled={busyAction}
+                  disabled={saving || pendingAdmin}
                   onClick={handleFinishToDashboard}
                 >
                   Finish Setup &amp; Go to Dashboard
@@ -1302,6 +1303,7 @@ export function FirstRunWizard({
                 <label className="inline-flex items-center gap-2 text-slate-300 cursor-pointer">
                   <input
                     type="checkbox"
+                    disabled={saving}
                     checked={includeAuthOnRestore}
                     onChange={(e) => setIncludeAuthOnRestore(e.target.checked)}
                   />
@@ -1363,7 +1365,7 @@ export function FirstRunWizard({
                       <Button
                         variant="primary"
                         size="xs"
-                        disabled={restoringName !== null}
+                        disabled={saving}
                         onClick={() => handleRestoreSnapshot(b.name)}
                       >
                         <RotateCcw className="h-3.5 w-3.5" />
@@ -1381,7 +1383,7 @@ export function FirstRunWizard({
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-800 bg-shell px-5 py-3">
           <div className="flex items-center gap-2">
             {step !== 'welcome' && (
-              <Button variant="ghost" size="sm" onClick={goBack}>
+              <Button variant="ghost" size="sm" disabled={saving} onClick={goBack}>
                 <ArrowLeft className="h-3.5 w-3.5" />
                 Back
               </Button>
@@ -1389,7 +1391,7 @@ export function FirstRunWizard({
             <Button
               variant="ghost"
               size="sm"
-              disabled={busyAction}
+              disabled={saving}
               onClick={handleSkip}
               title="Mark first-run setup skipped server-wide (reopen anytime in Settings)"
             >
@@ -1405,7 +1407,7 @@ export function FirstRunWizard({
               </Button>
             )}
             {freshStepIdx >= 0 && freshStepIdx < FRESH_STEPS.length - 1 && (
-              <Button variant="primary" size="sm" onClick={goNextFresh}>
+              <Button variant="primary" size="sm" disabled={saving || checkingPaths || (step === 'auth' && pendingAdmin)} onClick={goNextFresh}>
                 Continue
                 <ArrowRight className="h-3.5 w-3.5" />
               </Button>
@@ -1422,10 +1424,10 @@ export function FirstRunWizard({
         onSelect={(picked) => {
           if (pickerTarget === 'source') {
             setSourcePath(picked);
-            setSourceCheck(null);
+            setChecks(null);
           } else if (pickerTarget === 'cache') {
             setCachePath(picked);
-            setCacheCheck(null);
+            setChecks(null);
           }
         }}
       />
