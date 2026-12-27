@@ -34,7 +34,7 @@ export interface PathCheckResult {
   exists: boolean;
   isDir: boolean;
   readable: boolean;
-  writable: boolean;
+  writable: boolean | null;
   freeBytes: number | null;
   totalBytes: number | null;
   warnings: string[];
@@ -108,7 +108,7 @@ export interface WizardLibrarySeed {
 export const TDARR_IMPORT_HASH = 'tdarr-import';
 
 /**
- * Exact contract with PR #38: only treat Tdarr migration as available when
+ * Only treat Tdarr migration as available when
  * GET /api/v1/tdarr/status succeeds and returns `{ available: true }`.
  */
 export function isTdarrMigrationAvailable(payload: unknown): boolean {
@@ -117,7 +117,7 @@ export function isTdarrMigrationAvailable(payload: unknown): boolean {
 }
 
 /**
- * Recognize PR #38's independent `#tdarr-import` hash so the first-run wizard
+ * Recognize the `#tdarr-import` hash so the first-run wizard
  * never auto-opens on top of the Tdarr migration view.
  */
 export function isTdarrImportHash(hash: string | null | undefined): boolean {

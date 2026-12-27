@@ -100,7 +100,7 @@ pub struct PathCheckResult {
     pub exists: bool,
     pub is_dir: bool,
     pub readable: bool,
-    pub writable: bool,
+    pub writable: Option<bool>,
     pub free_bytes: Option<u64>,
     pub total_bytes: Option<u64>,
     pub warnings: Vec<String>,
@@ -218,12 +218,9 @@ pub fn inspect_directory(
         false
     };
 
-    // Safely probe write access with an automatically unlinked unique temp file.
-    let writable = if is_dir {
-        tempfile::NamedTempFile::new_in(path).is_ok()
-    } else {
-        false
-    };
+    // Source checks must not generate events on a watched media directory.
+    let writable = (role == "cache" && is_dir)
+        .then(|| tempfile::NamedTempFile::new_in(path).is_ok());
 
     let (free_bytes, total_bytes) = disk_space_for_path(path);
     let mut warnings = Vec::new();
@@ -237,7 +234,7 @@ pub fn inspect_directory(
         if !readable {
             warnings.push("Helm cannot read this directory (check permissions / container mount).".to_string());
         }
-        if role == "cache" && !writable {
+        if writable == Some(false) {
             warnings.push("Cache directory is not writable by the Helm server process.".to_string());
         }
     }
@@ -263,7 +260,7 @@ pub fn inspect_directory(
         }
     }
 
-    let ok = exists && is_dir && readable && (role != "cache" || writable) && !overlaps;
+    let ok = exists && is_dir && readable && (role != "cache" || writable == Some(true)) && !overlaps;
 
     PathCheckResult {
         key,
@@ -970,6 +967,10 @@ mod tests {
         let missing_dir = dir.path().join("does-not-exist");
         std::fs::create_dir_all(&nested_cache).unwrap();
         std::fs::create_dir_all(&isolated_cache).unwrap();
+
+        let source = super::inspect_directory(&media_dir, "source", None, None, None);
+        assert!(source.ok && source.readable);
+        assert_eq!(source.writable, None);
 
         // Isolated cache vs source -> ok
         let (st, res) = send_json(

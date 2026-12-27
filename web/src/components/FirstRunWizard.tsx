@@ -143,7 +143,7 @@ export function FirstRunWizard({
     return () => window.removeEventListener('keydown', onKey);
   }, [open, pickerTarget, onClose]);
 
-  // Probe optional PR #38 Tdarr migration endpoint via exact contract
+  // Older or standalone builds may not include the importer.
   const { data: tdarrStatus, isLoading: tdarrLoading } = useQuery({
     queryKey: ['tdarr-status'],
     queryFn: helmApi.tdarrStatus,
@@ -203,15 +203,9 @@ export function FirstRunWizard({
     }
   };
 
-  const handleChooseTdarrMigrate = () => {
-    if (!tdarrAvailable) return;
-    // Exact PR #38 integration contract: close wizard and set window.location.hash = 'tdarr-import'
-    void helmApi
-      .updateOnboarding({ action: 'complete', selectedPath: 'tdarr_migrate' })
-      .then((updated) => {
-        qc.setQueryData(['system-onboarding'], updated);
-      })
-      .catch(() => {});
+  const handleChooseTdarrMigrate = async () => {
+    if (!tdarrAvailable || busyAction) return;
+    if (!(await persistOnboarding('complete', 'tdarr_migrate'))) return;
     onClose();
     window.location.hash = TDARR_IMPORT_HASH;
   };
