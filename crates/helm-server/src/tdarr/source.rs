@@ -80,19 +80,30 @@ fn extract_db(bytes: Vec<u8>) -> Result<tempfile::NamedTempFile> {
     Ok(temp)
 }
 
-async fn read_collection(db: &mut sqlx::SqliteConnection, table: &str) -> Result<Vec<Value>> {
+async fn read_collection(
+    db: &mut sqlx::SqliteConnection,
+    table: &str,
+    limit: usize,
+) -> Result<Vec<Value>> {
     // Only the two static table names below can reach the query. Reject views
     // and virtual tables. Bound individual records and the total result.
     let regular: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pragma_table_list WHERE schema='main' AND type='table' AND lower(name)=?)")
         .bind(table).fetch_one(&mut *db).await?;
     ensure!(regular, "Missing collection");
+    // Check lengths before SQLx buffers strings. The temporary database is immutable.
+    let size_sql = format!("SELECT count(*), coalesce(sum(bytes),0) FROM (SELECT length(CAST(json_data AS BLOB)) AS bytes FROM main.{table} LIMIT {})", MAX_RECORDS + 1);
+    let (count, bytes): (i64, i64) = sqlx::query_as(&size_sql).fetch_one(&mut *db).await?;
+    ensure!(
+        count <= MAX_RECORDS as i64 && bytes <= limit as i64,
+        "Collection too large"
+    );
     let sql = format!(
         "SELECT json_data FROM main.{table} LIMIT {}",
         MAX_RECORDS + 1
     );
     let mut rows = sqlx::query_scalar::<_, String>(&sql).fetch(&mut *db);
     let mut result = Vec::new();
-    let mut remaining = SOURCE_LIMIT;
+    let mut remaining = limit;
     use futures_util::TryStreamExt;
     while let Some(row) = rows.try_next().await? {
         ensure!(
@@ -115,8 +126,8 @@ async fn from_backup(bytes: Vec<u8>) -> Result<Catalog> {
         .pragma("query_only", "ON")
         .connect()
         .await?;
-    let libraries = read_collection(&mut db, "librarysettingsjsondb").await?;
-    let flows = read_collection(&mut db, "flowsjsondb").await?;
+    let libraries = read_collection(&mut db, "librarysettingsjsondb", SOURCE_LIMIT).await?;
+    let flows = read_collection(&mut db, "flowsjsondb", SOURCE_LIMIT).await?;
     db.close().await?;
     Ok(Catalog { libraries, flows })
 }
@@ -214,6 +225,30 @@ mod tests {
     use super::*;
     use axum::http::HeaderMap;
     use axum::{routing::post, Json, Router};
+
+    #[tokio::test]
+    async fn collection_size_limits_count_bytes_before_decode() -> Result<()> {
+        let mut db = SqliteConnectOptions::new()
+            .in_memory(true)
+            .connect()
+            .await?;
+        sqlx::query("CREATE TABLE flowsjsondb(json_data TEXT)")
+            .execute(&mut db)
+            .await?;
+        sqlx::query("INSERT INTO flowsjsondb VALUES(?), (?)")
+            .bind("\"é\"")
+            .bind("{}")
+            .execute(&mut db)
+            .await?;
+        for limit in [3, 5] {
+            let error = read_collection(&mut db, "flowsjsondb", limit)
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), "Collection too large");
+        }
+        assert_eq!(read_collection(&mut db, "flowsjsondb", 6).await?.len(), 2);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn server_requests_only_the_two_read_operations() -> Result<()> {

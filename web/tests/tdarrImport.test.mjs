@@ -200,7 +200,7 @@ test('validates edited paths on selected libraries', () => {
     sourcePaths: ['   '],
     cacheDir: '',
   };
-  const errors = validateSelectedItemPaths(drafts['lib-ready']);
+  const errors = validateSelectedItemPaths(drafts['lib-ready'], false);
   assert.equal(errors.length, 2);
   const summary = summarizePreviewSelection(items, drafts);
   assert.deepEqual(summary.invalidSelectedIds, ['lib-ready']);
@@ -277,4 +277,16 @@ test('recognizes #tdarr-import hash, enforces admin/open mode, tracks token TTL,
     'Bad Gateway from upstream proxy',
   );
   assert.equal(extractApiErrorMessage(500, '', 'Internal Server Error'), 'HTTP 500 Internal Server Error');
+});
+
+test('folder-to-folder imports require a mapped output even if the source omitted it', () => {
+  const item = { ...sampleItems()[0], requiresOutput: true };
+  const drafts = createInitialSelectionState([item]);
+  for (const path of ['', '  ']) {
+    drafts[item.id].outputDir = path;
+    assert.deepEqual(summarizePreviewSelection([item], drafts).invalidSelectedIds, [item.id]);
+  }
+  drafts[item.id].outputDir = '/export';
+  assert.deepEqual(summarizePreviewSelection([item], drafts).invalidSelectedIds, []);
+  assert.equal(buildApplyItems([item], drafts)[0].outputDir, '/export');
 });

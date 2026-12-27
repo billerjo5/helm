@@ -1650,11 +1650,17 @@ async fn create_library(
 
 // Caller holds the worker state lock through reference checks and insertion.
 async fn insert_library(state: &AppState, mut req: CreateLibraryRequest) -> Result<Library, ApiError> {
-    validate_library_creation(state, &mut req).await?;
+    validate_library_settings(state, &mut req).await?;
+    validate_library_paths(
+        &req.source_paths,
+        &req.cache_dir,
+        req.output_dir.as_deref(),
+        req.quarantine_dir.as_deref(),
+    )?;
     Ok(state.db.create_library(req).await?)
 }
 
-async fn validate_library_creation(state: &AppState, req: &mut CreateLibraryRequest) -> Result<(), ApiError> {
+async fn validate_library_settings(state: &AppState, req: &mut CreateLibraryRequest) -> Result<(), ApiError> {
     validate_scanner(req.scanner_threads, req.intake_delay_secs)?;
     if req.name.trim().is_empty() {
         return Err(ApiError::bad_request("Library name is required"));
@@ -1686,12 +1692,6 @@ async fn validate_library_creation(state: &AppState, req: &mut CreateLibraryRequ
             "A Quarantine Directory is required when Auto-Quarantine Corrupted Files is enabled",
         ));
     }
-    validate_library_paths(
-        &req.source_paths,
-        &req.cache_dir,
-        req.output_dir.as_deref(),
-        req.quarantine_dir.as_deref(),
-    )?;
     req.transcode_profile.normalize();
     req.transcode_profile
         .validate_library_policy(

@@ -188,10 +188,10 @@ export function TdarrImportModal({
 
   // Default to auto-detected local backup when available unless user picked a source
   useEffect(() => {
-    if (!userChoseSource && statusQuery.data?.local) {
+    if (!userChoseSource && statusQuery.data?.local && !previewing) {
       setSelectedSource('local');
     }
-  }, [statusQuery.data?.local, userChoseSource]);
+  }, [statusQuery.data?.local, userChoseSource, previewing]);
 
   // Keep token expiration indicator fresh while on preview step
   useEffect(() => {
@@ -219,6 +219,7 @@ export function TdarrImportModal({
   };
 
   const handleFileSelected = (file: File | null) => {
+    if (busy) return;
     setPreviewError(null);
     if (!file) {
       setUploadFile(null);
@@ -310,7 +311,7 @@ export function TdarrImportModal({
       return;
     }
     if (summary.invalidSelectedIds.length > 0) {
-      setApplyError('Fix missing source or cache directories on selected libraries before importing.');
+      setApplyError('Fix missing required directories on selected libraries before importing.');
       return;
     }
     if (tokenExpired) {
@@ -555,7 +556,7 @@ export function TdarrImportModal({
                     {/* Source: Local */}
                     <SourceCard
                       selected={selectedSource === 'local'}
-                      disabled={!statusQuery.data?.local}
+                      disabled={busy || !statusQuery.data?.local}
                       onSelect={() => {
                         setSelectedSource('local');
                         setUserChoseSource(true);
@@ -575,6 +576,7 @@ export function TdarrImportModal({
 
                     {/* Source: Upload */}
                     <SourceCard
+                      disabled={busy}
                       selected={selectedSource === 'upload'}
                       onSelect={() => {
                         setSelectedSource('upload');
@@ -589,6 +591,7 @@ export function TdarrImportModal({
 
                     {/* Source: Remote Server */}
                     <SourceCard
+                      disabled={busy}
                       selected={selectedSource === 'server'}
                       onSelect={() => {
                         setSelectedSource('server');
@@ -622,6 +625,7 @@ export function TdarrImportModal({
                       }`}
                     >
                       <input
+                        disabled={busy}
                         ref={fileInputRef}
                         type="file"
                         accept=".zip,.json,application/zip,application/json"
@@ -1399,7 +1403,7 @@ function PreviewItemCard({
   const category = classifyTdarrItem(item);
   const included = isItemImportable(item, draft);
   const modified = arePathsModified(item, draft);
-  const pathErrors = included ? validateSelectedItemPaths(draft) : [];
+  const pathErrors = included ? validateSelectedItemPaths(draft, item.requiresOutput) : [];
 
   const borderClass =
     category === 'duplicate'
@@ -1459,10 +1463,11 @@ function PreviewItemCard({
                     {draft.acknowledgedBlockers.length}/{item.blockers.length} blockers opted in
                   </Badge>
                 )
-              ) : item.processing ? (
-                <Badge variant="cyan">Processing enabled</Badge>
               ) : (
-                <Badge variant="neutral">Processing disabled</Badge>
+                <>
+                  <Badge variant={item.processing ? 'cyan' : 'neutral'}>Transcoding {item.processing ? 'on' : 'off'}</Badge>
+                  <Badge variant={item.healthChecks ? 'cyan' : 'neutral'}>Health checks {item.healthChecks ? 'on' : 'off'}</Badge>
+                </>
               )}
 
               {modified && category !== 'duplicate' && <Badge variant="violet">Paths edited</Badge>}
@@ -1665,12 +1670,12 @@ function PreviewItemCard({
 
             <div>
               <label className="block text-[11px] font-medium text-slate-400 mb-1">
-                Output Directory (optional)
+                Output Directory {item.requiresOutput ? '(required)' : '(optional)'}
               </label>
               <div className="flex items-center gap-1.5">
                 <Input
                   className="font-mono"
-                  placeholder="Blank for in-place processing"
+                  placeholder={item.requiresOutput ? 'Separate output folder' : 'Blank for in-place processing'}
                   value={draft.outputDir}
                   disabled={disabled}
                   onChange={(e) => onChangeDraft({ ...draft, outputDir: e.target.value })}

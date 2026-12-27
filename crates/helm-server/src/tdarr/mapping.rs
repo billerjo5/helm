@@ -22,6 +22,7 @@ const MAX_HANDBRAKE_PRESET_NAME_LEN: usize = 128;
 #[derive(Debug, Clone)]
 pub(super) struct Mapped {
     pub request: CreateLibraryRequest,
+    pub requires_output: bool,
     pub warnings: Vec<String>,
     pub blockers: Vec<String>,
 }
@@ -70,7 +71,10 @@ pub(super) fn map_library(library: &Value, flows: &[Value]) -> Result<Mapped, St
         );
     }
 
-    let output_dir = map_output_dir(obj, &mut warnings);
+    let requires_output = get_bool(obj, "folderToFolderConversion").unwrap_or(false);
+    let output_dir = requires_output
+        .then(|| map_output_dir(obj, &mut warnings))
+        .flatten();
     let container_filter = map_container_filter(obj, &mut warnings);
     let exclude_patterns = map_exclude_patterns(obj, &mut warnings);
 
@@ -140,6 +144,7 @@ pub(super) fn map_library(library: &Value, flows: &[Value]) -> Result<Mapped, St
 
     Ok(Mapped {
         request,
+        requires_output,
         warnings,
         blockers,
     })
@@ -207,11 +212,6 @@ fn map_source_paths(obj: &Map<String, Value>, warnings: &mut Vec<String>) -> Vec
 }
 
 fn map_output_dir(obj: &Map<String, Value>, warnings: &mut Vec<String>) -> Option<String> {
-    let f2f = get_bool(obj, "folderToFolderConversion").unwrap_or(false);
-    if !f2f {
-        return None;
-    }
-
     if get_bool(obj, "folderToFolderConversionDeleteSource") == Some(true) {
         warnings.push(
             "Tdarr had folderToFolderConversionDeleteSource enabled; Helm never deletes source files when outputDir is set."
@@ -235,7 +235,7 @@ fn map_output_dir(obj: &Map<String, Value>, warnings: &mut Vec<String>) -> Optio
         Some(path) if !path.is_empty() => Some(path),
         _ => {
             warnings.push(
-                "Tdarr folderToFolderConversion is enabled, but 'output' directory is empty; outputDir left unset."
+                "Choose a separate output folder to preserve Tdarr folder-to-folder conversion."
                     .to_string(),
             );
             None
@@ -980,13 +980,13 @@ fn map_decision_maker_video_filter(
         CodecFilterMode::Include
     };
 
-    let codec_array = dm.get("video_codec_names_exclude").or_else(|| {
-        if !exclude_switch {
-            dm.get("video_codec_names_include")
-        } else {
-            None
-        }
-    });
+    // Older exports use a single list for both modes.
+    let legacy = dm.get("video_codec_names_exclude");
+    let codec_array = if exclude_switch {
+        legacy
+    } else {
+        dm.get("video_codec_names_include").or(legacy)
+    };
 
     if let Some(val) = codec_array {
         let (rules, invalid_count) = parse_codec_rules(val, false);
@@ -1067,13 +1067,13 @@ fn map_decision_maker_audio_filter(
         CodecFilterMode::Include
     };
 
-    let codec_array = dm.get("audio_codec_names_exclude").or_else(|| {
-        if !exclude_switch {
-            dm.get("audio_codec_names_include")
-        } else {
-            None
-        }
-    });
+    // Older exports use a single list for both modes.
+    let legacy = dm.get("audio_codec_names_exclude");
+    let codec_array = if exclude_switch {
+        legacy
+    } else {
+        dm.get("audio_codec_names_include").or(legacy)
+    };
 
     if let Some(val) = codec_array {
         let (rules, invalid_count) = parse_codec_rules(val, true);
@@ -1117,7 +1117,10 @@ fn parse_codec_rules(val: &Value, is_audio: bool) -> (Vec<CodecFilterRule>, usiz
             invalid += 1;
             continue;
         };
-        let enabled = get_bool(item_obj, "checked").unwrap_or(false);
+        let Some(enabled) = get_bool(item_obj, "checked") else {
+            invalid += 1;
+            continue;
+        };
         let Some(raw_codec) = item_obj.get("codec").and_then(Value::as_str) else {
             if enabled {
                 invalid += 1;
@@ -2124,5 +2127,28 @@ mod tests {
         assert!(!mapped_flow.request.transcode_profile.enabled);
         assert_eq!(mapped_flow.blockers.len(), 1);
         assert!(mapped_flow.blockers[0].contains("not found"));
+    }
+    #[test]
+    fn include_mode_prefers_explicit_rules_and_rejects_invalid_flags() {
+        let mut dm = json!({"videoExcludeSwitch":false,
+            "video_codec_names_exclude":[{"codec":"hevc","checked":true}],
+            "video_codec_names_include":[{"codec":"h264","checked":true}]});
+        let mut filter = BasicProcessingFilter::default();
+        let mut blockers = Vec::new();
+        assert!(map_decision_maker_video_filter(
+            dm.as_object().unwrap(),
+            &mut filter,
+            &mut vec![],
+            &mut blockers
+        ));
+        assert_eq!(filter.video_codecs[0].codec, "h264");
+        dm["video_codec_names_include"][0]["checked"] = json!("unknown");
+        assert!(!map_decision_maker_video_filter(
+            dm.as_object().unwrap(),
+            &mut filter,
+            &mut vec![],
+            &mut blockers
+        ));
+        assert!(!blockers.is_empty());
     }
 }

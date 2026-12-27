@@ -61,9 +61,15 @@ async fn preview_apply_and_undo_are_atomic() {
     let client = reqwest::Client::new();
     let mut unnamed = sample("a");
     unnamed["name"] = json!("");
+    unnamed["folderToFolderConversion"] = json!(true);
+    unnamed["foldersToIgnore"] = json!(["/example/Extras", "samples"]);
+    let mut health = sample("b");
+    health["isDirectoryLibrary"] = json!(false);
+    health["processHealthChecks"] = json!(true);
+    health["ffmpegscan"] = json!(true);
     let preview = || {
         client.post(format!("{base}/tdarr/preview")).json(&json!({
-        "source":"upload","data":STANDARD.encode(json!({"libraries":[unnamed,sample("b")]}).to_string())
+        "source":"upload","data":STANDARD.encode(json!({"libraries":[unnamed,health]}).to_string())
     }))
     };
     let response = preview().send().await.unwrap();
@@ -72,16 +78,19 @@ async fn preview_apply_and_undo_are_atomic() {
     assert_eq!(plan["items"].as_array().unwrap().len(), 2);
     assert_eq!(plan["items"][0]["name"], "Imported Tdarr library 1");
     assert!(db.list_libraries().await.unwrap().is_empty());
+    assert_eq!(plan["items"][0]["requiresOutput"], true);
+    assert_eq!(plan["items"][1]["healthChecks"], true);
+    assert_eq!(plan["items"][1]["processing"], false);
     let select = |id: &str| {
         json!({"id":id,"sourcePaths":[dir.path().join(id)],"cacheDir":dir.path().join("cache"),
-        "settingsOnly":true})
+        "settingsOnly":id=="a","outputDir":(id=="a").then(||dir.path().join("out"))})
     };
     let apply = |plan: &Value| {
         client.post(format!("{base}/tdarr/apply")).json(&json!({
             "token":plan["token"],"items":[select("a"),select("b")]
         }))
     };
-    for name in ["cache", "a"] {
+    for name in ["cache", "out", "a"] {
         std::fs::create_dir(dir.path().join(name)).unwrap();
     }
     assert_eq!(
@@ -103,6 +112,18 @@ async fn preview_apply_and_undo_are_atomic() {
     assert!(refused.text().await.unwrap().contains("settings only"));
     assert!(db.list_libraries().await.unwrap().is_empty());
 
+    for value in [Value::Null, json!(" ")] {
+        let mut cleared = select("a");
+        cleared["outputDir"] = value;
+        let refused = client
+            .post(format!("{base}/tdarr/apply"))
+            .json(&json!({"token":plan["token"], "items":[cleared]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert!(refused.text().await.unwrap().contains("separate output"));
+    }
     let batch: Value = apply(&plan)
         .send()
         .await
@@ -122,6 +143,19 @@ async fn preview_apply_and_undo_are_atomic() {
     assert_eq!(
         apply(&plan).send().await.unwrap().status(),
         StatusCode::CONFLICT
+    );
+    let imported = libs
+        .iter()
+        .find(|lib| !lib.exclude_patterns.is_empty())
+        .unwrap();
+    assert_eq!(
+        imported.exclude_patterns[0],
+        dir.path().join("a/Extras").to_string_lossy()
+    );
+    assert_eq!(imported.exclude_patterns[1], "samples");
+    assert_eq!(
+        imported.output_dir.as_deref(),
+        dir.path().join("out").to_str()
     );
     let duplicate: Value = preview().send().await.unwrap().json().await.unwrap();
     assert!(duplicate["items"]
@@ -238,4 +272,26 @@ async fn inspect_copied_archive() -> anyhow::Result<()> {
         blocked
     );
     Ok(())
+}
+
+#[test]
+fn remap_only_rooted_exclusions_and_refuse_ambiguous_mappings() {
+    let mut req = mapping::map_library(&sample("win"), &[]).unwrap().request;
+    req.source_paths = vec![r"D:\Movies".into()];
+    req.exclude_patterns = vec![
+        r"d:\movies\Extras".into(),
+        "D:/Movies2/private".into(),
+        "samples".into(),
+    ];
+    let new_root = "/media".to_string();
+    assert!(remap_exclusions(&mut req, &[new_root.clone(), "/other".into()]).is_err());
+    assert!(remap_exclusions(&mut req, &[new_root]).is_ok());
+    assert_eq!(
+        Path::new(&req.exclude_patterns[0]),
+        Path::new("/media/Extras")
+    );
+    assert_eq!(
+        &req.exclude_patterns[1..],
+        ["D:/Movies2/private", "samples"]
+    );
 }

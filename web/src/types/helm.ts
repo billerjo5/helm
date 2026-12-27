@@ -1466,6 +1466,8 @@ export interface TdarrPreviewItem {
   blockers: string[];
   duplicate: boolean;
   processing: boolean;
+  healthChecks: boolean;
+  requiresOutput: boolean;
 }
 
 export interface TdarrPreviewResponse {

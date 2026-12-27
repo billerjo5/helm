@@ -254,7 +254,7 @@ export function arePathsModified(
   return false;
 }
 
-export function validateSelectedItemPaths(draft: TdarrItemDraft): string[] {
+export function validateSelectedItemPaths(draft: TdarrItemDraft, requiresOutput: boolean): string[] {
   const errors: string[] = [];
   const sources = draft.sourcePaths.map((s) => s.trim()).filter(Boolean);
   if (sources.length === 0) {
@@ -262,6 +262,9 @@ export function validateSelectedItemPaths(draft: TdarrItemDraft): string[] {
   }
   if (!draft.cacheDir.trim()) {
     errors.push('Cache directory is required.');
+  }
+  if (requiresOutput && !draft.outputDir.trim()) {
+    errors.push('Folder-to-folder conversion requires a separate output directory.');
   }
   return errors;
 }
@@ -313,7 +316,7 @@ export function summarizePreviewSelection(
       selectedCount += 1;
       if (isItemSettingsOnly(item)) selectedSettingsOnly += 1;
       else selectedCompatible += 1;
-      if (draft && validateSelectedItemPaths(draft).length > 0) {
+      if (draft && validateSelectedItemPaths(draft, item.requiresOutput).length > 0) {
         invalidSelectedIds.push(item.id);
       }
     }

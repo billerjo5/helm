@@ -5,7 +5,7 @@ mod source;
 #[cfg(test)]
 mod tests;
 
-use crate::{validate_library_creation, ApiError, ApiResult, AppState};
+use crate::{validate_library_settings, ApiError, ApiResult, AppState};
 use axum::{
     extract::{DefaultBodyLimit, State},
     routing::{get, post},
@@ -69,6 +69,7 @@ async fn preview(
     let existing: HashSet<_> = state.db.tdarr_imported_ids().await?.into_iter().collect();
     let mut entries = HashMap::new();
     let mut items = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     for raw in catalog.libraries {
         let id = raw
             .get("_id")
@@ -91,7 +92,9 @@ async fn preview(
             .chain(&req.output_dir)
         {
             if !Path::new(path).is_absolute()
-                || !tokio::fs::metadata(path).await.is_ok_and(|m| m.is_dir())
+                || !tokio::time::timeout_at(deadline, tokio::fs::metadata(path))
+                    .await
+                    .is_ok_and(|r| r.is_ok_and(|m| m.is_dir()))
             {
                 warnings.push(format!(
                     "Map {path} to an existing directory on this Helm server."
@@ -99,7 +102,8 @@ async fn preview(
             }
         }
         items.push(json!({"id":id,"name":req.name,"sourcePaths":req.source_paths,"cacheDir":req.cache_dir,
-            "outputDir":req.output_dir,"warnings":warnings,"blockers":mapped.blockers,
+            "outputDir":req.output_dir,"requiresOutput":mapped.requires_output,
+            "healthChecks":req.health_check_mode != HealthCheckMode::Off && mapped.blockers.is_empty(),"warnings":warnings,"blockers":mapped.blockers,
             "processing":req.transcode_profile.enabled && mapped.blockers.is_empty(),"duplicate":existing.contains(&id)}));
         if entries.insert(id, mapped).is_some() {
             return Err(ApiError::bad_request(
@@ -218,6 +222,41 @@ async fn validate_paths(
     Ok(())
 }
 
+// The scanner matches exclusions against full paths. Never keep a rooted
+// exclusion on the old mount after a source change.
+fn remap_exclusions(req: &mut CreateLibraryRequest, roots: &[String]) -> Result<(), ApiError> {
+    if req.source_paths == roots {
+        return Ok(());
+    }
+    for pattern in &mut req.exclude_patterns {
+        // The exported paths can come from a Windows server, even on Linux.
+        // Match whole components case-insensitively, as the scanner does.
+        let normalized = pattern.replace('\\', "/");
+        let folded = normalized.to_ascii_lowercase();
+        let Some(relative) = req.source_paths.iter().find_map(|root| {
+            let root = root.replace('\\', "/").to_ascii_lowercase();
+            let root = root.trim_end_matches('/');
+            let suffix = folded.strip_prefix(root)?;
+            (suffix.is_empty() || suffix.starts_with('/'))
+                .then(|| normalized[root.len()..].trim_start_matches('/'))
+        }) else {
+            continue;
+        };
+        if req.source_paths.len() != 1 || roots.len() != 1 {
+            return Err(ApiError::bad_request("Cannot remap absolute folder exclusions across multiple sources. Keep the original sources or import a corrected configuration."));
+        }
+        *pattern = if relative.is_empty() {
+            roots[0].clone()
+        } else {
+            Path::new(&roots[0])
+                .join(relative)
+                .to_string_lossy()
+                .into_owned()
+        };
+    }
+    Ok(())
+}
+
 async fn apply(
     State(state): State<AppState>,
     Extension(plans): Extension<Plans>,
@@ -248,6 +287,17 @@ async fn apply(
                 ));
             }
             let mut req = mapped.request.clone();
+            if mapped.requires_output
+                && item
+                    .output_dir
+                    .as_deref()
+                    .is_none_or(|p| p.trim().is_empty())
+            {
+                return Err(ApiError::bad_request(
+                    "Folder-to-folder conversion requires a separate output directory.",
+                ));
+            }
+            remap_exclusions(&mut req, &item.source_paths)?;
             req.source_paths = item.source_paths;
             req.cache_dir = item.cache_dir;
             req.output_dir = item.output_dir.filter(|s| !s.is_empty());
@@ -273,32 +323,39 @@ async fn apply(
     }
     // Path checks can hit network mounts. Keep them outside the scheduler lock.
     let current = state.db.list_libraries().await?;
-    let mut sources = Vec::new();
-    let mut destinations = Vec::new();
-    for lib in &current {
-        for raw in &lib.source_paths {
-            sources.push(
-                tokio::fs::canonicalize(raw)
-                    .await
-                    .unwrap_or_else(|_| raw.into()),
-            );
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let mut sources = Vec::new();
+        let mut destinations = Vec::new();
+        for lib in &current {
+            for raw in &lib.source_paths {
+                sources.push(
+                    tokio::fs::canonicalize(raw)
+                        .await
+                        .unwrap_or_else(|_| raw.into()),
+                );
+            }
+            for raw in [&lib.cache_dir]
+                .into_iter()
+                .chain(&lib.output_dir)
+                .chain(&lib.quarantine_dir)
+            {
+                destinations.push(
+                    tokio::fs::canonicalize(raw)
+                        .await
+                        .unwrap_or_else(|_| raw.into()),
+                );
+            }
         }
-        for raw in [&lib.cache_dir]
-            .into_iter()
-            .chain(&lib.output_dir)
-            .chain(&lib.quarantine_dir)
-        {
-            destinations.push(
-                tokio::fs::canonicalize(raw)
-                    .await
-                    .unwrap_or_else(|_| raw.into()),
-            );
+        for (_, req) in &mut selected {
+            validate_paths(req, &mut sources, &mut destinations).await?;
+            validate_library_settings(&state, req).await?;
         }
-    }
-    for (_, req) in &mut selected {
-        validate_paths(req, &mut sources, &mut destinations).await?;
-        validate_library_creation(&state, req).await?;
-    }
+        Ok::<_, ApiError>(())
+    })
+    .await
+    .map_err(|_| {
+        ApiError::bad_request("Timed out checking library paths. Check network mounts and retry.")
+    })??;
     let _guard = state.workers.lock_state().await;
     let versions = |libs: Vec<helm_core::Library>| {
         libs.into_iter()
