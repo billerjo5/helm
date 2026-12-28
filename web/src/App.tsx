@@ -422,16 +422,10 @@ function HelmShell({
       </div>
 
       <JobReportDrawer job={selectedJob} onClose={() => setSelectedJob(null)} />
-      <HelpCenterDrawer
-        open={helpOpen}
-        activePage={activeTab}
-        initialTab={helpInitialTab}
-        onClose={() => setHelpOpen(false)}
-        onNavigate={(tab) => setActiveTab(tab as NavKey)}
-      />
       {wizardOpen && onboardingEligible && (
         <FirstRunWizard
           open
+          helpOpen={helpOpen}
           reopenedManually={wizardReopenedManually}
           onboarding={onboardingState}
           authStatus={authStatus}
@@ -454,6 +448,19 @@ function HelmShell({
           }}
         />
       )}
+      <HelpCenterDrawer
+        open={helpOpen}
+        activePage={activeTab}
+        initialTab={helpInitialTab}
+        onClose={() => setHelpOpen(false)}
+        onNavigate={(tab) => {
+          if (wizardOpen) {
+            setWizardOpen(false);
+            setWizardDismissedInSession(true);
+          }
+          setActiveTab(tab as NavKey);
+        }}
+      />
     </div>
   );
 }

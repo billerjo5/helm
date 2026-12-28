@@ -262,3 +262,53 @@ export function currentPathChecks(source: string, cache: string, checks: Checked
       (checks.cache?.path ?? '') === cache.trim()) return checks;
   return { source: null, cache: null };
 }
+
+/**
+ * Only allow Escape to close the wizard when no child/top overlay or active mutation owns focus.
+ */
+export function shouldWizardCloseOnEscape(params: {
+  pickerOpen: boolean;
+  helpOpen: boolean;
+  saving: boolean;
+}): boolean {
+  return !params.pickerOpen && !params.helpOpen && !params.saving;
+}
+
+/**
+ * Runtime directory readiness is read-only unless an explicit write probe succeeded.
+ */
+export function runtimePathStatusLabel(
+  path: Pick<PathCheckResult, 'ok' | 'writable'>,
+): 'Writable' | 'Readable' | 'Check' {
+  if (!path.ok) return 'Check';
+  return path.writable === true ? 'Writable' : 'Readable';
+}
+
+export type BackupListViewState =
+  | { kind: 'loading' }
+  | { kind: 'error'; message: string }
+  | { kind: 'empty' }
+  | { kind: 'ready' };
+
+/**
+ * Separate failed backup-list requests from genuinely empty backup directories.
+ */
+export function resolveBackupListViewState(params: {
+  isLoading: boolean;
+  isError: boolean;
+  error?: unknown;
+  backups?: readonly unknown[];
+}): BackupListViewState {
+  if (params.isLoading) return { kind: 'loading' };
+  if (params.isError) {
+    const message =
+      params.error instanceof Error && params.error.message.trim()
+        ? params.error.message
+        : typeof params.error === 'string' && params.error.trim()
+          ? params.error
+          : 'Could not reach the server to list backups.';
+    return { kind: 'error', message };
+  }
+  if (!params.backups || params.backups.length === 0) return { kind: 'empty' };
+  return { kind: 'ready' };
+}

@@ -185,7 +185,24 @@ fn disk_space_for_path(path: &Path) -> (Option<u64>, Option<u64>) {
 }
 
 fn normalize_path_for_compare(p: &Path) -> PathBuf {
-    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+    if let Ok(canon) = std::fs::canonicalize(p) {
+        return canon;
+    }
+    let mut suffix = Vec::new();
+    let mut cur = p;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        if let Ok(mut canon) = std::fs::canonicalize(parent) {
+            for part in suffix.into_iter().rev() {
+                canon.push(part);
+            }
+            return canon;
+        }
+        cur = parent;
+    }
+    p.to_path_buf()
 }
 
 fn paths_overlap(a: &Path, b: &Path) -> bool {
@@ -198,6 +215,17 @@ pub fn inspect_directory(
     path: &Path,
     role: &str,
     compare_path: Option<&Path>,
+    key: Option<String>,
+    label: Option<String>,
+) -> PathCheckResult {
+    inspect_directory_with_exclusions(path, role, compare_path, &[], key, label)
+}
+
+pub fn inspect_directory_with_exclusions(
+    path: &Path,
+    role: &str,
+    compare_path: Option<&Path>,
+    existing_library_sources: &[PathBuf],
     key: Option<String>,
     label: Option<String>,
 ) -> PathCheckResult {
@@ -218,10 +246,16 @@ pub fn inspect_directory(
         false
     };
 
-    // Source checks must not generate events on a watched media directory.
-    let overlaps = compare_path.is_some_and(|other| {
+    // Only explicit `cache` checks probe writability, and never inside any candidate or
+    // existing library media source so folder watchers are never triggered.
+    let overlaps_compare = compare_path.is_some_and(|other| {
         !other.as_os_str().is_empty() && paths_overlap(path, other)
     });
+    let overlaps_existing_library = existing_library_sources
+        .iter()
+        .any(|src| !src.as_os_str().is_empty() && paths_overlap(path, src));
+    let overlaps = overlaps_compare || overlaps_existing_library;
+
     let writable = (role == "cache" && is_dir && !overlaps)
         .then(|| tempfile::NamedTempFile::new_in(path).is_ok());
 
@@ -241,7 +275,7 @@ pub fn inspect_directory(
         }
     }
 
-    if role == "cache" {
+    if role == "cache" || key.as_deref() == Some("cacheDir") {
         if let Some(free) = free_bytes {
             if free < LOW_CACHE_FREE_BYTES {
                 warnings.push(
@@ -252,11 +286,21 @@ pub fn inspect_directory(
         }
     }
 
-    if overlaps {
+    if overlaps_compare {
         warnings.push(
             "Cache directory overlaps the media source directory. Choose an isolated cache path."
                 .to_string(),
         );
+    }
+    if overlaps_existing_library {
+        let prefix = if role == "runtime" {
+            "Default cache directory"
+        } else {
+            "Cache directory"
+        };
+        warnings.push(format!(
+            "{prefix} overlaps an existing library source directory. Choose an isolated cache path."
+        ));
     }
 
     let ok = exists && is_dir && readable && (role != "cache" || writable == Some(true)) && !overlaps;
@@ -276,6 +320,17 @@ pub fn inspect_directory(
         warnings,
         ok,
     }
+}
+
+async fn collect_existing_library_sources(state: &AppState) -> Result<Vec<PathBuf>, ApiError> {
+    let libraries = state.db.list_libraries().await?;
+    Ok(libraries
+        .into_iter()
+        .flat_map(|lib| lib.source_paths.into_iter())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect())
 }
 
 async fn collect_existing_data(state: &AppState) -> Result<ExistingDataSummary, ApiError> {
@@ -366,26 +421,30 @@ async fn build_onboarding_payload(
     let data_dir = state.runtime.data_dir.clone();
     let cache_dir = state.runtime.cache_dir.clone();
     let logs_dir = state.runtime.logs_dir.clone();
+    let existing_library_sources = collect_existing_library_sources(state).await?;
     let path_checks = tokio::task::spawn_blocking(move || {
         vec![
-            inspect_directory(
+            inspect_directory_with_exclusions(
                 &data_dir,
-                "cache",
+                "runtime",
                 None,
+                &[],
                 Some("dataDir".to_string()),
                 Some("Data Directory".to_string()),
             ),
-            inspect_directory(
+            inspect_directory_with_exclusions(
                 &cache_dir,
-                "cache",
+                "runtime",
                 None,
+                &existing_library_sources,
                 Some("cacheDir".to_string()),
                 Some("Default Cache Directory".to_string()),
             ),
-            inspect_directory(
+            inspect_directory_with_exclusions(
                 &logs_dir,
-                "cache",
+                "runtime",
                 None,
+                &[],
                 Some("logsDir".to_string()),
                 Some("Logs Directory".to_string()),
             ),
@@ -555,6 +614,7 @@ async fn update_onboarding_status(
 }
 
 async fn check_onboarding_path(
+    State(state): State<AppState>,
     Json(req): Json<CheckPathRequest>,
 ) -> ApiResult<PathCheckResult> {
     let raw_path = req.path.trim().to_string();
@@ -574,12 +634,18 @@ async fn check_onboarding_path(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && !s.contains('\0'))
         .map(PathBuf::from);
+    let existing_library_sources = if role == "cache" {
+        collect_existing_library_sources(&state).await?
+    } else {
+        Vec::new()
+    };
 
     let result = tokio::task::spawn_blocking(move || {
-        inspect_directory(
+        inspect_directory_with_exclusions(
             Path::new(&raw_path),
             &role,
             compare.as_deref(),
+            &existing_library_sources,
             None,
             None,
         )
@@ -1038,5 +1104,175 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn get_onboarding_runtime_checks_are_read_only_and_flag_library_source_overlap() {
+        let (dir, state, app) = test_app().await;
+
+        // First confirm GET onboarding leaves all runtime directories read-only (writable == null)
+        // even when a runtime directory is not writable by the process.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&state.runtime.cache_dir, std::fs::Permissions::from_mode(0o555))
+                .unwrap();
+        }
+
+        let (st, body) = send_json(&app, Method::GET, "/api/v1/system/onboarding", None, None).await;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&state.runtime.cache_dir, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+
+        assert_eq!(st, StatusCode::OK);
+        let paths = body["readiness"]["paths"].as_array().unwrap();
+        assert_eq!(paths.len(), 3);
+        for entry in paths {
+            assert_eq!(entry["role"], "runtime");
+            assert!(
+                entry["writable"].is_null(),
+                "GET onboarding must stay read-only without write probes: {entry}"
+            );
+            assert_eq!(entry["ok"], true);
+        }
+
+        // Now configure an existing library whose watched source equals runtime.cache_dir,
+        // using a separate library cache directory.
+        let separate_cache = dir.path().join("separate-cache");
+        std::fs::create_dir_all(&separate_cache).unwrap();
+        state
+            .db
+            .create_library(
+                serde_json::from_value::<CreateLibraryRequest>(json!({
+                    "name": "Watched Cache Dir",
+                    "sourcePaths": [state.runtime.cache_dir],
+                    "cacheDir": separate_cache
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let (st, body2) = send_json(&app, Method::GET, "/api/v1/system/onboarding", None, None).await;
+        assert_eq!(st, StatusCode::OK);
+        let cache_entry = body2["readiness"]["paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["key"] == "cacheDir")
+            .unwrap();
+        assert!(cache_entry["writable"].is_null());
+        assert_eq!(cache_entry["ok"], false);
+        assert!(cache_entry["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("existing library source")));
+    }
+
+    #[tokio::test]
+    async fn check_path_cache_skips_write_probe_when_overlapping_existing_library_source() {
+        let (dir, state, app) = test_app().await;
+        let existing_source = dir.path().join("watched-movies");
+        let nested_in_existing = existing_source.join("sub");
+        let existing_cache = dir.path().join("existing-cache");
+        let other_candidate_source = dir.path().join("other-media");
+        let isolated_cache = dir.path().join("isolated-cache");
+        std::fs::create_dir_all(&nested_in_existing).unwrap();
+        std::fs::create_dir_all(&existing_cache).unwrap();
+        std::fs::create_dir_all(&other_candidate_source).unwrap();
+        std::fs::create_dir_all(&isolated_cache).unwrap();
+
+        state
+            .db
+            .create_library(
+                serde_json::from_value::<CreateLibraryRequest>(json!({
+                    "name": "Existing Movies",
+                    "sourcePaths": [existing_source],
+                    "cacheDir": existing_cache
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // Exact match with existing library source and no comparePath -> skip write probe
+        let (st, exact) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/system/onboarding/check-path",
+            Some(json!({
+                "path": existing_source.to_string_lossy(),
+                "role": "cache"
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(exact["ok"], false);
+        assert!(exact["writable"].is_null());
+        assert!(exact["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("existing library source")));
+
+        // Nested child of existing library source, even when comparePath is an unrelated folder -> skip write probe
+        let (st, nested) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/system/onboarding/check-path",
+            Some(json!({
+                "path": nested_in_existing.to_string_lossy(),
+                "role": "cache",
+                "comparePath": other_candidate_source.to_string_lossy()
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(nested["ok"], false);
+        assert!(nested["writable"].is_null());
+        assert!(nested["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("existing library source")));
+
+        // Parent directory containing existing library source -> skip write probe
+        let (st, parent) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/system/onboarding/check-path",
+            Some(json!({
+                "path": dir.path().to_string_lossy(),
+                "role": "cache"
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(parent["ok"], false);
+        assert!(parent["writable"].is_null());
+
+        // Isolated cache still probes writability and succeeds
+        let (st, ok_cache) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/system/onboarding/check-path",
+            Some(json!({
+                "path": isolated_cache.to_string_lossy(),
+                "role": "cache",
+                "comparePath": other_candidate_source.to_string_lossy()
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(ok_cache["ok"], true);
+        assert_eq!(ok_cache["writable"], true);
     }
 }

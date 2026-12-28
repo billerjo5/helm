@@ -8,7 +8,10 @@ import {
   canAccessOnboarding,
   isTdarrImportHash,
   isTdarrMigrationAvailable,
+  resolveBackupListViewState,
+  runtimePathStatusLabel,
   shouldAutoOpenOnboarding,
+  shouldWizardCloseOnEscape,
   summarizeExistingData,
   summarizeReadiness,
 } from '../src/lib/onboarding.ts';
@@ -213,4 +216,55 @@ test('late validation results cannot approve a changed source or cache', () => {
   assert.deepEqual(currentPathChecks('/cache', '/cache', pair), empty);
   assert.deepEqual(currentPathChecks(' /media ', '/cache', pair), pair);
   assert.deepEqual(currentPathChecks('', '/cache', { ...pair, source: null }), { ...pair, source: null });
+});
+
+test('shouldWizardCloseOnEscape yields to top overlays and active mutations', () => {
+  assert.equal(shouldWizardCloseOnEscape({ pickerOpen: false, helpOpen: false, saving: false }), true);
+  assert.equal(shouldWizardCloseOnEscape({ pickerOpen: false, helpOpen: true, saving: false }), false);
+  assert.equal(shouldWizardCloseOnEscape({ pickerOpen: true, helpOpen: false, saving: false }), false);
+  assert.equal(shouldWizardCloseOnEscape({ pickerOpen: false, helpOpen: false, saving: true }), false);
+});
+
+test('runtimePathStatusLabel accurately distinguishes read-only readiness from write-probed paths', () => {
+  assert.equal(runtimePathStatusLabel({ ok: true, writable: null }), 'Readable');
+  assert.equal(runtimePathStatusLabel({ ok: true, writable: true }), 'Writable');
+  assert.equal(runtimePathStatusLabel({ ok: false, writable: null }), 'Check');
+  assert.equal(runtimePathStatusLabel({ ok: false, writable: false }), 'Check');
+});
+
+test('resolveBackupListViewState surfaces query errors separately from empty snapshots', () => {
+  assert.deepEqual(
+    resolveBackupListViewState({ isLoading: true, isError: false, backups: undefined }),
+    { kind: 'loading' },
+  );
+  assert.deepEqual(
+    resolveBackupListViewState({
+      isLoading: false,
+      isError: true,
+      error: new Error('HTTP 500: disk I/O error'),
+      backups: [],
+    }),
+    { kind: 'error', message: 'HTTP 500: disk I/O error' },
+  );
+  assert.deepEqual(
+    resolveBackupListViewState({
+      isLoading: false,
+      isError: true,
+      error: new Error('Network offline'),
+      backups: [{ name: 'stale.db' }],
+    }),
+    { kind: 'error', message: 'Network offline' },
+  );
+  assert.deepEqual(
+    resolveBackupListViewState({ isLoading: false, isError: true, error: null, backups: undefined }),
+    { kind: 'error', message: 'Could not reach the server to list backups.' },
+  );
+  assert.deepEqual(
+    resolveBackupListViewState({ isLoading: false, isError: false, backups: [] }),
+    { kind: 'empty' },
+  );
+  assert.deepEqual(
+    resolveBackupListViewState({ isLoading: false, isError: false, backups: [{ name: 'helm-1.db' }] }),
+    { kind: 'ready' },
+  );
 });

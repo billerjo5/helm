@@ -150,7 +150,7 @@ export function HelpCenterDrawer({
       role="dialog"
       aria-modal="true"
       aria-label={t('help.title')}
-      className="fixed inset-0 z-50 flex justify-end bg-black/65 backdrop-blur-xs"
+      className="fixed inset-0 z-[60] flex justify-end bg-black/65 backdrop-blur-xs"
     >
       <div className="w-full max-w-3xl bg-shell border-l border-slate-800 flex flex-col h-full shadow-2xl">
         <div className="flex items-center justify-between gap-3 border-b border-slate-800 px-4 py-3">

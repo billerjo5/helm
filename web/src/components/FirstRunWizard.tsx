@@ -28,6 +28,9 @@ import {
   TDARR_IMPORT_HASH,
   buildWizardLibrarySeed,
   isTdarrMigrationAvailable,
+  resolveBackupListViewState,
+  runtimePathStatusLabel,
+  shouldWizardCloseOnEscape,
   summarizeExistingData,
   summarizeReadiness,
   type OnboardingStateResponse,
@@ -53,6 +56,7 @@ const FRESH_STEPS: { key: WizardStep; label: string }[] = [
 
 export function FirstRunWizard({
   open,
+  helpOpen = false,
   reopenedManually = false,
   onboarding,
   authStatus,
@@ -63,6 +67,7 @@ export function FirstRunWizard({
   onOpenHelp,
 }: {
   open: boolean;
+  helpOpen?: boolean;
   reopenedManually?: boolean;
   onboarding?: OnboardingStateResponse;
   authStatus?: AuthStatusResponse;
@@ -116,17 +121,20 @@ export function FirstRunWizard({
 
   const saving = busyAction || enablingAuth || savingWorkers || restoringName !== null;
 
-  // Close on Escape
+  // Close on Escape only when this wizard is the top-most overlay
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !pickerTarget && !saving) {
+      if (
+        e.key === 'Escape' &&
+        shouldWizardCloseOnEscape({ pickerOpen: pickerTarget !== null, helpOpen, saving })
+      ) {
         onClose();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, pickerTarget, onClose, saving]);
+  }, [open, pickerTarget, helpOpen, onClose, saving]);
 
   // Older or standalone builds may not include the importer.
   const { data: tdarrStatus, isLoading: tdarrLoading } = useQuery({
@@ -139,16 +147,27 @@ export function FirstRunWizard({
 
   // Load backups when user enters the Restore path
   const {
-    data: backups = [],
+    data: backups,
     isLoading: backupsLoading,
+    isFetching: backupsFetching,
+    isError: backupsError,
+    error: backupsErrorObj,
     refetch: refetchBackups,
   } = useQuery({
     queryKey: ['system-backups'],
     queryFn: helmApi.listBackups,
     enabled: open && step === 'restore',
+    retry: false,
   });
 
   if (!open || !onboarding) return null;
+
+  const backupListView = resolveBackupListViewState({
+    isLoading: backupsLoading,
+    isError: backupsError,
+    error: backupsErrorObj,
+    backups,
+  });
 
   const tdarrAvailable = isTdarrMigrationAvailable(tdarrStatus);
   const readiness = onboarding.readiness;
@@ -369,6 +388,7 @@ export function FirstRunWizard({
     <div
       role="dialog"
       aria-modal="true"
+      aria-hidden={helpOpen || undefined}
       aria-labelledby="helm-first-run-title"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-3 sm:p-5"
     >
@@ -770,7 +790,9 @@ export function FirstRunWizard({
                 </h3>
                 <p className="text-slate-400 mt-0.5">
                   Keep your transcode cache on fast, writable storage separate from your media
-                  folders so Helm never scans temporary outputs or fills the root volume.
+                  folders so Helm never scans temporary outputs or fills the root volume. Runtime
+                  directories below are checked read-only; use Verify Paths to run a write probe on
+                  an isolated cache folder.
                 </p>
               </div>
 
@@ -787,7 +809,7 @@ export function FirstRunWizard({
                         {p.label ?? p.key}
                       </span>
                       <Badge variant={p.ok ? 'emerald' : 'amber'}>
-                        {p.ok ? 'Writable' : 'Check'}
+                        {runtimePathStatusLabel(p)}
                       </Badge>
                     </div>
                     <div className="font-mono text-[11px] text-cyan-300 truncate" title={p.path}>
@@ -1276,10 +1298,10 @@ export function FirstRunWizard({
                   <Button
                     variant="secondary"
                     size="xs"
-                    disabled={backupsLoading}
+                    disabled={backupsFetching}
                     onClick={() => void refetchBackups()}
                   >
-                    <RefreshCw className={`h-3.5 w-3.5 ${backupsLoading ? 'animate-spin' : ''}`} />
+                    <RefreshCw className={`h-3.5 w-3.5 ${backupsFetching ? 'animate-spin' : ''}`} />
                     Refresh Snapshots
                   </Button>
                   <Button
@@ -1334,12 +1356,38 @@ export function FirstRunWizard({
                 </div>
               )}
 
-              {backupsLoading ? (
+              {backupListView.kind === 'loading' ? (
                 <div className="py-8 flex items-center justify-center gap-2 text-slate-400">
                   <Loader2 className="h-4 w-4 animate-spin text-cyan-400" />
                   Loading snapshots…
                 </div>
-              ) : backups.length === 0 ? (
+              ) : backupListView.kind === 'error' ? (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-5 text-center space-y-2.5"
+                >
+                  <AlertTriangle className="h-6 w-6 text-rose-400 mx-auto" />
+                  <div className="font-semibold text-rose-200">
+                    Could not load backup snapshots
+                  </div>
+                  <p className="text-rose-200/85 max-w-md mx-auto font-mono text-[11px]">
+                    {backupListView.message}
+                  </p>
+                  <div className="pt-1">
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      disabled={backupsFetching}
+                      onClick={() => void refetchBackups()}
+                    >
+                      <RefreshCw
+                        className={`h-3.5 w-3.5 ${backupsFetching ? 'animate-spin' : ''}`}
+                      />
+                      Retry
+                    </Button>
+                  </div>
+                </div>
+              ) : backupListView.kind === 'empty' ? (
                 <Panel className="p-6 bg-inset text-center space-y-2">
                   <Database className="h-6 w-6 text-slate-500 mx-auto" />
                   <div className="font-medium text-slate-200">No backup files found yet</div>
@@ -1352,7 +1400,7 @@ export function FirstRunWizard({
                 </Panel>
               ) : (
                 <div className="space-y-2">
-                  {backups.map((b) => (
+                  {(backups ?? []).map((b) => (
                     <div
                       key={b.name}
                       className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-inset px-3.5 py-2.5"
