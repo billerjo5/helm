@@ -1,4 +1,5 @@
 import React from 'react';
+import { registerBrowserDialog } from '../lib/dialogStack';
 
 export function Panel({
   children,
@@ -266,6 +267,31 @@ export function StatCard({
 const FOCUSABLE_SELECTOR =
   'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
+export function useDialogFocusTrap(
+  open: boolean,
+  dialogRef: React.RefObject<HTMLDivElement | null>,
+  onClose: () => void,
+) {
+  const onCloseRef = React.useRef(onClose);
+  onCloseRef.current = onClose;
+
+  React.useEffect(() => {
+    if (!open) return;
+    return registerBrowserDialog({
+      getDialog: () => dialogRef.current,
+      getFocusables: () => {
+        const dialog = dialogRef.current;
+        if (!dialog) return [];
+        return Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+          (el) => el.offsetParent !== null,
+        );
+      },
+      onClose: () => onCloseRef.current(),
+      previousFocus: document.activeElement as HTMLElement | null,
+    });
+  }, [open, dialogRef]);
+}
+
 export function Modal({
   open,
   onClose,
@@ -281,60 +307,7 @@ export function Modal({
 }) {
   const titleId = React.useId();
   const dialogRef = React.useRef<HTMLDivElement>(null);
-  const onCloseRef = React.useRef(onClose);
-  onCloseRef.current = onClose;
-
-  React.useEffect(() => {
-    if (!open) return;
-    const prevFocused = document.activeElement as HTMLElement | null;
-    const dialog = dialogRef.current;
-
-    const getFocusables = () =>
-      dialog
-        ? Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-            (el) => el.offsetParent !== null,
-          )
-        : [];
-
-    const initial = getFocusables()[0] ?? dialog;
-    initial?.focus();
-
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onCloseRef.current();
-        return;
-      }
-      if (e.key === 'Tab') {
-        const focusables = getFocusables();
-        if (focusables.length === 0) {
-          e.preventDefault();
-          dialog?.focus();
-          return;
-        }
-        const first = focusables[0];
-        const last = focusables[focusables.length - 1];
-        const active = document.activeElement as HTMLElement | null;
-        if (e.shiftKey) {
-          if (!active || active === first || !dialog?.contains(active)) {
-            e.preventDefault();
-            last.focus();
-          }
-        } else if (!active || active === last || !dialog?.contains(active)) {
-          e.preventDefault();
-          first.focus();
-        }
-      }
-    };
-
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('keydown', handleKeyDown);
-      if (prevFocused && typeof prevFocused.focus === 'function') {
-        prevFocused.focus();
-      }
-    };
-  }, [open]);
+  useDialogFocusTrap(open, dialogRef, onClose);
 
   if (!open) return null;
   return (

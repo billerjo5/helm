@@ -16,6 +16,7 @@ import {
   isItemImportable,
   isItemSettingsOnly,
   isTdarrImportHash,
+  reconcileDraftsOnRefresh,
   resetItemPaths,
   selectCompatibleOnly,
   summarizePreviewSelection,
@@ -289,4 +290,135 @@ test('folder-to-folder imports require a mapped output even if the source omitte
   drafts[item.id].outputDir = '/export';
   assert.deepEqual(summarizePreviewSelection([item], drafts).invalidSelectedIds, []);
   assert.equal(buildApplyItems([item], drafts)[0].outputDir, '/export');
+});
+
+test('refresh preserves directory mappings and selections for matching IDs without unsafe auto-selection', () => {
+  const prevItems = sampleItems();
+  const prevDrafts = createInitialSelectionState(prevItems);
+
+  // User customizes Movies paths and keeps it selected, deselects TV Shows while editing its paths,
+  // opts into Anime (1 blocker), and opts into 1 of 2 blockers on 4K Remux.
+  prevDrafts['lib-ready'] = {
+    ...prevDrafts['lib-ready'],
+    sourcePaths: ['/mnt/helm/movies', '/mnt/helm/movies-4k'],
+    cacheDir: '/mnt/helm/cache/movies',
+    outputDir: '/mnt/helm/out/movies',
+  };
+  prevDrafts['lib-review'] = {
+    ...toggleCompatibleSelection(prevItems[1], prevDrafts['lib-review']),
+    sourcePaths: ['/mnt/helm/tv'],
+    cacheDir: '/mnt/helm/cache/tv',
+    outputDir: '',
+  };
+  prevDrafts['lib-blocked-one'] = {
+    ...toggleBlockerOptIn(prevItems[2], prevDrafts['lib-blocked-one'], 0),
+    sourcePaths: ['/mnt/helm/anime'],
+    cacheDir: '/mnt/helm/cache/anime',
+  };
+  prevDrafts['lib-blocked-multi'] = {
+    ...toggleBlockerOptIn(prevItems[3], prevDrafts['lib-blocked-multi'], 0),
+    sourcePaths: ['/mnt/helm/4k'],
+    cacheDir: '/mnt/helm/cache/4k',
+  };
+
+  // Refresh returns:
+  // - Movies: unchanged compatible -> keep paths & selected=true
+  // - TV Shows: unchanged compatible -> keep paths & selected=false
+  // - Anime: same blocker -> keep paths, acknowledgment [0], selected=true
+  // - 4K Remux: blocker text changed -> keep paths, reset acknowledgments & selected=false
+  // - Existing Movies: no longer duplicate -> do NOT silently select
+  // - Brand new compatible library -> do NOT silently select
+  const nextItems = [
+    { ...prevItems[0] },
+    { ...prevItems[1] },
+    { ...prevItems[2] },
+    {
+      ...prevItems[3],
+      blockers: ['Custom JavaScript plugin', 'New unsupported flow step'],
+    },
+    {
+      ...prevItems[4],
+      duplicate: false,
+      blockers: [],
+    },
+    {
+      id: 'lib-new',
+      name: 'Documentaries',
+      sourcePaths: ['/media/docs'],
+      cacheDir: '/cache/docs',
+      outputDir: null,
+      warnings: [],
+      blockers: [],
+      duplicate: false,
+      processing: true,
+    },
+  ];
+
+  const merged = reconcileDraftsOnRefresh(prevItems, nextItems, prevDrafts);
+
+  // Movies kept edited paths and selection
+  assert.deepEqual(merged['lib-ready'].sourcePaths, ['/mnt/helm/movies', '/mnt/helm/movies-4k']);
+  assert.equal(merged['lib-ready'].cacheDir, '/mnt/helm/cache/movies');
+  assert.equal(merged['lib-ready'].outputDir, '/mnt/helm/out/movies');
+  assert.equal(isItemImportable(nextItems[0], merged['lib-ready']), true);
+
+  // TV Shows kept edited paths and deselection
+  assert.deepEqual(merged['lib-review'].sourcePaths, ['/mnt/helm/tv']);
+  assert.equal(merged['lib-review'].cacheDir, '/mnt/helm/cache/tv');
+  assert.equal(merged['lib-review'].outputDir, '');
+  assert.equal(isItemImportable(nextItems[1], merged['lib-review']), false);
+
+  // Anime kept edited paths and unchanged blocker opt-in
+  assert.deepEqual(merged['lib-blocked-one'].sourcePaths, ['/mnt/helm/anime']);
+  assert.deepEqual(merged['lib-blocked-one'].acknowledgedBlockers, [0]);
+  assert.equal(isItemImportable(nextItems[2], merged['lib-blocked-one']), true);
+
+  // 4K Remux kept edited paths, but changed blockers reset acknowledgments & selection
+  assert.deepEqual(merged['lib-blocked-multi'].sourcePaths, ['/mnt/helm/4k']);
+  assert.deepEqual(merged['lib-blocked-multi'].acknowledgedBlockers, []);
+  assert.equal(merged['lib-blocked-multi'].selected, false);
+  assert.equal(isItemImportable(nextItems[3], merged['lib-blocked-multi']), false);
+
+  // Previously duplicate item that became available is not silently selected
+  assert.equal(merged['lib-dup'].selected, false);
+  assert.equal(isItemImportable(nextItems[4], merged['lib-dup']), false);
+
+  // Newly appeared library is not silently selected
+  assert.deepEqual(merged['lib-new'].sourcePaths, ['/media/docs']);
+  assert.equal(merged['lib-new'].selected, false);
+  assert.equal(isItemImportable(nextItems[5], merged['lib-new']), false);
+});
+
+test('refresh clears selection when item becomes duplicate, gains blockers, or drops blockers from settings-only', () => {
+  const prevItems = sampleItems();
+  const prevDrafts = createInitialSelectionState(prevItems);
+  prevDrafts['lib-blocked-one'] = toggleBlockerOptIn(prevItems[2], prevDrafts['lib-blocked-one'], 0);
+  assert.equal(isItemImportable(prevItems[2], prevDrafts['lib-blocked-one']), true);
+
+  const nextItems = [
+    // Movies became a duplicate (e.g., imported in another tab)
+    { ...prevItems[0], duplicate: true },
+    // TV Shows gained a blocker
+    { ...prevItems[1], blockers: ['New custom plugin added'] },
+    // Anime had its blocker removed (previously opted into settings-only, not active processing)
+    { ...prevItems[2], blockers: [] },
+  ];
+
+  const merged = reconcileDraftsOnRefresh(prevItems, nextItems, prevDrafts);
+
+  assert.equal(merged['lib-ready'].selected, false);
+  assert.deepEqual(merged['lib-ready'].acknowledgedBlockers, []);
+  assert.equal(isItemImportable(nextItems[0], merged['lib-ready']), false);
+
+  assert.equal(merged['lib-review'].selected, false);
+  assert.deepEqual(merged['lib-review'].acknowledgedBlockers, []);
+  assert.equal(isItemImportable(nextItems[1], merged['lib-review']), false);
+
+  assert.equal(merged['lib-blocked-one'].selected, false);
+  assert.deepEqual(merged['lib-blocked-one'].acknowledgedBlockers, []);
+  assert.equal(isItemImportable(nextItems[2], merged['lib-blocked-one']), false);
+
+  // Removed items are not retained in merged drafts
+  assert.equal('lib-blocked-multi' in merged, false);
+  assert.equal('lib-dup' in merged, false);
 });

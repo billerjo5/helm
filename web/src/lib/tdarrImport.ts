@@ -139,6 +139,95 @@ export function createInitialSelectionState(
   return state;
 }
 
+function areBlockersEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+export function reconcileDraftsOnRefresh(
+  previousItems: readonly TdarrPreviewItem[],
+  nextItems: readonly TdarrPreviewItem[],
+  previousDrafts: Readonly<Record<string, TdarrItemDraft>>,
+): Record<string, TdarrItemDraft> {
+  const prevItemsById = new Map<string, TdarrPreviewItem>();
+  for (const item of previousItems) {
+    prevItemsById.set(item.id, item);
+  }
+
+  const nextState: Record<string, TdarrItemDraft> = {};
+  for (const item of nextItems) {
+    const prevDraft = previousDrafts[item.id];
+    const prevItem = prevItemsById.get(item.id);
+
+    if (!prevDraft || !prevItem) {
+      // Never silently auto-select new libraries discovered during a refresh.
+      nextState[item.id] = {
+        id: item.id,
+        selected: false,
+        acknowledgedBlockers: [],
+        sourcePaths: item.sourcePaths.length > 0 ? [...item.sourcePaths] : [''],
+        cacheDir: item.cacheDir,
+        outputDir: item.outputDir ?? '',
+      };
+      continue;
+    }
+
+    const preservedPaths = {
+      sourcePaths:
+        prevDraft.sourcePaths.length > 0
+          ? [...prevDraft.sourcePaths]
+          : item.sourcePaths.length > 0
+            ? [...item.sourcePaths]
+            : [''],
+      cacheDir: prevDraft.cacheDir,
+      outputDir: prevDraft.outputDir,
+    };
+
+    if (item.duplicate) {
+      nextState[item.id] = {
+        id: item.id,
+        selected: false,
+        acknowledgedBlockers: [],
+        ...preservedPaths,
+      };
+      continue;
+    }
+
+    if (item.blockers.length > 0) {
+      const sameBlockers =
+        !prevItem.duplicate && areBlockersEqual(prevItem.blockers, item.blockers);
+      const acknowledgedBlockers = sameBlockers
+        ? Array.from(
+            new Set(
+              prevDraft.acknowledgedBlockers.filter(
+                (idx) => Number.isInteger(idx) && idx >= 0 && idx < item.blockers.length,
+              ),
+            ),
+          ).sort((a, b) => a - b)
+        : [];
+      nextState[item.id] = {
+        id: item.id,
+        selected: acknowledgedBlockers.length === item.blockers.length,
+        acknowledgedBlockers,
+        ...preservedPaths,
+      };
+      continue;
+    }
+
+    const wasCompatible = !prevItem.duplicate && prevItem.blockers.length === 0;
+    nextState[item.id] = {
+      id: item.id,
+      selected: wasCompatible ? Boolean(prevDraft.selected) : false,
+      acknowledgedBlockers: [],
+      ...preservedPaths,
+    };
+  }
+  return nextState;
+}
+
 export function isItemImportable(
   item: TdarrPreviewItem,
   draft: TdarrItemDraft | undefined,

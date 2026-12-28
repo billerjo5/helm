@@ -46,6 +46,7 @@ import {
   getTokenRemainingMs,
   isItemImportable,
   isTdarrImportHash,
+  reconcileDraftsOnRefresh,
   resetItemPaths,
   selectCompatibleOnly,
   summarizePreviewSelection,
@@ -177,6 +178,7 @@ export function TdarrImportModal({
   const [undoError, setUndoError] = useState<string | null>(null);
 
   const previewReqRef = useRef(0);
+  const previewRef = useRef<TdarrPreviewResponse | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const statusQuery = useQuery({
@@ -238,8 +240,10 @@ export function TdarrImportModal({
     setUserChoseSource(true);
   };
 
-  const runPreview = async (sourceOverride?: SourceKind) => {
-    const source = sourceOverride ?? selectedSource;
+  const runPreview = async (options?: { sourceOverride?: SourceKind; preserveDrafts?: boolean }) => {
+    const source = options?.sourceOverride ?? selectedSource;
+    const preserveDrafts = Boolean(options?.preserveDrafts && previewRef.current);
+    const previousItems = preserveDrafts ? previewRef.current?.items ?? null : null;
     setPreviewError(null);
     setApplyError(null);
     setUndoError(null);
@@ -282,11 +286,18 @@ export function TdarrImportModal({
 
       if (previewReqRef.current !== reqId) return;
 
+      previewRef.current = response;
       setPreview(response);
       setPreviewLoadedAt(Date.now());
       setNowMs(Date.now());
-      setDrafts(createInitialSelectionState(response.items));
-      setCategoryFilter('all');
+      if (preserveDrafts && previousItems) {
+        setDrafts((prevDrafts) =>
+          reconcileDraftsOnRefresh(previousItems, response.items, prevDrafts),
+        );
+      } else {
+        setDrafts(createInitialSelectionState(response.items));
+        setCategoryFilter('all');
+      }
       setStep('preview');
     } catch (err) {
       if (previewReqRef.current !== reqId) return;
@@ -456,7 +467,7 @@ export function TdarrImportModal({
                     size="xs"
                     variant="ghost"
                     disabled={previewing || applying}
-                    onClick={() => runPreview()}
+                    onClick={() => runPreview({ preserveDrafts: true })}
                     title="Re-analyze source and issue a fresh 15-minute preview token"
                   >
                     <RefreshCw className={`h-3 w-3 ${previewing ? 'animate-spin' : ''}`} />
@@ -869,7 +880,7 @@ export function TdarrImportModal({
                         new token before applying.
                       </span>
                     </div>
-                    <Button size="xs" variant="secondary" disabled={previewing} onClick={() => runPreview()}>
+                    <Button size="xs" variant="secondary" disabled={previewing} onClick={() => runPreview({ preserveDrafts: true })}>
                       <RefreshCw className={`h-3.5 w-3.5 ${previewing ? 'animate-spin' : ''}`} />
                       Refresh Preview
                     </Button>
@@ -982,7 +993,7 @@ export function TdarrImportModal({
                       size="xs"
                       variant="secondary"
                       disabled={previewing || applying}
-                      onClick={() => runPreview()}
+                      onClick={() => runPreview({ preserveDrafts: true })}
                     >
                       Refresh Preview
                     </Button>
@@ -1163,6 +1174,7 @@ export function TdarrImportModal({
                     variant="secondary"
                     disabled={busy}
                     onClick={() => {
+                      previewRef.current = null;
                       setPreview(null);
                       setAppliedBatch(null);
                       setApplyError(null);

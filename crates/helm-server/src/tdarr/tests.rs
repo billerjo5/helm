@@ -163,6 +163,7 @@ async fn preview_apply_and_undo_are_atomic() {
         .unwrap()
         .iter()
         .all(|item| item["duplicate"] == true));
+    let undone_ids: std::collections::HashSet<String> = libs.iter().map(|l| l.id.clone()).collect();
     let undo = |batch: &Value| {
         client
             .post(format!("{base}/tdarr/undo"))
@@ -174,6 +175,23 @@ async fn preview_apply_and_undo_are_atomic() {
         undo(&batch).send().await.unwrap().status(),
         StatusCode::CONFLICT
     );
+    let deleted: Vec<Value> = client
+        .get(format!("{base}/config-history"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let deleted_ids: std::collections::HashSet<String> = deleted
+        .iter()
+        .filter_map(|r| r["entityId"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(deleted_ids, undone_ids);
+    assert!(deleted.iter().all(|r| r["summary"] == "Deleted"));
+
     let fresh: Value = preview().send().await.unwrap().json().await.unwrap();
     let second: Value = apply(&fresh)
         .send()
@@ -182,6 +200,10 @@ async fn preview_apply_and_undo_are_atomic() {
         .error_for_status()
         .unwrap()
         .json()
+        .await
+        .unwrap();
+    let second_ids = db
+        .tdarr_batch_ids(second["id"].as_str().unwrap())
         .await
         .unwrap();
     let lib = db.list_libraries().await.unwrap().pop().unwrap();
@@ -199,6 +221,28 @@ async fn preview_apply_and_undo_are_atomic() {
         StatusCode::CONFLICT
     );
     assert_eq!(db.list_libraries().await.unwrap().len(), 2);
+    let deleted_after_conflict = db.deleted_configurations().await.unwrap();
+    for id in &second_ids {
+        assert!(!deleted_after_conflict.iter().any(|r| &r.entity_id == id));
+    }
+    // Recover one of the undone libraries from the recovery endpoint.
+    let recoverable = deleted_after_conflict
+        .iter()
+        .find(|r| undone_ids.contains(&r.entity_id))
+        .unwrap();
+    let recovered = client
+        .post(format!(
+            "{base}/config-history/library/{}/{}/recover",
+            recoverable.entity_id, recoverable.revision
+        ))
+        .json(&json!({"name": "Recovered Tdarr Lib"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(recovered.status().is_success());
+    let recovered_lib: Value = recovered.json().await.unwrap();
+    assert_eq!(recovered_lib["name"], "Recovered Tdarr Lib");
+    assert_eq!(recovered_lib["paused"], true);
     assert!(std::fs::read_dir(dir.path().join("a"))
         .unwrap()
         .next()
