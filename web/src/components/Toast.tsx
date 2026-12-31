@@ -72,7 +72,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
   return (
     <Ctx.Provider value={{ notify, position, move }}>
       {children}
-      <div className={`fixed ${positions[position]} z-50 flex flex-col gap-2 w-88 max-w-[calc(100vw-2rem)] pointer-events-none`}>
+      <div className={`fixed ${positions[position]} z-[70] flex flex-col gap-2 w-88 max-w-[calc(100vw-2rem)] pointer-events-none`}>
         {items.map((t) => {
           const Icon =
             t.kind === 'success'

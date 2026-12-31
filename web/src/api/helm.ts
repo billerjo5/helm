@@ -1120,4 +1120,38 @@ export const helmApi = {
       `/api/v1/automations/${encodeURIComponent(id)}/run${targets ? '?' + new URLSearchParams(targets) : ''}`,
       { method: 'POST' },
     ),
+
+  // First-Run Onboarding & Optional Tdarr Migration Status Probe
+  getOnboarding: () =>
+    apiFetch<import('../lib/onboarding').OnboardingStateResponse>('/api/v1/system/onboarding'),
+  updateOnboarding: (body: {
+    action: 'complete' | 'skip' | 'reset';
+    selectedPath?: import('../lib/onboarding').OnboardingPath;
+  }) =>
+    apiFetch<import('../lib/onboarding').OnboardingStateResponse>('/api/v1/system/onboarding', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  checkOnboardingPath: (body: { path: string; role: 'source' | 'cache'; comparePath?: string }) =>
+    apiFetch<import('../lib/onboarding').PathCheckResult>('/api/v1/system/onboarding/check-path', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  tdarrStatus: async (): Promise<import('../lib/onboarding').TdarrStatusResponse> => {
+    try {
+      const res = await fetch(apiUrl('/api/v1/tdarr/status'), {
+        credentials: 'same-origin',
+        headers: { Accept: 'application/json' },
+      });
+      if (!res.ok) return { available: false };
+      const data: unknown = await res.json();
+      const available =
+        Boolean(data) &&
+        typeof data === 'object' &&
+        (data as { available?: unknown }).available === true;
+      return { available };
+    } catch {
+      return { available: false };
+    }
+  },
 };

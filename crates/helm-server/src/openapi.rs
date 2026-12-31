@@ -569,6 +569,39 @@ const OPENAPI_SPEC_JSON: &str = r#"{
         "responses": { "200": { "description": "Array of BackupRecord" }, "403": { "description": "Admin role required" } }
       }
     },
+    "/system/onboarding": {
+      "get": {
+        "tags": ["System & Backups"],
+        "summary": "Get first-run onboarding state, existing-data detection, and host readiness checks (admin or open mode)",
+        "responses": { "200": { "description": "Onboarding status and readiness report" }, "403": { "description": "Admin role required" } }
+      },
+      "put": {
+        "tags": ["System & Backups"],
+        "summary": "Persist server-wide onboarding state (complete, skip, or reset)",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": { "action": "complete", "selectedPath": "fresh" }
+            }
+          }
+        },
+        "responses": { "200": { "description": "Updated onboarding status" }, "400": { "description": "Invalid action" }, "403": { "description": "Admin role required" } }
+      }
+    },
+    "/system/onboarding/check-path": {
+      "post": {
+        "tags": ["System & Backups"],
+        "summary": "Validate a candidate media source or cache directory on the server host (admin or open mode)",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": { "path": "/media/movies", "role": "source", "comparePath": "/cache/helm" }
+            }
+          }
+        },
+        "responses": { "200": { "description": "Path readability, writability, free space, and overlap diagnostics" }, "403": { "description": "Admin role required" } }
+      }
+    },
     "/openapi.json": {
       "get": {
         "tags": ["System & Backups"],

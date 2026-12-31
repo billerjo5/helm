@@ -140,9 +140,19 @@ HELM_NODE_TOKEN=hlm_join_... docker compose -f docker/compose.yaml --profile wor
 
 ---
 
-## First-Run Checklist
+## First-Run Onboarding Wizard & Checklist
 
-1. Open `http://localhost:8484` and visit **System** to confirm detected binaries (`FFmpeg`, `FFprobe`, `VMAF CLI`, `HandBrakeCLI`, `MKVToolNix`) and verified hardware encoders.
+On a brand-new installation, eligible administrators (Open Homelab Mode or a signed-in admin after initial auth bootstrap) automatically see the **First-Run Setup Wizard** with three starting paths:
+
+- **Start Fresh** — Verifies required/optional media binaries (`FFmpeg`, `FFprobe`, `HandBrakeCLI`, `MKVToolNix`, `VMAF CLI`, `CCExtractor`) and verified hardware encoders, validates candidate media source and isolated cache directories (checking readability, writability, free space, and source/cache overlap), tunes embedded worker concurrency, lets you choose Open Homelab Mode or bootstrap local authentication, and launches Helm's existing **Create New Library** form with **Staging Mode enabled**.
+- **Migrate from Tdarr** — Offered when the running build includes the Tdarr migration module (`GET /api/v1/tdarr/status` returning `{"available": true}`); otherwise explains that this build does not include Tdarr migration.
+- **Restore Helm Backup** — Lists snapshots in `<data-dir>/backups` and restores via Helm's transactional live-restore controls (with automatic pre-restore safety snapshot).
+
+Completion and skip decisions are stored server-wide in Helm's database settings (`onboarding_state_v1`), and existing/upgraded installations with libraries, files, jobs, custom flows, automations, plugins, integrations, remote nodes, remote servers, or multiple user accounts are never hijacked by auto-launch. Administrators can reopen the wizard anytime from **Settings → Console Preferences & Help → First-Run Setup Wizard**.
+
+### Quick Checklist
+
+1. Open `http://localhost:8484` and complete or skip the **First-Run Setup Wizard** (or visit **Settings** to confirm detected binaries and verified hardware encoders).
 2. Open **Libraries → New Library**, add one or more source directories, set an isolated **Cache Directory**, and keep **Staging Mode** enabled while validating your settings.
 3. Choose either a **Quick Transcode Profile** or assign a visual Flow from **Flows** (starter templates are pre-seeded on fresh installs).
 4. Click **Scan** on your library, monitor live encoding on **Dashboard**, inspect metrics & logs in **Jobs**, and approve/reject staged outputs under **Files → Staged**.

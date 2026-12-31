@@ -1,7 +1,7 @@
 import { QUEUE_ORDER_LABELS } from '../types/helm';
 import { ConfigurationTools } from '../components/ConfigurationTools';
 import { ScheduleGrid } from '../components/ScheduleGrid';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
@@ -60,6 +60,7 @@ import {
   SourcePathWarnings,
 } from '../components/LibraryMaintenance';
 import { RevisionHistoryModal } from '../components/RevisionHistoryModal';
+import type { WizardLibrarySeed } from '../lib/onboarding';
 import { useToast } from '../components/Toast';
 
 
@@ -233,8 +234,12 @@ function toDraft(lib?: Library): LibraryDraft {
 
 export function LibrariesPage({
   onOpenFlow,
+  initialNewLibrarySeed,
+  onConsumedNewLibrarySeed,
 }: {
   onOpenFlow?: (flowId: string) => void;
+  initialNewLibrarySeed?: WizardLibrarySeed | null;
+  onConsumedNewLibrarySeed?: () => void;
 } = {}) {
   const qc = useQueryClient();
   const { notify } = useToast();
@@ -285,6 +290,20 @@ export function LibrariesPage({
     setValidatingProfile(false);
     setDraft(next);
   };
+
+  useEffect(() => {
+    if (!initialNewLibrarySeed) return;
+    const base = toDraft();
+    selectDraft({
+      ...base,
+      stagingMode: true,
+      sourcePaths: initialNewLibrarySeed.sourcePath
+        ? [initialNewLibrarySeed.sourcePath]
+        : base.sourcePaths,
+      cacheDir: initialNewLibrarySeed.cacheDir || base.cacheDir,
+    });
+    onConsumedNewLibrarySeed?.();
+  }, [initialNewLibrarySeed, onConsumedNewLibrarySeed]);
   const [pickerTarget, setPickerTarget] = useState<
     | { kind: 'source'; idx: number; initial?: string }
     | { kind: 'cache'; initial?: string }

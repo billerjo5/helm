@@ -26,6 +26,8 @@ import { getWebAppVersion, isVersionMismatch } from './lib/runtime';
 import { LiveEventsProvider, useLiveEvents } from './hooks/useLiveEvents';
 import { JobReportDrawer } from './components/JobReportDrawer';
 import { HelpCenterDrawer } from './components/HelpCenterDrawer';
+import { useToast } from './components/Toast';
+import { FirstRunWizard } from './components/FirstRunWizard';
 import { ThemeToggle } from './components/ThemeToggle';
 import { LoginScreen } from './components/LoginScreen';
 import { DashboardPage } from './pages/DashboardPage';
@@ -43,6 +45,11 @@ import { SettingsPage } from './pages/SettingsPage';
 import type { AuthStatusResponse, Job } from './types/helm';
 import { Badge, Button, Input, Panel } from './components/ui';
 import { parseJobHash } from './lib/reports';
+import {
+  canAccessOnboarding,
+  shouldAutoOpenOnboarding,
+  type WizardLibrarySeed,
+} from './lib/onboarding';
 import { useI18n } from './lib/i18n';
 import type { TranslationKey } from './lib/i18nData';
 
@@ -143,6 +150,11 @@ function HelmShell({
   const [reportHash, setReportHash] = useState(location.hash);
   const [selectedJob, setSelectedJob] = useState<Job | null>(null);
   const [pendingFlowId, setPendingFlowId] = useState<string | null>(null);
+  const [pendingLibrarySeed, setPendingLibrarySeed] = useState<WizardLibrarySeed | null>(null);
+  const [settingsFocusSection, setSettingsFocusSection] = useState<'backups' | null>(null);
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const [wizardReopenedManually, setWizardReopenedManually] = useState(false);
+  const [wizardDismissedInSession, setWizardDismissedInSession] = useState(false);
   const [collapsed, setCollapsed] = useState(() => {
     try { return localStorage.getItem('helm.nav.compact') === 'true'; } catch { return false; }
   });
@@ -169,6 +181,29 @@ function HelmShell({
     try { localStorage.setItem('helm.nav.compact', String(!collapsed)); } catch { /* session only */ }
   };
   const { connected } = useLiveEvents();
+  const { notify } = useToast();
+  const onboardingEligible = canAccessOnboarding(authStatus);
+  const { data: onboardingState, refetch: refreshOnboarding } = useQuery({
+    queryKey: ['system-onboarding'],
+    queryFn: helmApi.getOnboarding,
+    enabled: onboardingEligible,
+    retry: false,
+  });
+
+  useEffect(() => {
+    if (
+      shouldAutoOpenOnboarding({
+        authStatus,
+        onboarding: onboardingState,
+        hash: reportHash,
+        dismissedInSession: wizardDismissedInSession,
+      })
+    ) {
+      setWizardReopenedManually(false);
+      setWizardOpen(true);
+    }
+  }, [authStatus, onboardingState, reportHash, wizardDismissedInSession]);
+
   const { data: versionInfo } = useQuery({
     queryKey: ['system-version'],
     queryFn: helmApi.systemVersion,
@@ -338,6 +373,8 @@ function HelmShell({
                     setPendingFlowId(flowId);
                     setActiveTab('flows');
                   }}
+                  initialNewLibrarySeed={pendingLibrarySeed}
+                  onConsumedNewLibrarySeed={() => setPendingLibrarySeed(null)}
                 />
               )}
               {activeTab === 'flows' && (
@@ -362,6 +399,21 @@ function HelmShell({
                     setHelpInitialTab(tab);
                     setHelpOpen(true);
                   }}
+                  onOpenOnboarding={
+                    onboardingEligible
+                      ? async () => {
+                          const refreshed = await refreshOnboarding();
+                          if (refreshed.isError) {
+                            notify('error', 'Could not load setup', refreshed.error.message);
+                            return;
+                          }
+                          setWizardReopenedManually(true);
+                          setWizardOpen(true);
+                        }
+                      : undefined
+                  }
+                  focusSection={settingsFocusSection}
+                  onConsumedFocusSection={() => setSettingsFocusSection(null)}
                 />
               )}
             </ViewErrorBoundary>
@@ -370,12 +422,44 @@ function HelmShell({
       </div>
 
       <JobReportDrawer job={selectedJob} onClose={() => setSelectedJob(null)} />
+      {wizardOpen && onboardingEligible && (
+        <FirstRunWizard
+          open
+          helpOpen={helpOpen}
+          reopenedManually={wizardReopenedManually}
+          onboarding={onboardingState}
+          authStatus={authStatus}
+          onClose={() => {
+            setWizardOpen(false);
+            setWizardDismissedInSession(true);
+          }}
+          onAuthChanged={onAuthChanged}
+          onNavigate={(tab, opts) => {
+            if (opts?.focusSection) setSettingsFocusSection(opts.focusSection);
+            setActiveTab(tab as NavKey);
+          }}
+          onOpenCreateLibrary={(seed) => {
+            setPendingLibrarySeed(seed);
+            setActiveTab('libraries');
+          }}
+          onOpenHelp={(tab) => {
+            setHelpInitialTab(tab);
+            setHelpOpen(true);
+          }}
+        />
+      )}
       <HelpCenterDrawer
         open={helpOpen}
         activePage={activeTab}
         initialTab={helpInitialTab}
         onClose={() => setHelpOpen(false)}
-        onNavigate={(tab) => setActiveTab(tab as NavKey)}
+        onNavigate={(tab) => {
+          if (wizardOpen) {
+            setWizardOpen(false);
+            setWizardDismissedInSession(true);
+          }
+          setActiveTab(tab as NavKey);
+        }}
       />
     </div>
   );
