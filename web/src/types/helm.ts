@@ -1437,3 +1437,58 @@ export interface SampleClip {
   sourceIntact: boolean;
   createdAt: string;
 }
+
+export interface TdarrImportBatch {
+  id: string;
+  createdAt: string;
+  names: string[];
+  undone: boolean;
+}
+
+export interface TdarrStatusResponse {
+  available: boolean;
+  local: boolean;
+  batches: TdarrImportBatch[];
+}
+
+export type TdarrPreviewRequest =
+  | { source: 'local' }
+  | { source: 'upload'; data: string }
+  | { source: 'server' };
+
+export interface TdarrPreviewItem {
+  id: string;
+  name: string;
+  sourcePaths: string[];
+  cacheDir: string;
+  outputDir: string | null;
+  warnings: string[];
+  blockers: string[];
+  duplicate: boolean;
+  processing: boolean;
+  healthChecks: boolean;
+  requiresOutput: boolean;
+}
+
+export interface TdarrPreviewResponse {
+  token: string;
+  flowCount: number;
+  items: TdarrPreviewItem[];
+}
+
+export interface TdarrApplyItem {
+  id: string;
+  sourcePaths: string[];
+  cacheDir: string;
+  outputDir: string | null;
+  settingsOnly: boolean;
+}
+
+export interface TdarrApplyRequest {
+  token: string;
+  items: TdarrApplyItem[];
+}
+
+export interface TdarrUndoRequest {
+  id: string;
+}

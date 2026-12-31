@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { Folder, ArrowUp, X, Check, Loader2 } from 'lucide-react';
 import { helmApi } from '../api/helm';
 import type { DirectoryListing } from '../types/helm';
-import { Button, Input } from './ui';
+import { Button, Input, useDialogFocusTrap } from './ui';
 
 export function DirectoryPickerModal({
   open,
@@ -23,6 +23,9 @@ export function DirectoryPickerModal({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const reqSeq = useRef(0);
+  const titleId = useId();
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useDialogFocusTrap(open, dialogRef, onClose);
 
   const loadDir = async (p: string) => {
     const seq = ++reqSeq.current;
@@ -64,14 +67,27 @@ export function DirectoryPickerModal({
   const canAccept = !loading && !error && Boolean(loadedPath);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
-      <div className="w-full max-w-xl rounded-xl border border-slate-700/80 bg-panel shadow-2xl overflow-hidden flex flex-col max-h-[80vh]">
+    <div
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
+      onClick={onClose}
+    >
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
+        className="w-full max-w-xl rounded-xl border border-slate-700/80 bg-panel shadow-2xl overflow-hidden flex flex-col max-h-[80vh] outline-none"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
           <div className="flex items-center gap-2">
             <Folder className="h-4 w-4 text-cyan-400" />
-            <h3 className="text-sm font-semibold text-slate-100">{title}</h3>
+            <h3 id={titleId} className="text-sm font-semibold text-slate-100">{title}</h3>
           </div>
           <button
+            type="button"
+            aria-label="Close dialog"
             onClick={onClose}
             className="text-slate-400 hover:text-slate-200 cursor-pointer"
           >
@@ -121,6 +137,7 @@ export function DirectoryPickerModal({
           ) : listing && listing.entries.length > 0 ? (
             listing.entries.map((entry) => (
               <button
+                type="button"
                 key={entry.path}
                 onClick={() => loadDir(entry.path)}
                 className="w-full flex items-center gap-2.5 rounded-lg px-3 py-1.5 text-left text-xs text-slate-200 hover:bg-slate-800/80 transition-colors cursor-pointer"

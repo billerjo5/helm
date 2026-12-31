@@ -1,3 +1,4 @@
+mod tdarr;
 pub mod auth;
 mod automation_controls;
 mod automation_notifications;
@@ -843,6 +844,7 @@ fn build_api_router(state: AppState, include_worker_endpoints: bool, endpoint_me
         )
         .route("/auth/api-keys/{id}", delete(auth::delete_api_key).patch(auth::rename_api_key))
         .route("/fs/list", get(list_directory))
+        .merge(tdarr::routes())
         .merge(library_maintenance::routes())
         .merge(node_controls::routes())
         .merge(dashboards::routes())
@@ -1650,6 +1652,17 @@ async fn create_library(
 
 // Caller holds the worker state lock through reference checks and insertion.
 async fn insert_library(state: &AppState, mut req: CreateLibraryRequest) -> Result<Library, ApiError> {
+    validate_library_settings(state, &mut req).await?;
+    validate_library_paths(
+        &req.source_paths,
+        &req.cache_dir,
+        req.output_dir.as_deref(),
+        req.quarantine_dir.as_deref(),
+    )?;
+    Ok(state.db.create_library(req).await?)
+}
+
+async fn validate_library_settings(state: &AppState, req: &mut CreateLibraryRequest) -> Result<(), ApiError> {
     validate_scanner(req.scanner_threads, req.intake_delay_secs)?;
     if req.name.trim().is_empty() {
         return Err(ApiError::bad_request("Library name is required"));
@@ -1681,12 +1694,6 @@ async fn insert_library(state: &AppState, mut req: CreateLibraryRequest) -> Resu
             "A Quarantine Directory is required when Auto-Quarantine Corrupted Files is enabled",
         ));
     }
-    validate_library_paths(
-        &req.source_paths,
-        &req.cache_dir,
-        req.output_dir.as_deref(),
-        req.quarantine_dir.as_deref(),
-    )?;
     req.transcode_profile.normalize();
     req.transcode_profile
         .validate_library_policy(
@@ -1709,7 +1716,7 @@ async fn insert_library(state: &AppState, mut req: CreateLibraryRequest) -> Resu
         }
     }
 
-    Ok(state.db.create_library(req).await?)
+    Ok(())
 }
 
 async fn apply_validated_library_update(

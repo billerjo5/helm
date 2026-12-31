@@ -321,6 +321,33 @@ const OPENAPI_SPEC_JSON: &str = r#"{
         "responses": { "200": { "description": "Deleted" } }
       }
     },
+    "/tdarr/status": {
+      "get": {
+        "tags":["Tdarr migration"], "summary":"Check local backup discovery and list recent import receipts (admin)",
+        "responses":{"200":{"description":"Availability and latest 50 batches"}}
+      }
+    },
+    "/tdarr/preview": {
+      "post": {
+        "tags":["Tdarr migration"], "summary":"Preview library settings without importing (admin)",
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["source"],"properties":{"source":{"enum":["local","upload","server"]},"data":{"type":"string","description":"Base64 ZIP or JSON, required for upload"}}}}}},
+        "responses":{"200":{"description":"Compatibility details and 15-minute preview token"},"400":{"description":"Invalid or inaccessible source"}}
+      }
+    },
+    "/tdarr/apply": {
+      "post": {
+        "tags":["Tdarr migration"], "summary":"Atomically import selected libraries paused with manual review (admin)",
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["token","items"],"properties":{"token":{"type":"string"},"items":{"type":"array","items":{"type":"object","required":["id","sourcePaths","cacheDir"],"properties":{"id":{"type":"string"},"sourcePaths":{"type":"array","items":{"type":"string"}},"cacheDir":{"type":"string"},"outputDir":{"type":["string","null"]},"settingsOnly":{"type":"boolean"}}}}}}}}},
+        "responses":{"200":{"description":"Import receipt"},"409":{"description":"Duplicate or stale preview"}}
+      }
+    },
+    "/tdarr/undo": {
+      "post": {
+        "tags":["Tdarr migration"], "summary":"Undo an untouched batch (admin)",
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}}}},
+        "responses":{"200":{"description":"Undo receipt"},"409":{"description":"Modified or missing batch"}}
+      }
+    },
     "/dashboard": {
       "get": {
         "tags": ["Dashboard & Analytics"],

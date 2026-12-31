@@ -1,5 +1,7 @@
 # Libraries, Health Checks & Staging
 
+Migrating an existing setup? See [Import from Tdarr](Tdarr-Migration) for supported sources, path mapping and undo.
+
 ## Configuring a Library
 
 Each library in **Libraries** defines an independent processing policy:

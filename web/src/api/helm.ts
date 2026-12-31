@@ -72,6 +72,12 @@ import type {
   ScanResult,
   StorageMode,
   SystemVersionInfo,
+  TdarrApplyRequest,
+  TdarrImportBatch,
+  TdarrPreviewRequest,
+  TdarrPreviewResponse,
+  TdarrStatusResponse,
+  TdarrUndoRequest,
   TestPathMappingsResponse,
   UpdaterStatusResponse,
   UserRecord,
@@ -80,6 +86,7 @@ import type {
   WorkerLimits,
 } from '../types/helm';
 import { apiUrl } from '../lib/runtime';
+import { extractApiErrorMessage } from '../lib/tdarrImport';
 
 let unauthorizedHandler: (() => void) | null = null;
 
@@ -101,14 +108,7 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
     if (res.status === 401 && unauthorizedHandler && !path.startsWith('/api/v1/auth/')) {
       unauthorizedHandler();
     }
-    let message = `HTTP ${res.status}`;
-    try {
-      const parsed = JSON.parse(text);
-      if (parsed?.error) message = parsed.error;
-    } catch {
-      if (text) message = text.slice(0, 200);
-    }
-    throw new Error(message);
+    throw new Error(extractApiErrorMessage(res.status, text, res.statusText));
   }
   return text ? (JSON.parse(text) as T) : (undefined as T);
 }
@@ -168,6 +168,24 @@ function fileSearch(params: FileFilters) {
 }
 
 export const helmApi = {
+  // Tdarr Migration Import
+  tdarrImportStatus: () => apiFetch<TdarrStatusResponse>('/api/v1/tdarr/status'),
+  tdarrPreview: (body: TdarrPreviewRequest) =>
+    apiFetch<TdarrPreviewResponse>('/api/v1/tdarr/preview', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  tdarrApply: (body: TdarrApplyRequest) =>
+    apiFetch<TdarrImportBatch>('/api/v1/tdarr/apply', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  tdarrUndo: (body: TdarrUndoRequest) =>
+    apiFetch<TdarrImportBatch>('/api/v1/tdarr/undo', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
   health: () =>
     apiFetch<{
       ok: boolean;
